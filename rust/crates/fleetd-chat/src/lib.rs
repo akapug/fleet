@@ -16,7 +16,6 @@ pub mod backlog_rooms;
 pub mod askedbefore;
 pub mod attendance;
 pub mod beaconcensus;
-pub mod board_beacons;
 pub mod bootsettle;
 pub mod beaconpass;
 pub mod agreement;

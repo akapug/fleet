@@ -459,7 +459,11 @@ fn fraction_val(v: Option<&Value>) -> Option<f64> {
     }
 }
 
-/// `precompute.py` `arm_fraction(feats, window)`.
+/// `precompute.py` `arm_fraction(feats, window)`. The table's `repl`/`sdk` rows are per session kind, not per
+/// process mode: a helper's session reads `repl` of its main chat, a print (`-p`) session reads `sdk` — and a print
+/// session DOES precompute. This reads `repl`, the row of the seat's main chat every caller here prices;
+/// `apply_arm` writes both rows the same value. Claude Code 2.1.358 re-reads the row while the session runs, so a
+/// changed word needs no new start.
 pub fn arm_fraction(feats: &JsonMap, window: i64) -> f64 {
     if let Some(Value::Object(table)) = feats.get(ARM_TABLE) {
         if !table.is_empty() {
@@ -1577,14 +1581,16 @@ fn default_run_headless(
     env: &BTreeMap<String, String>,
     timeout_s: u64,
 ) -> Result<i32, FetchRunError> {
-    let mut child = Command::new(program)
-        .args(["-p", ""])
+    let mut cmd = Command::new(program);
+    cmd.args(["-p", ""])
         .current_dir(scratch)
         .env_clear()
         .envs(env)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    fleetd_infra::nofile::restore_in_child(&mut cmd);
+    let mut child = cmd
         .spawn()
         .map_err(|e| FetchRunError::Io(e.to_string()))?;
     let deadline = Instant::now() + Duration::from_secs(timeout_s.clamp(1, 600));
@@ -2393,11 +2399,8 @@ impl PrecomputeRefresher {
                 .filter(|(k, _)| {
                     !k.starts_with("CLAUDE")
                         && !k.starts_with("ANTHROPIC_")
-                        && !k.starts_with("DISABLE_")
-                        && !matches!(
-                            k.as_str(),
-                            "DO_NOT_TRACK" | "FLEET_CHAT_NAME" | "FLEET_RESTORE_LAUNCH"
-                        )
+                        && (!k.starts_with("DISABLE_") || k == "DISABLE_TELEMETRY")
+                        && !matches!(k.as_str(), "FLEET_CHAT_NAME" | "FLEET_RESTORE_LAUNCH")
                 })
                 .collect();
             env.insert(
@@ -2469,7 +2472,16 @@ impl PrecomputeRefresher {
 
     // -- pass & tick --------------------------------------------------------
 
+    /// Claude Code gets its flags only while its telemetry is on (2.1.358: 1,984 with it, none with DISABLE_TELEMETRY or
+    /// DO_NOT_TRACK), so the start that fetches them waits for the owner's word.
+    fn telemetry_off(&self) -> bool {
+        self.setting_bool("seats.do_not_track", true)
+    }
+
     pub fn fetch_due(&self, st: &JsonMap, now: f64) -> bool {
+        if self.telemetry_off() {
+            return false;
+        }
         let last = st
             .get("last_run")
             .and_then(Value::as_object)
@@ -2517,6 +2529,7 @@ impl PrecomputeRefresher {
     }
 
     fn run_pass_inner(&self, state: &mut RefresherState, now: f64, fetching: bool) -> JsonMap {
+        let fetching = fetching && !self.telemetry_off();
         state.stamps.clear();
         self.sweep_scratch(now);
         let force = self.words("precompute.force_flags");
@@ -4608,7 +4621,7 @@ pub fn render_run(report: &JsonMap) -> Vec<String> {
 mod tests {
     use super::*;
     use std::fs::OpenOptions;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     fn write_creds(home: &Path, expires_ms: i64) {
         let mut oauth = Map::new();
@@ -4717,7 +4730,10 @@ mod tests {
         write_creds(&home, 2_000_000_000_000);
 
         let orca_str = orca_dir.to_string_lossy().into_owned();
+        let telemetry = Arc::new(AtomicBool::new(false));
+        let telemetry_word = Arc::clone(&telemetry);
         let settings: SettingsFn = Arc::new(move |key: &str| match key {
+            "seats.do_not_track" => telemetry_word.load(Ordering::SeqCst).then_some(Value::Bool(false)),
             "seats.orca_user_data" => Some(Value::String(orca_str.clone())),
             "precompute.seats" => Some(Value::Array(vec![Value::String("cred-steward-seat".into())])),
             "precompute.proxy_seats" => Some(Value::Array(vec![Value::String("none".into())])),
@@ -4753,6 +4769,16 @@ mod tests {
         );
 
         let now = 1_800_000_000.0;
+        // danger: reached-people: as shipped, Claude Code is never started with its telemetry on, also when asked for a refresh now
+        assert_eq!(ref_.serve(&["refresh".into()], Some(now)).rc, 0);
+        assert!(ref_.tick(now).is_none_or(|report| report.get("fetched") == Some(&Value::Bool(false))));
+        assert_eq!(fetches.load(Ordering::SeqCst), 0);
+        telemetry.store(true, Ordering::SeqCst);
+        let mut natural = Map::new();
+        natural.insert("tengu_sepia_moth".into(), Value::Bool(false));
+        natural.insert("kill".into(), Value::Bool(true));
+        write_claude_config(&home, "a@example.invalid", natural);
+
         // Dry-run writes nothing
         let dry = ref_.serve(
             &["refresh".into(), "--dry-run".into()],

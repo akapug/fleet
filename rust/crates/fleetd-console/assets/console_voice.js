@@ -1,17 +1,20 @@
 (()=>{
 const D=document,$=(s,d=D)=>d.querySelector(s),el=(t,c,w="")=>Object.assign(D.createElement(t),{className:c,textContent:w});
-const on=D.addEventListener.bind(D),q=new URLSearchParams(location.search);
+const on=D.addEventListener.bind(D);
 const rm=()=>$(".room[data-room]"),seatName=()=>$("form.post[data-write='dm']")?.dataset.seat||"";
 // The page carries the voice knobs on the room section (chat.rs controls -> room_pane data-voice).
 let cfg={};try{cfg=JSON.parse(rm()?.dataset.voice||"{}")}catch{}
-const mockForce=q.get("voice_mock")==="1"||cfg.mock===true;
+const mockForce=cfg.mock===true;
 const useBrowser=cfg.browser_speech===true&&!mockForce;
 const autoSend=cfg.auto_send!==false;
 const useTts=cfg.tts==="kokoro";
 const useStt=cfg.stt==="parakeet";
 const useEot=cfg.eot===true;
 let sttDead=false;
-const engine=()=>mockForce?"mock":useStt&&!sttDead?"stt":useBrowser&&browserOK()?"browser":"mock";
+const engine=()=>cfg.stt==="none"?"none":mockForce?"mock":useStt&&!sttDead?"stt":useBrowser&&browserOK()?"browser":"none";
+// Words can be typed on these two; only "mock" (tests) has the demo chips.
+const typed=()=>engine()==="mock"||engine()==="none";
+const offWhy=()=>cfg.stt==="none"?"Speech input is off (console.voice_stt=none): type, or set it to parakeet, or to browser with console.voice_browser_speech=true.":useStt&&sttDead?"Transcription is offline: type your words, and check console.voice_stt_url.":useBrowser?"This browser has no speech recognition: type, or set console.voice_stt=parakeet with console.voice_stt_url.":"Speech input is off: type, or set console.voice_browser_speech=true, or console.voice_stt=parakeet with console.voice_stt_url.";
 const browserOK=()=>!!(window.SpeechRecognition||window.webkitSpeechRecognition)&&!!window.speechSynthesis;
 const SEND_RE=/(?:^|\s)(send message|send it|post it|submit|send|post|go)\b[\s.!?…,;:'"’]*$/i;
 const SEND_STRIP=/(?:^|\s)(?:send message|send it|post it|submit|send|post|go)\b[\s.!?…,;:'"’]*$/i;
@@ -31,24 +34,28 @@ send:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2
 x:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>',
 wave:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M2 12h2l2-7 3 14 3-10 2 5 2-2h6"/></svg>'};
 const LABEL={idle:"Ready",listening:"Listening…",speaking:"Speaking…",processing:"Processing…",thinking:"Thinking…"};
-function setState(s){st.state=s;if(!ov)return;ov.dataset.vstate=s;E.state.textContent=LABEL[s]||s;
+function setState(s){st.state=s;if(!ov)return;ov.dataset.vstate=s;E.state.textContent=s==="listening"&&engine()==="none"?"Ready":LABEL[s]||s;
  // Returning to listening must revive a recognition the engine dropped mid-call (mobile
  // audio-focus loss during TTS): api.start() is a guarded no-op while it still runs.
- if(s==="listening")rec?.start?.();paint()}
-function paint(){if(!ov)return;const has=!!(st.transcript||st.draft);E.bubble.hidden=!has;if(has)E.bubble.textContent='"'+((st.draft?st.draft+" ":"")+st.transcript).trim()+'"';
- E.main.className="vbtn vmain "+(has?"send":st.state==="listening"?"listening":"idle");E.main.innerHTML=has?ICON.send:(st.state==="listening"?ICON.micoff:ICON.mic);
+ if(s==="listening"&&!hushed)rec?.start?.();paint()}
+function paint(){if(!ov)return;const has=!!(st.transcript||st.draft),off=engine()==="none";E.bubble.hidden=!has;if(has)E.bubble.textContent='"'+((st.draft?st.draft+" ":"")+st.transcript).trim()+'"';
+ E.main.className="vbtn vmain "+(has?"send":st.state==="listening"&&!off?"listening":"idle");E.main.innerHTML=has||off?ICON.send:(st.state==="listening"?ICON.micoff:ICON.mic);
  E.mute.classList.toggle("off",st.muted);E.mute.innerHTML=st.muted?ICON.volx:ICON.vol;E.circle.style.setProperty("--vl",st.level.toFixed(3));
- E.circle.innerHTML=st.state==="speaking"?ICON.vol:(st.state==="listening"?ICON.mic:ICON.phone);
- E.help.textContent=st.state==="speaking"?"Speaking… start talking to interrupt":st.state==="thinking"?"Thinking… the seat replies in its own time (15–90s is normal)":st.state==="processing"?"Sending…":has?"Tap the green button to send":st.state==="listening"?(engine()==="mock"?"Listening… type an utterance below, or hold the mic":"Listening… tap when done"):"Tap the mic to start"}
+ E.circle.innerHTML=st.state==="speaking"?ICON.vol:(st.state==="listening"&&!off?ICON.mic:ICON.phone);
+ E.help.textContent=st.state==="speaking"?(hushed?"Speaking… tap to interrupt":"Speaking… start talking to interrupt"):st.state==="thinking"?"Thinking… the seat replies in its own time (15–90s is normal)":st.state==="processing"?"Sending…":has?"Tap the green button to send":off?offWhy():st.state==="listening"?(engine()==="mock"?"Listening… type an utterance below, or hold the mic":"Listening… tap when done"):"Tap the mic to start"}
 function sayErr(m){E.err.textContent=m;E.err.hidden=false;clearTimeout(errT);errT=setTimeout(()=>E.err.hidden=true,4000)}
 const ttsQ=[];
 const sentences=t=>t.match(/[^.!?]+[.!?]+/g)||[t];
-function enqueue(t){if(t&&t.trim()){ttsQ.push(t);pump()}}
-function unshift(t){if(t&&t.trim()){ttsQ.unshift(t);pump()}}
+const silent=cfg.tts==="none"||(!useTts&&!mockForce&&!(useBrowser&&window.speechSynthesis));
+function showText(t){E.reply.hidden=false;E.reply.append(el("div","",t));setState(st.awaiting?"thinking":rec?"listening":"idle")}
+function enqueue(t){if(t&&t.trim()){if(silent)return showText(t);ttsQ.push(t);pump()}}
+function unshift(t){if(t&&t.trim()){if(silent){E.reply.textContent="";return showText(t)}ttsQ.unshift(t);pump()}}
 function pump(){if(speakingNow||st.muted||!ttsQ.length)return;nextSpeak()}
-function nextSpeak(){const t=ttsQ.shift();if(!t){drain();return}const ss=sentences(t);let i=0;const gen=++speakGen;speakingNow=true;setState("speaking");
- const step=()=>{if(gen!==speakGen)return;if(st.state!=="speaking"||st.muted){speakingNow=false;drain();return}if(i>=ss.length){speakingNow=false;drain();return pump()}
-  const s=ss[i++].trim();if(!s)return step();showSpeak(s);speakOne(s,step,gen)};
+function nextSpeak(){const t=ttsQ.shift();if(!t){drain();return}const ss=sentences(t);let i=0;const gen=++speakGen;speakingNow=true;micHush();setState("speaking");
+ // What would sound after this sentence: the rest of this reply, else the first of the next one queued.
+ const after=()=>[...ss.slice(i),...sentences(ttsQ[0]||"")].map(x=>x.trim()).find(Boolean);
+ const step=()=>{if(gen!==speakGen)return;if(st.state!=="speaking"||st.muted){speakingNow=false;dropAhead();drain();return}if(i>=ss.length){speakingNow=false;drain();return pump()}
+  const s=ss[i++].trim();if(!s)return step();showSpeak(s);speakOne(s,step,gen,after)};
  step()}
 // One sentence's voice. useTts routes it through the console's /api/owner/voice/tts proxy to
 // the owner's Kokoro upstream; ANY failure — unset upstream, an error answer, undecodable or
@@ -56,36 +63,65 @@ function nextSpeak(){const t=ttsQ.shift();if(!t){drain();return}const ss=sentenc
 // never goes quiet, never shows an error, and never stalls the queue. speakLocal is the
 // slice-1 path verbatim: browser speechSynthesis only on the opted-in browser path, else the
 // timed mock bubble.
-let ttsCtx=null,ttsSrc=null,ttsAbort=null;
-function speakOne(s,next,gen){
+let ttsCtx=null,ttsSrc=null,ttsAbort=null,ttsAhead=null;
+// While a sentence sounds, the next one is already asked for, one ahead and never more: the speech server takes
+// seconds a sentence. It carries its own abort, and haltSpeak drops it.
+function askTts(s){const ac=new AbortController();
+ const bytes=fetch("/api/owner/voice/tts",{method:"POST",signal:ac.signal,headers:{"Content-Type":"application/json","X-Fleet-Page":D.body.dataset.key||"",...win?.headers()},body:JSON.stringify({text:s})}).then(r=>r.ok?r.arrayBuffer():Promise.reject(0));
+ bytes.catch(()=>{});return{s,ac,bytes}}
+function dropAhead(){ttsAhead?.ac.abort();ttsAhead=null}
+function speakOne(s,next,gen,after){
  const local=()=>{if(useBrowser&&window.speechSynthesis){const u=new SpeechSynthesisUtterance(s);u.rate=1.1;u.pitch=1;u.volume=1;
    const v=speechSynthesis.getVoices().find(v=>v.lang.startsWith("en")&&(v.name.includes("Google")||v.name.includes("Samantha")||v.name.includes("Natural")));if(v)u.voice=v;
    u.onend=()=>{if(gen!==speakGen)return;speakTimer=setTimeout(next,100)};u.onerror=()=>{if(gen!==speakGen)return;next()};speechSynthesis.speak(u)}
   else{speakTimer=setTimeout(next,Math.min(6000,Math.max(700,s.length*45)))}};
  if(!useTts)return local();
- ttsAbort?.abort();const ac=new AbortController();ttsAbort=ac;
- fetch("/api/owner/voice/tts",{method:"POST",signal:ac.signal,headers:{"Content-Type":"application/json","X-Fleet-Page":D.body.dataset.key||"",...win?.headers()},body:JSON.stringify({text:s})})
-  .then(r=>{if(ttsAbort===ac)ttsAbort=null;return r.ok?r.arrayBuffer():Promise.reject(0)},e=>{if(ttsAbort===ac)ttsAbort=null;return Promise.reject(e)})
-  .then(b=>(gen===speakGen&&st.state==="speaking"&&!st.muted&&b.byteLength)?playTts(b,gen):Promise.reject(0))
+ ttsAbort?.abort();if(ttsAhead?.s!==s)dropAhead();
+ const{ac,bytes}=ttsAhead||askTts(s);ttsAhead=null;ttsAbort=ac;
+ const sounding=()=>{const n=after();if(n&&!ttsAhead)ttsAhead=askTts(n)};
+ bytes.finally(()=>{if(ttsAbort===ac)ttsAbort=null})
+  .then(b=>(gen===speakGen&&st.state==="speaking"&&!st.muted&&b.byteLength)?playTts(b,gen,sounding):Promise.reject(0))
   .then(()=>true,()=>false)
-  .then(ok=>{if(gen!==speakGen)return;if(st.state!=="speaking"||st.muted){speakingNow=false;drain();return}
+  .then(ok=>{if(gen!==speakGen)return;if(st.state!=="speaking"||st.muted){speakingNow=false;dropAhead();drain();return}
    if(ok){speakTimer=setTimeout(next,100);return}local()})}
+// --- Loudness. The voice arrives at about -26 dBFS: each sentence is lifted to cfg.tts_loudness_db (default -14
+// dBFS RMS over its spoken parts) times his own slider, with a limiter behind it so a peak never breaks.
+const LOUD_DB=Number.isFinite(+cfg.tts_loudness_db)&&cfg.tts_loudness_db!=null?+cfg.tts_loudness_db:-14,LOUD_KEY="fleet.voice.loud",LOUD_MAX=200;
+let loud=(()=>{try{const v=+localStorage.getItem(LOUD_KEY);return v>=10&&v<=LOUD_MAX?v:100}catch{return 100}})(),ttsGain=null;
+function speechGain(audio){const x=audio.getChannelData(0),w=Math.max(1,Math.round(audio.sampleRate/50)),e=[];
+ for(let i=0;i<x.length;i+=w){let s=0;const n=Math.min(w,x.length-i);for(let j=0;j<n;j++)s+=x[i+j]*x[i+j];e.push(s/n)}
+ const top=e.reduce((a,b)=>Math.max(a,b),0),on=e.filter(v=>v>top*.001);if(!top||!on.length)return 1;
+ return Math.min(16,Math.max(.25,10**(LOUD_DB/20)/Math.sqrt(on.reduce((a,b)=>a+b,0)/on.length)))}
+function louder(ctx,src,lift){const g=ctx.createGain(),lim=ctx.createDynamicsCompressor();
+ lim.threshold.value=-6;lim.knee.value=0;lim.ratio.value=20;lim.attack.value=.002;lim.release.value=.12;
+ g.lift=lift;g.gain.value=lift*loud/100;src.connect(g);g.connect(lim);lim.connect(ctx.destination);return g}
+function setLoud(v){loud=v;try{localStorage.setItem(LOUD_KEY,String(v))}catch{}if(ttsGain)ttsGain.gain.value=ttsGain.lift*loud/100}
+// A phone plays everything at its quiet call volume while a page holds the microphone with echo cancelling, so there the
+// microphone rests while the seat speaks and he interrupts with a tap. A turn he is in the middle of is never cut for it.
+// Android also fixes the volume a sound path belongs to when the path opens, so the voice opens a new one.
+const PHONE=/Android|iPhone|iPad|iPod/i.test(navigator.userAgent),ANDROID=/Android/i.test(navigator.userAgent);
+let hushed=false,hushT=0;
+function micHush(){clearTimeout(hushT);if(!PHONE||!useTts||hushed||rec?.busy?.()||!pipe)return;hushed=true;pipeDestroy();if(ANDROID){ttsCtx?.close().catch(()=>{});ttsCtx=null}}
+function micBack(ms){clearTimeout(hushT);if(!hushed)return;hushT=setTimeout(()=>{if(!hushed||speakingNow||!st.open)return;hushed=false;rec?.start?.();meterStart();paint()},ms)}
+function meterStart(){pipeInit().then(()=>{if(pipe?.analyser){meterOn=true;meterTick()}}).catch(()=>ov?.classList.add("nometer"))}
 function ttsCtxGet(){ttsCtx??=new (window.AudioContext||window.webkitAudioContext)();if(ttsCtx.state==="suspended")ttsCtx.resume().catch(()=>{});return ttsCtx}
-function playTts(buf,gen){return ttsCtxGet().decodeAudioData(buf).then(audio=>new Promise((res,rej)=>{
+function playTts(buf,gen,sounding){return ttsCtxGet().decodeAudioData(buf).then(audio=>new Promise((res,rej)=>{
  if(gen!==speakGen||st.state!=="speaking"||st.muted)return rej(0);
- const src=ttsCtx.createBufferSource();src.buffer=audio;src.connect(ttsCtx.destination);ttsSrc=src;
- src.onended=()=>{if(ttsSrc===src)ttsSrc=null;res()};
- try{src.start()}catch(e){if(ttsSrc===src)ttsSrc=null;rej(e)}}))}
-function drain(){E.reply.hidden=true;if(st.awaiting){setState("thinking");return}setState(rec?"listening":"idle")}
+ const src=ttsCtx.createBufferSource();src.buffer=audio;ttsGain=louder(ttsCtx,src,speechGain(audio));ttsSrc=src;
+ // A sound path the browser holds shut never ends its sentence: past its length the sentence goes the local way.
+ const late=setTimeout(()=>{if(ttsSrc===src)ttsSrc=null;try{src.stop()}catch{}rej(0)},(audio.duration||0)*1000+3000);
+ src.onended=()=>{clearTimeout(late);if(ttsSrc===src)ttsSrc=null;res()};
+ try{src.start();sounding()}catch(e){clearTimeout(late);if(ttsSrc===src)ttsSrc=null;rej(e)}}))}
+function drain(){micBack(300);E.reply.hidden=true;if(st.awaiting){setState("thinking");return}setState(rec?"listening":"idle")}
 function showSpeak(s){E.reply.hidden=false;E.reply.textContent="";
  if(useBrowser||useTts)E.reply.append(el("span","","speaking: "),el("q","",s));
  else E.reply.append(el("span","","would speak: "),el("q","",s),el("small","","mock voice — set console.voice_browser_speech or console.voice_tts=kokoro for real speech"))}
 // ContextOS interruptTTS: cancel, clear the queue, back to listening. The GPU path's in-flight
 // fetch is aborted and its source stopped; speakGen makes whatever resolves late a no-op.
-function haltSpeak(){speakGen++;clearTimeout(speakTimer);speakingNow=false;ttsQ.length=0;ttsAbort?.abort();ttsAbort=null;try{ttsSrc?.stop()}catch{}ttsSrc=null;if(useBrowser&&window.speechSynthesis)speechSynthesis.cancel()}
-function interrupt(){haltSpeak();E.reply.hidden=true;setState(rec?"listening":"idle")}
+function haltSpeak(){speakGen++;clearTimeout(speakTimer);speakingNow=false;ttsQ.length=0;ttsAbort?.abort();ttsAbort=null;dropAhead();try{ttsSrc?.stop()}catch{}ttsSrc=null;if(useBrowser&&!silent&&window.speechSynthesis)speechSynthesis.cancel()}
+function interrupt(){haltSpeak();micBack(0);E.reply.hidden=true;setState(rec?"listening":"idle")}
 // --- The utterance interface: start/stop/abort + onresult(transcript,isFinal) + onspeechstart/onend/onerror.
-// MockRecognizer is the slice-1 default: scripted/synthetic text, no microphone, no cloud.
+// mockRecog takes typed words (and the tests' demo words): no microphone, no cloud.
 function startRecog(){if(rec||!ov||!st.open)return;const e=engine();rec=e==="stt"?sttRecog():e==="browser"?browserRecog():mockRecog();rec.onresult=onResult;rec.onspeechstart=onSpeechStart;
  // onerror's second arg marks a fatal engine error: surface it and drop the recognizer so
  // the UI idles cleanly and the next tap starts a fresh attempt (no restart loop, no wedge).
@@ -295,6 +331,7 @@ function sttRecog(){
  const detach=()=>{if(pipe&&pipe.onPcm===feedF32)pipe.onPcm=null};
  const dropTurn=()=>{abortEot();turn=null;cand=null};
  api.pttHold=on=>{pttHeld=!!on;if(on){if(turn){abortEot();turn.pauseGen++;turn.eotInFlight=false}barge()}else if(turn)finalize("ptt",totalIn)};
+ api.busy=()=>!!(turn||cand||pttHeld);
  api.start=()=>{api.live=true;api.running=true;
   pipeInit().then(()=>{if(!pipe||!api.live)return;pipe.onPcm=feedF32;if(!pipe.stream)sttFail(api,gen,"no microphone")}).catch(()=>sttFail(api,gen,"no microphone"))};
  api.stop=()=>{api.live=false;api.running=false;dropTurn();detach()};
@@ -331,11 +368,11 @@ function sttPost(blob,meta){
 function sttFail(api,gen,why){
  if(!api.live||gen!==sttGen||sttDead)return;
  sttDead=true;
- const fb=engine()==="browser"?"browser speech":"the demo voice";
- sayErr("transcription offline — "+fb+" took over");
+ sayErr("transcription offline — "+(engine()==="browser"?"browser speech took over":"type your words instead"));
  killRecog();
+ if(engine()==="none")pipeDestroy();
  if(st.open)startRecog();
- if(E.demo)E.demo.hidden=engine()!=="mock"}
+ if(ov)paintTyped()}
 // A PTT release is the send: once the released turn's transcription has settled
 // (sttPending back to zero) the accumulated draft+transcript goes to the DM write —
 // the same flush the browser path's pttFinish does synchronously.
@@ -390,9 +427,10 @@ function scan(open){const arts=seatArts();if(!arts.length)return;
  if(open){const talk=arts.filter(a=>speakable(replyText(a)));const newest=talk[talk.length-1];
   if(newest&&keyOf(newest)!==st.awaitKey)st.awaiting=false;
   arts.forEach(a=>st.seen.add(keyOf(a)));
-  if(newest){const t=replyText(newest);if(t)enqueue(t)}return}
+  if(newest){const t=replyText(newest);if(silent)E.reply.textContent="";if(t)enqueue(t)}return}
  const fresh=arts.filter(a=>!st.seen.has(keyOf(a)));fresh.forEach(a=>st.seen.add(keyOf(a)));
  const said=fresh.filter(a=>speakable(replyText(a)));if(!said.length)return;st.awaiting=false;
+ if(silent)E.reply.textContent="";
  said.forEach(a=>{const t=replyText(a);if(t)enqueue(t)})}
 // --- Audio: the PCM capture node + AnalyserNode meter (audio-pipeline.ts): fftSize 256
 // meter, getUserMedia echoCancellation+noiseSuppression+AGC 16kHz mono. The node forwards
@@ -403,7 +441,7 @@ function meterTick(){if(!meterOn||!pipe?.analyser)return;const d=new Uint8Array(
 // concurrent pipeInit() calls each opened the mic and leaked all but the last stream's
 // tracks. A stream resolving after close()/pagehide belongs to nobody — stopped on the spot.
 let pipeInitP=null;
-function pipeInit(){pipe??={};if(pipe.stream)return Promise.resolve(pipe.stream);if(pipeInitP)return pipeInitP;
+function pipeInit(){if(engine()==="none")return Promise.resolve();pipe??={};if(pipe.stream)return Promise.resolve(pipe.stream);if(pipeInitP)return pipeInitP;
  const p=pipe,pr=pipeInitGo(p);pipeInitP=pr;
  pr.then(()=>{if(pipeInitP===pr)pipeInitP=null},()=>{if(pipeInitP===pr)pipeInitP=null});
  return pr}
@@ -447,8 +485,11 @@ function build(){ov=el("div","voverlay");ov.hidden=true;
  E.err=el("div","verr");E.err.hidden=true;
  E.demo=el("div","vdemo");E.demo.hidden=true;E.chips=el("div","vchips");DEMO.forEach(t=>{const c=el("button","vchip",t);c.type="button";c.onclick=()=>rec?.say(t);E.chips.append(c)});
  E.din=el("div","vdemoin");const inp=el("input");inp.placeholder="Type what you'd say…";inp.setAttribute("aria-label","Type what you'd say");inp.maxLength=500;
- const sayb=el("button","","Say");sayb.type="button";sayb.onclick=()=>{const t=inp.value.trim();if(t){inp.value="";rec?.say(t)}};
+ const sayb=E.sayb=el("button","","Say");sayb.type="button";sayb.onclick=()=>{const t=inp.value.trim();if(t){inp.value="";rec?.say(t)}};
  inp.onkeydown=e=>{if(e.key==="Enter")sayb.click()};E.din.append(inp,sayb);E.demo.append(E.chips,E.din);
+ // How loud the voice is, his own and kept on this device.
+ E.loud=el("label","vloud","Loudness");E.loud.hidden=!useTts;const lr=el("input");lr.type="range";lr.min="10";lr.max=String(LOUD_MAX);lr.step="10";lr.value=String(loud);
+ lr.oninput=()=>setLoud(+lr.value);E.loud.append(lr);
  E.bar=el("div","vbar");
  E.mute=el("button","vbtn");E.mute.type="button";E.mute.title="Mute voice";E.mute.setAttribute("aria-label","Mute voice");E.mute.onclick=()=>{if(!st.muted){st.muted=true;haltSpeak();drain()}else{st.muted=false;paint();pump()}};
  E.main=el("button","vbtn vmain");E.main.type="button";E.main.title="Talk or send";E.main.setAttribute("aria-label","Talk or send");
@@ -463,27 +504,24 @@ function build(){ov=el("div","voverlay");ov.hidden=true;
  E.main.onclick=()=>{if(suppressClick){suppressClick=false;return}mainAction()};
  E.end=el("button","vbtn");E.end.type="button";E.end.innerHTML=ICON.phoneoff;E.end.title="End call";E.end.setAttribute("aria-label","End call");E.end.onclick=close;
  E.bar.append(E.mute,E.main,E.end);
- ov.append(E.close,E.status,E.stage,E.err,E.demo,E.bar);D.body.append(ov);
+ ov.append(E.close,E.status,E.stage,E.err,E.demo,E.loud,E.bar);D.body.append(ov);
  ov.addEventListener("click",e=>{if(e.target===ov)close()})}
+// The typed box under the call: the only way in without speech input, and the tests' demo path.
+function paintTyped(){E.demo.hidden=!typed();E.chips.hidden=engine()!=="mock";E.din.querySelector("input").placeholder=engine()==="none"?"Type your message…":"Type what you'd say…"}
 function pttBegin(){if(speakingNow||st.state==="speaking")interrupt();startRecog();rec?.pttHold?.(true);pipeInit().catch(()=>{});setState("listening")}
 // Releasing a hold-to-talk talk button sends what was captured: the parakeet path cuts
 // its open PCM turn on release (pttHold(false) -> finalize "ptt" -> one WAV post), arms
 // the flush, and sends the accumulated draft once the transcription settles
-// (sttMaybeFlush waits on sttPending). The mock path replays the demo input through the
-// scripted recognizer as before.
+// (sttMaybeFlush waits on sttPending). Typed words go through the recognizer's say().
 function pttFinish(){const e=engine();
  if(e==="stt"){sttPtt=true;rec?.pttHold?.(false);sttMaybeFlush();return}
- // The mock path replays the demo input through the scripted recognizer; the browser path
- // hands the accumulated draft+transcript to the DM write directly (PTT release IS the send).
- if(e==="mock"){const inp=E.din?.querySelector("input");const t=inp?.value.trim();if(t){inp.value="";rec?.say(t)}return}
+ // The browser path hands the accumulated draft+transcript to the DM write directly (PTT release IS the send).
+ if(typed()){E.sayb.click();return}
  const t=((st.draft?st.draft+" ":"")+st.transcript).trim();if(t){st.draft="";st.transcript="";paint();sendDM(t)}}
 // A tap while the seat speaks is a barge-in (empty draft); with a draft it sends, as before.
-function mainAction(){const t=((st.draft?st.draft+" ":"")+st.transcript).trim();if(t){rec?.cancelSend?.();st.draft="";st.transcript="";paint();sendDM(t);return}if(speakingNow||st.state==="speaking"){interrupt();startRecog();return}if(st.state==="listening")killRecog();else startRecog()}
-function open(){if(!ov)build();E.bar.hidden=false;sttDead=false;if(useBrowser&&!browserOK()&&engine()!=="stt"){fallback();return}if(useTts)try{ttsCtxGet()}catch{}ov.hidden=false;st.open=true;E.demo.hidden=engine()!=="mock";startRecog();scan(true);pipeInit().then(()=>{if(pipe?.analyser){meterOn=true;meterTick()}}).catch(()=>ov.classList.add("nometer"));if(!speakingNow)setState(st.awaiting?"thinking":"listening")}
-function fallback(){if(!ov)build();ov.hidden=false;st.open=true;
- E.stage.replaceChildren();const f=el("div","vfb");f.append(el("h2","","This browser can't do voice chat"),el("p","","It has no speech recognition or synthesis, and fleet never falls back to a cloud voice for a private DM. The demo path is synthetic: reload with ?voice_mock=1, or turn console.voice_browser_speech off. With console.voice_stt=parakeet the mic still records segments for the console's transcription proxy — nothing leaves the page except through it."));
- const acts=el("div","vfbacts");const go=el("button","go","Use demo mode");go.type="button";go.onclick=()=>{const u=new URL(location.href);u.searchParams.set("voice_mock","1");location.href=u.toString()};const end=el("button","end","End");end.type="button";end.onclick=close;acts.append(go,end);f.append(acts);E.stage.append(f);E.demo.hidden=true;E.bar.hidden=true;setState("idle")}
-function micRelease(){clearTimeout(pttT);pttHold=false;pttActive=false;suppressClick=false;sttPtt=false;killRecog();pipeDestroy()}
+function mainAction(){const t=((st.draft?st.draft+" ":"")+st.transcript).trim();if(t){rec?.cancelSend?.();st.draft="";st.transcript="";paint();sendDM(t);return}if(speakingNow||st.state==="speaking"){interrupt();startRecog();return}if(engine()==="none"){startRecog();E.sayb.click();return}if(st.state==="listening")killRecog();else startRecog()}
+function open(){if(!ov)build();sttDead=false;if(useTts)try{ttsCtxGet()}catch{}ov.hidden=false;st.open=true;E.mute.hidden=silent;paintTyped();startRecog();scan(true);if(!hushed)meterStart();if(!speakingNow)setState(st.awaiting?"thinking":"listening")}
+function micRelease(){clearTimeout(hushT);hushed=false;clearTimeout(pttT);pttHold=false;pttActive=false;suppressClick=false;sttPtt=false;killRecog();pipeDestroy()}
 function close(){st.open=false;haltSpeak();micRelease();if(E.reply)E.reply.hidden=true;if(ov)ov.hidden=true;st.state="idle";st.transcript="";st.draft="";paint()}
 // --- Mount: the mic button in the composer, only where the page carries a writable DM lane.
 function mount(){const f=$("form.post[data-write='dm'][data-seat]");const r=rm();if(!f||!r||!r.dataset.room?.startsWith("dm-")||!r.dataset.voice)return;if(f.querySelector(".vmic"))return;

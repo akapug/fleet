@@ -203,7 +203,8 @@ pub fn worktree_gc(repos: &Repos) -> RunOut {
 
 /// The shape of a saved walk; a cursor of another shape starts the walk over.
 const WALK_V: u64 = 2;
-/// How many trashed rooms one work-gc step tries to release (each a proof and, live, a pin transaction).
+/// How many trashed rooms one work-gc step tries to release (each a proof and, live, a pin transaction). A
+/// room refused within `work.trash_release_retry_h` uses up none of them.
 const RELEASE_PER_PASS: usize = 16;
 
 /// A walk of the repositories that outlives the resident: the one a cut left (None starts one), and where to keep this one after each repository.
@@ -343,7 +344,7 @@ pub fn work_gc_walk(repos: &Repos, state_root: &Path, fab_global: &Path, apply: 
     fleetd_tasks::workgc::flush_cache(state_root, &settings);
     // Rooms already in the trash: each one work gc can prove again is pinned and gets its release receipt, which the
     // unattended trash reap requires (fleetd_tasks::trash_release); a dry pass names them and writes nothing.
-    let rel = fleetd_tasks::trash_release::pass(&settings, state_root, apply, RELEASE_PER_PASS);
+    let rel = fleetd_tasks::trash_release::pass(&settings, state_root, apply, RELEASE_PER_PASS, now_s);
     out.lines.extend(rel.lines);
     out.errors += rel.errors;
     let named = rel.released.into_iter().map(|p| json!(["trash-release", p]));

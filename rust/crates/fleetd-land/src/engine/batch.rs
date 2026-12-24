@@ -2,7 +2,7 @@
 //! picks shared bisection midpoints within each hunt's <= 1 extra step window, and uses `hunts_at_once` as the brake
 //! on concurrent head-jobs rather than on open questions.
 
-use super::{held, Board, Engine, Look, Now, Pace, Seen};
+use super::{held, Board, Cause, Engine, Look, Now, Pace, Seen};
 use crate::joined::Confirm;
 use crate::kinds::{Answer, Because, Change, ChangeId, Check, Entered, Fault, Landed, Oid, Place, Proof, TestId};
 use crate::seams::{Ask, Enter, For, Lack, Red, Road, Run};
@@ -10,6 +10,7 @@ use crate::take_out::{BisectPick, BisectPoint, Made, StillRed, Trees};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Condvar, Mutex};
 use std::thread::Scope;
@@ -25,6 +26,8 @@ const COALESCE_MAX: Duration = Duration::from_secs(5);
 /// - `SearchOpen` (non-solo opening search checks) runs before `Bisect` so all reds finish `head`/`last_green`
 ///   screening and enter bisection as one shared wave.
 /// - `Normal` runs shared bisection and solo confirmation proofs.
+///
+/// It says who gets a free place, and holds no place back: a job of any kind runs beside those that go before it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Priority {
     Normal = 0,
@@ -123,6 +126,8 @@ struct BisectSoloRetry {
 
 enum Claim {
     Concrete { req_id: u64, slot_idx: usize },
+    /// The ask of one that follows a hunt ([Group]), on a head that the hunt asks.
+    Follower,
     Bisect {
         req_id: u64,
         test: TestId,
@@ -135,22 +140,36 @@ enum Claim {
 }
 
 struct HeadJob {
-    priority: Priority,
     place: Place,
     not_on: BTreeSet<String>,
     asks: Vec<Ask>,
     claims: Vec<Claim>,
 }
 
+/// Reds that look like one cause, and the one hunt for them. The others are asked on every head that its search asks, in the
+/// same job. One that answers otherwise there has another cause: it leaves at once, with those that answered as it did, as a
+/// group with a hunt of its own.
+pub(super) struct Group {
+    pub cause: Cause,
+    pub lead: TestId,
+    /// The log number when its hunt began. None: it has yet to begin.
+    pub since: Option<u64>,
+    /// Heads where the search and those that follow it said the same.
+    pub agreed: usize,
+    /// Those that follow. True: they have answered on every head that the search asked.
+    pub with: BTreeMap<TestId, bool>,
+}
+
 #[derive(Default)]
 struct State {
+    groups: Vec<Group>,
+    /// What tests said as followers. Their own hunts ask these heads no more.
+    answers: BTreeMap<TestId, BTreeMap<Oid, Proof>>,
     next_id: u64,
     /// Active hunt participants currently executing local compute (not blocked on broker or external I/O).
     thinking: usize,
     /// Head-jobs currently running on `engine.shop`, strictly bounded by `max_jobs` (`hunts_at_once`).
     in_flight: usize,
-    /// Count of in-flight head-jobs per `Priority` stage (`Normal`, `SearchOpen`, `RedAgain`, `MainFirst`).
-    in_flight_by_priority: [usize; 4],
     in_flight_commits: BTreeMap<Oid, usize>,
     concrete: BTreeMap<u64, ConcreteReq>,
     bisect: BTreeMap<u64, BisectReq>,
@@ -164,40 +183,35 @@ struct State {
 }
 
 impl State {
-    fn highest_in_flight(&self) -> Option<Priority> {
-        [Priority::MainFirst, Priority::RedAgain, Priority::SearchOpen, Priority::Normal]
-            .into_iter()
-            .find(|&p| self.in_flight_by_priority[p as usize] > 0)
-    }
-
-    fn batched_allowed(&self, p: Priority) -> bool {
-        self.highest_in_flight().is_none_or(|hi| hi <= p)
+    /// The search of `lead` has this answer. Those that follow it and say otherwise there leave it, together. One that gives no
+    /// answer even alone leads nobody.
+    fn searched(&mut self, lead: &TestId, proof: &Proof, alone: bool) -> bool {
+        let Some(group) = self.groups.iter_mut().find(|g| g.lead == *lead) else { return false };
+        let mut leave = BTreeMap::new();
+        if matches!(proof.answer, Answer::NotAnswered(_)) {
+            if alone {
+                leave = std::mem::take(&mut group.with);
+            }
+        } else {
+            for (test, whole) in &mut group.with {
+                match self.answers.get(test).and_then(|a| a.get(&proof.place.commit)) {
+                    None => *whole = false,
+                    Some(p) if p.answer != proof.answer => drop(leave.insert(test.clone(), *whole)),
+                    Some(_) => {}
+                }
+            }
+            group.with.retain(|t, _| !leave.contains_key(t));
+            group.agreed += 1;
+        }
+        let Some((lead, _)) = leave.pop_first() else { return false };
+        let (cause, agreed) = (group.cause.clone(), group.agreed);
+        self.groups.push(Group { cause, lead, since: None, agreed, with: leave });
+        true
     }
 
     fn has_runnable(&self) -> bool {
-        if !self.bisect_solo.is_empty() {
-            return true;
-        }
-        for req in self.concrete.values() {
-            for slot in &req.slots {
-                if !matches!(slot.state, SlotState::Pending) {
-                    continue;
-                }
-                if is_solo_slot(slot, &self.solo_tests) {
-                    return true;
-                }
-                let p = if req.priority == Priority::MainFirst { Priority::MainFirst } else { Priority::SearchOpen };
-                if self.batched_allowed(p) {
-                    return true;
-                }
-            }
-        }
-        for req in self.bisect.values() {
-            if self.solo_tests.contains(&req.test) || self.batched_allowed(Priority::Normal) {
-                return true;
-            }
-        }
-        false
+        let pending = |r: &ConcreteReq| r.slots.iter().any(|s| matches!(s.state, SlotState::Pending));
+        !self.bisect_solo.is_empty() || !self.bisect.is_empty() || self.concrete.values().any(pending)
     }
 }
 
@@ -348,6 +362,31 @@ impl<'a> HuntBroker<'a> {
             *thinking += 1;
             let _ = retry.wake.send(Vec::new());
         }
+    }
+
+    /// The groups of reds, for the engine that begins and ends their hunts.
+    pub(super) fn groups<T>(&self, work: impl FnOnce(&mut Vec<Group>) -> T) -> T {
+        work(&mut held(&self.state).groups)
+    }
+
+    /// What was said as a follower counts for the hunt that comes after it, and no longer than the red is open.
+    pub(super) fn forget(&self, but: impl Fn(&TestId) -> bool) {
+        held(&self.state).answers.retain(|t, _| but(t));
+    }
+
+    /// What it said as a follower. Those that follow it now are held against that too.
+    fn answer(&self, test: &TestId, commit: &Oid) -> Option<Proof> {
+        let mut st = held(&self.state);
+        let proof = st.answers.get(test)?.get(commit)?.clone();
+        if st.searched(test, &proof, false) {
+            self.board.hunts_nudge.store(true, Ordering::SeqCst);
+        }
+        Some(proof)
+    }
+
+    /// What a follower said on this commit, if anything.
+    pub(super) fn answered(&self, test: &TestId, commit: &Oid) -> Option<Answer> {
+        held(&self.state).answers.get(test)?.get(commit).map(|p| p.answer.clone())
     }
 
     pub(super) fn is_closed(&self, test: &TestId) -> bool {
@@ -526,12 +565,16 @@ impl<'a> HuntBroker<'a> {
         {
             let mut st = held(&self.state);
             st.in_flight = st.in_flight.saturating_sub(1);
-            let p_idx = job.priority as usize;
-            st.in_flight_by_priority[p_idx] = st.in_flight_by_priority[p_idx].saturating_sub(1);
             if let Some(n) = st.in_flight_commits.get_mut(&job.place.commit) {
                 *n = n.saturating_sub(1);
                 if *n == 0 {
                     st.in_flight_commits.remove(&job.place.commit);
+                }
+            }
+            // Before the search reads its own answer, so that who leaves is told by all of this job.
+            for ((claim, ask), proof) in job.claims.iter().zip(&job.asks).zip(&matched) {
+                if let (Claim::Follower, Some(t), Answer::Passed | Answer::Failed) = (claim, check_test(&ask.check), &proof.answer) {
+                    st.answers.entry(t.clone()).or_default().insert(ask.place.commit.clone(), proof.clone());
                 }
             }
             let mut touched_concrete = BTreeSet::new();
@@ -547,6 +590,7 @@ impl<'a> HuntBroker<'a> {
                         Claim::Bisect { wake, .. } => {
                             bisect_ready.push((wake, Vec::new()));
                         }
+                        Claim::Follower => {}
                     }
                     continue;
                 }
@@ -561,7 +605,19 @@ impl<'a> HuntBroker<'a> {
                         st.solo_tests.remove(t);
                     }
                 }
+                // Of a search, and no look at main or proof of one red alone.
+                let search = match claim {
+                    Claim::Concrete { req_id, slot_idx } => st.concrete.get(&req_id).is_some_and(|r| r.priority == Priority::Normal && r.slots.get(slot_idx).is_some_and(|s| !s.solo || s.retried_solo)),
+                    Claim::Bisect { .. } => true,
+                    Claim::Follower => false,
+                };
+                if let Some(t) = check_test(&ask.check).filter(|_| search) {
+                    if st.searched(t, &proof, !multi_test) {
+                        self.board.hunts_nudge.store(true, Ordering::SeqCst);
+                    }
+                }
                 match claim {
+                    Claim::Follower => {}
                     Claim::Concrete { req_id, slot_idx } => {
                         if let Some(req) = st.concrete.get_mut(&req_id) {
                             if let Some(slot) = req.slots.get_mut(slot_idx) {
@@ -662,8 +718,8 @@ fn no_answer(ask: &Ask, why: &str, now_ms: u64) -> Proof {
 /// can interfere with confirmation proofs or get poisoned by a hanging test.
 fn pick_next_job(st: &mut State) -> Option<HeadJob> {
     enum Candidate {
-        Batched { priority: Priority, commit: Oid, not_on: BTreeSet<String> },
-        SoloConcrete { priority: Priority, req_id: u64, commit: Oid, check: Check },
+        Batched { commit: Oid, not_on: BTreeSet<String> },
+        SoloConcrete { req_id: u64, commit: Oid, check: Check },
         SoloBisectRetry { idx: usize },
         SoloBisect { req_id: u64 },
     }
@@ -779,11 +835,8 @@ fn pick_next_job(st: &mut State) -> Option<HeadJob> {
         } else {
             Priority::Normal
         };
-        if !st.batched_allowed(priority) {
-            continue;
-        }
         let score = (priority, not_in_flight, total_hunts, is_built, Reverse(sum_dist), max_tz, concrete_reqs.len(), Reverse(first_id));
-        consider(score, Candidate::Batched { priority, commit, not_on });
+        consider(score, Candidate::Batched { commit, not_on });
     }
 
     // Score each solo concrete candidate `(req_id, commit, check)`.
@@ -791,7 +844,7 @@ fn pick_next_job(st: &mut State) -> Option<HeadJob> {
         let Some(req) = st.concrete.get(&req_id) else { continue };
         let not_in_flight = !st.in_flight_commits.contains_key(&commit);
         let score = (req.priority, not_in_flight, 1usize, false, Reverse(0usize), 0u32, 1usize, Reverse(req_id));
-        consider(score, Candidate::SoloConcrete { priority: req.priority, req_id, commit, check });
+        consider(score, Candidate::SoloConcrete { req_id, commit, check });
     }
 
     // Score each solo bisect retry from a multi-test `NotAnswered`.
@@ -816,11 +869,11 @@ fn pick_next_job(st: &mut State) -> Option<HeadJob> {
 
     let (_, winner) = best?;
     match winner {
-        Candidate::Batched { priority: job_priority, commit, not_on } => {
+        Candidate::Batched { commit, not_on } => {
             let place = places.remove(&commit)?;
             let mut asks = Vec::new();
             let mut claims = Vec::new();
-            let State { concrete, bisect, solo_tests, in_flight, in_flight_by_priority, in_flight_commits, .. } = st;
+            let State { concrete, bisect, solo_tests, in_flight, in_flight_commits, groups, answers, .. } = st;
 
             // Claim `MainFirst` concrete slots first (preserving exact order for callers/tests), then normal concrete slots.
             for priority in [Priority::MainFirst, Priority::Normal] {
@@ -872,17 +925,34 @@ fn pick_next_job(st: &mut State) -> Option<HeadJob> {
                 }
             }
 
+            let of_search = |c: &Claim| match c {
+                Claim::Concrete { req_id, .. } => concrete.get(req_id).is_some_and(|r| r.priority == Priority::Normal),
+                _ => true,
+            };
+            let searched: BTreeMap<TestId, u64> = claims.iter().zip(&asks).filter(|(c, _)| of_search(c)).filter_map(|(_, a)| Some((check_test(&a.check)?.clone(), a.wall_ms))).collect();
+            let mut already: BTreeSet<TestId> = asks.iter().filter_map(|a| check_test(&a.check).cloned()).collect();
+            for group in groups.iter() {
+                let Some(&wall_ms) = searched.get(&group.lead) else { continue };
+                let not_yet = |t: &&TestId| !solo_tests.contains(*t) && answers.get(*t).is_none_or(|a| !a.contains_key(&commit));
+                for test in group.with.keys().filter(not_yet) {
+                    if !already.insert(test.clone()) {
+                        continue;
+                    }
+                    asks.push(Ask { check: Check::Test(test.clone()), place: place.clone(), why: For::Blame, change: None, wall_ms });
+                    claims.push(Claim::Follower);
+                }
+            }
+
             if asks.is_empty() {
                 return None;
             }
             *in_flight += 1;
-            in_flight_by_priority[job_priority as usize] += 1;
             *in_flight_commits.entry(commit).or_default() += 1;
-            Some(HeadJob { priority: job_priority, place, not_on, asks, claims })
+            Some(HeadJob { place, not_on, asks, claims })
         }
-        Candidate::SoloConcrete { priority: job_priority, req_id, commit, check } => {
+        Candidate::SoloConcrete { req_id, commit, check } => {
             let place = places.remove(&commit)?;
-            let State { concrete, solo_tests, in_flight, in_flight_by_priority, in_flight_commits, .. } = st;
+            let State { concrete, solo_tests, in_flight, in_flight_commits, .. } = st;
             let req = concrete.get_mut(&req_id)?;
             let not_on = req.not_on.clone();
             let mut asks = Vec::new();
@@ -902,9 +972,8 @@ fn pick_next_job(st: &mut State) -> Option<HeadJob> {
                 return None;
             }
             *in_flight += 1;
-            in_flight_by_priority[job_priority as usize] += 1;
             *in_flight_commits.entry(commit).or_default() += 1;
-            Some(HeadJob { priority: job_priority, place, not_on, asks, claims })
+            Some(HeadJob { place, not_on, asks, claims })
         }
         Candidate::SoloBisectRetry { idx } => {
             let retry = st.bisect_solo.remove(idx)?;
@@ -926,9 +995,8 @@ fn pick_next_job(st: &mut State) -> Option<HeadJob> {
                 retried_solo: true,
             };
             st.in_flight += 1;
-            st.in_flight_by_priority[Priority::Normal as usize] += 1;
             *st.in_flight_commits.entry(commit).or_default() += 1;
-            Some(HeadJob { priority: Priority::Normal, place: retry.place, not_on: BTreeSet::new(), asks: vec![ask], claims: vec![claim] })
+            Some(HeadJob { place: retry.place, not_on: BTreeSet::new(), asks: vec![ask], claims: vec![claim] })
         }
         Candidate::SoloBisect { req_id } => {
             let req = st.bisect.remove(&req_id)?;
@@ -951,9 +1019,8 @@ fn pick_next_job(st: &mut State) -> Option<HeadJob> {
                 retried_solo: false,
             };
             st.in_flight += 1;
-            st.in_flight_by_priority[Priority::Normal as usize] += 1;
             *st.in_flight_commits.entry(commit).or_default() += 1;
-            Some(HeadJob { priority: Priority::Normal, place: cand.place, not_on: BTreeSet::new(), asks: vec![ask], claims: vec![claim] })
+            Some(HeadJob { place: cand.place, not_on: BTreeSet::new(), asks: vec![ask], claims: vec![claim] })
         }
     }
 }
@@ -979,7 +1046,22 @@ impl<'a> BatchedRun<'a> {
                 if not_on.is_empty() { seen.run(asks) } else { seen.run_but(asks, not_on) }
             });
         }
-        self.broker.run_concrete(asks, not_on, Priority::Normal, solo)
+        let mut used = BTreeSet::new();
+        let known: Vec<Option<Proof>> = asks
+            .iter()
+            .map(|a| {
+                check_test(&a.check)
+                    .filter(|t| !solo && not_on.is_empty() && used.insert(((*t).clone(), a.place.commit.clone())))
+                    .and_then(|t| self.broker.answer(t, &a.place.commit))
+            })
+            .collect();
+        let left: Vec<Ask> = asks.iter().zip(&known).filter(|(_, k)| k.is_none()).map(|(a, _)| a.clone()).collect();
+        let said = self.broker.run_concrete(&left, not_on, Priority::Normal, solo);
+        if said.len() != left.len() {
+            return said;
+        }
+        let mut said = said.into_iter();
+        known.into_iter().filter_map(|k| k.or_else(|| said.next())).collect()
     }
 }
 
@@ -1002,6 +1084,14 @@ impl Run for BatchedRun<'_> {
 }
 
 impl BisectPick for BatchedRun<'_> {
+    fn room(&self) -> usize {
+        self.broker.max_jobs.saturating_sub(held(&self.broker.state).in_flight)
+    }
+
+    fn known(&self, test: &TestId, commit: &Oid) -> Option<Proof> {
+        self.broker.answer(test, commit)
+    }
+
     fn pick(&self, test: &TestId, wall_ms: u64, candidates: Vec<BisectPoint>) -> Result<Vec<(usize, Proof)>, Fault> {
         self.broker.run_bisect(test, wall_ms, candidates)
     }
@@ -1015,7 +1105,11 @@ impl BisectPick for BatchedRun<'_> {
                 if let Some(Now::Gone { on, news: true }) = &spared {
                     (self.engine.say)(&format!("{}: no such test ran on {on}: deleted, renamed, or it skips itself there. Its search ends", red.test));
                 }
-                Ok(if spared.is_none() { StillRed::Red } else { StillRed::Cured })
+                Ok(match spared {
+                    None => StillRed::Red,
+                    Some(Now::Green(head, _)) => StillRed::Cured(Some(head)),
+                    Some(Now::Gone { .. }) => StillRed::Cured(None),
+                })
             }
         }
     }
@@ -1041,6 +1135,9 @@ impl<'a> BatchedEnter<'a> {
 impl Enter for BatchedEnter<'_> {
     fn enter(&self, change: &Change) -> Result<Entered, Fault> {
         self.participant.away(|| self.seen.enter(change))
+    }
+    fn worded(&self, change: &Change) -> Result<Change, Fault> {
+        self.seen.worded(change)
     }
     fn undo(&self, change: &ChangeId, because: &Because) -> Result<Entered, Fault> {
         self.participant.away(|| self.seen.undo(change, because))
@@ -1200,5 +1297,43 @@ mod tests {
         assert!(jobs.iter().any(|(names, len)| *len == 1 && names.len() == 1 && names.contains(&Check::Test(test("hangs_t")))));
         // `proof_t` runs alone (its 2 repeats together, zero other tests).
         assert!(jobs.iter().any(|(names, len)| *len == 2 && names.len() == 1 && names.contains(&Check::Test(test("proof_t")))));
+    }
+
+    /// danger: false-green: a follower already asked in a head-job is asked a second time, gets NotAnswered, and is quarantined.
+    #[test]
+    fn pick_next_job_does_not_duplicate_follower_already_in_job() {
+        let mut st = State::default();
+        let p = place(10);
+        let mk_ask = |name: &str| Ask { check: Check::Test(test(name)), place: p.clone(), why: For::Blame, change: None, wall_ms: 1000 };
+        let (tx1, _rx1) = channel();
+        let (tx2, _rx2) = channel();
+        st.groups.push(Group {
+            cause: (vec!["pkg".into(), "suite".into()], Some(oid(0)), vec![oid(10)]),
+            lead: test("lead_t"),
+            since: Some(1),
+            agreed: 0,
+            with: BTreeMap::from([(test("follow_t"), true)]),
+        });
+        st.concrete.insert(
+            1,
+            ConcreteReq {
+                priority: Priority::MainFirst,
+                not_on: BTreeSet::new(),
+                slots: vec![ConcreteSlot { ask: mk_ask("follow_t"), state: SlotState::Pending, solo: false, retried_solo: false }],
+                wake: tx1,
+            },
+        );
+        st.concrete.insert(
+            2,
+            ConcreteReq {
+                priority: Priority::Normal,
+                not_on: BTreeSet::new(),
+                slots: vec![ConcreteSlot { ask: mk_ask("lead_t"), state: SlotState::Pending, solo: false, retried_solo: false }],
+                wake: tx2,
+            },
+        );
+        let job = pick_next_job(&mut st).expect("should pick batched job");
+        let follower_asks = job.asks.iter().filter(|a| a.check == Check::Test(test("follow_t"))).count();
+        assert_eq!(follower_asks, 1, "follower must not be asked twice in one head-job: {:?}", job.asks);
     }
 }

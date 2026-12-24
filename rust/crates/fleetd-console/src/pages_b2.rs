@@ -1,4 +1,4 @@
-//! Dispatcher and shared owner-door helpers for Batch 2 console pages (`plan`, `projects`, `pulse`, `quota`, `roster`, `seats`, `sensors`, `sessions`, `settings`, `signing`, `slice`, `team`, `trace`, `utilization`, `whispers`, `work`).
+//! Dispatcher and shared owner-door helpers for Batch 2 console pages (`plan`, `projects`, `pulse`, `quota`, `roster`, `seats`, `sensors`, `sessions`, `settings`, `signing`, `slice`, `team`, `trace`, `whispers`, `work`).
 
 use crate::backing::PageData;
 use crate::render::esc;
@@ -7,7 +7,6 @@ use serde_json::{Map, Value};
 pub(crate) fn draw(page_key: &str, data: &PageData, door: Option<&str>, query: &Map<String, Value>, work_default: &str) -> Option<String> {
     match page_key {
         "sensors" => Some(crate::pages_sensors_util::draw_sensors(data, query)),
-        "utilization" => Some(crate::pages_sensors_util::draw_utilization(data, query)),
         "roster" | "team" | "seats" | "trace" => Some(crate::pages_people_trace::draw(page_key, data, door, query)),
         // The "Who can take it" tab reads its own source, so it stands when the task list does not.
         "work" if data.state != "unknown" || data.facts.contains_key("plan") => Some(crate::work_page::draw(data, door, query, work_default)),

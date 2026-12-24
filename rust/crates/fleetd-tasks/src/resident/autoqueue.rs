@@ -464,8 +464,10 @@ impl Tick {
         self.ledger.write(&ledger)?;
         let said: Vec<Result<Door, String>> = std::thread::scope(|s| {
             let asks: Vec<_> = picks.values().map(|(f, dir)| s.spawn(move || {
-                let (seat, tip) = (f.seat.as_str(), f.lane.tip.as_str());
-                (self.binds.hand_in)(seat, dir, tip, &|change| self.tell(seat, &going_line(&f.lane.branch, tip, &f.job, change), &format!("autoqueue-in:{seat}:{tip}")))
+                fleetd_infra::dutyio::fold("autoqueue-handin", move || {
+                    let (seat, tip) = (f.seat.as_str(), f.lane.tip.as_str());
+                    (self.binds.hand_in)(seat, dir, tip, &|change| self.tell(seat, &going_line(&f.lane.branch, tip, &f.job, change), &format!("autoqueue-in:{seat}:{tip}")))
+                })
             })).collect();
             asks.into_iter().map(|a| a.join().unwrap_or_else(|_| Ok(Door::Sent("the hand-in panicked".into())))).collect()
         });

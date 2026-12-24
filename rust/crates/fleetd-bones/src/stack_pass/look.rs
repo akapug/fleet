@@ -11,7 +11,7 @@ use super::{
     boxweight_judge, boxweight_line_state, evaluate_weigh, judged_rows, p99, pane_judged, pane_slice_items,
     tool_judged, tool_scope_items, unread_files, CheckChildrenSample, JudgedProp, LayerState, PaneSliceReading,
     PropJudge, PropValue, ResidentSettings, ResidentSnapshot, ResidentState, ResidentUnitSample, StackItem,
-    ToolScopeReading, WeighDecision,
+    toolcall, ToolScopeReading, WeighDecision,
 };
 use crate::health_passes::andon::{
     Andon, AndonConfig, DeliveryOutcome, HookReading, RecentHookReading, OVER, UNDER,
@@ -83,6 +83,7 @@ pub struct LookSettings {
     pub tool_io_weight: u64,
     pub tool_watch: bool,
     pub tool_pass_s: f64,
+    pub tool_call: toolcall::CallSettings,
     /// The hub's bars and readers and the bars of the layers above it (hub.rs).
     pub bars: Bars,
     /// The bones clock's own cost budgets (hub.rs `clock_items`).
@@ -156,6 +157,11 @@ impl LookSettings {
             tool_io_weight: get("box_weight.tool_io_weight")?.as_u64().unwrap_or_default(),
             tool_watch: get("box_weight.tool_watch")?.as_bool().unwrap_or_default(),
             tool_pass_s: num("box_weight.tool_pass_s")?,
+            tool_call: toolcall::CallSettings {
+                pct: num("box_weight.tool_stall_pct")?,
+                held_s: num("box_weight.tool_stall_s")?,
+                look_s: num("stack.look_s")?,
+            },
             bars: Bars::read(values)?,
             cost: CostSettings::read(values)?,
             births: BirthsSettings::read(values)?,
@@ -690,6 +696,8 @@ pub struct Hub {
     pass: Option<(f64, Duration)>,
     /// Each off tool scope's onset: one episode keeps one `tool-weigh` obligation.
     tool_onsets: BTreeMap<String, i64>,
+    /// What each live tool scope's seat was told of its memory line (toolcall.rs).
+    tool_calls: BTreeMap<String, toolcall::CallMark>,
     /// One look's `tool-weigh` writes share `box_weight.tool_pass_s`: (the look, what its writes have left).
     tool_pass: Option<(f64, Duration)>,
     /// Live reader for the front's oldest running write attempt, bound once the front starts.
@@ -1171,11 +1179,13 @@ impl Look {
         }
         let (proc, held, s) = (self.roots.proc.clone(), Arc::clone(&self.hub), s.clone());
         let started = std::thread::Builder::new().name("stack-busiest".into()).spawn(move || {
-            let got = births::busiest(&proc, &s);
-            let mut hub = hold(&held);
-            if hub.settings.as_ref().is_some_and(|l| hub::cpu_broken(&l.bars, &hub.reading)) {
-                hub.reading.busiest = Some(got);
-            }
+            fleetd_infra::dutyio::fold("stack-busiest", || {
+                let got = births::busiest(&proc, &s);
+                let mut hub = hold(&held);
+                if hub.settings.as_ref().is_some_and(|l| hub::cpu_broken(&l.bars, &hub.reading)) {
+                    hub.reading.busiest = Some(got);
+                }
+            });
         });
         match started {
             Ok(thread) => self.busiest = Some(thread),
@@ -1255,6 +1265,8 @@ impl Body for Look {
         let watch = look.pane_watch;
         let tool_watch = look.tool_watch;
         let tool_want = look.tool_want();
+        let tool_call = look.tool_call.clone();
+        let stalled = toolcall::stalls(&got.tools, tool_want.0);
         let mut front_reads = None;
         if let Some(front) = &self.front {
             let reader: &dyn Fn() -> io::Result<super::acceptq::ListenerTable> = match front.listeners.as_deref() {
@@ -1371,8 +1383,13 @@ impl Body for Look {
         } else {
             Vec::new()
         };
+        let tools = hub.tools.clone();
+        let words = toolcall::words(&mut hub.tool_calls, &tools, &stalled, tool_want.0, &tool_call, at);
         let manager = hub.manager.clone();
         drop(hub);
+        for word in words {
+            self.tell_call_seat(word, ctx.now);
+        }
         if cpu_broken {
             self.read_busiest(&births_s);
         }
@@ -1407,6 +1424,37 @@ impl Body for Look {
             Outcome::Changed
         } else {
             Outcome::Unchanged
+        }
+    }
+}
+
+impl Look {
+    /// One word about a tool call's memory line, to the seat whose slice holds it; a scope no seat is named for goes to
+    /// who holds the hub layer, so it always has a reader where one is named at all.
+    fn tell_call_seat(&self, word: toolcall::Word, now: SystemTime) {
+        let toolcall::Word { step, scope, path, text } = word;
+        let owner = self.seat_of.as_ref().and_then(|of| toolcall::seat(&path, of.as_ref()));
+        let Some(owner) = owner.or_else(|| {
+            super::wake::WakeSettings::load(&self.state_root).ask("hub", &self.away).map(|asked| asked.seat)
+        }) else {
+            return;
+        };
+        let runs = toolcall::runs(&self.roots, &path).map_or_else(String::new, |line| format!(" It runs {line}."));
+        let id = format!("stack/tool-call/{step}/{scope}");
+        let ob = Obligation {
+            id: id.clone(),
+            args: json!({"tool_call": format!("@{owner} {text}.{runs}")}),
+            why: format!("tool call {scope}: {step}"),
+            owner,
+            deadline: now,
+            remedy: WAKE_REMEDY.into(),
+            keep_breached: false,
+            revisable: None,
+            inputs: Vec::new(),
+            discharge: Box::new(|_| Ok(None)),
+        };
+        if let Err(e) = self.opener.obligate(ob) {
+            hold(&self.hub).error = Some(format!("{id}: {e}"));
         }
     }
 }

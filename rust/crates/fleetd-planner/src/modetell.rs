@@ -189,8 +189,6 @@ struct Delivery {
 pub struct Pass {
     root: PathBuf,
     tell: Option<crate::agentcost::Tell>,
-    top: Option<crate::familylanes::Top>,
-    minute: Option<crate::familylanes::Minute>,
     prev: Option<BTreeMap<String, Value>>,
     unread: BTreeMap<String, f64>,
     told: BTreeMap<String, Delivery>,
@@ -198,9 +196,8 @@ pub struct Pass {
 }
 
 impl Pass {
-    pub(crate) fn new(root: &Path, tell: Option<crate::agentcost::Tell>, top: Option<crate::familylanes::Top>,
-                      minute: Option<crate::familylanes::Minute>) -> Pass {
-        Pass { root: root.to_path_buf(), tell, top, minute, prev: None, unread: BTreeMap::new(), told: BTreeMap::new(), said: BTreeMap::new() }
+    pub(crate) fn new(root: &Path, tell: Option<crate::agentcost::Tell>) -> Pass {
+        Pass { root: root.to_path_buf(), tell, prev: None, unread: BTreeMap::new(), told: BTreeMap::new(), said: BTreeMap::new() }
     }
 
     fn every(s: &Settings) -> Duration {
@@ -291,10 +288,6 @@ impl Pass {
                 sent += delivered;
                 self.said.insert(m.family.clone(), announced(said, &m.mode, m.read_pct, now));
             }
-        }
-        let by_family: BTreeMap<String, Mode> = rows.into_iter().map(|(m, _, _)| (m.family.clone(), m)).collect();
-        if let Err(e) = crate::familylanes::derive_pass(&self.root, &inputs, &by_family, self.top.as_ref(), self.minute.as_ref(), now, &s) {
-            notes.push(format!("the family-lanes derivation did not write ({e}): every family keeps its last value"));
         }
         Ok((sent, notes))
     }

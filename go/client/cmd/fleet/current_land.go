@@ -39,6 +39,11 @@ func serveLandService(args []string, call routeCall) routeOutcome {
 	if errors.As(err, &lost) {
 		return routeOutcome{served: true, exit: lost.finish(args, logs)}
 	}
+	var down *serverDown
+	if errors.As(err, &down) {
+		fmt.Fprintf(os.Stderr, "%s: %v\n", strings.Join(append([]string{"fleet land"}, args[:min(len(args), 1)]...), " "), down)
+		return routeOutcome{served: true, exit: 1}
+	}
 	if err != nil && len(args) > 0 && landIn(landNextWords, args[0]) {
 		// The front's own words, or none was ever reached: either way no order was given.
 		fmt.Fprintf(os.Stderr, "fleet land %s: not handed in: %v. Next: the same words again\n", args[0], err)
@@ -90,6 +95,11 @@ func landServiceCall(socket string, words []string) (cliAnswer, error) {
 	for {
 		c, err := sock.DialKey(socket, cliCallTimeout, key)
 		if err != nil {
+			if !again.sent && sock.NobodyListens(err) {
+				if down := serverIsDown(socket); down != nil {
+					return answer, down
+				}
+			}
 			if again.dial(socket, err) {
 				continue
 			}

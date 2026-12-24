@@ -281,6 +281,7 @@ fn park_eval(seat: &str, record: &Map<String, Value>) -> Result<Option<Value>, S
 
 /// The subscription body: the seat register's standing wall episodes keyed by [`wall_episodes`], each handed off by [`WallHandoffs::fire`] over the duty's bound custody.
 struct WallHandoff {
+    global_dir: PathBuf,
     members: Members,
     handoffs: WallHandoffs<Action>,
     held: BTreeMap<String, Value>,
@@ -289,11 +290,23 @@ struct WallHandoff {
 }
 
 impl WallHandoff {
-    /// One evaluation: the register's standing wall episodes keyed by [`wall_episodes`], the walk fired under `over_budget`.
+    /// One evaluation: standing walldoor rest records merged with any remaining legacy `wall_park` episodes,
+    /// keyed by [`wall_episodes`], the walk fired under `over_budget`.
     fn sweep(&mut self, now: f64, over_budget: &dyn Fn() -> bool) -> Result<(usize, Option<String>), String> {
         let evaluated = (self.members)()?;
         let mut current: BTreeMap<String, Value> = BTreeMap::new();
+        match fleetd_seats::walldoor::Door::new(&self.global_dir).standing_walls(now) {
+            Ok(walls) => current.extend(walls),
+            Err(_) => {
+                for (seat, old) in &self.held {
+                    if old.get("id").and_then(Value::as_str).is_some_and(|id| id.starts_with("walldoor:")) {
+                        current.insert(seat.clone(), old.clone());
+                    }
+                }
+            }
+        }
         for (seat, record) in evaluated {
+            if current.contains_key(&seat) { continue; }
             match park_eval(&seat, &record) {
                 Ok(Some(held)) => {
                     current.insert(seat, held);
@@ -371,7 +384,10 @@ pub fn mount(
             })
             .unwrap_or_else(|why| json!({"state": "UNKNOWN", "why": why}))
     });
+    let global_dir = tasks.global_dir().to_path_buf();
+    let door_file = global_dir.join(".state").join(fleetd_seats::walldoor::RECORD);
     let mut body = WallHandoff {
+        global_dir,
         members,
         handoffs: WallHandoffs::new(action),
         held: BTreeMap::new(),
@@ -387,7 +403,7 @@ pub fn mount(
         .mount(
             JOB,
             Mount {
-                inputs: vec![Input::Dir(records_dir)],
+                inputs: vec![Input::Dir(records_dir), Input::File(door_file)],
                 due_in: None,
                 at_start: true,
                 doc: "each standing wall episode's seat parked, then its held rows offered to the best measured same-project seat (prior queue_pull.wall_handoffs)".to_owned(),

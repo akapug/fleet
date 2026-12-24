@@ -508,6 +508,11 @@ pub fn context_window(
             }
         }
     }
+    if let Some((window, source)) = crate::duty::window_said(&verbs.global_dir(), record, seat) {
+        if !outgrown(window, &source, &mut passed) {
+            return Ok((window, said(&source, &passed)));
+        }
+    }
     if let Some(model) = text(record, "model").filter(|model| !model.is_empty()) {
         if let Some(window) = model_window(settings, Some(model)) {
             return Ok((window, said("seat.model_windows", &passed)));

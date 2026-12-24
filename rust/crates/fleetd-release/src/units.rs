@@ -238,28 +238,6 @@ pub struct FrontSocketSpec {
     pub socket_mode: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TimerUnitSpec {
-    pub base_name: String,
-    pub description: String,
-    pub exec_start: String,
-    pub on_calendar: String,
-    pub persistent: bool,
-    pub slice_policy: SlicePolicy,
-    pub path_input: UnitPathInput,
-    pub path_exists_trigger: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RenderedTimerBundle {
-    pub service_name: String,
-    pub service_body: String,
-    pub timer_name: String,
-    pub timer_body: String,
-    pub path_name: Option<String>,
-    pub path_body: Option<String>,
-}
-
 fn reject_unit_control(label: &str, value: &str) -> Result<(), ReleaseError> {
     if value.contains(['\n', '\r', '\0']) {
         return Err(ReleaseError::Usage(format!(
@@ -362,33 +340,6 @@ pub fn render_front_socket(spec: &FrontSocketSpec, settings: &UnitsSettings) -> 
         "[Unit]\nDescription={}\n\n[Socket]\nListenStream={}\nBacklog={backlog}\nSocketMode={mode}\nService={}\n\n[Install]\nWantedBy=sockets.target\n",
         spec.description, spec.listen_stream, spec.service_name
     ))
-}
-
-/// Render door-managed timer `.service`, `.timer`, and optional `.path` units.
-pub fn render_timer_units(spec: &TimerUnitSpec, settings: &UnitsSettings) -> Result<RenderedTimerBundle, ReleaseError> {
-    reject_retired_legacy_unit(&spec.base_name)?;
-    validate_slice_policy(&spec.slice_policy, settings)?;
-    let env_path = unit_path_env_line(&spec.path_input, settings)?;
-    let (service_name, timer_name) = (format!("{}.service", spec.base_name), format!("{}.timer", spec.base_name));
-    let service_body = format!(
-        "[Unit]\nDescription={}\n\n[Service]\nType=oneshot\nSlice={}\nCPUWeight={}\n{env_path}\nExecStart={}\n",
-        spec.description, spec.slice_policy.slice, spec.slice_policy.cpu_weight, spec.exec_start
-    );
-    let timer_body = format!(
-        "[Unit]\nDescription={} timer\n\n[Timer]\nOnCalendar={}\nPersistent={}\nUnit={service_name}\n\n[Install]\nWantedBy=timers.target\n",
-        spec.description, spec.on_calendar, if spec.persistent { "true" } else { "false" }
-    );
-    let (path_name, path_body) = match spec.path_exists_trigger.as_deref() {
-        Some(trigger) => (
-            Some(format!("{}.path", spec.base_name)),
-            Some(format!(
-                "[Unit]\nDescription={} path watcher\n\n[Path]\nPathExists={trigger}\nUnit={service_name}\n\n[Install]\nWantedBy=paths.target\n",
-                spec.description
-            )),
-        ),
-        None => (None, None),
-    };
-    Ok(RenderedTimerBundle { service_name, service_body, timer_name, timer_body, path_name, path_body })
 }
 
 // ---------------------------------------------------------------------------

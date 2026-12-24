@@ -4,6 +4,7 @@
 use crate::gc_retain::{Ctx, Live, LivenessFn, RosterFn, Trash};
 use crate::settings::Settings;
 use crate::{atomic_write_bytes, CommandOutput};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -447,7 +448,7 @@ fn pair(a: &str, b: &str) -> Value {
 pub type Poster = Arc<dyn Fn(&str, &str) -> Result<(), String> + Send + Sync>;
 
 /// One ledger's in-memory proven causal-chain seal and the time of its last full cold proof from byte 0.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProvenLedger {
     pub seal: fleetd_tasks::chain::Seal,
     pub full_verified_at: f64,
@@ -455,6 +456,37 @@ pub struct ProvenLedger {
 
 /// Process-local in-memory cache of proven ledger seals shared across scheduled `ledger-verify` passes.
 pub type ProvenLedgers = Arc<Mutex<BTreeMap<PathBuf, ProvenLedger>>>;
+
+pub const PROVEN_STATE_NAME: &str = "ledger-proven.json";
+
+fn proven_state_path(global: &Path) -> PathBuf {
+    global.join(".state").join(PROVEN_STATE_NAME)
+}
+
+/// The snapshot [`save_proven`] wrote under `global`, or an empty cache when there is none or it does not
+/// read — a missing or torn state proves every ledger cold, exactly as before the snapshot existed.
+fn load_proven(global: &Path) -> ProvenLedgers {
+    let proven: ProvenLedgers = Default::default();
+    // fail-open-allow: the snapshot is a cache; none or a torn one reads cold, as before.
+    let Ok(bytes) = fleetd_infra::fs::read_regular(&proven_state_path(global)) else { return proven }; // fail-open-allow: no snapshot is no state
+    let Ok(map) = serde_json::from_slice::<BTreeMap<PathBuf, ProvenLedger>>(&bytes) else { return proven }; // fail-open-allow: a torn snapshot is no state
+    {
+        let mut guard = proven.lock().unwrap_or_else(|e| e.into_inner());
+        guard.extend(map.into_iter().take(PROVEN_CACHE_MAX));
+    }
+    proven
+}
+
+/// Writes the proven seals whole, temp file then rename ([`atomic_write_bytes`]): an owner that restarts
+/// resumes where this one stopped; one that finds none, or one that does not read, proves cold as before.
+/// An empty map still writes: seals a pass evicted (a rejected or gone ledger) must not linger on disk for
+/// the next start to trust. A failed write only means the next start reads cold, so it never fails the step.
+// writes: fleet's own
+fn save_proven(proven: &ProvenLedgers, global: &Path) {
+    let guard = proven.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(text) = serde_json::to_string(&*guard) else { return };
+    let _ = atomic_write_bytes(&proven_state_path(global), text.as_bytes());
+}
 
 /// What the owner reads and where it writes: the fleet's global dir, duty 9's chat store, fab's global dir and the fleet
 /// home, with the session census and the roster the retention verdicts read.
@@ -479,7 +511,7 @@ impl GcHome {
         let roster: Arc<RosterFn> = Arc::new(move || fleetd_chat::roster::roster_checked(&store));
         let liveness = liveness_reader(PathBuf::from("/proc"), fleet_global.clone(), chat_dir.to_path_buf(), chat_root.to_path_buf(), Arc::clone(&roster));
         GcHome {
-            global: fleet_global,
+            global: fleet_global.clone(),
             chat_dir: chat_dir.to_path_buf(),
             chat_root: chat_root.to_path_buf(),
             fab_global,
@@ -487,7 +519,7 @@ impl GcHome {
             liveness,
             roster,
             post: None,
-            proven: Default::default(),
+            proven: load_proven(&fleet_global),
         }
     }
 
@@ -724,6 +756,7 @@ impl GcHome {
             Ok(VerifyMode::Incremental) => lines.push("ledger-verify: follow incremental prefix verification passed".to_string()),
             Err(e) => errors.push(format!("follow UNKNOWN: OSError: {e}")),
         }
+        save_proven(&self.proven, &self.global);
         (lines, errors)
     }
 
@@ -1066,13 +1099,15 @@ impl GcHome {
         let register = fleetd_seats::record::Register::new(self.chat_root.join("seats"), self.global.join("seats"))
             .with_global_dir(self.global.clone())
             .with_chat(Some(self.chat_dir.clone()));
-        let census = duty.walk_census();
+        let census = duty.walk_census_cached();
         let proc_root = Path::new("/proc");
+        let pass = std::cell::RefCell::new(duty.verdict_lazy_pass());
         let verdict = |seat: &str| -> Result<String, String> {
             if !census.complete() {
                 return Err("the process census is incomplete".into());
             }
-            duty.verdict_with(seat, &census, proc_root).map(|(v, _)| v.state.to_owned())
+            duty.verdict_lazy_with_pass(seat, &census, proc_root, &mut pass.borrow_mut())
+                .map(|(v, _)| v.state.to_owned())
         };
         crate::seat_archive::run(&self.global, &register, settings, now, live, &verdict)
     }
@@ -2225,10 +2260,13 @@ fn programs_gone(global: &Path, chat_dir: &Path, chat_root: &Path, census: &flee
         .with_global_dir(global.to_path_buf()).with_chat(Some(chat_dir.to_path_buf()));
     let Ok(recorded) = register.names() else { return BTreeSet::new() };
     let recorded: BTreeSet<String> = recorded.into_iter().collect();
+    let ask: Vec<String> = names.iter().filter(|n| recorded.contains(*n)).cloned().collect();
+    if ask.is_empty() { return BTreeSet::new(); }
     let duty = fleetd_seats::SeatsDuty::new(global, chat_root, Some(chat_dir.to_path_buf()));
-    names.iter().filter(|n| recorded.contains(*n))
-        .filter(|n| duty.verdict_with(n, census, proc_root).ok().is_some_and(|(_, f)| f.program.as_word() == Some(fleetd_seats::state::NOT_RUNNING)))
-        .cloned().collect()
+    duty.programs_with_census(&ask, census, proc_root)
+        .into_iter()
+        .filter_map(|(name, res)| (res.ok().as_deref() == Some(fleetd_seats::state::NOT_RUNNING)).then_some(name))
+        .collect()
 }
 
 #[cfg(test)]

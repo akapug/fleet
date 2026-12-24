@@ -30,6 +30,26 @@ fn fa<'a>(d: &'a PageData, k: &str) -> &'a [Value] { d.facts.get(k).and_then(Val
 pub(crate) fn code(s: &str) -> String { format!("<code>{}</code>", esc(s)) }
 /// A recorded instant as the shell says every time (assets/console.js settle): in the reader's zone, with its day when that
 /// is not today. Text that is no instant is shown as it is.
+/// The drives a box holds, as the box itself listed them, with the time when that was an earlier pass; for a box never
+/// read, what vitals.devices says of it. Sizes are decimal, as on the drive's label.
+fn drives_line(b: &Value, generated: &str) -> String {
+    let rows = av(b, "drives");
+    if rows.is_empty() {
+        let said = sv(b, "drives_said");
+        return if said.is_empty() { "<p>Drives: not read from the box.</p>".into() }
+            else { format!(r#"<p>Drives, as reported by hand and not read from the box yet: {}</p>"#, free_text(said)) };
+    }
+    let words: Vec<String> = rows.iter().map(|r| {
+        let kind = match sv(r, "kind") { "nvme" => "NVMe", "ssd" => "SSD", "spinning" => "spinning", "usb" => "USB", k => k };
+        let gb = uv(r, "bytes") as f64 / 1e9;
+        let size = if gb >= 1000.0 { format!("{:.1} TB", gb / 1000.0) } else { format!("{gb:.0} GB") };
+        format!("<b>{} {size}</b> {}", esc(kind), free_text(sv(r, "model"))).trim_end().to_owned()
+    }).collect();
+    let at = sv(b, "drives_read");
+    let earlier = if at.is_empty() || at == generated { String::new() } else { format!(" (read {})", when(at)) };
+    format!("<p>Drives: {}{earlier}</p>", words.join(", "))
+}
+
 fn when(s: &str) -> String {
     if crate::decisions::stamp_epoch(s).is_none() { return esc(s); }
     format!("<time datetime=\"{0}\">{0}</time>", esc(s))
@@ -145,6 +165,11 @@ pub(crate) fn draw(page: &Page, data: &PageData, query: &Map<String, Value>, wri
     Some(match page.key {
         "actuators" => {
             let mut o = format!(r#"<h1>Switches <small>what is on, and what is off</small></h1>{said}"#);
+            if let Some(parts) = d.get("parts").and_then(Value::as_array) {
+                o.push_str("<h2>Parts you may already have elsewhere</h2>");
+                o.push_str(&mktr_a("", &["Part", "Now", "What off means", "Setting"], parts.iter(), |r| (format!(r#" data-optional="{}""#, esc(sv(r, "key"))), ["name", "state", "label", "key"].iter().map(|k| esc(sv(r, k))).collect())));
+                o.push_str(r#"<p class="sub">To change one: fleet settings set KEY VALUE, or the <a href="/settings">Settings page</a>. FLEET_NTFY_TOPIC is set where fleetd starts.</p><h2>Agent switches</h2>"#);
+            }
             if let Some(m) = d.get("toggles").and_then(Value::as_object) { o.push_str(&mktr_a("", &["Switch", "State", "Setting", ""], m.iter(), |(k, r)| { let (en, st) = (bv(r, "enabled"), if sv(r, "status") == "UNKNOWN" { "UNKNOWN" } else if bv(r, "enabled") { "Enabled" } else { "Off" }); let lbl = if k == "actuators" { "All actuators".to_owned() } else { k.replace('.', " / ") }; (format!(r#" data-actuator="{}""#, esc(k)), vec![esc(&lbl), esc(st), esc(sv(r, "key")), if write && st != "UNKNOWN" { format!(r#"<button type="button" data-toggle="{}">{}</button>"#, if en { "off" } else { "on" }, if en { "Turn off" } else { "Turn on" }) } else { String::new() }]) })); }
             if let Some(sp) = d.get("sampling").filter(|v| v.is_object()) {
                 let rate = sp.get("rate_pct").map(ToString::to_string).unwrap_or_else(|| "UNKNOWN".into());
@@ -195,12 +220,14 @@ pub(crate) fn draw(page: &Page, data: &PageData, query: &Map<String, Value>, wri
                 let table = |of: &[&Value]| mktr("", &["Mount", "FS", "Used", "Note"], of.iter().copied(), row);
                 let mut disks = if measured.is_empty() { "<p class=\"sub\">No disk was measured.</p>".to_owned() } else { table(&measured) };
                 if !skipped.is_empty() { disks.push_str(&format!("<details><summary>{} not measured</summary>{}</details>", skipped.len(), table(&skipped))); }
+                let held = drives_line(b, sv(d, "generated"));
                 let gpu_face = gpu_face(b);
                 let gpu_line = if gpu_face.is_empty() { String::new() } else { format!(r#"<p class="sub">{}</p>"#, esc(&gpu_face)) };
                 let card_rows = gpu_card_rows(b);
-                format!(r#"<div class="node"><h3><code>{}</code></h3>{disks}{gpu_line}{card_rows}</div>"#, esc(sv(b, "host")))
+                format!(r#"<div class="node"><h3><code>{}</code></h3>{held}{disks}{gpu_line}{card_rows}</div>"#, esc(sv(b, "host")))
             }).collect();
-            format!(r#"<h1>Disks <small>{} boxes, read {}</small></h1>{stale}{unread}<div class="nodes">{cards}</div>"#, boxes.len(), when(sv(d, "generated")))
+            let declared = match sv(d, "devices_error") { "" => String::new(), why => format!(r#"<p class="notice warn">The list of declared drives (vitals.devices) did not read: {}.</p>"#, free_text(why)) };
+            format!(r#"<h1>Disks <small>{} boxes, read {}</small></h1>{stale}{unread}{declared}<div class="nodes">{cards}</div>"#, boxes.len(), when(sv(d, "generated")))
         }
         "experts" => {
             let ((qq, qf), cols) = ((qv(query, "q"), qv(query, "files")), &["Expert", "State", "Family", "Built at", "Last used", "Drift", "Act on it"][..if write { 7 } else { 6 }]);
@@ -279,7 +306,8 @@ pub(crate) fn draw(page: &Page, data: &PageData, query: &Map<String, Value>, wri
                 return Some(format!(r#"<h1>Features <small>{total} shipped pieces</small></h1><div class="tiles">{tiles}</div>{secs}"#));
             }
             // Legacy fixture FEATURES.md table renderer: only `| Feature | Status | ... | Missing |` tables.
-            let text = data.facts.get("text").and_then(Value::as_str).unwrap_or("");
+            // A reader who is not signed in has the file's text taken off (signed.rs): no number then, never zero.
+            let Some(text) = data.facts.get("text").and_then(Value::as_str) else { return Some("<h1>Features</h1>".to_owned()) };
             let has_features_h2 = text.lines().any(|l| l.trim() == "## Features");
             let (mut in_features, mut in_table, mut sec) = (!has_features_h2, false, "Overview");
             let (flt, mut total, mut cnts, mut by_s) = (qv(query, "status"), 0usize, BTreeMap::<&str, usize>::new(), BTreeMap::<&str, Vec<(&str, &str, String)>>::new());
@@ -354,7 +382,11 @@ pub(crate) fn draw(page: &Page, data: &PageData, query: &Map<String, Value>, wri
             let (by, trunk) = (shown.iter().any(|r| !sv2(r, "author", "by").is_empty()), shown.iter().any(|r| r.get("trunk_red").and_then(Value::as_u64).is_some()));
             let heads: Vec<&str> = [("When", true), ("Land", true), ("Lane", true), ("By", by), ("Notary", true), ("Trunk", trunk)].into_iter().filter_map(|(h, on)| on.then_some(h)).collect();
             let keep = [true, true, true, by, true, trunk];
-            format!(r#"<h1>Land record <small>the newest {}</small></h1>{}<div class="chips">{chips}</div>{nav}{}"#, rows.len(), data.facts.get("stopped").and_then(Value::as_str).map_or_else(String::new, |s| format!(r#"<p class="notice warn">{}</p>"#, esc(s))), mktr("lands", &heads, shown.iter().copied(), |r| vec![when(sv(r, "ts")), format!("{}<p class=\"sub\">{}</p>", code(&sv(r, "sha").chars().take(12).collect::<String>()), esc(sv2(r, "project", "repo"))), esc(sv(r, "lane")), esc(sv2(r, "author", "by")), esc(if sv(r, "notary").is_empty() { "UNKNOWN" } else { sv(r, "notary") }), r.get("trunk_red").and_then(Value::as_u64).map_or_else(String::new, |n| format!("{n} red"))].into_iter().zip(keep).filter_map(|(cell, on)| on.then_some(cell)).collect()))
+            let delivery = match data.facts.get("land_readings").and_then(Value::as_array).filter(|a| !a.is_empty()) {
+                Some(rs) => format!("<h2>Delivery &amp; main health</h2>{}", crate::ops_readings::draw_readings_table(rs)),
+                None => String::new(),
+            };
+            format!(r#"<h1>Land record <small>the newest {}</small></h1>{delivery}{}<div class="chips">{chips}</div>{nav}{}"#, rows.len(), data.facts.get("stopped").and_then(Value::as_str).map_or_else(String::new, |s| format!(r#"<p class="notice warn">{}</p>"#, esc(s))), mktr("lands", &heads, shown.iter().copied(), |r| vec![when(sv(r, "ts")), format!("{}<p class=\"sub\">{}</p>", code(&sv(r, "sha").chars().take(12).collect::<String>()), esc(sv2(r, "project", "repo"))), esc(sv(r, "lane")), esc(sv2(r, "author", "by")), esc(if sv(r, "notary").is_empty() { "UNKNOWN" } else { sv(r, "notary") }), r.get("trunk_red").and_then(Value::as_u64).map_or_else(String::new, |n| format!("{n} red"))].into_iter().zip(keep).filter_map(|(cell, on)| on.then_some(cell)).collect()))
         }
         "lanes" => {
             let (projs, sel, held) = (av(d, "projects"), qv(query, "project"), qv(query, "held") == "1");

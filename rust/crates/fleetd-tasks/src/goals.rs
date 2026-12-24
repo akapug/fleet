@@ -944,7 +944,6 @@ pub(crate) fn revised(
         .flatten()
         .filter_map(Value::as_str)
         .map(|c| Value::from(field(c)))
-        .take(verbs::CRITERIA_MAX)
         .collect();
     if !criteria.is_empty() {
         new.insert("criteria".into(), Value::Array(criteria));

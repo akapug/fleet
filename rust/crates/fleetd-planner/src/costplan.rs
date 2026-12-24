@@ -1069,7 +1069,8 @@ impl Reading {
         let rates = tokencost::ratios(Some(&setting));
         let prices = tokencost::model_prices();
         let ledger = tokencost::ledger_path(&self.root);
-        let fold_probe = s.flag("compaction.fold_probe");
+        // Automatic folds are dropped (divergence drop-autofold), so no fold probe runs.
+        let fold_probe = false;
         let read = match read_proxy(&ledger, &seat, t0, t1, None) {
             Ok(read) => read,
             Err(e) => return CliAnswer::out(1, vec![format!("fleet q cost-plan: OSError: {e}")]),

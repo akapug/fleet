@@ -355,10 +355,9 @@ pub fn pending(store: &ChatStore, seat: &str, session: Option<&str>, primary: &s
         let held: Vec<Row> = if rows.is_empty() {
             Vec::new()
         } else {
-            let (acts, fault) = pending::ack_acts_shared(store, &room);
-            let mut done: BTreeMap<String, String> = BTreeMap::new();
+            let (mut done, fault) = pending::ack_states_for_names(store, &room, &canon_names);
             if fault.is_none() {
-                for act in acts.iter().chain(rows.iter().filter(|r| crate::render::truthy(r.get("ack")))) {
+                for act in rows.iter().filter(|r| crate::render::truthy(r.get("ack"))) {
                     if canonical(act.get("from").and_then(Value::as_str).unwrap_or("")).is_some_and(|c| canon_names.contains(&c)) {
                         let state = act.get("ackstate").and_then(Value::as_str).unwrap_or("done").to_string();
                         for id in ack_ids(act) {

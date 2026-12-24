@@ -6,11 +6,15 @@
 //! `fleet q waits`. A part that stands still is also told to the seat of the landing by the look that finds it.
 
 use super::{Binds, Conf};
+use crate::land::ports::RoomPost;
 use fleetd_bones::clock::{hold, Body, Ctx, Mount, Outcome};
 use fleetd_bones::kernel::secs;
 use fleetd_bones::land_passes::pct;
 use fleetd_bones::work_passes::clock_day_hm;
 use fleetd_bones::Bones;
+use fleetd_infra::time::Zone;
+use fleetd_land::answered::Now;
+use fleetd_land::behind::{self, Tally};
 use fleetd_land::desk::{branch_of, seat_of};
 use fleetd_land::engine::Still;
 use fleetd_land::heads::{hunted, OpenRed, Reds};
@@ -18,11 +22,11 @@ use fleetd_land::kinds::{Change, Fault, Oid, Refusal};
 use fleetd_land::lands::Lands;
 use fleetd_land::project::Kept;
 use fleetd_land::lints::Lints;
-use fleetd_land::log::{Entry, Event, Tail};
+use fleetd_land::log::{Ended, Entry, Event, Tail};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 pub const WATCH: &str = "timer:kernel:tick:land-watch";
@@ -54,6 +58,7 @@ struct Follow {
     reds: Reds,
     lints: Lints,
     lands: Lands,
+    past: super::past::Pushes,
     /// When its rows begin and end, and between which two nothing was written for QUIET_S.
     from: Option<u64>,
     to: u64,
@@ -61,6 +66,10 @@ struct Follow {
     trunk: String,
     /// What was asked, landed, was refused and read, and is no answer of a test.
     changes: Vec<Entry>,
+    /// The answers that hold on the head now, folded row by row as they come.
+    now: Now,
+    /// The last round of tests behind that ended: when, its word, and how many it asked and answered.
+    round: Option<(u64, Tally, Ended)>,
     /// What the way out owed, and when that was looked up.
     owes: (u64, Vec<String>),
     /// Why its settings or its log did not read at the last look.
@@ -86,11 +95,20 @@ impl Follow {
                 self.quiet.push((self.to, row.at_ms));
             }
             self.to = row.at_ms;
+            if let Event::Beat { part, did, ended: Some(ended), .. } = &row.event {
+                if part == behind::PART {
+                    if let Some(t) = behind::tally(did) {
+                        self.round = Some((row.at_ms, t, *ended));
+                    }
+                }
+            }
         }
         rows.iter().for_each(|row| self.beats.take(row));
         self.reds.read(&rows);
         self.lints.read(&rows);
+        self.past.read(&rows);
         self.changes.extend(rows.iter().filter(|e| matches!(e.event, Event::Asked(_) | Event::Landed(_) | Event::Refused { .. } | Event::Through { .. } | Event::Read { .. })).cloned());
+        self.now.read(&rows);
         self.lands.add(rows);
         self.trunk = kept.project.trunk;
         if anew || now_ms.saturating_sub(self.owes.0) >= OWES_MS {
@@ -136,6 +154,43 @@ impl Follow {
     fn needs(&self, now: f64) -> Vec<String> {
         [self.still(now), self.owes.1.clone()].concat()
     }
+
+    /// The rest of the green line: how many of the head's listed tests have an answer that holds
+    /// there, and how the last whole round of tests behind ended. "Green" is no test red; this says
+    /// how much of the head is actually answered, so a head with half its answers never reads whole.
+    fn green_said(&self, now: f64) -> String {
+        let answered = match self.now.stand() {
+            Some(stand) => format!(", {} of {} have answered there", stand.tests - stand.red.len() - stand.open.len(), stand.tests),
+            None => ", its tests are not listed yet".to_owned(),
+        };
+        let round = match &self.round {
+            Some((at, t, ended)) => {
+                let outcome = if t.red > 0 {
+                    format!("{} red", t.red)
+                } else if t.due == 0 && t.late == 0 && t.unanswered == 0 && t.skipped == 0 {
+                    "green".to_owned()
+                } else {
+                    format!("{} of {} answered, {} due", ended.answered, ended.asked, t.due)
+                };
+                format!("; whole round last ended at {} ({}): {outcome}", t.head.as_str().get(..12).unwrap_or_default(), pt(*at, now))
+            }
+            None => "; no whole round has ended yet".to_owned(),
+        };
+        format!("{answered}{round}")
+    }
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "a clock's seconds")]
+fn pt(at_ms: u64, now: f64) -> String {
+    static ZONE: OnceLock<Zone> = OnceLock::new();
+    let zone = ZONE.get_or_init(|| Zone::load(Path::new("/usr/share/zoneinfo"), "America/Los_Angeles").unwrap_or_else(|_| Zone::utc()));
+    let t = (at_ms / 1000) as i64;
+    let abbr = zone.abbr_at(t);
+    let word = match abbr.as_str() {
+        "PST" | "PDT" | "MST" | "MDT" | "CST" | "CDT" | "EST" | "EDT" => format!("{}T", &abbr[..1]),
+        _ => abbr,
+    };
+    format!("{} {word}", zone.day_clock(t, zone.date_at((ms(now) / 1000) as i64)))
 }
 
 /// What the way out of a log owes for an hour.
@@ -241,12 +296,17 @@ impl Stands {
         }
         let mut said = Vec::new();
         for (name, f) in self.projects.iter().filter(|(name, _)| args.is_empty() || args.contains(name)) {
-            let head = f.lands.landed.last().map_or("a main where nothing has landed yet", |l| l.commit.as_str().get(..12).unwrap_or_default());
+            // The head is the newest commit that landed, an undo's too: `lands` keeps no landing of
+            // its own for one, and the answers said of it are of that commit.
+            let head = f.now.commit().map_or_else(
+                || f.lands.landed.last().map_or("a main where nothing has landed yet", |l| l.commit.as_str().get(..12).unwrap_or_default()),
+                |c| c.as_str().get(..12).unwrap_or_default(),
+            );
             let (still, mut reds) = (f.still(now), f.reds.open());
             reds.sort_by_key(|r| r.since_ms);
             let first = match reds.first() {
                 Some(red) => (0, format!("main RED since {} ({:.0} min): {} test(s) of {name}, main at {head}", clock_day_hm(Some(s(red.since_ms))), (now - s(red.since_ms)) / 60.0, reds.len())),
-                None if still.is_empty() => (2, format!("main green at {head}: no test of {name} is red")),
+                None if still.is_empty() => (2, format!("main green at {head}: no test of {name} is red{}", f.green_said(now))),
                 None => (1, format!("main UNKNOWN at {head}: the landing system of {name} stands still, so nothing tests it")),
             };
             let [red, unknown, covered] = f.day(now);
@@ -307,6 +367,8 @@ impl Stands {
             format!("from ask to main: {}", say(&took)),
             format!("from a red test to its cure: {}; {open} red now", say(&mended)),
         ];
+        let blind = self.projects.iter().filter(|(_, f)| !f.still(now).is_empty());
+        lines.extend(blind.map(|(name, _)| format!("UNKNOWN whether anybody pushed past the landing system of {name}: it stands still, see fleet q main {name}")));
         lines.extend(rows.iter().rev().take(20).map(|(_, r)| {
             let word = |k: &str| r[k].as_str().unwrap_or_default().to_owned();
             format!("  {} {} {} by {}{}", clock_day_hm(Some(r["at"].as_f64().unwrap_or_default())), word("commit").get(..12).unwrap_or_default(), word("change"), word("author"),
@@ -337,10 +399,11 @@ fn red_line(r: &OpenRed, now: f64) -> String {
 }
 
 /// The job: it looks, and tells the seat of the landing what needs a person, once an hour for each project.
-struct Watch {
+pub(super) struct Watch {
     held: Held,
-    binds: Binds,
-    conf: Conf,
+    pub(super) binds: Binds,
+    pub(super) conf: Conf,
+    pub(super) room: Option<Arc<dyn RoomPost>>,
     told: HashMap<String, u64>,
     /// By project: the first head of the red lints that its authors were told of.
     lints: HashMap<String, String>,
@@ -375,13 +438,13 @@ impl RedLints {
 }
 
 impl Watch {
-    fn new(held: &Held, binds: &Binds, conf: &Conf) -> Self {
-        Self { held: Arc::clone(held), binds: binds.clone(), conf: conf.clone(), told: HashMap::new(), lints: HashMap::new(), unsigned: (0, None), left: HashMap::new() }
+    fn new(held: &Held, binds: &Binds, conf: &Conf, room: Option<Arc<dyn RoomPost>>) -> Self {
+        Self { held: Arc::clone(held), binds: binds.clone(), conf: conf.clone(), room, told: HashMap::new(), lints: HashMap::new(), unsigned: (0, None), left: HashMap::new() }
     }
 
     fn round(&mut self, now: f64) -> Result<(), String> {
         let after_ms = ms(self.conf.now().left_after_s);
-        let (needs, lints, left) = {
+        let (needs, lints, left, past) = {
             let mut held = hold(&self.held);
             held.look(&self.binds.fleet_home, now);
             let needs: Vec<_> = held.projects.iter().map(|(name, f)| (name.clone(), f.needs(now))).collect();
@@ -390,12 +453,13 @@ impl Watch {
                 let left = fleetd_land::watch::left(&f.changes, ms(now), after_ms).into_iter();
                 Left { project: name.clone(), trunk: f.trunk.clone(), changes: left.map(|(at, c, why)| (at, c.clone(), why.clone())).collect() }
             }).collect();
-            (needs, lints, left)
+            let past: Vec<_> = held.projects.iter().filter(|(_, f)| f.why.is_none()).map(|(name, f)| (name.clone(), f.past.of.clone())).collect();
+            (needs, lints, left, past)
         };
         let front = needs.is_empty() || self.tell_front(ms(now) / 3_600_000);
         let front = if front { Ok(()) } else { Err("nobody was told that the front can not sign".to_owned()) };
         // Each is told, whatever became of the one before it.
-        let all = [front, self.tell(needs, now), self.tell_lints(lints), self.tell_left(left, ms(now), after_ms)];
+        let all = [front, self.tell(needs, now), self.tell_lints(lints), self.tell_left(left, ms(now), after_ms), self.tell_past(&past, ms(now))];
         let failed: Vec<String> = all.into_iter().filter_map(Result::err).collect();
         if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
     }
@@ -580,8 +644,8 @@ impl Body for View {
 }
 
 /// The watch, and what `fleet q main` and `fleet q lands` answer from it.
-pub(super) fn mount(bones: &Bones, held: &Held, conf: &Conf, binds: &Binds) -> Result<(), String> {
-    let watch = Watch::new(held, binds, conf);
+pub(super) fn mount(bones: &Bones, held: &Held, conf: &Conf, binds: &Binds, room: Option<Arc<dyn RoomPost>>) -> Result<(), String> {
+    let watch = Watch::new(held, binds, conf, room);
     bones.mount(WATCH, Mount { inputs: Vec::new(), due_in: None, at_start: true, doc: "every minute: what stands still in a landing system and what its way out owes, by its log".into(), body: Box::new(watch) })?;
     for (name, which, doc) in [
         ("main", Which::Main, "whether a test is red on main, since when, and what stands still in the landing [PROJECT]"),
@@ -692,7 +756,7 @@ mod tests {
             }),
             ..binds_of(&home.0)
         };
-        let mut watch = Watch::new(&held, &binds, &Conf::read(&|_| None));
+        let mut watch = Watch::new(&held, &binds, &Conf::read(&|_| None), None);
         let still = vec![("toy".to_owned(), vec!["RED: the part line stands still".to_owned()])];
         watch.tell(still.clone(), at(9)).unwrap();
         watch.tell(still, at(10)).unwrap();
@@ -747,6 +811,56 @@ mod tests {
         assert_eq!(hold(&held).main_lines(&[], at(34)).unwrap()[1], "over 24h: red 30 min in 1 episode(s), unknown 0 min, covered 34 of 1440 min");
     }
 
+    /// danger: false-green: `fleet q main` says "green" of a head; it must say how many of the head's
+    /// tests have an answer that holds there — a test that did not run again on the same inputs still
+    /// counts, one with no answer does not — and how the last whole round ended.
+    #[test]
+    fn the_green_line_says_how_many_of_the_head_have_answered_and_the_last_round() {
+        let home = Home::new("green");
+        let held = Held::default();
+        let place = |c: char, parent: char| json!({"commit": oid(c), "tree": oid('d'), "parent": oid(parent)});
+        let test = |name: &str| json!(["p", "suite", name]);
+        let listed = |min: u64, c: char, parent: char, reads: Value| {
+            (min, json!({"listed": {"place": place(c, parent), "reads": reads, "guards": [], "gone": []}}))
+        };
+        let passed_on = |min: u64, c: char, parent: char, name: &str, inputs: &str| {
+            (min, json!({"answered": {"check": {"test": test(name)}, "place": place(c, parent), "answer": "passed", "inputs": inputs,
+                "runner": "r", "job": "job_1", "started_ms": T, "ended_ms": T + min * MIN, "core_ms": 1}}))
+        };
+        let part_beat = |min: u64, part: &str| (min, json!({"beat": {"part": part, "round": 2, "did": "went round"}}));
+        let reads_ab = json!([[test("one"), "d1"], [test("two"), "d2"]]);
+        home.log(1, &beats());
+        home.log(5, &[
+            landed("lane/a", 'a', 'e', 1),
+            listed(2, 'a', 'e', reads_ab.clone()),
+            passed_on(3, 'a', 'e', "one", "d1"),
+            landed("lane/b", 'b', 'a', 4),
+            listed(5, 'b', 'a', reads_ab),
+            part_beat(5, "enter"),
+            part_beat(5, "behind"),
+            part_beat(5, "take_out"),
+            part_beat(5, "line"),
+        ]);
+        hold(&held).look(&home.0, at(6));
+        let first = hold(&held).main_lines(&[], at(6)).unwrap().remove(0);
+        assert_eq!(first, "main green at bbbbbbbbbbbb: no test of toy is red, 1 of 2 have answered there; no whole round has ended yet", "{first}");
+
+        // Two's pass on a's inputs holds for b though it never ran there; the round behind ends clean.
+        let did = format!("head {}: 2 passed, 0 failed, 0 not answered in 1 core s; 0 due, 0 late, 0 red", oid('b'));
+        home.log(14, &[
+            passed_on(6, 'a', 'e', "two", "d2"),
+            (7, json!({"beat": {"part": "behind", "round": 3, "did": did, "ended": {"asked": 2, "answered": 2}}})),
+            part_beat(7, "enter"),
+            part_beat(7, "take_out"),
+            part_beat(7, "line"),
+        ]);
+        hold(&held).look(&home.0, at(8));
+        let first = hold(&held).main_lines(&[], at(8)).unwrap().remove(0);
+        assert!(first.starts_with("main green at bbbbbbbbbbbb: no test of toy is red, 2 of 2 have answered there; whole round last ended at bbbbbbbbbbbb ("), "{first}");
+        assert!(first.ends_with("): green"), "{first}");
+        assert!(first.contains(" PT"), "{first}");
+    }
+
     /// danger: stuck: the front has no key, so every order is lost before the engine, and the page about it needs that key too
     #[test]
     fn a_front_that_can_not_sign_is_told_past_the_key_it_lacks() {
@@ -772,7 +886,7 @@ mod tests {
             seal: Some(Arc::new(move |t: &[u8]| if *hold(&no_key) { Err("agreement-key is not one ed25519 key".into()) } else { Ok(hex_encode(&ed25519_sign(&[7; 32], t))) })),
             ..binds_of(&root)
         };
-        let mut watch = Watch::new(&Held::default(), &binds, &Conf::read(&|_| None));
+        let mut watch = Watch::new(&Held::default(), &binds, &Conf::read(&|_| None), None);
         // All in one hour. The key is made anew between the second and the third look; then it is gone for good.
         for (n, lost) in (0_u32..).zip([false, true, false, true, true, true]) {
             *hold(&gone) = lost;
@@ -803,7 +917,7 @@ mod tests {
         let heard = Arc::new(Mutex::new(Vec::new()));
         let told = Arc::clone(&heard);
         let binds = Binds { tell: Arc::new(move |_: &str, t: &str, _: &str| { hold(&told).push(t.to_owned()); Ok(()) }), ..binds_of(&root) };
-        let mut watch = Watch::new(&Held::default(), &binds, &Conf::read(&|_| None));
+        let mut watch = Watch::new(&Held::default(), &binds, &Conf::read(&|_| None), None);
         // The author is told after an hour; the seat that lands, here nobody, an hour later. No store is here: all ring.
         for now in [3_000.0, 3_700.0, 3_800.0] {
             watch.round(now).unwrap();
@@ -845,7 +959,7 @@ mod tests {
             let told = Arc::clone(&heard);
             let binds = Binds { tell: Arc::new(move |_: &str, t: &str, _: &str| { hold(&told).push(t.to_owned()); Ok(()) }), ..binds_of(&root) };
             let conf = Conf { measured: repo.map(|r| r.display().to_string()), ..Conf::read(&|_| None) };
-            Watch::new(&Held::default(), &binds, &conf).round(6_000.0).unwrap();
+            Watch::new(&Held::default(), &binds, &conf, None).round(6_000.0).unwrap();
             let heard = hold(&heard);
             heard.iter().any(|t| t.contains(&format!("({tip})")))
         };

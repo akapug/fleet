@@ -172,7 +172,7 @@ fn probe_home_with_uid(root: &Path, uid: Option<u32>) -> HomeState {
 }
 
 /// The user's own `~/.claude` is allowed on purpose, where a home shares it: a directory link into it (on the hub,
-/// `~/.fleet/fleet-claude-home`'s `agents` is `~/.claude/agents`, which [`crate::roles::recipe_dir`] writes through too), or to
+/// `~/.fleet/fleet-demopb-claude-home`'s `agents` is `~/.claude/agents`, which [`crate::roles::recipe_dir`] writes through too), or to
 /// what its own entry of that name links to; and a `CLAUDE.md` that is the user's own rules file, which the guide leaves alone
 /// (crate::guide). No other file is: a `settings.json` or `.claude.json` there is another session's.
 ///
@@ -297,7 +297,7 @@ pub fn create_private_dir(path: &Path) -> Result<(), Error> {
 /// A plain folder (or an absent one) is itself. A link is accepted only when it is one of the homes the estate
 /// names (`estate`, the caller's expansion of `door.hook_homes`), its parents below `user_home` carry no link, and
 /// it names, absolutely, a real directory that is another of those homes. The live hub needs this:
-/// `~/.fleet/fleet-claude-home`, the shared home of the native seats, links to an Orca profile home. Every other
+/// `~/.fleet/fleet-demopb-claude-home`, the shared home of the native seats, links to an Orca profile home. Every other
 /// link refuses; below the answer the no-link rule stands.
 pub fn config_dir(cdir: &Path, estate: &[PathBuf], user_home: &Path) -> Result<PathBuf, Error> {
     let path = normalize(cdir);

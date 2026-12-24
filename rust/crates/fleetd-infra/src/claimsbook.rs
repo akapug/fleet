@@ -87,7 +87,7 @@ pub fn live(grant: &Value, now: f64) -> bool {
 /// git directory, so the checkout is the folder it stands in. No book names none.
 pub fn repositories(root: &Path) -> Result<Vec<PathBuf>, String> {
     let book = path(root)?;
-    let raw = match crate::fs::read_regular(&book) {
+    let raw = match crate::filecache::read_bounded(&book, 16 << 20) {
         Ok(raw) => raw,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(format!("{}: {e}", book.display())),

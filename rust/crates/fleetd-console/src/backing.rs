@@ -409,29 +409,17 @@ impl BackingStore {
                 "read through the console's bound readers (home_work), never a file of its own",
             )),
             SourceKind::DecisionQueue => self.read_decisions(),
-            SourceKind::Progress => PageData::unknown(SourceReport::unknown(
-                page.key,
-                &self.root,
-                true,
-                "read through the console's ConsoleBoard (crate::console_board), never a file of its own",
-            )),
             SourceKind::Activity => PageData::unknown(SourceReport::unknown(
                 page.key,
                 &self.root,
                 true,
-                "read through the console's ConsoleBoard reading plus the chat store's activity reader (crate::activity_page), never a file of its own",
+                "read through the chat store's activity reader (crate::activity_page), never a file of its own",
             )),
             SourceKind::DueTruth => PageData::unknown(SourceReport::unknown(
                 page.key,
                 &self.root,
                 true,
                 "read through the console's bound duty-8 stamped-row reader (crate::due_truth), never a file of its own",
-            )),
-            SourceKind::Dropped => PageData::unknown(SourceReport::unknown(
-                page.key,
-                &self.root,
-                true,
-                "a static list the console draws itself (crate::dropped_sections), never a file of its own",
             )),
             // The chat page reads duty 9's store through chat::ChatPage, bound by the composition; a console without it
             // says so rather than reading a room file of its own.
@@ -504,7 +492,6 @@ impl BackingStore {
                 true,
                 "duty 14's slice record is not bound to this console",
             )),
-            SourceKind::Utilization => self.read_jsonl_page("utilization ledger", self.global("utilization.jsonl")),
             SourceKind::Trace => self.read_jsonl_page("trace index", self.global("trace-index.jsonl")),
             SourceKind::Landed => self.read_jsonl_page("land ledger", self.global("lands.jsonl")),
             SourceKind::Signing => self.read_signing_with_query(query),
@@ -512,7 +499,7 @@ impl BackingStore {
             // (console.friction_argv) with the three counts beside it, the console's own settings naming the
             // owner's day. `settings` is what `read_page` hands every reader that needs one.
             SourceKind::RainbowCompact => crate::estate_readers::read_compact(self, settings),
-            SourceKind::Pulse => self.read_jsonl_page("pulse", self.global("pulse.jsonl")),
+            SourceKind::Pulse => crate::estate_readers::read_pulse(self),
         }
     }
 

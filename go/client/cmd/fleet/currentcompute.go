@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 )
 
 const currentFabClient = "bin/fabclient"
@@ -80,13 +81,37 @@ func currentComputeFlagsMatch(verb string, flags []string) bool {
 			return carriesAny(flags[1:], currentJobListFlags)
 		case "priority":
 			return true
+		case "log":
+			return carriesAny(flags[1:], logFollowFlags)
 		case "cancel":
 			return carriesAny(flags[1:], currentJobCancelFlags)
 		}
 	case "kill":
 		return carriesAny(flags, currentKillFlags)
+	case "log", "logs", "tail":
+		return followsLog(flags)
 	}
 	return false
+}
+
+var logFollowFlags = []string{"-f", "--follow"}
+
+// followsLog says whether a `fab log|logs|tail` line follows its job to the end: it names a job and no option but those
+// a follow takes. With -n it prints the last lines and ends.
+func followsLog(args []string) bool {
+	job := false
+	for i := 0; i < len(args); i++ {
+		switch arg := args[i]; {
+		case slices.Contains(logFollowFlags, arg):
+		case arg == "--project" || arg == "--client-root":
+			i++
+		case strings.HasPrefix(arg, "-"):
+			return false
+		default:
+			job = true
+		}
+	}
+	return job
 }
 
 // honorsMinCoreSpeed reports whether verb is a compute dispatch verb that honors FAB_MIN_CORE_SPEED.

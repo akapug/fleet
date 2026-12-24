@@ -778,7 +778,7 @@ impl Lander {
         let got: std::sync::Mutex<Vec<Option<Verdict>>> = std::sync::Mutex::new(vec![None; prefixes.len()]);
         std::thread::scope(|scope| {
             for _ in 0..s.batch_proofs.min(prefixes.len()) {
-                scope.spawn(|| {
+                scope.spawn(|| fleetd_infra::dutyio::fold("land-batch-probe", || {
                     git::with_env(&self.git_env, || loop {
                         let k = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         let Some(head) = prefixes.get(k) else { break };
@@ -807,7 +807,7 @@ impl Lander {
                         };
                         got.lock().unwrap_or_else(|p| p.into_inner())[k] = Some(verdict);
                     });
-                });
+                }));
             }
         });
         got.into_inner()
@@ -927,7 +927,7 @@ impl Lander {
             return Err(Stop::new("held", why));
         }
         if let Some(missing) = runs_tests(&dest.where_) {
-            return Err(super::no_test_rung(&missing, &dest.root));
+            return Err(self.untested(&missing, &dest.where_, &dest.root));
         }
         let t = Instant::now();
         let changed = self.diff_names(&dest.where_, base, head, "compose")?;

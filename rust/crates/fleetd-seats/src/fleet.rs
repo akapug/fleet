@@ -424,6 +424,10 @@ impl fd::DrainPorts for DutyDrainPorts<'_> {
         self.duty.send_seat_exit(seat, record)
     }
 
+    fn confirm_exit_dialog(&self, seat: &str, record: &Map<String, Value>, step_s: f64) -> bool {
+        self.duty.confirm_seat_exit_dialog(seat, record, step_s)
+    }
+
     fn boot_id(&self) -> Option<String> {
         crate::waketick::host_boot_id()
     }

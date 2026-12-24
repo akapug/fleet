@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/akapug/fleet/client/internal/envhome"
@@ -36,18 +37,31 @@ type unitRecord struct {
 	Key  string `json:"key"`
 }
 
-// unitOf is the systemd service whose cgroup holds this process, from /proc/self/cgroup's text: the leaf path element when it
-// names a .service. "" otherwise: a shell or a seat's scope, which sit under the user manager (user@N.service) and so must never
-// read as it, and a process that moved itself into a scope, which is no longer the unit's.
+// userManager is a user's own systemd manager, a .service every pane, shell and user unit of that login lives below.
+var userManager = regexp.MustCompile(`\Auser@[0-9]+\.service\z`)
+
+// unitOf is the systemd service whose cgroup holds this process, from /proc/self/cgroup's text: the outermost .service of the
+// path, below the user manager when the path goes through one. A unit may make cgroups of its own below itself (Delegate=), under
+// any name, so an element further in is the unit's word, not systemd's. "" when only the user manager is above the process: a
+// shell's or a seat's scope must never read as it. A process in a scope beside the unit is no longer in the unit's cgroup and
+// reads as none.
 func unitOf(cgroup string) string {
 	for _, line := range strings.Split(strings.TrimSpace(cgroup), "\n") {
 		parts := strings.SplitN(line, ":", 3)
 		if len(parts) != 3 || parts[0] != "0" {
 			continue
 		}
-		leaf := parts[2][strings.LastIndex(parts[2], "/")+1:]
-		if strings.HasSuffix(leaf, ".service") && leaf != ".service" {
-			return leaf
+		elems := strings.Split(strings.Trim(parts[2], "/"), "/")
+		belowManager := false
+		for i, elem := range elems {
+			if !strings.HasSuffix(elem, ".service") || elem == ".service" {
+				continue
+			}
+			if !belowManager && i < len(elems)-1 && userManager.MatchString(elem) {
+				belowManager = true
+				continue
+			}
+			return elem
 		}
 	}
 	return ""

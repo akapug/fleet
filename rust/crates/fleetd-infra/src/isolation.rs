@@ -178,6 +178,7 @@ pub fn configure_child_isolation(
             return Err(unsupported_off_linux("cgroups (`cgroup.procs`)"));
         }
         cmd.process_group(0);
+        crate::nofile::restore_in_child(cmd);
         Ok(())
     }
 }
@@ -211,6 +212,7 @@ fn linux_configure_child_isolation(
     // syscalls (`setpgid`, `sched_setaffinity`) on stack-owned data with no allocations.
     unsafe {
         cmd.pre_exec(move || {
+            crate::nofile::restore_current_process_after_fork();
             if libc::setpgid(0, 0) != 0 {
                 return Err(io::Error::last_os_error());
             }

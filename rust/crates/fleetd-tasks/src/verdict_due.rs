@@ -97,20 +97,13 @@ pub fn stamp_verdict_due(record: &mut Record, id: &str, by: &str, now: f64) -> R
     Ok(true)
 }
 
-/// Whether a row's close carries a SCALE verdict: the codex amendment's "closing with verdict=SCALE opens
-/// exactly one linked task". The verdict is the row's `verdict` word (verbs.rs:328 verdict_of), whose first
-/// member is what it learned; a SCALE verdict is one whose learned text names scale, or the row's own
-/// `intent` reads scale. A work row closes on its verdict, never on product credit (close.rs:130).
+/// Whether a close owes a follow-up: the row is a probe and its verdict says SCALE, the codex amendment's "closing with verdict=SCALE opens exactly one linked task".
 pub fn closes_scale(row: &Row) -> bool {
-    if row.get("intent").and_then(Value::as_str) == Some("scale") {
-        return true;
+    if row.get("intent").and_then(Value::as_str).and_then(fleetd_infra::intent::read) != Some("probe") {
+        return false;
     }
-    row.get("verdict")
-        .and_then(Value::as_object)
-        .and_then(|v| v.get("learned"))
-        .and_then(Value::as_str)
-        .map(|learned| learned.to_lowercase().contains("scale"))
-        .unwrap_or(false)
+    let learned = row.get("verdict").and_then(|v| v.get("learned")).and_then(Value::as_str).unwrap_or("");
+    learned.split(|c: char| !c.is_alphanumeric()).find(|w| !w.is_empty()) == Some("SCALE")
 }
 
 /// The linked task a SCALE close opens: exactly one, linked to the work row row by `parent` (the existing
@@ -135,7 +128,14 @@ pub fn open_scale_task(record: &mut Record, id: &str, current: &Row, by: &str, n
     child.insert("id".into(), Value::from(child_id.clone()));
     child.insert("kind".into(), Value::from("task"));
     child.insert("state".into(), Value::from("open"));
-    child.insert("title".into(), Value::from(format!("SCALE {parent_title}")));
+    let title = if parent_title.starts_with("SCALE ") { parent_title.to_owned() } else { format!("SCALE {parent_title}") };
+    child.insert("title".into(), Value::from(title));
+    // Whose it is comes from the parent: a follow-up with no owner or project stands on no seat's list.
+    for key in ["owner", "project", "priority"] {
+        if let Some(value) = current.get(key) {
+            child.insert(key.into(), value.clone());
+        }
+    }
     child.insert("next".into(), Value::from("scale the work artifact to every install"));
     child.insert("parent".into(), Value::from(id));
     child.insert("intent".into(), Value::from("scale"));

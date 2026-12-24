@@ -89,6 +89,9 @@ pub(crate) fn command(
                     if let Some(line) = &beside {
                         say.err(line);
                     }
+                    if let Some(note) = fleetd_infra::owner_wait::card_line_note(&title) {
+                        say.err(&format!("fleet decide: {note}"));
+                    }
                     say.out(&format!(
                         "decision {} filed for the owner: {} ({}) — verdict will DM {}",
                         s(&row, "id"),

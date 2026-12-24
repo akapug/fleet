@@ -32,6 +32,20 @@ pub const REPLACED: &str = "replaced";
 pub const DOORS: [&str; 5] = ["pre-commit", "pre-merge-commit", "commit-msg", "pre-push", "post-commit"];
 /// Where a guard can sit under a repository's common git directory: its own venue, and the one its tracked hooks chain.
 pub const VENUES: [&str; 2] = ["hooks", "fab-hooks"];
+pub const RAIL_NATIVE: [&str; 21] = [
+    "trailer", "commit-message", "lane-discipline", "identity", "in-flight-gate", "retired-word", "extraction-carry",
+    "conflict-marker", "private-name", "secret", "seam-declare", "runner-manifest", "change-note", "help-companion",
+    "hardcode", "never-track", "shared-history", "push-land", "lease-fence", "push-tests", "hostpath",
+];
+/// Rungs that run the checks binary and no `fleetd commit-guard` rung, over a commit's or a push's files.
+pub const CHECKS_RUNGS: [&str; 2] = ["edit-checks", "push-checks"];
+/// Rungs that ride another native rail call (`lease-fence` and `shared-history`, recorded under their own name on refusal).
+pub const RAIL_RIDERS: [&str; 3] = ["lane-base", "authorship", "public-trailers"];
+
+/// Every native commit/merge/msg/push rail guard name (the 21 native commit-guard rungs, the 2 checks rungs, and the 3 riders).
+pub fn native_rails() -> impl Iterator<Item = &'static str> {
+    RAIL_NATIVE.into_iter().chain(CHECKS_RUNGS).chain(RAIL_RIDERS)
+}
 
 /// Record `repo` as guarded, before a hook that names a release is written into it.
 pub fn record(estate: &Path, repo: &Path) -> io::Result<()> {

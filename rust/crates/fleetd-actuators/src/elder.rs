@@ -13,7 +13,6 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 const USAGE: &str = "usage: fleet elder <sha> [--repo PATH] [--apply] [--json]";
-const CV_CLAUSE: &str = "cv is not installed — it installs from https://github.com/emberian/cv";
 const MAX_OUTPUT_BYTES: usize = 16 << 20;
 
 /// A refusal: its stable code and the line the caller reads.
@@ -262,14 +261,20 @@ impl Elder {
         if agent.is_some_and(|a| transcript.file_stem().and_then(|s| s.to_str()) != Some(a)) {
             return Err(no("ambiguous-author", "the elder subagent does not match its transcript pointer; NOT guessing"));
         }
-        let mut cmd = vec!["cv", "rewind", "--at", sha];
+        let here = fleetd_infra::cv::cv_here(self.setting("sessions.cv_exe").as_str().unwrap_or_default());
+        let program = match &here { Ok(Ok(program)) => program.as_str(), _ => "cv" };
+        let mut cmd = vec![program, "rewind", "--at", sha];
         cmd.extend(agent.iter().flat_map(|a| ["--agent", a]));
         cmd.push(sid);
         let base = json!({"ok": true, "dry": !apply, "sha": sha, "session": sid, "harness": harness, "offset": note.get("offset")});
         let mut out = base.as_object().cloned().unwrap_or_default();
         if !apply {
             out.insert("willRun".into(), json!(cmd.iter().map(|w| quote(w)).collect::<Vec<_>>().join(" ")));
-            out.insert("note".into(), json!("dry run — pass --apply to write the rewound copy"));
+            out.insert("note".into(), json!(match &here {
+                Ok(Ok(_)) => "dry run — pass --apply to write the rewound copy".to_owned(),
+                Ok(Err(why)) => format!("dry run — --apply would fail: {why}"),
+                Err(_) => format!("dry run — {}, so --apply writes no copy; the note still points at the transcript", fleetd_infra::cv::NO_CV_HERE),
+            }));
             return Ok(Value::Object(out));
         }
         // A path, not an id search: cv owns the only new copy. The resident's homes, credentials and provider env are never
@@ -291,8 +296,13 @@ impl Elder {
         env.push(("PATH".into(), std::env::var("PATH").unwrap_or_default()));
         env.push(("CLUSTERVISION_CLAUDE_ROOTS".into(), projects.display().to_string()));
         let argv = [OsStr::new("rewind"), OsStr::new("--at"), OsStr::new(sha), transcript.as_os_str(), OsStr::new("--json")];
-        let got = run("cv", &argv, &env, self.setting("history.cv_timeout_s").as_f64().unwrap_or(300.0)).map_err(|e| match e {
-            "missing" => no("cv-missing", format!("{CV_CLAUSE}; elder open needs cv rewind")),
+        let program = match &here {
+            Ok(Ok(program)) => program,
+            Ok(Err(why)) => return Err(no("cv-missing", format!("{why}; elder open needs cv rewind"))),
+            Err(_) => return Err(no("cv-missing", format!("{}: elder open needs cv rewind; nothing ran", fleetd_infra::cv::NO_CV_HERE))),
+        };
+        let got = run(program, &argv, &env, self.setting("history.cv_timeout_s").as_f64().unwrap_or(300.0)).map_err(|e| match e {
+            "missing" => no("cv-missing", format!("{}; elder open needs cv rewind", fleetd_infra::cv::CV_CLAUSE)),
             "overflow" => no("receipt-unreadable", "cv rewind output exceeded size limit — the rewound copy may already exist; NOT retrying would be safe, a blind retry double-mints"),
             _ => no("cv-timeout", "cv rewind timed out; its copy may exist; do not blindly retry"),
         })?;

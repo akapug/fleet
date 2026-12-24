@@ -91,6 +91,20 @@ fn recipient_refusal(t: &Tasks, to: &str) -> Option<String> {
     })
 }
 
+/// Whether `seat`'s record names the role expert. A record that does not read says nothing here.
+fn is_expert(t: &Tasks, seat: &str) -> bool {
+    let role = fleetd_seats::keycheck::recorded_role(t.root(), &t.seat_domain().state_root, seat);
+    role.ok().flatten().as_deref() == Some("expert")
+}
+
+fn expert_note(t: &Tasks, to: &str, by: &str, moved: usize) -> Option<String> {
+    if moved == 0 || to.eq_ignore_ascii_case(by) || !is_expert(t, to) {
+        return None;
+    }
+    let (rows, them) = if moved == 1 { ("Is this row", "it") } else { ("Are these rows", "them") };
+    Some(format!("note: {to} is an expert. {rows} in its area? If not, hand {them} to the expert of that area."))
+}
+
 pub(crate) const READS: [&str; 1] = ["because"];
 
 /// `fab task handoff ID [ID...] SEAT [--because TEXT]` over the native record.
@@ -227,6 +241,9 @@ pub fn handoff(
             Ok(LegacyMoved::Moved { status, title }) => {
                 say.out(&format!("{rid} handoff [{status}]"));
                 say.out(&format!("  {}", tell_new_owner(t, &to, by, because, &[rid.as_str()], &format!("{rid} ({title})"))));
+                if let Some(note) = expert_note(t, &to, by, 1) {
+                    say.out(&note);
+                }
                 say
             }
             Err(why) => say.fail(2, &format!("fab task handoff: {why}")),
@@ -244,13 +261,20 @@ pub fn handoff(
                     let _ = crate::automeld::after_native(t, &st, rid, "handoff", by);
                     say.out(&format!("{} {} [{}]", s(&row, "id"), s(&row, "ev"), s(&row, "state")));
                     say.out(&format!("  {}", tell(t, &row, by, because)));
+                    if let Some(note) = expert_note(t, &to, by, 1) {
+                        say.out(&note);
+                    }
                 }
                 Ok(None) => say.out(&verbs::said(&format!("fab task handoff {rid}"), &format!("{to}'s"))),
                 Err(why) => return Ok(say.fail(2, &format!("fab task handoff: {why}"))),
             }
             return Ok(say);
         }
-        return many(t, &st, &rids, &to, by, Authority::Caller, &notice).map(|(say, _)| say);
+        let (mut say, moved) = many(t, &st, &rids, &to, by, Authority::Caller, &notice)?;
+        if let Some(note) = expert_note(t, &to, by, moved.len()) {
+            say.out(&note);
+        }
+        return Ok(say);
     }
     let rows = union_rows.as_ref().expect("union read for legacy ids");
     let mut moved_legacy: Vec<(String, String)> = Vec::new();
@@ -291,6 +315,9 @@ pub fn handoff(
         let entries: Vec<String> = moved_legacy.iter().map(|(id, title)| format!("{id} ({title})")).collect();
         let listed = [entries.join("; "), listing(&moved_native)].into_iter().filter(|l| !l.is_empty()).collect::<Vec<_>>().join("; ");
         say.out(&format!("  {}", tell_new_owner(t, &to, by, because, &ids, &listed)));
+        if let Some(note) = expert_note(t, &to, by, ids.len()) {
+            say.out(&note);
+        }
     }
     if !err_ids.is_empty() {
         say.code = 1;
@@ -747,12 +774,15 @@ fn tell(t: &Tasks, row: &Row, by: &str, because: Option<&str>) -> String {
 
 pub fn hand_on(t: &Tasks, roster: &dyn Roster, measured: Option<&Path>, seen: &Value, to: &str, because: &str) -> Result<(), String> {
     let rid = seen["id"].as_str().unwrap_or_default();
-    let from = seen["owner"].as_str().unwrap_or_default();
+    let from = seen.as_object().map_or("", crate::record::owner_of);
     match routed_name(t, to)? {
         (_, None) => {}
         (_, Some(note)) => return Err(note),
     }
     let to = resolve_owner(roster, to)?;
+    if is_expert(t, &to) {
+        return Err(format!("{to} is an expert: the mover hands it no row"));
+    }
     if let Some(why) = recipient_refusal(t, &to) {
         return Err(why);
     }
@@ -760,7 +790,10 @@ pub fn hand_on(t: &Tasks, roster: &dyn Roster, measured: Option<&Path>, seen: &V
     let because = match crate::resident::rowclock::started(t.root(), measured, seen.as_object().ok_or("the row did not read")?, cutoff)? {
         crate::resident::rowclock::Began::Stands(why) => return Err(format!("it was started: {why}")),
         crate::resident::rowclock::Began::Left(left) if left.is_empty() => because.to_owned(),
-        crate::resident::rowclock::Began::Left(left) => format!("{because}; {from} began it and left {}: look there before building", left.join(", ")),
+        crate::resident::rowclock::Began::Left(left) => {
+            let who = if from.is_empty() { "somebody" } else { from };
+            format!("{because}; {who} began it and left {}: look there before building", left.join(", "))
+        }
     };
     let because = because.as_str();
     let st = Settings::load(t.root())?;
@@ -772,11 +805,14 @@ pub fn hand_on(t: &Tasks, roster: &dyn Roster, measured: Option<&Path>, seen: &V
     if Some(&rec) != seen.as_object() {
         return Err("it changed since the tick read it".to_owned());
     }
-    let note = format!("{from} to {to}: {because}");
+    let note = format!("{} to {to}: {because}", if from.is_empty() { "nobody" } else { from });
     let row = move_native(t, &st, &rec, &to, SWEEP_BY, Authority::Sweep, note, crate::clock::now())?.ok_or("it is that seat's already")?;
     let _ = crate::automeld::after_native(t, &st, rid, "handoff", SWEEP_BY);
     tell(t, &row, SWEEP_BY, Some(because));
-    post_with(t, from, &fyi_text(&[rid], &to, Some(because), &listing(std::slice::from_ref(&row))));
+    // A row nobody held has nobody to tell.
+    if !from.is_empty() {
+        post_with(t, from, &fyi_text(&[rid], &to, Some(because), &listing(std::slice::from_ref(&row))));
+    }
     Ok(())
 }
 
@@ -1594,6 +1630,38 @@ mod legacy_handoff_tests {
         let (st, seen) = (Settings::load(&dir).unwrap(), t.with_record(|r| Ok(r.get("task/965").unwrap().clone())).unwrap());
         move_native(&t, &st, &seen, "other-seat", SWEEP_BY, Authority::Sweep, "room".into(), now).expect("fleet's own movers ask nobody");
         assert_eq!(owner("task/965"), "other-seat");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_hand_off_to_an_expert_moves_the_row_and_adds_one_note_and_the_mover_hands_it_none() {
+        struct Everybody;
+        impl Roster for Everybody {
+            fn known(&self, _: &str) -> Option<bool> { Some(true) }
+        }
+        let dir = std::env::temp_dir().join(format!("g5-handoff-expert-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("seats")).unwrap();
+        std::fs::write(dir.join("seats/sage.json"), json!({"seat": "sage", "role": "expert"}).to_string()).unwrap();
+        let now = crate::clock::now();
+        let rows = ["task/1", "task/2"].map(|id| format!("{}\n", json!({"id": id, "kind": "task", "state": "open", "title": "t", "owner": "chief", "refs": [],
+            "next": "do it", "due": now + 3600.0, "created": now - 60.0, "rev": 1, "ev": "add", "by": "chief", "at": now - 30.0})));
+        std::fs::write(dir.join("follow.jsonl"), rows.concat()).unwrap();
+        let t = Tasks::open(&dir).with_custody_domain(&dir, &dir.join("chat"));
+        let hand = |by: &'static str, w: &[&str]| {
+            let caller = Caller { principal_id: "p", name: Some(by), project_id: None, session_id: None };
+            let say = handoff(&t, &w.iter().map(|s| s.to_string()).collect::<Vec<_>>(), &caller, &Everybody).unwrap();
+            assert_eq!(say.code, 0, "{:?}", say.notes());
+            say.lines().iter().filter(|l| l.starts_with("note:")).cloned().collect::<Vec<_>>()
+        };
+
+        let noted = hand("lead-seat", &["task/1", "task/2", "sage"]);
+        assert_eq!(noted, ["note: sage is an expert. Are these rows in its area? If not, hand them to the expert of that area."]);
+        assert_eq!(hand("lead-seat", &["task/1", "hand-a"]), Vec::<String>::new(), "a worker takes a row in silence");
+        assert_eq!(hand("sage", &["task/1", "sage"]), Vec::<String>::new(), "an expert taking its own row is not asked");
+        let seen = t.with_record(|r| Ok(r.get("task/1").unwrap().clone())).unwrap();
+        let refused = hand_on(&t, &Everybody, None, &Value::Object(seen), "sage", "room").unwrap_err();
+        assert!(refused.contains("sage is an expert"), "{refused}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

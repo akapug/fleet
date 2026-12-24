@@ -22,6 +22,15 @@
 //! never inside the entry, so writing it changes neither the entry's age nor anything under it; the reap
 //! (`verify`) checks the same binding and that every pin still resolves, and keeps the entry if any node under it
 //! changed after `read_at_ns`.
+//!
+//! A proved room whose `.fab-artifacts` holds a file fabd's store has no equal copy of keeps too (`outputs_held`): git ignores
+//! that folder, so the proof takes it for a cache, and a measurement fetched there may be the only copy. The receipt records
+//! each checked output and its store copy under schema 2, so pre-change schema-1 receipts are re-proved and `verify` checks
+//! before reaping that fabd's store still holds the same bytes.
+//!
+//! A pass tries a bounded number of rooms. One it refuses is remembered with its reason (`REFUSED`) and stands back for
+//! `work.trash_release_retry_h`, or until its folders change; the rooms no pass tried yet go first, so refused rooms never
+//! use up the tries of those behind them.
 
 use crate::git::{Git, How};
 use crate::retire;
@@ -35,8 +44,12 @@ use std::time::Duration;
 
 /// Where receipts live, under the fleet global directory (beside `.state/trash-reap`).
 pub const RECEIPTS: &str = ".state/trash-releases";
-/// The receipt schema.
-pub const SCHEMA: u64 = 1;
+/// The rooms the passes refused, `{entry: {why, at, mark}}`, under the fleet global directory.
+pub const REFUSED: &str = ".state/trash-release-refused.json";
+/// The folder a job's fetched outputs lie in, one folder a job.
+const OUTPUTS: &str = ".fab-artifacts";
+/// The receipt schema (2: binds checked `.fab-artifacts` outputs to fabd's store; schema-1 receipts are re-proved).
+pub const SCHEMA: u64 = 2;
 /// The rescue namespace of a trashed room's pins.
 pub const PIN_NAMESPACE: &str = "refs/rescue/trash";
 /// The admin files whose bytes a receipt binds.
@@ -70,6 +83,7 @@ pub struct Proof {
     pub trees: BTreeSet<String>,
     pub ids: Vec<(u64, u64)>,
     pub digests: BTreeMap<String, String>,
+    pub outputs: BTreeMap<String, String>,
     pub read_at_ns: i128,
 }
 
@@ -85,8 +99,8 @@ impl Proof {
     fn json(&self) -> Value {
         json!({"schema": SCHEMA, "entry": self.entry, "name": self.name, "room": self.room, "repo": self.repo,
                "collected_at": self.collected_at, "common": self.common, "head": self.head, "roots": self.roots,
-               "trees": self.trees, "ids": self.ids, "digests": self.digests, "read_at_ns": self.read_at_ns as i64,
-               "pins": self.prefix()})
+               "trees": self.trees, "ids": self.ids, "digests": self.digests, "outputs": self.outputs,
+               "read_at_ns": self.read_at_ns as i64, "pins": self.prefix()})
     }
 
     fn from_json(v: &Value) -> Option<Proof> {
@@ -97,6 +111,11 @@ impl Proof {
         let set = |k: &str| v[k].as_array()?.iter().map(|x| x.as_str().filter(|s| whole(s)).map(str::to_owned)).collect::<Option<BTreeSet<_>>>();
         let ids = v["ids"].as_array()?.iter().map(|p| Some((p[0].as_u64()?, p[1].as_u64()?))).collect::<Option<Vec<_>>>()?;
         let digests = v["digests"].as_object()?.iter().map(|(k, d)| Some((k.clone(), d.as_str()?.to_owned()))).collect::<Option<BTreeMap<_, _>>>()?;
+        let plain_rel = |s: &str| !s.is_empty() && Path::new(s).components().all(|c| matches!(c, std::path::Component::Normal(_)));
+        let outputs = v["outputs"].as_object()?.iter().map(|(k, c)| {
+            let copy = c.as_str().filter(|s| Path::new(s).is_absolute())?;
+            plain_rel(k).then(|| (k.clone(), copy.to_owned()))
+        }).collect::<Option<BTreeMap<_, _>>>()?;
         let (head, roots) = (v["head"].as_str().filter(|s| whole(s))?.to_owned(), set("roots")?);
         if !roots.contains(&head) {
             return None;
@@ -104,7 +123,7 @@ impl Proof {
         Some(Proof {
             entry: v["entry"].as_str()?.to_owned(), name: v["name"].as_str()?.to_owned(), room: v["room"].as_str()?.to_owned(),
             repo: v["repo"].as_str()?.to_owned(), collected_at: v["collected_at"].as_i64()?, common: v["common"].as_str()?.to_owned(),
-            head, roots, trees: set("trees")?, ids, digests,
+            head, roots, trees: set("trees")?, ids, digests, outputs,
             read_at_ns: v["read_at_ns"].as_i64().filter(|n| *n > 0)? as i128,
         })
     }
@@ -324,7 +343,7 @@ pub fn prove(settings: &Settings, entry: &Path, read_at_ns: i128) -> Result<Proo
     for f in DIGESTED {
         digests.insert(f.to_owned(), small(&admin.join(f))?.map(|b| sha256_hex(&b)).unwrap_or_default());
     }
-    Ok(Proof { entry: real.to_string_lossy().into_owned(), name, room, repo, collected_at, common, head, roots, trees, ids, digests, read_at_ns })
+    Ok(Proof { entry: real.to_string_lossy().into_owned(), name, room, repo, collected_at, common, head, roots, trees, ids, digests, outputs: BTreeMap::new(), read_at_ns })
 }
 
 /// Every file under `dir`, relative to it, links never followed.
@@ -340,6 +359,90 @@ fn tree_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
     }
     out.sort();
     Ok(out)
+}
+
+/// Where fabd keeps its jobs' records (`fabd_node.root`, its `state/`).
+fn fabd_state(settings: &Settings, global: &Path) -> PathBuf {
+    let raw = settings.fabd_root.replace("{global}", &global.to_string_lossy()).replace("{fleet}", &global.parent().unwrap_or(global).to_string_lossy());
+    PathBuf::from(crate::workgc::shellexpand_home(&raw)).join("state")
+}
+
+/// Whether two plain files hold the same bytes.
+fn same_bytes(a: &Path, b: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    let (ma, mb) = (std::fs::symlink_metadata(a)?, std::fs::symlink_metadata(b)?);
+    if !ma.is_file() || !mb.is_file() || ma.len() != mb.len() {
+        return Ok(false);
+    }
+    // fail-open-allow: FAIL-CLOSED: the error is carried out by `?`, and any but "not there" keeps the room.
+    let (mut fa, mut fb) = (std::fs::File::open(a)?, std::fs::File::open(b)?);
+    let (mut ba, mut bb) = (vec![0u8; 1 << 16], vec![0u8; 1 << 16]);
+    let mut left = ma.len();
+    while left > 0 {
+        let n = left.min(1 << 16) as usize;
+        fa.read_exact(&mut ba[..n])?;
+        fb.read_exact(&mut bb[..n])?;
+        if ba[..n] != bb[..n] {
+            return Ok(false);
+        }
+        left -= n as u64;
+    }
+    Ok(fa.read(&mut ba[..1])? == 0 && fb.read(&mut bb[..1])? == 0)
+}
+
+/// Every file a proved room keeps in a `.fab-artifacts` folder lies in fabd's store too, under the job it was fetched from
+/// and with the same bytes. A file written or changed there after the job is none of the store's. Err names the first
+/// that is not held. -> `{worktree-relative output path: canonical store file path}`. The folders the proof takes for caches
+/// by another name (`target`) are not opened.
+fn outputs_held(settings: &Settings, global: &Path, p: &Proof) -> Result<BTreeMap<String, String>, String> {
+    let entry = Path::new(&p.entry);
+    let (admin, worktree) = (entry.join("admin").to_string_lossy().into_owned(), entry.join("worktree"));
+    let at = worktree.to_string_lossy().into_owned();
+    let rg = RoomGit::new(settings.retire.git_timeout, &admin, &p.common, &at);
+    let ignored = rg.inventory(&worktree, &["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"])?;
+    // One reading per folder: git names it whole, or, when it is not ignored as a folder, each thing in it.
+    let folders: BTreeSet<PathBuf> = ignored.split_terminator('\0').filter_map(|rec| {
+        let parts: Vec<&str> = rec.trim_end_matches('/').split('/').collect();
+        parts.iter().position(|part| *part == OUTPUTS).map(|i| parts[..=i].iter().collect())
+    }).collect();
+    let store = fabd_state(settings, global).join("artifacts");
+    let mut outputs = BTreeMap::new();
+    for folder in folders {
+        let dir = worktree.join(&folder);
+        plain_dir(&dir)?;
+        for rel in tree_files(&dir)? {
+            let shown = folder.join(&rel);
+            let mut parts = rel.components();
+            let job = parts.next().map(|c| c.as_os_str().to_owned()).unwrap_or_default();
+            let rest = parts.as_path();
+            let kept = store.join(&job);
+            let mut matched = None;
+            if !rest.as_os_str().is_empty() {
+                for copy in [kept.join("tree").join(rest), kept.join(rest)] {
+                    match same_bytes(&dir.join(&rel), &copy) {
+                        Ok(true) => {
+                            let real_copy = std::fs::canonicalize(&copy)
+                                .map_err(|e| format!("a fetched job output cannot be compared with fabd's store: {} ({e})", rel.display()))?;
+                            if !real_copy.starts_with(entry) {
+                                let k = shown.to_str().ok_or_else(|| format!("a fetched job output path is not UTF-8: {}", shown.display()))?;
+                                let v = real_copy.to_str().ok_or_else(|| format!("a fabd store path is not UTF-8: {}", real_copy.display()))?;
+                                matched = Some((k.to_owned(), v.to_owned()));
+                                break;
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {}
+                        Err(e) => return Err(format!("a fetched job output cannot be compared with fabd's store: {} ({e})", rel.display())),
+                    }
+                }
+            }
+            let Some((k, v)) = matched else {
+                return Err(format!("it holds a job output fabd's store does not hold: {}", shown.display()));
+            };
+            outputs.insert(k, v);
+        }
+    }
+    Ok(outputs)
 }
 
 /// The pins under the entry's prefix now, `{ref: oid}`.
@@ -410,13 +513,16 @@ fn pinned(timeout: Duration, p: &Proof) -> Result<(), String> {
 pub fn release(settings: &Settings, global: &Path, entry: &Path) -> Result<Proof, String> {
     let read_at_ns = wall_ns();
     std::thread::sleep(READ_TICK);
-    let p = prove(settings, entry, read_at_ns)?;
+    let mut p = prove(settings, entry, read_at_ns)?;
+    let outputs = outputs_held(settings, global, &p)?;
     let timeout = settings.retire.git_timeout;
     pin(timeout, &p)?;
     pinned(timeout, &p)?;
-    if prove(settings, entry, read_at_ns)? != p {
+    let again = prove(settings, entry, read_at_ns)?;
+    if again != p || outputs_held(settings, global, &again)? != outputs {
         return Err("it changed while its commits were pinned".into());
     }
+    p.outputs = outputs;
     let path = receipt_path(global, &p.entry);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("the receipt directory cannot be made ({e})"))?;
@@ -452,6 +558,19 @@ pub fn verify(global: &Path, entry: &Path, timeout: Duration) -> Result<i128, St
         }
     }
     pinned(timeout, &p)?;
+    let worktree = real.join("worktree");
+    for (rel, copy) in &p.outputs {
+        let copy_path = Path::new(copy);
+        let held = match same_bytes(&worktree.join(rel), copy_path) {
+            Ok(true) => std::fs::canonicalize(copy_path).map(|c| !c.starts_with(&real)).unwrap_or(false),
+            Ok(false) => false,
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => false,
+            Err(e) => return Err(format!("its job output {rel} cannot be compared with fabd's store ({e})")),
+        };
+        if !held {
+            return Err(format!("its job output {rel} is no longer held by fabd's store"));
+        }
+    }
     Ok(p.read_at_ns)
 }
 
@@ -465,9 +584,39 @@ pub struct Released {
     pub errors: usize,
 }
 
+/// One room a pass refused.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Refusal {
+    why: String,
+    /// When it was last tried (epoch seconds).
+    at: i64,
+    mark: String,
+}
+
+/// What a refused entry looked like: the (device, inode, change time) of it, its checkout and its admin.
+fn mark(entry: &Path) -> String {
+    [entry.to_path_buf(), entry.join("worktree"), entry.join("admin")].iter().map(|p| match std::fs::symlink_metadata(p) {
+        Ok(md) => format!("{}:{}:{}.{}", md.dev(), md.ino(), md.ctime(), md.ctime_nsec()),
+        Err(e) => crate::text::strerror(&e),
+    }).collect::<Vec<_>>().join(" ")
+}
+
+/// The reasons and how many rooms carry each, most first. What follows a colon or a bracket is one room's own.
+fn reasons<'a>(whys: impl Iterator<Item = &'a str>) -> String {
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for why in whys {
+        *counts.entry(why.split([':', '(']).next().unwrap_or(why).trim()).or_default() += 1;
+    }
+    let mut counts: Vec<(&str, usize)> = counts.into_iter().collect();
+    counts.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    if counts.is_empty() { String::new() } else { format!(" ({})", counts.iter().map(|(why, n)| format!("{n}: {why}")).collect::<Vec<_>>().join("; ")) }
+}
+
 /// Release up to `cap` trashed rooms in work gc's trash (the configured one and every per-mount trash it registered) that
-/// hold no valid receipt yet, oldest first. A dry pass (`live` false) proves and names, writing no pin and no receipt.
-pub fn pass(settings: &Settings, global: &Path, live: bool, cap: usize) -> Released {
+/// hold no valid receipt yet: those no pass tried first, oldest first, then those refused longest ago. A room refused less
+/// than `work.trash_release_retry_h` ago that has not changed since is passed over and uses up no try. A dry pass (`live`
+/// false) proves and names, writing no pin, no receipt and no refusal. The last line says what the pass did.
+pub fn pass(settings: &Settings, global: &Path, live: bool, cap: usize, now_s: i64) -> Released {
     let mut out = Released::default();
     let trash = match crate::workgc::trash_root(&settings.gc_trash_dir) {
         Ok(t) => t,
@@ -477,33 +626,95 @@ pub fn pass(settings: &Settings, global: &Path, live: bool, cap: usize) -> Relea
             return out;
         }
     };
+    let book = global.join(REFUSED);
+    // An unreadable book costs tries, never a room: every refused one is tried again.
+    let mut refused: BTreeMap<String, Refusal> = match small(&book) {
+        Ok(None) => BTreeMap::new(),
+        Ok(Some(raw)) => serde_json::from_slice(&raw).unwrap_or_else(|e| {
+            out.lines.push(format!("trash-release: the refusals did not read, so each is tried again: {e}"));
+            BTreeMap::new()
+        }),
+        Err(e) => {
+            out.lines.push(format!("trash-release: the refusals did not read, so each is tried again: {e}"));
+            BTreeMap::new()
+        }
+    };
+    let entries: Vec<PathBuf> = crate::workgc::trash_entries(&trash.dir).into_iter().flat_map(|(_, entries)| entries.into_iter().map(|(_, entry)| entry)).collect();
+    let key = |entry: &Path| std::fs::canonicalize(entry).unwrap_or_else(|_| entry.to_path_buf()).to_string_lossy().into_owned();
+    let here: BTreeSet<String> = entries.iter().map(|e| key(e)).collect();
+    refused.retain(|entry, _| here.contains(entry));
+    let retry_s = (settings.trash_release_retry_h * 3600.0) as i64;
+    let mut waiting = Vec::new();
+    let mut due: Vec<(i64, String, PathBuf)> = Vec::new();
+    for entry in entries {
+        let k = key(&entry);
+        match refused.get(&k) {
+            Some(r) if (0..retry_s).contains(&now_s.saturating_sub(r.at)) && r.mark == mark(&entry) => waiting.push(r.why.clone()),
+            r => due.push((r.map_or(0, |r| r.at), k, entry)),
+        }
+    }
+    due.sort_by_key(|(at, _, _)| *at);
     let timeout = settings.retire.git_timeout;
-    let mut tried = 0usize;
-    for (_, entries) in crate::workgc::trash_entries(&trash.dir) {
-        for (_, entry) in entries {
-            if verify(global, &entry, timeout).is_ok() {
-                continue;
+    let (mut tried, mut left) = (0usize, 0usize);
+    let mut whys = Vec::new();
+    for (_, k, entry) in due {
+        if tried >= cap {
+            left += 1;
+            continue;
+        }
+        if verify(global, &entry, timeout).is_ok() {
+            refused.remove(&k);
+            continue;
+        }
+        tried += 1;
+        let got = if live {
+            release(settings, global, &entry)
+        } else {
+            prove(settings, &entry, wall_ns()).and_then(|mut p| {
+                p.outputs = outputs_held(settings, global, &p)?;
+                Ok(p)
+            })
+        };
+        match got {
+            Ok(p) => {
+                out.lines.push(format!("trash-release: {} {} ({} pinned under {})", if live { "RELEASED" } else { "[DRY] would release" },
+                                       entry.display(), p.roots.len() + p.trees.len(), p.prefix()));
+                out.released.push(entry.to_string_lossy().into_owned());
+                refused.remove(&k);
             }
-            if tried >= cap {
-                out.lines.push(format!("trash-release: {cap} entries tried this pass; the rest wait for the next"));
-                return out;
-            }
-            tried += 1;
-            let got = if live { release(settings, global, &entry) } else { prove(settings, &entry, wall_ns()) };
-            match got {
-                Ok(p) => {
-                    out.lines.push(format!("trash-release: {} {} ({} pinned under {})", if live { "RELEASED" } else { "[DRY] would release" },
-                                           entry.display(), p.roots.len() + p.trees.len(), p.prefix()));
-                    out.released.push(entry.to_string_lossy().into_owned());
-                }
-                Err(why) => {
-                    out.kept += 1;
-                    out.lines.push(format!("trash-release: KEPT {}: {why}", entry.display()));
+            Err(why) => {
+                out.kept += 1;
+                out.lines.push(format!("trash-release: KEPT {}: {why}", entry.display()));
+                refused.insert(k, Refusal { why: why.clone(), at: now_s, mark: mark(&entry) });
+                whys.push(why);
+                // Each one is on disk before the next is tried: a cut pass does not start over on the same rooms.
+                if live {
+                    remember(&book, &refused, &mut out);
                 }
             }
         }
     }
+    if live && (tried > 0 || book.exists()) {
+        remember(&book, &refused, &mut out);
+    }
+    out.lines.push(format!("trash-release: tried {tried}, {} {}, refused {}{}; {} refused earlier wait for their next try{}; {left} not looked at yet",
+                           if live { "released" } else { "would release" }, out.released.len(), out.kept, reasons(whys.iter().map(String::as_str)),
+                           waiting.len(), reasons(waiting.iter().map(String::as_str))));
     out
+}
+
+// writes: fleet's own
+fn remember(book: &Path, refused: &BTreeMap<String, Refusal>, out: &mut Released) {
+    let wrote = serde_json::to_vec(refused).map_err(|e| e.to_string()).and_then(|bytes| {
+        if let Some(dir) = book.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        fleetd_infra::fs::replace_atomic(book, &bytes, fleetd_infra::fs::ReplaceOptions { mode: 0o600 }).map_err(|e| format!("{e:?}"))
+    });
+    if let Err(e) = wrote {
+        out.errors += 1;
+        out.lines.push(format!("trash-release: the refusals cannot be written, so the next pass tries the same rooms: {e}"));
+    }
 }
 
 #[cfg(test)]
@@ -514,12 +725,25 @@ mod tests {
         let (a, b) = ("a".repeat(40), "b".repeat(40));
         json!({"schema": SCHEMA, "entry": "/t/room-1", "name": "room-1", "room": "/w/room", "repo": "/w/repo", "collected_at": 1,
                "common": "/w/repo/.git", "head": a, "roots": [a, b], "trees": [], "ids": [[1, 2], [1, 3]],
-               "digests": {"HEAD": ""}, "read_at_ns": 5, "pins": "refs/rescue/trash/room-1/"})
+               "digests": {"HEAD": ""}, "outputs": {}, "read_at_ns": 5, "pins": "refs/rescue/trash/room-1/"})
     }
 
     #[test]
     fn a_whole_receipt_reads() {
         assert!(Proof::from_json(&receipt()).is_some());
+    }
+
+    #[test]
+    fn a_pre_change_schema1_or_malformed_outputs_receipt_is_no_receipt() {
+        let mut old = receipt();
+        old["schema"] = json!(1);
+        old.as_object_mut().unwrap().remove("outputs");
+        assert!(Proof::from_json(&old).is_none(), "schema-1 receipt written before outputs_held must not read");
+        for bad in [json!([]), json!(null), json!({"../escape": "/store/a"}), json!({"": "/store/a"}), json!({".fab-artifacts/job_a/x": "relative/store/x"})] {
+            let mut v = receipt();
+            v["outputs"] = bad.clone();
+            assert!(Proof::from_json(&v).is_none(), "outputs = {bad} must not read as a receipt");
+        }
     }
 
     #[test]

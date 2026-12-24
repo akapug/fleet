@@ -171,20 +171,20 @@ func Git(repo string, args ...string) (string, error) {
 // tracked and untracked, as the hub froze it. Author, committer and date
 // come from HEAD, so the same tree on the same HEAD is the same commit and
 // a retry carrying --key keeps its payload.
-func Snapshot(repo string) (tip, tree string, err error) {
+func Snapshot(repo string, how ...Sending) (tip, tree string, err error) {
 	at, err := headOf(repo)
 	if err != nil {
 		return "", "", err
 	}
-	return snapshotAt(repo, at)
+	return snapshotAt(repo, at, how...)
 }
 
-func SnapshotSafe(repo string, held func(string) (bool, error)) (tip, tree string, err error) {
+func SnapshotSafe(repo string, held func(string) (bool, error), how ...Sending) (tip, tree string, err error) {
 	at, err := headOf(repo)
 	if err != nil {
 		return "", "", err
 	}
-	if tip, tree, err = snapshotAt(repo, at); err != nil || !at.shallow {
+	if tip, tree, err = snapshotAt(repo, at, how...); err != nil || !at.shallow {
 		return tip, tree, err
 	}
 	if tip != at.commit {
@@ -196,24 +196,27 @@ func SnapshotSafe(repo string, held func(string) (bool, error)) (tip, tree strin
 
 // head is what one `git rev-parse` says of a checkout before its snapshot.
 type head struct {
-	commit, tree, gitdir string
-	shallow              bool
+	commit, tree, gitdir, top string
+	shallow                   bool
 }
 
 func headOf(repo string) (head, error) {
-	out, err := git(repo, true, nil, "rev-parse", "--absolute-git-dir", "--is-shallow-repository",
+	out, err := git(repo, true, nil, "rev-parse", "--absolute-git-dir", "--is-shallow-repository", "--show-toplevel",
 		"HEAD^{commit}", "HEAD^{tree}", "--")
 	if err != nil {
 		return head{}, err
 	}
 	lines := strings.Split(out, "\n")
-	if len(lines) < 4 {
-		return head{}, fmt.Errorf("fab: git rev-parse failed: %q is not a git dir, shallow flag, commit and tree", out)
+	if len(lines) < 5 {
+		return head{}, fmt.Errorf("fab: git rev-parse failed: %q is not a git dir, shallow flag, top, commit and tree", out)
 	}
-	return head{gitdir: lines[0], shallow: lines[1] == "true", commit: lines[2], tree: lines[3]}, nil
+	return head{gitdir: lines[0], shallow: lines[1] == "true", top: lines[2], commit: lines[3], tree: lines[4]}, nil
 }
 
-func snapshotAt(repo string, at head) (tip, tree string, err error) {
+func snapshotAt(repo string, at head, how ...Sending) (tip, tree string, err error) {
+	if err := RefuseFleetHome(at.top); err != nil {
+		return "", "", err
+	}
 	headSHA, gitdir := at.commit, at.gitdir
 	scratch, err := os.MkdirTemp("", "fabc-")
 	if err != nil {
@@ -236,7 +239,15 @@ func snapshotAt(repo string, at head) (tip, tree string, err error) {
 		}
 	}
 	env := map[string]string{"GIT_INDEX_FILE": index}
-	if _, err := git(repo, true, env, "add", "-A", "--", ":/", SnapshotExclude); err != nil {
+	var send Sending
+	if len(how) > 0 {
+		send = how[0]
+	}
+	out, err := leaveOut(repo, at.top, env, send)
+	if err != nil {
+		return "", "", err
+	}
+	if _, err := git(repo, true, env, append([]string{"add", "-A", "--", ":/", SnapshotExclude}, out...)...); err != nil {
 		return "", "", err
 	}
 	tree, err = git(repo, true, env, "write-tree")
@@ -324,6 +335,11 @@ func shallowCommit(repo, tip, tree string) (string, error) {
 // Python's repo=None — fabd must already hold the tip or there is nothing
 // to upload from. say, when non-nil, gets the progress lines _err prints.
 func ShipSource(b *Binding, repo, project, repoID, tip string, say func(string)) (string, error) {
+	if repo != "" {
+		if err := RefuseFleetHome(repo); err != nil {
+			return "", err // refuse before contacting fabd, even if a prior commit was held
+		}
+	}
 	check, err := CallRetrying(b, proto.Request{Op: "source.check", Fields: map[string]any{
 		"project": project, "repo": repoID, "tip": tip,
 	}}, "")
@@ -341,6 +357,11 @@ func ShipSource(b *Binding, repo, project, repoID, tip string, say func(string))
 	}
 	if repo == "" {
 		return "", fmt.Errorf("fab: fabd does not hold %s and there is no local repo to upload from", tip)
+	}
+	if top, _ := git(repo, false, nil, "rev-parse", "--show-toplevel"); top != "" {
+		if err := RefuseFleetHome(top); err != nil {
+			return "", err // a commit of it holds the same keys
+		}
 	}
 	var haves []any
 	if list, ok := check["haves"].([]any); ok {

@@ -11,7 +11,7 @@
 //! A reading whose newest row already says the same percent and reset (within `evenpace.reset_tolerance_s`, or the
 //! countdown's own rounding) writes nothing: the same console pasted twice is one reading (unchanged.py `Unchanged`).
 //!
-//! The reader side (seats/state.py `stated_wall`, seats/resume.py, key429.py `state_walls`) consumes `seat_wall` and
+//! The reader side (seats/state.py `stated_wall`, seats/resume.py, key429.py `state_walls`) consumes `walls` and
 //! `wall_text`; those functions are ported and tested here, and their callers land with their own duties.
 
 use crate::capverbs;
@@ -690,6 +690,31 @@ pub fn path(root: &Path) -> PathBuf {
 
 /// (rows, why): every readable row of the ledger, oldest first as written.
 pub fn load_at(file: &Path) -> (Vec<Reading>, Option<String>) {
+    use fleetd_infra::filecache::{hold_newest, settled_file, touch, FileStamp};
+    use std::sync::{Mutex, OnceLock};
+    const STATED_CACHE_CAP: usize = 16;
+    type Entry = (PathBuf, FileStamp, Vec<Reading>, Option<String>);
+    static CACHE: OnceLock<Mutex<Vec<Entry>>> = OnceLock::new();
+
+    let cache = CACHE.get_or_init(Default::default);
+    let before = settled_file(file);
+    match before {
+        Some((stamp, true)) => {
+            if let Ok(mut held) = cache.lock() {
+                if let Some(pos) = held.iter().position(|(p, s, _, _)| p == file && *s == stamp) {
+                    let ans = (held[pos].2.clone(), held[pos].3.clone());
+                    touch(&mut held, pos);
+                    return ans;
+                }
+            }
+        }
+        None => {
+            if let Ok(mut held) = cache.lock() {
+                held.retain(|(p, _, _, _)| p != file);
+            }
+        }
+        Some((_, false)) => {}
+    }
     let opened = match fleetd_infra::fs::open_no_follow(file, std::fs::OpenOptions::new().read(true), true) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Vec::new(), None),
@@ -723,6 +748,13 @@ pub fn load_at(file: &Path) -> (Vec<Reading>, Option<String>) {
         return (Vec::new(), Some(format!("{} did not read ({e})", file.display())));
     }
     let why = (bad > 0).then(|| format!("{bad} row{} of {} did not read and are left out", if bad == 1 { "" } else { "s" }, file.display()));
+    if let Some((stamp, true)) = before {
+        if settled_file(file).is_some_and(|(after, settled)| settled && after == stamp) {
+            if let Ok(mut held) = cache.lock() {
+                hold_newest(&mut held, STATED_CACHE_CAP, (file.to_path_buf(), stamp, rows.clone(), why.clone()), |a, b| a.0 == b.0);
+            }
+        }
+    }
     (rows, why)
 }
 
@@ -754,7 +786,7 @@ pub(crate) fn standing(r: &Reading, now: f64, wall_pct: f64, ttl: f64) -> Option
     Some(if now - r.read_at <= ttl { Standing::Wall } else { Standing::Unconfirmed })
 }
 
-pub(crate) fn walls(rows: &[Reading], now: f64, wall_pct: f64, ttl: f64) -> Vec<Wall> {
+pub fn walls(rows: &[Reading], now: f64, wall_pct: f64, ttl: f64) -> Vec<Wall> {
     let seats = account_seats(rows);
     newest(rows).into_iter().filter(|(_, r)| standing(r, now, wall_pct, ttl) == Some(Standing::Wall)).map(|((fam, acct, _), r)| {
         let wall_seats = seats.get(&(fam.clone(), acct.clone())).cloned().unwrap_or_default();
@@ -764,17 +796,6 @@ pub(crate) fn walls(rows: &[Reading], now: f64, wall_pct: f64, ttl: f64) -> Vec<
             read_at: r.read_at, source: r.source.clone(), by: r.by.clone(), seats: wall_seats,
         }
     }).collect()
-}
-
-/// The stated wall that holds `seat` now (the one that lifts last when several do), or None.
-pub fn seat_wall(rows: &[Reading], seat: &str, now: f64, wall_pct: f64, ttl: f64, clear_at: Option<f64>) -> Option<Wall> {
-    walls(rows, now, wall_pct, ttl)
-        .into_iter()
-        .filter(|w| w.seats.iter().any(|s| s == seat) && clear_at.is_none_or(|c| w.read_at >= c))
-        .max_by(|a, b| {
-            a.resets_at.partial_cmp(&b.resets_at).unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.read_at.partial_cmp(&b.read_at).unwrap_or(std::cmp::Ordering::Equal))
-        })
 }
 
 pub fn wall_text(w: &Wall, now: f64) -> String {
@@ -1324,24 +1345,6 @@ mod tests {
             standing(monthly, READ + 13.0 * 3600.0, 100.0, 12.0 * 3600.0),
             Some(Standing::Unconfirmed)
         );
-    }
-
-    #[test]
-    fn seat_wall_picks_the_latest_reset_holding_the_seat() {
-        let rows = alice_rows();
-        let w =
-            seat_wall(&rows, "seat-a", READ, 100.0, 12.0 * 3600.0, None).expect("seat-a is held");
-        assert_eq!(w.window, "monthly");
-        assert!(seat_wall(&rows, "nobody", READ, 100.0, 12.0 * 3600.0, None).is_none());
-        assert!(seat_wall(
-            &rows,
-            "seat-a",
-            READ,
-            100.0,
-            12.0 * 3600.0,
-            Some(READ + 1.0)
-        )
-        .is_none());
     }
 
     #[test]

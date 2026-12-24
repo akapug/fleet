@@ -89,6 +89,8 @@ pub struct ResolveDuty {
     settings: SettingsEngine,
     lens: store_scope::RegistryLens,
     bindings: Vec<registry_bindings::Binding>,
+    /// Picks the estate from the project list as it is now, where no flag named it ([`with_derived_estate`]).
+    derive: Option<DeriveEstate>,
     /// The canonical two-source registry `registry.read` folds, composed with the bindings above.
     registry: Option<registry_read::Registry>,
     doctor: Option<StoreVerb>,
@@ -101,6 +103,9 @@ pub struct ResolveDuty {
 /// `invocation:routes:fleet store doctor`). Takes the words after the verb; answers (stdout, stderr, rc).
 pub type StoreVerb = std::sync::Arc<dyn Fn(&[&str]) -> (String, String, u8) + Send + Sync>;
 
+/// The Store's own `(project_id, repo_id)` and the one directory the project list gives it now. None: it gives none.
+pub type DeriveEstate = Box<dyn Fn(&registry_read::Registry) -> Option<((String, String), PathBuf)> + Send + Sync>;
+
 impl ResolveDuty {
     /// `root` is the global store directory supplied by the front's composition,
     /// not the front's service/socket directory or anything from the request.
@@ -111,6 +116,7 @@ impl ResolveDuty {
             settings: SettingsEngine::new(root, shipped_catalog()),
             lens: store_scope::RegistryLens::new(root),
             bindings: Vec::new(),
+            derive: None,
             registry: None,
             doctor: None,
             release_root: None,
@@ -145,6 +151,43 @@ impl ResolveDuty {
         scope: Option<(String, String)>,
         home: &Path,
     ) -> Result<Self, String> {
+        if let Some(row) = self.estate_row(registry, scope, home)? {
+            self.bindings.push(row);
+        }
+        // The registry the estate selected against is the one `registry.read` folds, whether the caller composed it
+        // with `with_operator_bindings` already or only now. Rebuilding from the same paths keeps one pair.
+        if self.registry.is_none() {
+            let (registry_path, authored_path) =
+                registry_bindings::registry_paths(state_root, &self.state_root);
+            self.registry = Some(registry_read::Registry::new(&registry_path, &authored_path)?);
+        }
+        Ok(self)
+    }
+
+    /// The estate picked from the project list at each call: a project counts from `fleet projects add` on, without a
+    /// restart. A pick that the rows of the document dispute is none.
+    pub fn with_derived_estate(mut self, pick: DeriveEstate) -> Self {
+        self.derive = Some(pick);
+        self
+    }
+
+    /// The bindings as they stand now.
+    fn bindings_now(&self) -> Vec<registry_bindings::Binding> {
+        let mut all = self.bindings.clone();
+        if let (Some(pick), Some(registry)) = (&self.derive, &self.registry) {
+            let row = pick(registry).and_then(|(scope, home)| self.estate_row(registry, Some(scope), &home).ok().flatten()); // fail-open-allow: no estate is no binding, which refuses
+            all.extend(row);
+        }
+        all
+    }
+
+    /// The estate's row beside the document's rows; None when the document has the same one.
+    fn estate_row(
+        &self,
+        registry: &registry_read::Registry,
+        scope: Option<(String, String)>,
+        home: &Path,
+    ) -> Result<Option<registry_bindings::Binding>, String> {
         let selected = registry_bindings::estate(registry, scope, home)?;
         // The estate's own physical location, taken once. Every comparison below is against this (never against the
         // estate row's path re-statted later); a location that will not stat is never a match.
@@ -167,19 +210,11 @@ impl ResolveDuty {
             // Exactly one row for the pair, naming the same key and the same directory: that one binding wins.
             let only = pair_rows.len() == 1;
             if only && pair_rows[0].key == selected.key && same_loc(&pair_rows[0].path) {
-                return Ok(self);
+                return Ok(None);
             }
             return Err("use explicit registry bindings or the estate home, not both".to_string());
         }
-        self.bindings.push(selected);
-        // The registry the estate selected against is the one `registry.read` folds, whether the caller composed it
-        // with `with_operator_bindings` already or only now. Rebuilding from the same paths keeps one pair.
-        if self.registry.is_none() {
-            let (registry_path, authored_path) =
-                registry_bindings::registry_paths(state_root, &self.state_root);
-            self.registry = Some(registry_read::Registry::new(&registry_path, &authored_path)?);
-        }
-        Ok(self)
+        Ok(Some(selected))
     }
 
     /// The operator bindings this duty reads `registry.read` against (a snapshot): the estate's one row after
@@ -258,7 +293,8 @@ impl ResolveDuty {
 
     fn bound_records(&self, ctx: &Context, wanted: Option<&str>) -> Result<Vec<(String, PyJson)>, Refusal> {
         let mut scoped: BTreeMap<&str, &registry_bindings::Binding> = BTreeMap::new();
-        for binding in &self.bindings {
+        let bindings = self.bindings_now();
+        for binding in &bindings {
             if binding.project_id != ctx.project_id
                 || Some(binding.repo_id.as_str()) != ctx.repo_id.as_deref()
                 || wanted.is_some_and(|key| binding.key != key)

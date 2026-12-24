@@ -124,7 +124,7 @@ fn valid_tool_path(p: &str) -> bool {
 /// One registered project's name and its settings file's keys.
 pub(crate) type ProjectSettings = (String, Map<String, Value>);
 
-/// The project settings of the repository at `top` that name any of `keys`: each registered project of
+/// The project settings of the repository at `top` that name any of `keys` (with no key, all of them): each registered project of
 /// `<fleet_home>/_global/registry.json` whose checkout shares `top`'s git common dir, with its
 /// `<fab_home>/<project>/settings.json` (`fab settings set KEY VALUE --project P`), sorted by name. Never read from the
 /// pushed tree and never inheriting a hook's `GIT_DIR`; a registry or settings file that does not read refuses.
@@ -153,7 +153,7 @@ pub(crate) fn registered_settings(top: &Path, fleet_home: &Path, fab_home: &Path
         let Some(rec_path) = rec.get("path").and_then(Value::as_str) else { continue };
         let settings_path = fab_home.join(name).join("settings.json");
         let doc = read_strict_object(&settings_path, &format!("project {name}'s settings"))?;
-        if !keys.iter().any(|k| doc.contains_key(*k)) {
+        if !keys.is_empty() && !keys.iter().any(|k| doc.contains_key(*k)) {
             continue;
         }
         let Some(other_common) = common_dir_scrubbed(Path::new(rec_path)) else { continue };
@@ -168,6 +168,11 @@ pub(crate) fn registered_settings(top: &Path, fleet_home: &Path, fab_home: &Path
 /// Resolve the trusted per-repo gate policy for `top` from its registered projects' settings
 /// ([`registered_settings`]), never from the pushed tree and never inheriting hook `GIT_DIR`.
 pub(crate) fn policy(top: &Path, fleet_home: &Path, fab_home: &Path) -> Result<Option<Policy>, String> {
+    policy_by(top, fleet_home, fab_home, true)
+}
+
+/// The same. Not `pinned`: a command with no trusted files is one too, and then the change's own copies run.
+pub(crate) fn policy_by(top: &Path, fleet_home: &Path, fab_home: &Path, pinned: bool) -> Result<Option<Policy>, String> {
     let found = registered_settings(top, fleet_home, fab_home, &KEYS)?;
 
     let named: Vec<&(String, Map<String, Value>)> = found
@@ -248,6 +253,9 @@ pub(crate) fn policy(top: &Path, fleet_home: &Path, fab_home: &Path) -> Result<O
     }
     let tools = tools_seen.into_iter().next().unwrap_or_default();
     let proj_names = named.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(",");
+    if tools.is_empty() && !pinned {
+        return Ok(Some(Policy { project: proj_names, command, budget_s, cores, input, tools, tools_sha: String::new() }));
+    }
     if tools.is_empty() {
         return Err(format!("project {proj_names} sets {KEY_CMD} and no {KEY_TOOLS}"));
     }
@@ -428,11 +436,11 @@ fn keep_receipt(fab_home: &Path, key: &[u8], bound: &Value, job: &str, seconds: 
 #[allow(clippy::too_many_arguments)]
 /// Whether `run_gate`'s refusal is the gate's own red verdict on the change (the command ran and failed), as against a gate
 /// that judged nothing (not composed, not run, timed out, output unreadable, its receipt key unreadable).
-pub(super) fn judged_red(refusal: &str) -> bool {
+pub(crate) fn judged_red(refusal: &str) -> bool {
     refusal.starts_with("[fab push-tests] REFUSED: REPO GATE FAILED")
 }
 
-pub(super) fn run_gate(
+pub(crate) fn run_gate(
     top: &Path,
     fab_home: &Path,
     dest: &str,
@@ -441,6 +449,33 @@ pub(super) fn run_gate(
     tree: &str,
     pol: &Policy,
 ) -> Result<String, String> {
+    run_gate_said(top, fab_home, dest, base, head, tree, pol).map_err(|no| no.line)
+}
+
+/// Why [run_gate] refuses: its one line, and the end of what a command that failed printed.
+pub(crate) struct No {
+    pub line: String,
+    pub out: String,
+}
+
+impl From<String> for No {
+    fn from(line: String) -> Self {
+        Self { line, out: String::new() }
+    }
+}
+
+const OUT_KEPT: usize = 65_536;
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_gate_said(
+    top: &Path,
+    fab_home: &Path,
+    dest: &str,
+    base: &str,
+    head: &str,
+    tree: &str,
+    pol: &Policy,
+) -> Result<String, No> {
     let bound = json!({
         "dest": dest,
         "tree": tree,
@@ -458,14 +493,17 @@ pub(super) fn run_gate(
         let job = kept.get("job").and_then(Value::as_str).unwrap_or("receipt");
         return Ok(format!("[fab push-tests] REPO GATE REUSED ({}, {job})", pol.project));
     }
-    let (gated_sha, _gated_tree) = gated_commit(top, &pol.tools_sha, head, tree, &pol.tools)
-        .map_err(|e| format!("[fab push-tests] REFUSED: GATE NOT COMPOSED: {e}"))?;
+    let gated_sha = if pol.tools.is_empty() {
+        head.to_owned()
+    } else {
+        gated_commit(top, &pol.tools_sha, head, tree, &pol.tools).map_err(|e| format!("[fab push-tests] REFUSED: GATE NOT COMPOSED: {e}"))?.0
+    };
     let nonce = hex_encode(&random_bytes::<8>().unwrap_or([0; 8]));
     let work_tmp = std::env::temp_dir().join(format!("fleet-gate-run-{}-{nonce}", std::process::id()));
     let idx_tmp = std::env::temp_dir().join(format!("fleet-gate-runidx-{}-{nonce}", std::process::id()));
     std::fs::create_dir_all(&work_tmp).map_err(|e| format!("[fab push-tests] REFUSED: GATE NOT COMPOSED: {e}"))?;
     let began = Instant::now();
-    let run_res = (|| -> Result<String, String> {
+    let run_res = (|| -> Result<String, No> {
         let wt = work_tmp.to_string_lossy().into_owned();
         let ix = idx_tmp.to_string_lossy().into_owned();
         let (ok, _, err) = git_scrubbed(
@@ -475,7 +513,7 @@ pub(super) fn run_gate(
             None,
         )?;
         if !ok {
-            return Err(format!("[fab push-tests] REFUSED: GATE NOT COMPOSED: checkout gated commit: {}", err.trim()));
+            return Err(format!("[fab push-tests] REFUSED: GATE NOT COMPOSED: checkout gated commit: {}", err.trim()).into());
         }
         let mut cmd = Command::new("bash");
         cmd.args(["-c", &pol.command]).current_dir(&work_tmp);
@@ -491,7 +529,8 @@ pub(super) fn run_gate(
             return Err(format!(
                 "[fab push-tests] REFUSED: REPO GATE TIMED OUT after {}s",
                 budget.as_secs()
-            ));
+            )
+            .into());
         }
         let code = out.code();
         let mut combined = out.out;
@@ -504,21 +543,18 @@ pub(super) fn run_gate(
             &mut cursor,
             crate::gate::Protocol::Exit,
             code,
-            16_384,
+            OUT_KEPT,
             false,
         )
         .map_err(|e| format!("[fab push-tests] REFUSED: GATE OUTPUT UNREADABLE: {e}"))?;
         // An exit status the gate never gave (a signal ended it) is no verdict on the change: infrastructure, never a red.
         if let crate::gate::Verdict::Unknown(why) = &minted.verdict {
-            return Err(format!("[fab push-tests] REFUSED: GATE NOT RUN: the trusted gate gave no exit status ({why})"));
+            return Err(format!("[fab push-tests] REFUSED: GATE NOT RUN: the trusted gate gave no exit status ({why})").into());
         }
         if !minted.verdict.is_passed() {
-            let tail = minted
-                .stderr_tail
-                .as_deref()
-                .and_then(|s| s.lines().rev().find(|l| !l.trim().is_empty()))
-                .unwrap_or("gate failed");
-            return Err(format!("[fab push-tests] REFUSED: REPO GATE FAILED (exit {code:?}): {tail}"));
+            let out = minted.stderr_tail.unwrap_or_default();
+            let tail = out.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("gate failed");
+            return Err(No { line: format!("[fab push-tests] REFUSED: REPO GATE FAILED (exit {code:?}): {tail}"), out });
         }
         let job = format!("job_{}", &sha256_hex(format!("{gated_sha}:{elapsed}").as_bytes())[..24]);
         let _ = keep_receipt(fab_home, &key, &bound, &job, elapsed);

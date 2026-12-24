@@ -1040,8 +1040,8 @@ fn spend_by(s: &Settings, user_home: Option<&Path>, now: f64) -> Value {
     let source = s.text("codexpace.credit_expiry_from");
     if !source.is_empty() {
         let path = user_home.map_or_else(|| PathBuf::from(&source), |h| credhomes::expand_user_root(&source, h));
-        let doc = match read_no_follow(&path, RECORD_MAX_BYTES, false) {
-            Ok((bytes, _)) => decode::<Value>(&bytes).ok(),
+        let doc = match fleetd_infra::filecache::read_bounded(&path, RECORD_MAX_BYTES) {
+            Ok(bytes) => decode::<Value>(&bytes).ok(),
             Err(_) => None,
         };
         match doc.as_ref().and_then(|d| d.get("credits")).and_then(Value::as_array) {

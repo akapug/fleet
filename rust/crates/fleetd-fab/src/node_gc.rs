@@ -1,6 +1,7 @@
 
 use crate::node_power::NodePower;
 use crate::node_runner::{NodeRunner, SshCallOpts};
+use fleetd_infra::time::UtcTimestamp;
 use crate::store::{FabStore, JobState, NodeBooking, NodeRecord, StoreSnapshot};
 use crate::{now_ms, FabConfig, FabError};
 use fleetd_infra::fs::{read_regular, replace_atomic, ReplaceOptions};
@@ -18,6 +19,10 @@ pub const SKIP_HELD: &str = "held";
 pub const SKIP_ASLEEP: &str = "asleep";
 
 pub const NODE_GC_FILE_NAME: &str = "node-gc.json";
+/// `FAB_GC_DRY=1 fab gc HOST` reads it, dialing no node.
+pub const NODE_GC_TAKEN_FILE_NAME: &str = "node-gc-taken.jsonl";
+const TAKEN_KEEP_S: i64 = 7 * 86_400;
+const TAKEN_MAX_ROWS: usize = 2_000;
 
 pub const DEFAULT_GC_EVERY_S: u64 = 3600;
 pub const DEFAULT_GC_FILL_CHECK_S: u64 = 300;
@@ -53,19 +58,17 @@ const DEFAULT_GC_OPEN_HOMES: bool = true;
 /// node.gc_out_fetched_h: the hours a finished job's output stays on its node after its submitter confirmed that it unpacked it
 /// whole (job.artifacts_received); 0, as shipped, keeps it for its days.
 pub const GC_OUT_FETCHED_H: &str = "node.gc_out_fetched_h";
-/// node.gc_out_cap_gb: the GiB of finished output a node keeps before received output goes sooner, longest received first; 0,
-/// as shipped, is no cap. Output nobody received never goes for it.
-pub const GC_OUT_CAP_GB: &str = "node.gc_out_cap_gb";
 /// node.gc_cache_hold: `NAME|HOURS` words, live. A repo's cache folder of that name (<hot>/cache/<repo key>/NAME,
 /// in a job FAB_CACHE_HOME/NAME) used within HOURS counts as in use: neither the cache cap nor a disk short of room
-/// takes it, until the node has less free than the placement floor. []: node.gc_idle_s alone holds a folder no live
-/// job's repo names, so what a standing job builds there went 68 minutes after it ended, and the next one built it
-/// all again.
+/// removes it. Such a disk moves it to the node's overflow volume, a link in its place
+/// ([`NodeGcCaps::overflow_keep_mb`]); only when that volume does not take it, and the node has less free than the
+/// placement floor, it goes. []: node.gc_idle_s alone holds a folder no live job's repo names, so what a standing
+/// job builds there went 68 minutes after it ended, and the next one built it all again.
 pub const GC_CACHE_HOLD: &str = "node.gc_cache_hold";
 /// The most hours one word may hold a folder: two days.
 const GC_CACHE_HOLD_MAX_H: u64 = 48;
 
-/// The node.gc_cache_hold words as the pass reads them (REMOTE_GC_SH `$31`): `NAME|SECONDS`, a line each.
+/// The node.gc_cache_hold words as the pass reads them (REMOTE_GC_SH `$30`): `NAME|SECONDS`, a line each.
 pub fn parse_cache_hold(v: &Value) -> Result<String, String> {
     let bad = || format!("policy.{GC_CACHE_HOLD} must be a list of NAME|HOURS words: NAME a folder's name (A-Z a-z 0-9 . _ -), once, HOURS a whole number from 1 to {GC_CACHE_HOLD_MAX_H}");
     let mut held = BTreeMap::new();
@@ -78,12 +81,12 @@ pub fn parse_cache_hold(v: &Value) -> Result<String, String> {
     Ok(held.iter().map(|(name, s)| format!("{name}|{s}\n")).collect())
 }
 
-/// The most either may say (ten years of hours): the pass multiplies them in 64-bit shell arithmetic.
+/// The most it may say (ten years of hours): the pass multiplies it in 64-bit shell arithmetic.
 pub const GC_OUT_MAX: u64 = 87_600;
 
 /// Does a rule read the receipts, so that a receiver is asked for one?
 pub fn out_marks_wanted(config: &FabConfig) -> bool {
-    [GC_OUT_FETCHED_H, GC_OUT_CAP_GB].iter().any(|k| extra_u64(&config.extra, k, 0) > 0)
+    extra_u64(&config.extra, GC_OUT_FETCHED_H, 0) > 0
 }
 
 /// Is `node`'s hot store in memory (tmpfs/ramfs), as its probe read it?
@@ -122,6 +125,9 @@ pub struct NodeGcCaps {
     /// The MiB of RAM a job waiting on this memory-backed hot store's node is short ([`NodeGcBook::waiting_ram_short_mb`]),
     /// which the pass frees from the hot store; 0 when none waits or the hot store is on disk.
     pub ram_short_mb: u64,
+    /// The MiB the node's overflow volume keeps free of the held cache folders a pass moves there; None while it is not
+    /// lent (engine::overflow_lent_keep_mb), and then none moves.
+    pub overflow_keep_mb: Option<u64>,
     /// This node's own word on node.gc_docker_reclaim, its inventory capabilities.gc_docker_reclaim; None: the policy's.
     pub docker_reclaim: Option<bool>,
 }
@@ -166,7 +172,7 @@ pub const GC_FACTS: &[&str] = &[
 ];
 
 const GC_KEEP_PREFIXES: &[&str] = &[
-    "reaped ", "SKIP ", "FAILED", "fill:", "target-cap:", "overflow-target-cap:", "class ", "gc:", "out-volume:", "cold:",
+    "reaped ", "SKIP ", "FAILED", "fill:", "target-cap:", "overflow-target-cap:", "class ", "gc:", "out-volume:", "cold:", "held:",
 ];
 
 /// disk.cold_mirrors_pct as fabd ships it (src/diskdefaults.json): 0, so no node moves a mirror to its cold tier until its
@@ -218,7 +224,7 @@ df -Pk -- "$H" 2>/dev/null | awk 'NR==2 {print $3, $4}'
 "#;
 
 /// Bounded remote node GC pass (`$1`: keep_days, `$2`: fill_pct, `$3`: the node's gc_docker_reclaim as 1/0, `$4`: node.gc_docker_reclaim_image, `$5`: the node's target cap in GiB, `$6`: node.gc_idle_s).
-pub const REMOTE_GC_SH: &str = concat!(crate::node_runner::work_volume_sh!(), crate::node_runner::fab_read_sh!(), include_str!("node_gc_remote.sh"));
+pub const REMOTE_GC_SH: &str = concat!(crate::node_runner::work_volume_sh!(), crate::node_runner::cache_volume_sh!(), crate::node_runner::fab_read_sh!(), include_str!("node_gc_remote.sh"));
 
 #[derive(Debug, Clone)]
 pub struct NodeGcPolicy {
@@ -244,7 +250,6 @@ pub struct NodeGcPolicy {
     pub gc_cap_from_slots: bool,
     pub gc_open_homes: bool,
     pub gc_out_fetched_h: u64,
-    pub gc_out_cap_gb: u64,
     pub slots_max: BTreeMap<String, u32>,
     pub gc_waiter_after_s: u64,
     pub hot_tmpfs_evict_for_admission: bool,
@@ -281,6 +286,7 @@ impl NodeGcPolicy {
             free_mb: 0,
             free_parts: None,
             ram_short_mb: 0,
+            overflow_keep_mb: None,
             docker_reclaim: caps.and_then(|c| c.get(RECLAIM_CAPABILITY)).and_then(Value::as_bool),
         }
     }
@@ -325,7 +331,6 @@ impl NodeGcPolicy {
             gc_cap_from_slots: cfg.extra.get(GC_CAP_FROM_SLOTS).and_then(Value::as_bool).unwrap_or(DEFAULT_GC_CAP_FROM_SLOTS),
             gc_open_homes: cfg.extra.get(GC_OPEN_HOMES).and_then(Value::as_bool).unwrap_or(DEFAULT_GC_OPEN_HOMES),
             gc_out_fetched_h: u(GC_OUT_FETCHED_H, 0),
-            gc_out_cap_gb: u(GC_OUT_CAP_GB, 0),
             slots_max: crate::node_runner::slots_max_words(cfg),
             gc_waiter_after_s: u("node.gc_waiter_after_s", DEFAULT_GC_WAITER_AFTER_S),
             hot_tmpfs_evict_for_admission: cfg.extra.get("node.hot_tmpfs_evict_for_admission").and_then(Value::as_bool)
@@ -470,6 +475,10 @@ pub struct NodeGcBook {
     policy: NodeGcPolicy,
     /// node.gc_cache_hold in force, as [`parse_cache_hold`] gives it: fabd's policy, then the live setting of each round.
     cache_hold: Mutex<String>,
+    /// fabd's own placement.* words, under the live ones ([`Self::overflow_keep_mb`]), and how old a node reading may be.
+    placement: (BTreeMap<String, Value>, u64),
+    /// Held while [`NODE_GC_TAKEN_FILE_NAME`] is read and written again.
+    taken: Mutex<()>,
     entries: Mutex<Option<BTreeMap<String, Map<String, Value>>>>,
     busy: Mutex<BTreeSet<(String, String)>>,
     stopped: AtomicBool,
@@ -489,6 +498,8 @@ impl NodeGcBook {
             file_mode: config.state_file_mode,
             policy,
             cache_hold: Mutex::new(config.extra.get(GC_CACHE_HOLD).and_then(|v| parse_cache_hold(v).ok()).unwrap_or_default()),
+            placement: (config.extra.iter().filter(|(k, _)| k.starts_with("placement.")).map(|(k, v)| (k.clone(), v.clone())).collect(), config.reading_max_age_ms),
+            taken: Mutex::new(()),
             entries: Mutex::new(None),
             busy: Mutex::new(BTreeSet::new()),
             stopped: AtomicBool::new(false),
@@ -498,6 +509,10 @@ impl NodeGcBook {
 
     pub fn path(&self) -> &Path { &self.path }
     pub fn policy(&self) -> &NodeGcPolicy { &self.policy }
+    /// [`NodeGcCaps::overflow_keep_mb`] of `node` now.
+    pub fn overflow_keep_mb(&self, snap: &StoreSnapshot, node: &NodeRecord, now_ms_val: u64) -> Option<u64> {
+        crate::engine::overflow_lent_keep_mb(&self.placement.0, self.placement.1, snap, node, now_ms_val)
+    }
     pub fn is_stopped(&self) -> bool { self.stopped.load(Ordering::SeqCst) }
 
     pub fn stop(&self) {
@@ -581,6 +596,42 @@ impl NodeGcBook {
         Ok(())
     }
 
+    /// Keep what a pass on `host` took (its `gc-took:` lines, REMOTE_GC_SH) in [`NODE_GC_TAKEN_FILE_NAME`].
+    // writes: fleet's own
+    fn note_taken(&self, host: &str, moment_s: i64, reason: &str, report: &str) -> Result<(), FabError> {
+        let fresh: Vec<Value> = report.lines().filter_map(|l| l.trim_start().strip_prefix("gc-took: ")).filter_map(|l| {
+            let mut words = l.splitn(5, '\t');
+            // A cut pass's lines come with the next pass, by the node's own clock.
+            let at = words.next()?.parse::<i64>().ok()?.min(moment_s.saturating_add(TAKEN_KEEP_S));
+            let (step, bytes, name, why) = (words.next()?, words.next()?.parse::<u64>().ok()?, words.next()?, words.next()?);
+            Some(json!({"at": at, "host": host, "step": step, "bytes": bytes, "name": name, "why": why, "pass": reason}))
+        }).collect();
+        if fresh.is_empty() { return Ok(()); }
+        let _held = self.taken.lock().map_err(|_| FabError::internal("node-gc taken lock poisoned"))?;
+        let mut rows: Vec<Value> = self.read_taken().into_iter().filter(|r| r["at"].as_i64().is_some_and(|at| at >= moment_s - TAKEN_KEEP_S)).collect();
+        rows.extend(fresh);
+        let mut over = rows.iter().filter(|r| r["host"] == host).count().saturating_sub(TAKEN_MAX_ROWS);
+        rows.retain(|r| { let goes = over > 0 && r["host"] == host; if goes { over -= 1; } !goes });
+        let text: String = rows.iter().map(|r| format!("{r}\n")).collect();
+        let path = self.path.with_file_name(NODE_GC_TAKEN_FILE_NAME);
+        if let Some(parent) = path.parent() { std::fs::create_dir_all(parent)?; }
+        replace_atomic(&path, text.as_bytes(), ReplaceOptions { mode: self.file_mode }).map_err(|e| FabError::internal(format!("node-gc taken write: {e}")))
+    }
+
+    fn read_taken(&self) -> Vec<Value> {
+        let bytes = read_regular(&self.path.with_file_name(NODE_GC_TAKEN_FILE_NAME)).unwrap_or_default();
+        String::from_utf8_lossy(&bytes).lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+    }
+
+    /// What the passes on `host` took in the last seven days, a line each, oldest first.
+    pub fn taken_lines(&self, host: &str, now_s: i64) -> Vec<String> {
+        self.read_taken().iter().filter(|r| r["host"] == host && r["at"].as_i64().is_some_and(|at| at >= now_s - TAKEN_KEEP_S)).map(|r| {
+            let word = |k: &str| r[k].as_str().unwrap_or("?").to_owned();
+            let at = r["at"].as_i64().and_then(|s| UtcTimestamp::from_unix_parts(s, 0)).map_or_else(|| "?".to_owned(), UtcTimestamp::format_utc_seconds);
+            format!("{at} {}: {} ({:.1} MiB): {}; pass: {}", word("step"), word("name"), r["bytes"].as_u64().unwrap_or(0) as f64 / 1_048_576.0, word("why"), word("pass"))
+        }).collect()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn record_gc_pass(
         &self,
@@ -592,6 +643,7 @@ impl NodeGcBook {
         exit_code: i32,
         hot_fill_pct: Option<u64>,
     ) -> Result<(), FabError> {
+        if let Err(e) = self.note_taken(host, moment_s, reason, report) { eprintln!("fabd: what node gc took on {host} is not recorded: {}", e.message); }
         let (tail, sums) = gc_report(report, self.policy.gc_tail_lines);
         let failure = gc_failure(report, exit_code);
         let line = gc_line(reason, exit_code, &sums, self.policy.gc_store_share_min, failure.as_deref());
@@ -639,16 +691,17 @@ impl NodeGcBook {
         let (child_s, cache_s, floor_s) = (pol.gc_target_child_age_s.to_string(), caps.cache_gb.to_string(), pol.placement_floor_mb.to_string());
         let (waiter_s, ram_s, claim_grace_s) = (caps.free_mb.to_string(), caps.ram_short_mb.to_string(), pol.gc_claim_start_grace_s.to_string());
         let (slot_idle_s, slots_s, homes_s) = (pol.gc_slot_idle_s.to_string(), caps.slots.to_string(), if pol.gc_open_homes { "1" } else { "0" });
-        let (fetched_s, out_cap_s) = (pol.gc_out_fetched_h.to_string(), pol.gc_out_cap_gb.to_string());
+        let fetched_s = pol.gc_out_fetched_h.to_string();
         let reclaim_s = if caps.docker_reclaim.unwrap_or(pol.gc_docker_reclaim) { "1" } else { "0" };
         let docker_s = if pol.gc_docker { "1" } else { "0" };
         let (grace_s, keep_s, keep_max_s) = (pol.gc_docker_grace_s.to_string(), pol.gc_docker_keep_default_s.to_string(), pol.gc_docker_keep_max_s.to_string());
         let hold = self.cache_hold.lock().map(|h| h.clone()).unwrap_or_default();
+        let keep_free_s = caps.overflow_keep_mb.map(|mb| mb.to_string()).unwrap_or_default();
         let opts = SshCallOpts { timeout: Some(Duration::from_secs(self.policy.gc_timeout_s)), own: true, ..SshCallOpts::default() };
         let cold = self.path.parent().map_or_else(|| ColdMirrors::off(host), |dir| ColdMirrors::read(dir, host));
         let (cpct, cpm, cgb, cn) = (cold.pct.to_string(), cold.keep_free_permille.to_string(), cold.max_move_gb.to_string(), cold.max_moves.to_string());
         let out = runner.ssh(host, REMOTE_GC_SH, &[&days_s, &fill_s, reclaim_s, &pol.gc_docker_reclaim_image, &cap_s, &idle_s, &sweep_s, &child_s, &cache_s, &floor_s, &waiter_s, docker_s, &grace_s, &keep_s, &keep_max_s,
-            &cpct, &cold.cold, &cold.subdir, &cold.node, &cpm, &cgb, &cn, &cold.doc, &ram_s, &claim_grace_s, &slot_idle_s, &slots_s, homes_s, &fetched_s, &out_cap_s, &hold], opts).map_err(|e| e.message)?;
+            &cpct, &cold.cold, &cold.subdir, &cold.node, &cpm, &cgb, &cn, &cold.doc, &ram_s, &claim_grace_s, &slot_idle_s, &slots_s, homes_s, &fetched_s, &hold, &keep_free_s], opts).map_err(|e| e.message)?;
         if out.rc == 75 && out.stdout.starts_with("gc: busy: ") {
             return Ok(Err(out.stdout.lines().next().unwrap_or("gc: busy: busy").to_owned()));
         }
@@ -857,6 +910,7 @@ impl NodeGcBook {
             if memory_backed(node) && self.policy.hot_tmpfs_evict_for_admission {
                 caps.ram_short_mb = self.waiting_ram_short_mb(snap, &node.host, caps.target_gb, now_ms_val);
             }
+            caps.overflow_keep_mb = self.overflow_keep_mb(snap, node, now_ms_val);
             out.push((exec.to_owned(), node.host.clone(), skip, caps));
         }
         out

@@ -40,13 +40,19 @@ fn meld_epoch_where(text: &str, pred: impl Fn(&str) -> bool) -> Option<i64> {
     })
 }
 
-/// `is_sealed(text, epoch)`.
-pub fn is_sealed(text: &str, epoch: i64) -> bool {
-    meld_epoch_where(text, |rest| rest.strip_prefix(" DIAGNOSIS SEALED: ").is_some_and(|s| {
+fn seal_tail(rest: &str) -> bool {
+    rest.strip_prefix(" DIAGNOSIS SEALED: ").is_some_and(|s| {
         let n = s.bytes().take_while(|b| is_seat_byte(*b)).count();
         n > 0 && s.as_bytes().get(n) == Some(&b' ')
-    })) == Some(epoch)
+    })
 }
+
+/// `is_sealed(text, epoch)`.
+pub fn is_sealed(text: &str, epoch: i64) -> bool { meld_epoch_where(text, seal_tail) == Some(epoch) }
+
+/// Is this row itself the door's seal ([`sealed_row`])? Its [HOLD] keeps the floor until the REVEAL: it is the seat's take,
+/// not a seat saying HOLD. Read from the row's start, so a seat quoting one in its own HOLD still holds.
+pub fn opens_sealed(text: &str) -> bool { split_meld_tag(text).is_some_and(|(_, rest)| seal_tail(rest)) }
 
 /// `is_reveal(text, epoch)`.
 pub fn is_reveal(text: &str, epoch: i64) -> bool {

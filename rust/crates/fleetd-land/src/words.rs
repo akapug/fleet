@@ -1,12 +1,15 @@
 //! What an author reads after `fleet land enter`: where the change is now, or what is wrong and the next step.
 
 use crate::desk::Asked;
-use crate::kinds::{Change, ChangeId, Check, Entered, Oid, Project, Proof, Refusal, SECRETS, Through};
-use crate::said::{faults, without_warnings};
+use crate::readers::Reader;
+use crate::kinds::{Because, Change, ChangeId, Check, Entered, Fault, Landed, Oid, Project, Proof, Readers, Refusal, TestId, TestsBehind, SECRETS, Through};
+use crate::said::{faults, red, without_warnings};
 use crate::seams::Lack;
+use fleetd_infra::time::UtcTimestamp;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const USAGE: &str = "usage: fleet land enter [SHA] [--repo DIR] [--dry]\nPuts HEAD of this folder (or of DIR) on its project's main at once and says the commit and the milliseconds, or why not and the next step. Name as SHA the commit you tested: where HEAD is another one by now, nothing is handed in and both are named. Its tests run behind it; a change that breaks one goes out alone and its author is told. --dry runs the project's own secret scan and type check on HEAD as it is and publishes nothing. Exit 0: it is on main. 1: it is refused, or a fault. 3: neither yet; it goes on by itself, and the same words again wait for the same answer.";
+pub const USAGE: &str = "usage: fleet land enter [SHA] [--repo DIR] [--dry] [--message FILE]\nPuts HEAD of this folder (or of DIR) on its project's main at once and says the commit and the milliseconds, or why not and the next step. Name as SHA the commit you tested: where HEAD is another one by now, nothing is handed in and both are named. Its tests run behind it; a change that breaks one goes out alone and its author is told. --dry runs the project's own secret scan and type check on HEAD as it is and publishes nothing. Exit 0: it is on main. 1: it is refused, or a fault. 3: neither yet; it goes on by itself, and the same words again wait for the same answer. Where a project takes one commit a change (commits: squash), its words are those in FILE (a title line, an empty line, a body), else those of the branch's one own commit.";
 
 /// So begins what is said to one whose order has no answer yet. It is no refusal, so it has an exit code of its own.
 pub const NOT_YET: &str = "no answer yet: ";
@@ -14,6 +17,10 @@ pub const NOT_YET: &str = "no answer yet: ";
 pub fn exit_code(why: &str) -> i32 {
     if why.starts_with(NOT_YET) { 3 } else { 1 }
 }
+
+/// The one check of a project without an engine: the runner of its proofs is this setting, its job the file of what the
+/// command printed.
+pub const OWN_COMMAND: &str = "land.gate_cmd";
 
 /// Reads what the check of a proof printed. None: nobody can say.
 pub type Words<'a> = &'a dyn Fn(&Proof) -> Option<String>;
@@ -23,9 +30,9 @@ pub fn say_replaced(asked: &Asked) -> String {
     format!("not landed: {} ({}): a newer commit of this branch is handed in, and this one goes in no more", asked.branch, asked.tip)
 }
 
-pub const UNDO: &str = "usage: fleet land undo CHANGE|SHA WHY... [--repo DIR]\nTakes one landed change out of its project's main at once, as a new commit, and says that commit, or the later changes that stand on it. CHANGE is the name fleet land enter printed, SHA the commit on main. The name of a lane does where one of its landings is on main; where more are, they are listed and nothing goes out. WHY goes to its author.";
+pub const UNDO: &str = "usage: fleet land undo CHANGE|SHA WHY... [--preview] [--repo DIR]\nTakes one landed change out of its project's main at once, as a new commit, and says that commit, or the later changes that stand on it. CHANGE is the name fleet land enter printed, SHA the commit on main. The name of a lane does where one of its landings is on main, and so does what follows its last / where one lane ends so; where more are, they are listed and nothing goes out. WHY goes to its author. --preview needs no WHY: it says what would go out, what landed after it on the same files and whether the revert applies cleanly, and changes nothing. Any other word that begins with -- is refused; a WHY that needs one is written after a lone --.";
 
-pub const READ: &str = "usage: fleet land read SHA [--area FOLDER] [WORDS...] [--repo DIR]\nWith --area it says that this seat has read that area of the project whole, as it stands at that commit of main. Without, it says, here and with your words in the project's room, that this seat has read exactly this commit, whose failure would be silent or permanent. It counts from a seat of another family than the author's, both by their seat records, and may be said before the commit is handed in: then name all 40 signs. A change that was refused only for that then goes in by itself. Say what you opened, as FILE:LINE or \"nothing found in FILE\": words that name no file count all the same, and are recorded as BARE.";
+pub const READ: &str = "usage: fleet land read SHA [--area FOLDER] [WORDS...] [--repo DIR]\n       fleet land read SHA --no WHY... [--repo DIR]\nWith --no, a seat of another family than the author's holds exactly this commit, and one that is the same change after a merge of main: the door refuses it until there is a newer commit, or a later yes, or, where it is not read first anyway, its author enters it with --because.\nWith --area it says that this seat has read that area of the project whole, as it stands at that commit of main. Without, it says, here and with your words in the project's room, that this seat has read exactly this commit, whose failure would be silent or permanent. It counts from a seat of another family than the author's, both by their seat records. Where no record and no \"families\" of the project's row names the author's, two such seats of two different families read it. It may be said before the commit is handed in: then name all 40 signs. A change that was refused only for that then goes in by itself. Say what you opened, as FILE:LINE or \"nothing found in FILE\": words that name no file count all the same, and are recorded as BARE.";
 
 pub const READ_BARE: &str = "it counts, and is recorded as BARE: say what you opened, as fleet land read SHA \"FILE:LINE what you saw\" or \"nothing found in FILE\"";
 
@@ -73,7 +80,7 @@ pub fn say_undo(project: &Project, change: &ChangeId, undone: &Entered, with: &[
         }
         Entered::Refused(why) => why,
     };
-    let (what, next) = refusal(&project.trunk, why, "another family reads the undo first", words);
+    let (what, next) = refusal(&project.trunk, why, "another family reads the undo first", "", words);
     (false, vec![format!("not out: {}: {what}", change.0), format!("next: {next}")])
 }
 
@@ -88,8 +95,10 @@ pub fn say(project: &Project, change: &Change, entered: &Entered, ms: u64, words
         Entered::Landed(l) => {
             let mut out = vec![format!("landed {} on {} of {} in {ms} ms: {who}", l.place.commit, project.trunk, project.name)];
             out.extend(l.waited.iter().map(|w| format!("waited {} ms on {:?}", w.ms, w.on)));
-            if !l.chosen.is_empty() {
-                out.push(format!("{} chosen tests run behind it", l.chosen.len()));
+            if project.tests_behind == TestsBehind::Own {
+                out.push(crate::behind::OWN.into());
+            } else if !l.chosen.is_empty() {
+                out.push(format!("{} chosen tests run behind it", l.chosen_count()));
             } else if !l.touched.dangers.is_empty() {
                 out.push("!!!! 0 tests chosen for this danger: no test points to what it touches, or none is listed yet".into());
             }
@@ -97,8 +106,61 @@ pub fn say(project: &Project, change: &Change, entered: &Entered, ms: u64, words
         }
         Entered::Refused(why) => why,
     };
-    let (what, next) = refusal(&project.trunk, why, &format!("a seat of another family than {} ({}) reads it and says fleet land read {}: then it goes in by itself", change.author, change.author_family, change.tip), words);
+    let read_first = read_first_next(change);
+    let (what, next) = refusal(&project.trunk, why, &read_first, change.tip.as_str(), words);
     (false, vec![format!("not landed: {who}: {what}"), format!("next: {next}")])
+}
+
+fn read_first_next(change: &Change) -> String {
+    if crate::readers::is_unknown(&change.author_family) {
+        format!("no record names the model family of {0}, so two seats of two different families, neither of them {0}, read it; one is not enough. Each says fleet land read {1} WORDS, and after the second it goes in by itself", change.author, change.tip)
+    } else {
+        format!("a seat of another family than {} ({}) reads it and says fleet land read {}: then it goes in by itself", change.author, change.author_family, change.tip)
+    }
+}
+
+/// So many seats are named that may read a change.
+const SEATS: usize = 8;
+
+fn named(seats: &[Reader]) -> String {
+    let mut once: Vec<String> = Vec::new();
+    for (seat, family) in seats {
+        let one = format!("{seat} ({})", family.trim());
+        if !once.contains(&one) {
+            once.push(one);
+        }
+    }
+    once.join(", ")
+}
+
+/// Under the refusal of a change whose author's family nobody knows: who has read it, by name who may, and how long it waits.
+/// `may` are the project's seats of a known family that may read it. Whoever is of no other family than those who have read it
+/// would be no second one, and is not named.
+pub fn say_guest_waits(project: &Project, change: &Change, read: &[Reader], may: Result<Vec<Reader>, Fault>, waited_ms: u64) -> String {
+    let so_far = if read.is_empty() { "nobody".into() } else { named(read) };
+    let min = waited_ms / 60_000;
+    let next = match may {
+        Err(Fault(why)) => format!("which seats of {} may read it is not known now: {why}", project.name),
+        Ok(all) => {
+            let all: Vec<Reader> = all.into_iter().filter(|(seat, family)| {
+                let with = [read, &[(seat.clone(), family.clone())]].concat();
+                let is_more = if read.is_empty() { crate::readers::counts(seat, family, &change.author, &change.author_family) } else { crate::readers::enough(&change.author, &change.author_family, &with) };
+                is_more && !read.iter().any(|(by, _)| crate::desk::seat_of(by).eq_ignore_ascii_case(seat))
+            }).collect();
+            let others = if project.readers == Readers::Fleet { "; so may any other seat of a known family" } else { "" };
+            match (all.len(), read.is_empty()) {
+                (0, true) => format!("the records of {} name no seat with a known family that may read it{others}", project.name),
+                (0, false) => format!("the records of {} name no seat of another known family that may be the second{others}", project.name),
+                (n, first) => format!("of the seats of {} these may {}, by their records: {}{}{others}", project.name, if first { "read it" } else { "be the second" }, named(&all[..n.min(SEATS)]), if n > SEATS { format!(" and {} more", n - SEATS) } else { String::new() }),
+            }
+        }
+    };
+    format!("read so far by {so_far}; it has waited {min} min since it was first handed in; {next}")
+}
+
+/// By whose reading the change of such an author is in.
+pub fn say_guest_in(change: &Change, read: &[Reader]) -> String {
+    format!("read first by {}: seats of two families, because no record names that of {}", named(read), change.author)
 }
 
 fn places(paths: &[String], words: &BTreeMap<String, String>) -> String {
@@ -136,12 +198,22 @@ fn cut(line: &str) -> String {
 }
 
 /// What is wrong, and the next step.
-fn refusal(trunk: &str, why: &Refusal, read_first: &str, words: Words) -> (String, String) {
+fn refusal(trunk: &str, why: &Refusal, read_first: &str, tip: &str, words: Words) -> (String, String) {
     match why {
+        Refusal::NotAllowed(said) if is_no(why) => (said.clone(), format!("cure it in a newer commit and enter that one; or a seat of another family than yours, the one who said no too, says fleet land read {tip} WORDS after it, and it goes in (where no record names your family: the one who said no, or two seats of two families); or, only where it is not read first anyway, enter it again with --because REASON, which is logged and told to who said no")),
         Refusal::Conflict { with, paths, words } => {
             let with: Vec<&str> = with.iter().map(|c| c.0.as_str()).collect();
             let with = if with.is_empty() { String::new() } else { format!(" (changed there by {})", with.join(", ")) };
             (format!("it conflicts with {} in {}{with}", trunk, places(paths, words)), format!("merge {} into the branch, commit, and enter again", trunk))
+        }
+        Refusal::Red(proof) if proof.runner == OWN_COMMAND => {
+            let red = red(&words(proof).unwrap_or_default());
+            let more = red.tests.len().saturating_sub(SHOWN);
+            let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+            let failed = if red.tests.is_empty() { String::new() } else { format!(". Failed: {}{more}", red.tests.iter().take(SHOWN).map(|t| cut(t)).collect::<Vec<_>>().join(", ")) };
+            let lines: String = red.last.iter().map(|l| format!("\n  {}", cut(l))).collect();
+            let all = red.job.map_or_else(|| format!("cat {}", fleetd_infra::shell::quote(&proof.job)), |job| format!("fab job log {job}"));
+            (format!("the project's test command is red on the merged tree {}{failed}{lines}", proof.place.tree), format!("cure it, commit, and enter again. All that the command said: {all}"))
         }
         Refusal::Red(proof) => {
             let check = match &proof.check {
@@ -175,6 +247,20 @@ pub fn whose_pass(did: &str) -> Option<ChangeId> {
     Some(ChangeId(did.strip_prefix(PASS_LOST)?.split_once(PASS_AGAIN)?.0.into()))
 }
 
+const JUDGED: &str = "judged: ";
+
+/// Why the project's judge wants a reader for `c`, or wanted one that it has had.
+pub fn say_judged(c: &Change, said: &std::collections::BTreeMap<crate::kinds::Danger, String>) -> String {
+    let why: Vec<String> = said.iter().map(|(d, why)| format!("{}: {why}", format!("{d:?}").to_lowercase())).collect();
+    format!("{JUDGED}{} ({}): {}", c.id.0, c.tip, why.join("; "))
+}
+
+/// The commit and the words of a row that [say_judged] wrote.
+pub fn judged(did: &str) -> Option<(Oid, &str)> {
+    let (tip, words) = did.strip_prefix(JUDGED)?.split_once(" (")?.1.split_once("): ")?;
+    Some((Oid::try_from(tip.to_owned()).ok()?, words))
+}
+
 const READ_AS: &str = "read before: ";
 
 /// A change that needs no new reader: this commit of it was read, and `c` holds the same.
@@ -188,8 +274,165 @@ pub fn read_as(did: &str) -> Option<(Oid, &str)> {
     Some((Oid::try_from(tip.to_owned()).ok()?, words))
 }
 
+const NO: &str = "no: ";
+
+/// A reader of another family said no to a commit. It is written as the other words of the way in are, so that an engine
+/// that does not know it reads the log all the same.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct No {
+    pub tip: Oid,
+    pub by: String,
+    pub family: String,
+    pub why: String,
+}
+
+impl No {
+    /// The words of the refusal, and by them it is known that its author heard of this no.
+    pub fn refusal(&self) -> String {
+        format!("{} of family {}{SAID_NO}{}", self.by, self.family, self.why)
+    }
+}
+
+const SAID_NO: &str = " said no to this commit: ";
+
+/// Whether these are the words of [No::refusal].
+pub fn is_no(refused: &Refusal) -> bool {
+    matches!(refused, Refusal::NotAllowed(why) if why.contains(SAID_NO))
+}
+
+pub fn say_no(no: &No) -> String {
+    format!("{NO}{}", serde_json::to_string(no).unwrap_or_default())
+}
+
+/// The no of a row that [say_no] wrote.
+pub fn no(did: &str) -> Option<No> {
+    serde_json::from_str(did.strip_prefix(NO)?).ok()
+}
+
+/// So begins the line of a change that goes past a no. The door posts such a line to the project's room.
+pub const PAST: &str = "goes past a no: ";
+
+const PAST_ROW: &str = "past a no: ";
+
+pub fn say_past(c: &Change, no: &No, how: &str) -> String {
+    format!("{PAST_ROW}{} ({}): {PAST}{}: {how}", c.id.0, c.tip, no.refusal())
+}
+
+/// The commit and the words of a row that [say_past] wrote.
+pub fn past(did: &str) -> Option<(Oid, &str)> {
+    let (tip, words) = did.strip_prefix(PAST_ROW)?.split_once(" (")?.1.split_once("): ")?;
+    Some((Oid::try_from(tip.to_owned()).ok()?, words))
+}
+
+const BACK: &str = "brings back: ";
+
+/// What a change brings back: each landing that went out, the commit that took it out, and why.
+pub fn say_back<'a>(c: &Change, all: impl Iterator<Item = (&'a ChangeId, &'a Landed, &'a Because)>) -> String {
+    let one = |(gone, out, because): (&ChangeId, &Landed, &Because)| {
+        let at = UtcTimestamp::from_unix_parts((out.asked_at_ms / 1000) as i64, 0).map(|t| t.format_utc_seconds()).unwrap_or_default();
+        let why = match because {
+            Because::Test(test) => format!("for the test {test}"),
+            word => word.to_string(),
+        };
+        format!("this brings back {}, taken out at {at} by {} {why}", gone.0, out.place.commit)
+    };
+    format!("{BACK}{} ({}): {}", c.id.0, c.tip, all.map(one).collect::<Vec<_>>().join("; "))
+}
+
+/// The commit and the words of a row that [say_back] wrote.
+pub fn back(did: &str) -> Option<(Oid, &str)> {
+    let (tip, words) = did.strip_prefix(BACK)?.split_once(" (")?.1.split_once("): ")?;
+    Some((Oid::try_from(tip.to_owned()).ok()?, words))
+}
+
+const NEW_WORDS: &str = "new words: ";
+
+/// An open red says something else: on `until` it was red for the old cause alone. Read by every clock, so the old red ends there.
+pub fn say_new_words(test: &TestId, until: &Oid, line: &str) -> String {
+    format!("{NEW_WORDS}{}", serde_json::json!([test, until, line]))
+}
+
+/// The test and the last commit of the old words, of a row that [say_new_words] wrote.
+pub fn new_words(did: &str) -> Option<(TestId, Oid)> {
+    let (test, until, _): (TestId, Oid, String) = serde_json::from_str(did.strip_prefix(NEW_WORDS)?).ok()?;
+    Some((test, until))
+}
+
+pub const PAST_SCAN: &str = "scan past the door: ";
+
+/// What came onto main past the door and is red by the project's look for secrets. It holds names that Git gave and nothing
+/// that the look printed: that can be the key itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PastScan {
+    pub commit: Oid,
+    pub author: String,
+    pub files: Vec<String>,
+    /// So many files beside those.
+    #[serde(default)]
+    pub more: usize,
+    /// The look named these files. Else they are what the commit changed.
+    pub sure: bool,
+    pub job: String,
+}
+
+impl PastScan {
+    /// The one line of it, for the engine's own output, the room and the page.
+    pub fn line(&self) -> String {
+        let files = self.files.join(", ") + &if self.more > 0 { format!(" and {} more", self.more) } else { String::new() };
+        let at = if self.sure { format!("in {files}") } else { format!("which names no file of it; it changes {files}") };
+        format!("A KEY MAY BE ON MAIN: {} by {} came past fleet land enter, and {SECRETS} is red on it, {at}. What it saw is in {} and is not repeated here. Nothing was taken out: a key that was public must be changed, not hidden. Next: read that job; if it is a key, change it where it is used, then take it out of the file", self.commit, self.author, self.job)
+    }
+}
+
+pub fn say_past_scan(scan: &PastScan) -> String {
+    format!("{PAST_SCAN}{}", serde_json::to_string(scan).unwrap_or_default())
+}
+
+/// What a row that [say_past_scan] wrote says.
+pub fn past_scan(did: &str) -> Option<PastScan> {
+    serde_json::from_str(did.strip_prefix(PAST_SCAN)?).ok()
+}
+
+const PROOF_AGAIN: &str = "proof asked again: ";
+
+/// What the test said that had taken out what a change brings back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProofAgain {
+    Passed,
+    Red,
+    Silent,
+}
+
+impl ProofAgain {
+    const ALL: [Self; 3] = [Self::Passed, Self::Red, Self::Silent];
+    fn words(self) -> &'static str {
+        match self {
+            Self::Passed => "it was asked once more and keeps this out no longer",
+            Self::Red => "it was asked once more and is still red",
+            Self::Silent => "not answered in time: it goes in, and these tests are asked first behind it",
+        }
+    }
+}
+
+const WAS_SILENT: &str = "it was asked once more and gave no answer in time";
+
+/// `tests` are those that are red still, or silent.
+pub fn say_proof_again(c: &Change, end: ProofAgain, tests: &[TestId]) -> String {
+    let names: Vec<String> = tests.iter().map(TestId::to_string).collect();
+    let names = if names.is_empty() { String::new() } else { format!(": {}", names.join(", ")) };
+    format!("{PROOF_AGAIN}{} ({}): {}{names}", c.id.0, c.tip, end.words())
+}
+
+/// The commit and the end of a row that [say_proof_again] wrote.
+pub fn proof_again(did: &str) -> Option<(Oid, ProofAgain, &str)> {
+    let (tip, words) = did.strip_prefix(PROOF_AGAIN)?.split_once(" (")?.1.split_once("): ")?;
+    let end = if words.starts_with(WAS_SILENT) { ProofAgain::Silent } else { ProofAgain::ALL.into_iter().find(|e| words.starts_with(e.words()))? };
+    Some((Oid::try_from(tip.to_owned()).ok()?, end, words))
+}
+
 /// A refused change that nobody took up again.
 pub fn say_left(trunk: &str, c: &Change, why: &Refusal, min: u64) -> String {
-    let (what, next) = refusal(trunk, why, &format!("a seat of another family than {} says fleet land read {}, and it goes in by itself", c.author_family, c.tip), &|_| None);
+    let read_first = read_first_next(c);
+    let (what, next) = refusal(trunk, why, &read_first, c.tip.as_str(), &|_| None);
     format!("{} ({}) of {} was refused {min} min ago and nobody came back to it: {what}. Next: {next}; or its author says that it is given up", c.id.0, c.tip, c.author)
 }

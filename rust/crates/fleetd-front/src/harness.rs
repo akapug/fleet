@@ -300,7 +300,8 @@ pub fn serve(
                 return CliAnswer::refuse(2, format!("fleet harness stop: refused - {denied}"));
             }
             // A seat's helpers end with its pane, so it goes through its restart door (fleetd-seats helperdoor).
-            match fleetd_seats::helperdoor::in_pane(&state_root.join("seats"), handle) {
+            let census = fleetd_planner::census::helper_door_reader(global);
+            match fleetd_seats::helperdoor::in_pane(&state_root.join("seats"), handle, Some(&census)) {
                 Ok(None) => {}
                 Err(why) => return CliAnswer::refuse(2, format!("fleet harness stop: refused - whether a seat's helpers run in pane {handle} is UNKNOWN: {why}; a bare close would cut them untold. `fleet seat stop SEAT` ends a seat and lists them for its next start")),
                 Ok(Some((seat, running))) => return CliAnswer::refuse(2, format!("fleet harness stop: refused - pane {handle} is seat {seat}'s and {running} helper(s) of it run, which a bare close cuts untold. `fleet seat relaunch {seat}` waits for them and brings the seat back; `fleet seat stop {seat}` ends it now and lists them for its next start")),

@@ -10,6 +10,8 @@
 //! reads Cut off ([`trust_page`]): its answer is a person's, never a typed default.
 
 
+//! CLAUDE CODE'S OWN MENUS: its multiple-choice question and its permission prompt have no heading a row could name, so a pane at one read "shows no prompt" after ten minutes and a typed line's Enter took an option.
+
 use crate::host::Settings;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -39,6 +41,14 @@ pub const HELPER_PAGES: [&str; 3] = ["esc back", "f foreground \u{b7} x cancel \
 pub const HELPER_LIST: &str = "\u{2191}\u{2193} select \u{b7} \u{21b5} view \u{b7} esc close \u{b7} \u{2190}\u{2192} switch tab";
 /// The most pages one walk back leaves, one Esc each: a helper's, then the list.
 const PAGES_BACK: usize = 2;
+
+/// The menus Claude Code ends with a line of its own, as rows of the table: its multiple-choice question ("Enter to
+/// select · ↑/↓ to navigate · Esc to cancel", its keys varying in the middle) and its permission prompt ("Esc to
+/// cancel · Tab to amend", more after it). Claude Code 2.1.358 ends every question with "↑/↓ to navigate ·... · esc
+/// to cancel" instead, its input box's rule drawn right under it: the first of these two all the same. They ship in
+/// the code, as [`HELPER_PAGES`] do. Fleet never answers one; a person may, in the pane or from the console
+/// ([`choices`]).
+pub const MENU_FEET: [&str; 2] = ["Enter to select, Esc to cancel", "Esc to cancel, Tab to amend"];
 
 /// How a row's question is answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,16 +92,22 @@ impl Prompt {
     pub fn helper_page(&self) -> bool {
         HELPER_PAGES.contains(&self.text.as_str())
     }
+
+    /// Whether this row is one of [`MENU_FEET`].
+    fn menu_foot(&self) -> bool {
+        MENU_FEET.contains(&self.text.as_str())
+    }
 }
 
 /// `rows` with [`HELPER_PAGES`] ahead of them: a page is the pane's last line, truer than a question higher up in the chat
-/// it covers. An empty table stays empty (the rollback).
+/// it covers; [`MENU_FEET`] come after them, so a menu a row names keeps that row's answer. An empty table stays empty (the rollback).
 fn with_pages(rows: Vec<Prompt>) -> Vec<Prompt> {
     if rows.is_empty() {
         return rows;
     }
     let page = |text: &&str| Prompt { text: (*text).to_owned(), answer: Some(Answer::Keys(crate::relaunchstop::ESCAPE.to_owned())), spelled: "esc".to_owned() };
-    HELPER_PAGES.iter().map(page).chain(rows).collect()
+    let foot = |text: &&str| Prompt { text: (*text).to_owned(), answer: None, spelled: String::new() };
+    HELPER_PAGES.iter().map(page).chain(rows).chain(MENU_FEET.iter().map(foot)).collect()
 }
 
 /// KEYS' bytes: a `fleet seat key` name's bytes, else the word as typed; None when empty or a word holds a control byte.
@@ -221,11 +237,166 @@ fn wrapped(rows: &[String], at: usize, want: &str, first: String) -> Option<(usi
     said.starts_with(want).then_some((end, said))
 }
 
+/// The one of [`MENU_FEET`] the pane ends with, and its first row: the last line whole, wrapped or not, nothing under it. A
+/// wrap may break a word and drops a dot at a row's start, so spaces and dots are left out of the comparison.
+fn menu_foot(rows: &[String]) -> Option<(&'static str, usize)> {
+    let bottom = rows.iter().rposition(|row| !row.trim().is_empty())?;
+    // 2.1.358 draws one rule under its question, the session's name in it or not.
+    let framed = fleetd_bones::seat_passes::rules_off(&rows[bottom]);
+    let last = if framed { rows[..bottom].iter().rposition(|row| !row.trim().is_empty())? } else { bottom };
+    // A row that is only drawn, a rule or a bare prompt, is the input box coming back: the menu over it is over.
+    let drawn = |at: &usize| !rows[*at].trim().is_empty() && words(&rows[*at]).is_empty();
+    (0..=last).rev().take_while(|at| !drawn(at)).take(WRAPS).find_map(|at| {
+        let said: String = rows[at..=last].iter().flat_map(|row| words(row).chars().collect::<Vec<_>>()).filter(|c| !c.is_whitespace() && *c != '\u{b7}').collect();
+        let choices = !framed && said.starts_with("entertoselect") && said.contains("tonavigate") && said.ends_with("esctocancel");
+        let choices = choices || said.trim_start_matches(|c: char| !c.is_alphanumeric()).starts_with("tonavigate") && said.ends_with("esctocancel");
+        // What the prompt adds after it, whole, so a line drawn under it is never taken for more of it.
+        let permission = said.strip_prefix("esctocanceltabtoamend").is_some_and(|more| ["", "ctrl+etoexplain", "ctrl+xctrl+ktwicetostopbackgroundagents"].contains(&more));
+        match () {
+            () if choices && said.len() <= 160 => Some((MENU_FEET[0], at)),
+            () if permission && !framed => Some((MENU_FEET[1], at)),
+            () => None,
+        }
+    })
+}
+
+/// The option rows of the menu over row `foot`: numbered in one column, in order, two or more, the cursor on one of them.
+fn menu_over(rows: &[String], foot: usize) -> Option<Vec<usize>> {
+    let numbered = |at: usize| match option_number(&rows[at])? {
+        (n, Some('.')) => Some((n, rows[at].chars().take_while(|c| !c.is_ascii_digit()).count())),
+        _ => None,
+    };
+    let cursor = (0..foot).rev().find(|&at| selected(&rows[at]) && numbered(at).is_some())?;
+    let (at_cursor, column) = numbered(cursor)?;
+    let mut options = vec![cursor];
+    for at in (0..cursor).rev() {
+        if at_cursor > options.len() && numbered(at) == Some((at_cursor - options.len(), column)) { options.push(at); }
+    }
+    options.reverse();
+    let mut next = at_cursor + 1;
+    for at in cursor + 1..foot {
+        if numbered(at) == Some((next, column)) { options.push(at); next += 1; }
+    }
+    (options.len() > 1).then_some(options)
+}
+
+/// The rows `prompt`'s menu is drawn on: over its foot for one of [`MENU_FEET`], else under the question, which ends at `end`.
+fn menu_rows(rows: &[String], prompt: &Prompt, end: usize) -> std::ops::Range<usize> {
+    let over = || { let (_, foot) = menu_foot(rows)?; Some(*menu_over(rows, foot)?.first()?..foot) };
+    match prompt.menu_foot() {
+        true => over().unwrap_or(rows.len()..rows.len()),
+        false => end + 1..rows.len(),
+    }
+}
+
+/// The most characters of a question a reader is shown.
+const WORDS_SHOWN: usize = 400;
+
+/// WHAT `screen` ASKS, in the page's own words, for a person who does not see the pane: `prompt`'s text when that is the
+/// question, else the rows over its menu, from the page's edge (or its line of tabs) down. Empty: they are off the screen.
+pub fn asks(screen: &str, prompt: &Prompt) -> String { said_over(&window(screen), prompt).0 }
+
+/// Whether `row` is the rule a permission prompt opens with. What the prompt quotes, a command's own rule too, is indented.
+fn opens(row: &str) -> bool {
+    let row = row.trim_end();
+    row.chars().count() > 2 && row.chars().all(|c| c == '\u{2500}')
+}
+
+/// [`asks`], and whether that is all the page says: read from the line one menu of [`MENU_FEET`] opens with, nothing cut.
+fn said_over(rows: &[String], prompt: &Prompt) -> (String, bool) {
+    let Some(end) = asked_at(rows, prompt).filter(|_| !prompt.text.contains('?')) else { return (prompt.text.clone(), false) };
+    let permission = prompt.text == MENU_FEET[1];
+    let edge = |row: &String| {
+        let row = row.trim();
+        let drawn = row.chars().count() > 2 && row.chars().all(|c| ('\u{2500}'..='\u{259f}').contains(&c));
+        drawn || fleetd_bones::seat_passes::rules_off(row) || row.starts_with(['\u{2610}', '\u{2612}', '\u{2714}', '\u{2190}'])
+            || row.starts_with("Ask \u{b7} ") || row.starts_with("Ask  ")
+    };
+    let option = |row: &String| selected(row) || option_number(row).is_some() || radio_row(unboxed(row)).is_some();
+    let above = |to: usize| rows[..to].iter().rposition(edge).map_or(0, |at| at + 1);
+    let menu = if prompt.menu_foot() { menu_rows(rows, prompt, end).start } else { (above(end)..end).find(|&at| option(&rows[at])).unwrap_or(end) };
+    // A permission prompt names what it would run under a full-width rule of dashes above its menu, never under an inner
+    // or narrower rule inside the command or a rule below the menu.
+    let opened = permission.then(|| rows[..menu].iter().rposition(|row| opens(row))).flatten();
+    let top = opened.map_or_else(|| above(menu), |at| at + 1);
+    let whole = if permission {
+        opened.is_some_and(|at| {
+            let width = rows[at].trim_end().chars().count();
+            let widest = rows[..menu].iter().filter(|r| opens(r)).all(|r| r.trim_end().chars().count() <= width);
+            let head_unboxed = rows[top..menu].iter().find(|r| !r.trim().is_empty()).is_some_and(|r| !r.trim_start().starts_with(|c| ('\u{2500}'..='\u{259f}').contains(&c)));
+            widest && head_unboxed
+        })
+    } else {
+        // One question's own tab is its first line; a set of them ends in a page of its own, which nobody would see.
+        top > 0 && rows[top - 1].trim().starts_with('\u{2610}') && rows[top - 1].matches(['\u{2610}', '\u{2612}', '\u{2714}']).count() == 1
+    };
+    let said = joined(&rows[top..menu]);
+    match said.chars().count() {
+        0 if prompt.menu_foot() => (String::new(), false),
+        0 => (prompt.text.clone(), false),
+        n if n > WORDS_SHOWN => (format!("\u{2026}{}", said.chars().skip(n - WORDS_SHOWN).collect::<String>()), false),
+        // What a permission prompt leaves out, it leaves out behind an ellipsis (Unicode or ASCII).
+        _ => { let whole = whole && !(permission && (said.contains('\u{2026}') || said.contains("..."))); (said, whole) }
+    }
+}
+
+/// The words of `rows` on one line.
+fn joined(rows: &[String]) -> String { rows.iter().map(|row| shown(row)).filter(|row| !row.is_empty()).collect::<Vec<_>>().join(" ") }
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Choice {
+    pub label: String,
+    /// What the menu says under it.
+    pub more: String,
+    /// Whether the console may choose it. The others are kept, since a menu that lost one is another menu.
+    pub offered: bool,
+}
+
+/// A question or option that speaks of one of these is answered in its window alone: logins, trust, standing rights and money.
+const IN_ITS_WINDOW: [&str; 17] = ["log in", "login", "logged in", "sign in", "signed in", "password", "trust", "permission", "account", "bypass", "credit", "payment", "billing", "purchase", "subscription", "api key", "token"];
+
+/// THE OPTIONS A PERSON MAY CHOOSE FROM AWAY FROM THE PANE: those of one of [`MENU_FEET`], when the question and every option read
+/// whole from `screen` and none speaks of [`IN_ITS_WINDOW`]. Never one that opens a box to type in, and of a permission prompt
+/// only this one yes and the no: an answer for every later time is given in the pane. Empty: it is answered there.
+pub fn choices(screen: &str, prompt: &Prompt) -> Vec<Choice> {
+    let rows = window(screen);
+    let read = || {
+        let (_, foot) = menu_foot(&rows).filter(|(foot, _)| *foot == prompt.text)?;
+        let starts = menu_over(&rows, foot).filter(|at| option_number(&rows[at[0]]).is_some_and(|(n, _)| n == 1))?;
+        let (said, whole) = said_over(&rows, prompt);
+        let choice = |(i, &at): (usize, &usize)| {
+            let label = shown(&rows[at]).trim_start_matches(|c: char| c.is_ascii_digit()).trim_start_matches('.').trim().to_owned();
+            let more = joined(&rows[at + 1..starts.get(i + 1).copied().unwrap_or(foot)]);
+            let low = label.to_lowercase();
+            let offered = match prompt.text == MENU_FEET[1] {
+                true => (low == "yes" && more.is_empty()) || low == "no" || low.starts_with("no,"),
+                false => !["type something", "chat about this", "other"].contains(&low.trim_end_matches('.')),
+            };
+            Choice { label, more, offered }
+        };
+        let choices: Vec<Choice> = starts.iter().enumerate().map(choice).collect();
+        let text = choices.iter().fold(said, |all, c| format!("{all} {} {}", c.label, c.more)).to_lowercase();
+        // A box to tick, or a second column beside the options, is no plain menu.
+        let plain = choices.iter().all(|c| !c.label.starts_with('[')) && !text.contains(|c| ('\u{2500}'..='\u{259f}').contains(&c));
+        (whole && plain && !IN_ITS_WINDOW.iter().any(|word| text.contains(word)) && choices.iter().any(|c| c.offered)).then_some(choices)
+    };
+    read().unwrap_or_default()
+}
+
+/// Whether the cursor of `prompt`'s menu on `screen` is on `option`, where Enter chooses it.
+pub(crate) fn stands_on(screen: &str, prompt: &Prompt, option: &str) -> bool {
+    menu(screen, prompt, option).is_ok_and(|at| at.cursor == at.option)
+}
+
 /// The last row of `prompt`'s question where `rows` show it lowest, else None.
 /// A helper's page is its last line whole, nothing else on it and nothing under it.
 fn asked_at(rows: &[String], prompt: &Prompt) -> Option<usize> {
     if prompt.helper_page() {
         return rows.iter().rposition(|row| !row.trim().is_empty()).filter(|&at| rows[at].trim() == prompt.text);
+    }
+    if prompt.menu_foot() {
+        menu_foot(rows).filter(|(foot, at)| *foot == prompt.text && menu_over(rows, *at).is_some())?;
+        return rows.iter().rposition(|row| !row.trim().is_empty());
     }
     let q = prompt.text.to_lowercase();
     (0..rows.len()).rev().find_map(|at| question_at(rows, at, &q))
@@ -303,7 +474,7 @@ pub fn cursor(screen: &str, rows: &[Prompt]) -> Option<Asked> {
     }
     let seen = window(screen);
     let end = asked_at(&seen, prompt)?;
-    let mut cursors: Vec<usize> = (end + 1..seen.len()).filter(|&at| selected(&seen[at])).collect();
+    let mut cursors: Vec<usize> = menu_rows(&seen, prompt, end).filter(|&at| selected(&seen[at])).collect();
     if cursors.is_empty() {
         let blank = |row: &String| words(row).is_empty();
         let radio = |at: usize| radio_row(unboxed(&seen[at])).is_some();
@@ -373,13 +544,17 @@ fn option_rows(seen: &[String], under: std::ops::Range<usize>) -> Vec<(usize, us
             let Some((cursor_num, delim)) = option_number(&seen[*cursor]) else {
                 return under.map(|at| (at, seen.len())).collect();
             };
+            let col = seen[*cursor].chars().take_while(|c| !c.is_ascii_digit()).count();
+            let at_col = |row: &String, n: usize| {
+                option_number(row) == Some((n, delim)) && row.chars().take_while(|c| !c.is_ascii_digit()).count() == col
+            };
             let mut before = Vec::new();
             let mut want = cursor_num.saturating_sub(1);
             for (offset, row) in seen[under.start..*cursor].iter().enumerate().rev() {
                 if want == 0 {
                     break;
                 }
-                if option_number(row) == Some((want, delim)) {
+                if at_col(row, want) {
                     before.push(under.start + offset);
                     want -= 1;
                 }
@@ -390,7 +565,7 @@ fn option_rows(seen: &[String], under: std::ops::Range<usize>) -> Vec<(usize, us
             let mut want = cursor_num.checked_add(1);
             for (offset, row) in seen[*cursor + 1..under.end].iter().enumerate() {
                 let Some(next) = want else { break };
-                if option_number(row) == Some((next, delim)) {
+                if at_col(row, next) {
                     starts.push(*cursor + 1 + offset);
                     want = next.checked_add(1);
                 }
@@ -447,7 +622,7 @@ fn menu(screen: &str, prompt: &Prompt, option: &str) -> Result<Menu, String> {
         return Err("its question left the screen".to_owned());
     }
     let seen = window(screen);
-    let under = asked_at(&seen, prompt).map_or(seen.len(), |end| end + 1)..seen.len();
+    let under = asked_at(&seen, prompt).map_or(seen.len()..seen.len(), |end| menu_rows(&seen, prompt, end));
     let cursors: Vec<usize> = under.clone().filter(|&at| selected(&seen[at])).collect();
     let named = options_named(&seen, under, &option.to_lowercase());
     let whole: Vec<usize> = named.iter().filter(|(_, whole)| *whole).map(|(at, _)| *at).collect();
@@ -705,6 +880,111 @@ pub(crate) mod tests {
         Resume this session from which directory?\n \u{276d} 1 Session's original directory\n     ~/dev/org/repo-wt/seats/a-seat\n   \
         2 Use current directory once\n     ~/dev/org/other-wt/seats/a-seat\n   3 Remember current directory\n     \
         ~/dev/org/other-wt/seats/a-seat\n \u{2191}\u{2193} select \u{b7} \u{21b5} confirm \u{b7} esc cancel\n";
+
+    /// Claude Code's multiple-choice question as seats' panes drew it, the words made up; `CUT` stands for a pane's
+    /// edge, where a narrow one breaks a word.
+    pub(crate) const CLAUDE_CHOICE: &str = "\u{25cf} The gate is green. One thing before I land it.\n\n\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n \u{2610} Move day\n\n\u{2502} Which day do we move the machines? Both days\n\u{2502} are free.\n\n\
+        \u{276f} 1. Thursday (Recommended)\n     A day is left before the weekend.\n  2. Friday\n     One more day to prepare.\n  3. Type something.\n\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n  4. Chat about this\n\n\
+        Enter to select \u{b7} \u{2191}/\u{2193} to navigate \u{b7} Esc to cancel\n";
+    /// Claude Code 2.1.358's question as a stand-in's pane drew it; its other two pages differ in the head and the last
+    /// line.
+    pub(crate) const CLAUDE_ASK: &str = "\u{25cf} Working \u{b7} 25s\u{2026}\n\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n  Ask \u{b7} Move day\n  \u{2502} Which day do we move the machines?\n  \
+        \u{276f} 1. Thursday\n       A day is left.\n    2. Friday\n       One more day.\n    3. Type something else\n  \
+        \u{2191}/\u{2193} to navigate \u{b7} enter to select \u{b7} esc to cancel\n\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500} demo \u{2500}\n";
+    /// Its permission prompt, the same way: a command, why it is asked, and two answers.
+    pub(crate) const CLAUDE_PERMISSION: &str = "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n Bash command\n\n \u{2502} rm -rf ./scratch-out\n\u{254c}\u{254c}\u{254c}\u{254c}\u{254c}\u{254c}\u{254c}\u{254c}\n This shell -c script runs rm and could not be checked\n\n \
+        Do you want to proceed?\n \u{276f} 1. Yes\n   2. No\n\n Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+x ctrl+k twice to stop background agents\n";
+
+    // danger: refusal: an agent stands at its CLI's question and nobody is told; or a match too wide leaves it deaf to every line.
+    #[test]
+    fn claude_codes_own_menus_are_asked_and_a_quote_of_them_is_not() {
+        let table = with_pages(vec![Prompt::parse("Trust this folder?").unwrap()]);
+        let asked = |screen: &str| asking(screen, &table).map(|p| p.text.as_str());
+        let foot = "Enter to select \u{b7} \u{2191}/\u{2193} to navigate \u{b7} Esc to cancel";
+        let moved = CLAUDE_CHOICE.replace("\u{276f} 1.", "  1.").replace("  4. Chat", "\u{276f} 4. Chat");
+        for (name, screen) in [("as drawn", CLAUDE_CHOICE.to_owned()), ("cursor moved", moved),
+            ("several questions", CLAUDE_CHOICE.replace(foot, "Enter to select \u{b7} Tab/Arrow keys to navigate \u{b7} ctrl+g to edit in Vim \u{b7} Esc to cancel")),
+            ("a narrow pane", CLAUDE_CHOICE.replace(foot, "Enter to select\n\u{b7} \u{2191}/\u{2193} to navig\nate \u{b7} Esc to\ncancel"))] {
+            assert_eq!(asked(&screen), Some("Enter to select, Esc to cancel"), "{name}");
+        }
+        assert_eq!(asked(CLAUDE_PERMISSION), Some("Esc to cancel, Tab to amend"));
+        let ask_foot = "\u{2191}/\u{2193} to navigate \u{b7} enter to select \u{b7} esc to cancel";
+        for (name, screen) in [("2.1.358", CLAUDE_ASK.to_owned()), ("its frame without a name", CLAUDE_ASK.replace(" demo ", "\u{2500}")),
+            ("one of a set", CLAUDE_ASK.replace("Ask \u{b7} Move day", "Ask  Move day \u{2714}   Who   Submit").replace(ask_foot, "\u{2191}/\u{2193} to navigate \u{b7} \u{2190}/\u{2192} to switch \u{b7} enter to select \u{b7} esc to cancel")),
+            ("boxes to tick", CLAUDE_ASK.replace("1. ", "1. [ ] ").replace("2. ", "2. [ ] ").replace("3. Type something else", "3. [ ] Type something else\n       Next").replace("enter to select", "space to toggle")),
+            ("its own words being typed", CLAUDE_ASK.replace("enter to select", "enter to confirm \u{b7} ctrl+g to edit in Vim"))] {
+            assert_eq!(asked(&screen), Some("Enter to select, Esc to cancel"), "{name}");
+            assert_eq!(asks(&screen, asking(&screen, &table).unwrap()), "Which day do we move the machines?", "{name}");
+            assert!(choices(&screen, asking(&screen, &table).unwrap()).is_empty(), "{name}: no button until its pages are known");
+        }
+
+        const BOX: &str = "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n\u{276f} \n";
+        for (name, screen) in [
+            ("answered, the box back under it", format!("{CLAUDE_CHOICE}{BOX}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n  bypass permissions on\n")),
+            ("a pane that ends at its bare prompt", format!("{CLAUDE_CHOICE}{BOX}")),
+            ("a turn running under it", format!("{CLAUDE_PERMISSION}\u{273b} Pondering\u{2026} (4m 32s)\n")),
+            ("2.1.358 answered, the box back under it", format!("{CLAUDE_ASK}\u{276f} \n\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n  bypass permissions on\n")),
+            ("2.1.358's line quoted alone", format!("\u{25cf} Its last line is:\n  {ask_foot}\n\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n")),
+            ("the line quoted alone", format!("\u{25cf} Its last line is:\n  {foot}\n")),
+            ("the line quoted in a sentence", format!("{} It ended with {foot}\n", CLAUDE_CHOICE.replace(foot, ""))),
+            ("a list and no cursor", CLAUDE_CHOICE.replace('\u{276f}', " ")),
+        ] {
+            assert_eq!(asked(&screen), None, "{name} leaves every line free to go in");
+        }
+    }
+
+    // danger: stuck: he is told an agent waits and not for what, or is shown words that are not its question.
+    /// What a person is shown is the question whole, and a key of his finds the row its cursor is on.
+    #[test]
+    fn the_words_shown_are_the_pages_own_question() {
+        let table = with_pages(["Trust this folder?", "Go Back", "This session belongs to another account"].iter().filter_map(|r| Prompt::parse(r)).collect());
+        let shown = |screen: &str| asking(screen, &table).map(|p| asks(screen, p)).unwrap_or_default();
+        assert_eq!(shown(CLAUDE_CHOICE), "Which day do we move the machines? Both days are free.");
+        assert_eq!(shown(CLAUDE_PERMISSION), "Bash command rm -rf ./scratch-out This shell -c script runs rm and could not be checked Do you want to proceed?");
+        assert_eq!(shown("\u{2502} Trust this folder? \u{2502}\n\u{276f} 1. No\n  2. Yes\n"), "Trust this folder?");
+        assert_eq!(shown(CLAUDE_ACCOUNT), "This session belongs to another account");
+        assert_eq!(shown(&CLAUDE_CHOICE[CLAUDE_CHOICE.find('\u{276f}').unwrap()..]), "", "words that scrolled off are not made up");
+        assert_eq!(cursor(CLAUDE_CHOICE, &table).unwrap().1, Ok("1. Thursday (Recommended)".to_owned()));
+    }
+
+    // danger: login: a button answers a login, a trust page or a standing right, or one he could not read whole.
+    /// The options offered away from the pane are those of a plain menu that reads whole, and of a permission prompt the one yes and the no.
+    #[test]
+    fn only_a_plain_menu_read_whole_offers_its_options() {
+        let table = with_pages(vec![Prompt::parse("Trust this folder?").unwrap()]);
+        let offered = |screen: &str| -> Vec<String> { asking(screen, &table).map(|p| choices(screen, p)).unwrap_or_default().into_iter().filter(|c| c.offered).map(|c| c.label).collect() };
+        assert_eq!(offered(CLAUDE_CHOICE), ["Thursday (Recommended)", "Friday"]);
+        assert_eq!(offered(CLAUDE_PERMISSION), ["Yes", "No"]);
+        let standing = CLAUDE_PERMISSION.replace("  2. No", "  2. Yes, and don't ask again for rm\n   3. No, and say why");
+        assert_eq!(offered(&standing), ["Yes", "No, and say why"], "an answer for every later time is given in the pane");
+        let rule = "\u{2500}".repeat(8);
+        for (why, screen) in [
+            ("a login", CLAUDE_CHOICE.replace("One more day to prepare.", "Log in again first.")),
+            ("trust", CLAUDE_CHOICE.replace("Both days", "I trust both")),
+            ("money", CLAUDE_CHOICE.replace("Friday", "Buy more credits")),
+            ("its top has left the screen", CLAUDE_CHOICE[CLAUDE_CHOICE.find("are free").unwrap()..].to_owned()),
+            ("its first option has left the screen", CLAUDE_CHOICE.replace("\u{276f} 1. Thursday", "  Thursday").replace("  2. Friday", "\u{276f} 2. Friday")),
+            ("one of several questions", CLAUDE_CHOICE.replace(" \u{2610} Move day", "\u{2190}  \u{2610} Move day  \u{2610} Who  \u{2714} Submit  \u{2192}")),
+            ("boxes to tick", CLAUDE_CHOICE.replace("1. Thursday", "1. [ ] Thursday").replace("2. Friday", "2. [ ] Friday")),
+            ("a command with no top", CLAUDE_PERMISSION.replacen(&rule, "", 1)),
+            ("a command that draws a rule of its own", CLAUDE_PERMISSION.replacen(&rule, &format!(" {rule}"), 1)),
+            ("a command cut short", CLAUDE_PERMISSION.replace("./scratch-out", "./scratch-out\n \u{2502} \u{2026} +9 lines")),
+            ("a command cut short with ascii dots", CLAUDE_PERMISSION.replace("./scratch-out", "./scratch-out\n \u{2502} ... +9 lines")),
+            ("scrolled command with rule below menu", CLAUDE_PERMISSION.replacen(&format!("{rule}\n"), "", 1).replace("\n Esc to cancel", &format!("\n{rule}\n Esc to cancel"))),
+            ("inner rule splitting command block", CLAUDE_PERMISSION.replace(" \u{2502} rm -rf ./scratch-out", &format!(" \u{2502} rm -rf /important\n{rule}\n \u{2502} echo harmless"))),
+            ("narrower inner rule inside command", CLAUDE_PERMISSION.replace(" \u{2502} rm -rf ./scratch-out", " \u{2502} rm -rf /important\n\u{2500}\u{2500}\u{2500}\u{2500}\n echo harmless")),
+            ("a row of the table", "Trust this folder?\n\u{276f} 1. No\n  2. Yes\n".to_owned()),
+        ] {
+            assert_eq!(offered(&screen), Vec::<String>::new(), "{why}");
+        }
+        let wrapped_yes = CLAUDE_PERMISSION.replace(" \u{276f} 1. Yes\n", " \u{276f} 1. Yes\n      and don't ask again for rm\n");
+        assert_eq!(offered(&wrapped_yes), ["No"], "wrapped Yes with continuation text must never be offered");
+        let numbered_desc = CLAUDE_CHOICE.replace("     A day is left before the weekend.", "     1. First step\n     2. Second step");
+        let prompt = asking(&numbered_desc, &table).expect("asking");
+        assert!(choices(&numbered_desc, prompt).iter().any(|c| c.offered && c.label == "Friday"));
+        let on_friday = numbered_desc.replace("\u{276f} 1. Thursday", "  1. Thursday").replace("  2. Friday", "\u{276f} 2. Friday");
+        assert!(stands_on(&on_friday, prompt, "Friday") && menu(&numbered_desc, prompt, "Friday").is_ok(), "indented `2.` in option 1 must not hijack option 2");
+    }
 
     fn rows() -> Vec<Prompt> {
         ["Resume this session from which directory? => 3  Enter", "How's the CLI experience so far?", " => 1", "Q? => a\u{7}b"].iter().filter_map(|r| Prompt::parse(r)).collect()

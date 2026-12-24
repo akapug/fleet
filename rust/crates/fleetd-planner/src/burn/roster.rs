@@ -175,7 +175,7 @@ fn certification_view(seat: &str, store: &Py, now: f64, unreadable: Option<&str>
 
 fn read_claims(global: &Path, now: f64) -> Option<BTreeMap<String, String>> {
     let path = fleetd_infra::claimsbook::path(global).ok()?;
-    let bytes = match fleetd_infra::fs::read_regular(&path) {
+    let bytes = match fleetd_infra::filecache::read_bounded(&path, 16 << 20) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(BTreeMap::new()),
         Err(_) => return None,

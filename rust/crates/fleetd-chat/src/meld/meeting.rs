@@ -513,7 +513,7 @@ fn owed(spoken: &[Spoken], parties: &BTreeSet<String>, joined: &BTreeSet<String>
     let turns: Vec<&Spoken> = spoken
         .iter()
         .skip(1)
-        .filter(|r| matches!(r.marker.as_deref(), Some("YIELD") | Some("HOLD")))
+        .filter(|r| matches!(r.marker.as_deref(), Some("YIELD") | Some("HOLD")) && !super::converge::opens_sealed(&r.text))
         .collect();
     if let Some(last_turn) = turns.last() {
         if last_turn.marker.as_deref() == Some("HOLD") {
@@ -536,6 +536,12 @@ fn owed(spoken: &[Spoken], parties: &BTreeSet<String>, joined: &BTreeSet<String>
         rest.sort();
         return waiting(&format!("{} yielded; ", last_turn.from), rest, "the others", &yielded, convener.as_ref(), done);
     }
+    // Before a blind round's REVEAL a sealed seat has done all it can: only the seats not in yet owe a move.
+    let sealed: BTreeSet<String> = spoken.iter().filter(|r| super::converge::opens_sealed(&r.text)).map(|r| r.from.clone()).collect();
+    if !sealed.is_empty() && !spoken.iter().any(|r| r.text.lines().next().is_some_and(|l| l.contains("] REVEAL converge round "))) {
+        let rest = parties.iter().filter(|p| !done.contains(*p) && !sealed.contains(*p)).cloned().collect();
+        return (format!("{} posted a take; yours is not in", sealed.into_iter().collect::<Vec<_>>().join(", ")), rest);
+    }
     let marked: BTreeSet<&str> = spoken
         .iter()
         .filter(|r| r.marker.is_some())
@@ -543,7 +549,7 @@ fn owed(spoken: &[Spoken], parties: &BTreeSet<String>, joined: &BTreeSet<String>
         .collect();
     let mut quiet: Vec<String> = joined
         .difference(done)
-        .filter(|s| !marked.contains(s.as_str()))
+        .filter(|s| parties.contains(*s) && !marked.contains(s.as_str()))
         .cloned()
         .collect();
     quiet.sort();
@@ -609,13 +615,17 @@ pub fn lifecycle(spoken: &[Spoken], parties: &[String], now: i64, n: &Norms, rec
             owed: vec![],
         };
     }
-    if n.converge == Some(true) && silent_reveal(spoken, &parties) {
+    if n.converge == Some(true) && standing_reveal(spoken, &parties).is_some_and(|head| head.ends_with("): 0 diagnosis(es)")) {
         return Life {
             state: "abandoned".into(),
             why: "a silent converge round produced no diagnosis".into(),
             idle_m,
             owed: vec![],
         };
+    }
+    let held = || spoken.iter().skip(1).any(|r| r.marker.as_deref() == Some("HOLD") && parties.contains(&r.from) && !super::converge::opens_sealed(&r.text));
+    if n.converge == Some(true) && parties.len() == 1 && standing_reveal(spoken, &parties).is_some() && !held() {
+        return Life { state: "closed".into(), why: "one seat was invited and its round is revealed".into(), idle_m, owed: vec![] };
     }
     if let Some(why) = auto_closed(spoken, &parties) {
         return Life {
@@ -869,33 +879,20 @@ pub fn has_finding(text: &str) -> bool {
     numbered(text) || findings(text).len() > 1
 }
 
-/// Is `r` a timer-posted converge REVEAL header showing 0 diagnoses (`door.rs` `reveal_row` via `door/stallwake.rs`)?
-/// Matches only the meeting timer's first-line `[MELD e:<epoch>] REVEAL converge round ...): 0 diagnosis(es)` header so
-/// party prose quoting REVEAL text can never falsely abandon an active or stalled meld.
-fn is_silent_reveal_row(r: &Spoken) -> bool {
-    if r.from != WAKE_SENDER {
-        return false;
-    }
-    let Some(first_line) = r.text.lines().next() else {
-        return false;
+/// The head line of the meeting timer's newest `[MELD e:<epoch>] REVEAL converge round ...): <n> diagnosis(es)` row with no
+/// marked party turn after it. Only the timer's own first line counts, so party prose quoting REVEAL text ends nothing.
+fn standing_reveal<'a>(spoken: &'a [Spoken], parties: &BTreeSet<String>) -> Option<&'a str> {
+    let head = |r: &'a Spoken| {
+        let line = r.text.lines().next().filter(|_| r.from == WAKE_SENDER)?.trim_end();
+        let tagged = line.match_indices("[MELD e:").any(|(i, _)| {
+            let after = &line[i + "[MELD e:".len()..];
+            let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+            digits > 0 && after[digits..].starts_with("] REVEAL converge round ")
+        });
+        (tagged && line.ends_with(" diagnosis(es)")).then_some(line)
     };
-    let head = first_line.trim_end();
-    let has_tag = head.match_indices("[MELD e:").any(|(i, _)| {
-        let after = &head[i + "[MELD e:".len()..];
-        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
-        digits > 0 && after[digits..].starts_with("] REVEAL converge round ")
-    });
-    has_tag && head.ends_with("): 0 diagnosis(es)")
-}
-
-/// Did this converge round end with a timer-posted 0-diagnosis REVEAL and no subsequent marked party turn reviving it?
-fn silent_reveal(spoken: &[Spoken], parties: &BTreeSet<String>) -> bool {
-    let Some(idx) = spoken.iter().rposition(is_silent_reveal_row) else {
-        return false;
-    };
-    !spoken[idx + 1..]
-        .iter()
-        .any(|r| r.marker.is_some() && parties.contains(&r.from))
+    let (idx, line) = spoken.iter().enumerate().rev().find_map(|(i, r)| Some((i, head(r)?)))?;
+    (!spoken[idx + 1..].iter().any(|r| r.marker.is_some() && parties.contains(&r.from))).then_some(line)
 }
 
 /// Is a row a timer-posted auto-close (`door/stallwake.rs`)? Matches only `meetings`'s sealed

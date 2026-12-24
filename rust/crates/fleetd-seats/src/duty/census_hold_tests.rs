@@ -44,7 +44,7 @@ impl Estate {
         let tail = " 0".repeat(30);
         fs::write(dir.join("stat"), format!("{pid} (claude) S 1 {pid} {pid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 {}{tail}\n", 1000 + pid)).unwrap();
         fs::write(dir.join("cmdline"), "claude\0").unwrap();
-        fs::write(dir.join("environ"), format!("FLEET_CHAT_NAME={seat}\0")).unwrap();
+        fs::write(dir.join("environ"), format!("FLEET_HOME={}\0FLEET_CHAT_NAME={seat}\0", self.root.display())).unwrap();
         std::os::unix::fs::symlink(self.root.join("bin").join("claude"), dir.join("exe")).unwrap();
         std::os::unix::fs::symlink(&self.root, dir.join("cwd")).unwrap();
         std::os::unix::fs::symlink("/dev/pts/9", dir.join("fd/0")).unwrap();

@@ -1452,8 +1452,8 @@ func TestRunTestPrintsTheRunnersExitFooter(t *testing.T) {
 }
 
 func TestRunTestSpeaksTheRunnersLinesUnderTheHop(t *testing.T) {
-	banner := regexp.MustCompile(`(?m)^fab: id=([A-Za-z0-9][A-Za-z0-9._-]{0,191})  LOG: ([A-Za-z0-9][A-Za-z0-9._-]{0,191}):~/fab/logs/([^ ]+)\.log`)
-	nodeOf := regexp.MustCompile(`\bLOG: ([A-Za-z0-9][A-Za-z0-9._-]*):~/fab/logs/`)
+	banner := regexp.MustCompile(`(?m)^fab: id=([A-Za-z0-9][A-Za-z0-9._-]{0,191})  LOG: fab job log ([^ ]+)  \(it runs on ([A-Za-z0-9][A-Za-z0-9._-]{0,191});`)
+	nodeOf := regexp.MustCompile(`\bLOG: ([A-Za-z0-9][A-Za-z0-9._-]*):fabd/`)
 	grant := regexp.MustCompile(`node admission acquired \(priority=\S+ policy=\S+ slots=\S+ cores=(\d+)`)
 	oldExit := regexp.MustCompile(`(?m)^fab: exit=(-?\d+)\s+LOG: `)
 	oldJob := regexp.MustCompile(`(?m)^fab: exit=-?\d+\s+LOG: ([A-Za-z0-9][A-Za-z0-9._-]*:\S+)\s+id=([A-Za-z0-9][A-Za-z0-9._-]*)\s*$`)
@@ -1496,7 +1496,7 @@ func TestRunTestSpeaksTheRunnersLinesUnderTheHop(t *testing.T) {
 				t.Fatalf("exit %d, want %d: %q", code, tc.want, out)
 			}
 			b := banner.FindAllStringSubmatch(out, -1)
-			if len(b) != 1 || b[0][1] != id || b[0][2] != "node-b" || b[0][3] != id {
+			if len(b) != 1 || b[0][1] != id || b[0][2] != id || b[0][3] != "node-b" {
 				t.Fatalf("banner %v: %q", b, out)
 			}
 			if !strings.Contains(out, "\nfab-run: "+id+" sha="+strings.TrimSpace(string(head))+"\n") {

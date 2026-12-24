@@ -63,6 +63,8 @@ pub struct Clock {
     /// Times the same commit answered both red and green.
     pub unsteady: u32,
     pub last_red: Option<LastRed>,
+    /// Since the last pass: each commit on which the test was still red for its old words alone, before it said something else.
+    pub cuts: Vec<Mark>,
     /// Minimum `Clocks::listed_epoch` from which this clock stands cleanly on unchanged reads (`u64::MAX` = not standing).
     standing_since: StandingSince,
 }
@@ -71,6 +73,22 @@ impl Clock {
     /// The oldest red newer than the last green. The changes after `last_green` up to and with this one are the suspects.
     pub fn first_red(&self) -> Option<&Mark> {
         self.reds.values().next().map(|(m, _)| m)
+    }
+
+    /// The commit on which the red of the old words ends and the one that is open now begins, where that is after the last green.
+    pub fn old_words(&self) -> Option<&Mark> {
+        self.cuts.last().filter(|c| self.last_green.as_ref().is_none_or(|g| g.head < c.head))
+    }
+
+    /// The suspects of the open red landed after this.
+    pub fn from(&self) -> Option<&Mark> {
+        self.old_words().or(self.last_green.as_ref())
+    }
+
+    /// The test says something else than it did on `until`: what was red up to there is over.
+    fn cut(&mut self, until: Mark) {
+        self.reds = self.reds.split_off(&(until.head + 1));
+        self.cuts.push(until);
     }
 
     /// Failed answers on the newest head it is still red on: the first may be a flake, the second a red confirmed.
@@ -132,10 +150,10 @@ impl Clocks {
     pub fn red(&self, test: &TestId) -> Option<Red> {
         let clock = self.of(test)?;
         let first_red = clock.first_red()?.clone();
-        let from = clock.last_green.as_ref().map_or(0, |g| g.head);
+        let from = clock.from().map_or(0, |g| g.head);
         let start = self.line.partition_point(|(n, _)| *n <= from);
         let between = self.line[start..].iter().take_while(|(n, _)| *n <= first_red.head).map(|(_, l)| (**l).clone()).collect();
-        Some(Red { test: test.clone(), last_green: clock.last_green.clone(), first_red, between })
+        Some(Red { test: test.clone(), last_green: clock.last_green.clone(), old_words: clock.old_words().cloned(), first_red, between })
     }
     pub fn read(&mut self, entries: &[Entry]) {
         if entries.is_empty() {
@@ -189,6 +207,18 @@ impl Clocks {
                         }
                     } else {
                         self.early.entry(b.place.commit.clone()).or_default().extend(b.proofs());
+                    }
+                }
+                Event::Beat { did, .. } => {
+                    let Some((test, until)) = crate::words::new_words(did) else { continue };
+                    let Some(&head) = self.heads.get(&until) else { continue };
+                    if let Some(clock) = self.tests.get_mut(&test) {
+                        // Its time is that of the last red with the old words.
+                        let at_ms = clock.reds.get(&head).map_or(e.at_ms, |(m, _)| m.at_ms);
+                        clock.cut(Mark { head, commit: until, at_ms });
+                        if clock.reds.is_empty() {
+                            self.red_tests.remove(&test);
+                        }
                     }
                 }
                 _ => {}
@@ -445,6 +475,7 @@ impl Clock {
                 self.prev_green = self.actual_green.clone().map(|g| (g, self.read.clone()));
             }
             self.reds = self.reds.split_off(&(m.head + 1));
+            self.cuts.retain(|c| c.head > m.head);
             let same_read = self.read == read;
             self.actual_green = Some(m.clone());
             self.read = read;
@@ -456,6 +487,9 @@ impl Clock {
 
     fn red(&mut self, m: Mark, read: Option<String>) {
         if self.shaky == Some(m.head) {
+            return;
+        }
+        if self.cuts.last().is_some_and(|c| m.head <= c.head) {
             return;
         }
         match self.actual_green.as_ref().map(|g| g.head.cmp(&m.head)) {

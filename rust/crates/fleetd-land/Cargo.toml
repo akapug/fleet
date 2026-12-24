@@ -6,17 +6,6 @@ license.workspace = true
 autotests = false
 description = "The landing system: a change enters main at once, single tests run behind it, a guilty change goes out alone."
 
-# They hold no test: without this each is built a second time as a test program.
-[[bin]]
-name = "land-behind"
-path = "src/bin/land-behind.rs"
-test = false
-
-[[bin]]
-name = "land-shop"
-path = "src/bin/land-shop.rs"
-test = false
-
 [dependencies]
 fleetd-infra = { path = "../fleetd-infra" }
 # The project list, the teams, the settings and what the forge last said of a repository's visibility.

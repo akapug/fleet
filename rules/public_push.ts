@@ -288,6 +288,19 @@ function publicSays(what: string, detail?: string | null, ownerLine?: string): V
   };
 }
 
+/* * What is read before the owner is asked for a repository that the world may read. The form was run: a name added in
+ * one commit and taken out in the next ends it in 1, and a host without its list of names ends it in 2. */
+const WHOLE_HISTORY = " Before you ask, read the whole history as the world will, once for each branch and tag: " +
+  "`checks --pushed --root CHECKOUT --settings CHECKS_SETTINGS_JSON --tip FULL_SHA` (the running release's bin/checks and " +
+  "checks/settings.json; no --remote, --url or --old). It is clean when it exits 0 AND no line says UNKNOWN. It reads " +
+  "files, commit and tag messages, and the names and addresses of who made each; not the names of branches: read those yourself.";
+
+/** [`publicSays`] of a command that would let the world read a repository. */
+function visibilitySays(what: string, detail: string | null | undefined, ownerLine: string): Verdict {
+  const said = publicSays(what, detail, ownerLine);
+  return said.kind === "refuse" ? { ...said, reason: said.reason + WHOLE_HISTORY } : said;
+}
+
 /** The refusal of a push whose target cannot be told: its reason says what is unknown and names the next step. */
 function untold(reason: string): Verdict {
   return { kind: "refuse", reason };
@@ -1327,7 +1340,7 @@ function judgeForgeApi(
     for (const q of graphqlQueries) {
       const inspected = inspectGraphqlDocument(q);
       if (inspected.unsafeVisibility) {
-        return publicSays(
+        return visibilitySays(
           "sets or queries repository visibility through raw gh api graphql without literal PRIVATE or INTERNAL",
           "GraphQL visibility arguments must be literal PRIVATE or INTERNAL (variables like $v and PUBLIC stay refused); use the typed gh repo edit/create command with an owner ruling",
           ownerLine,
@@ -1369,7 +1382,7 @@ function judgeForgeApi(
   }
   if (/^(?:user\/repos|repos\/[^/]+\/[^/]+\/generate)$/i.test(cleanPath)) {
     if (!explicitTypedPrivate || setsPublic || hasInput || visibilityFieldDynamic || unknownDynamicArg) {
-      return publicSays(
+      return visibilitySays(
         "creates a repository through raw gh api (" + cleanPath + ") without explicit typed `-F private=true`",
         "GitHub defaults new repositories to public and this endpoint only honors boolean `private`; pass literal `-F private=true` (not `-f private=true` or `visibility=private`), or use `gh repo create` with an owner ruling",
         ownerLine,
@@ -1379,7 +1392,7 @@ function judgeForgeApi(
   }
   if (/^orgs\/[^/]+\/repos$/i.test(cleanPath)) {
     if ((!explicitTypedPrivate && !explicitOrgVisibility) || setsPublic || hasInput || visibilityFieldDynamic || unknownDynamicArg) {
-      return publicSays(
+      return visibilitySays(
         "creates an organization repository through raw gh api (" + cleanPath + ") without explicit private/internal visibility",
         "GitHub defaults new repositories to public; pass literal `-F private=true` (not `-f private=true`) or exact `-f visibility=private|internal`, or use `gh repo create` with an owner ruling",
         ownerLine,
@@ -1388,7 +1401,7 @@ function judgeForgeApi(
     return null;
   }
   if (/^repos\/[^/]+\/[^/]+$/i.test(cleanPath) && (setsPublic || hasInput || visibilityFieldDynamic || unknownDynamicArg)) {
-    return publicSays("changes repository visibility through raw gh api (" + cleanPath + ")", "raw gh api visibility writes stay refused; use the typed gh repo edit/create command with an owner ruling", ownerLine);
+    return visibilitySays("changes repository visibility through raw gh api (" + cleanPath + ")", "raw gh api visibility writes stay refused; use the typed gh repo edit/create command with an owner ruling", ownerLine);
   }
   if (/^repositories(?:\/|$)/i.test(cleanPath)) {
     return publicSays(
@@ -1740,19 +1753,19 @@ export function judge(facts: Facts, host: Host): Verdict {
         else targetWord = w;
       }
       if (dynamicVis) {
-        return publicSays("sets repository visibility from a dynamic argument", "dynamic visibility cannot be verified", ownerLine);
+        return visibilitySays("sets repository visibility from a dynamic argument", "dynamic visibility cannot be verified", ownerLine);
       }
       if (makesPublic) {
         if (targetWord === null || targetWord.dynamic || extraTarget) {
-          return publicSays("makes a repository public without a literal OWNER/REPO target", "pass an explicit literal OWNER/REPO (e.g. `gh repo create OWNER/REPO --public`)", ownerLine);
+          return visibilitySays("makes a repository public without a literal OWNER/REPO target", "pass an explicit literal OWNER/REPO (e.g. `gh repo create OWNER/REPO --public`)", ownerLine);
         }
         const slug = parseRepoLiteral(targetWord.text);
         if (slug === null) {
-          return publicSays("makes a repository public without an OWNER/REPO target (" + targetWord.text + ")", "pass an explicit literal OWNER/REPO (e.g. `gh repo create OWNER/REPO --public`)", ownerLine);
+          return visibilitySays("makes a repository public without an OWNER/REPO target (" + targetWord.text + ")", "pass an explicit literal OWNER/REPO (e.g. `gh repo create OWNER/REPO --public`)", ownerLine);
         }
         const list = publicKnown();
         const check = checkOutwardGrant(entries, rulingOf(list), list.outward_until ?? null, list.outward_expired ?? null, { slug, slugLow: slug.toLowerCase(), act: "public", tag: null }, now);
-        if (!check.ok) return publicSays("makes " + slug + " public", check.detail, ownerLine);
+        if (!check.ok) return visibilitySays("makes " + slug + " public", check.detail, ownerLine);
       }
       continue;
     }
@@ -1795,19 +1808,19 @@ export function judge(facts: Facts, host: Host): Verdict {
         else targetWord = w;
       }
       if (dynamicVis) {
-        return publicSays("sets repository visibility from a dynamic argument", "dynamic --visibility value cannot be verified; pass a literal visibility", ownerLine);
+        return visibilitySays("sets repository visibility from a dynamic argument", "dynamic --visibility value cannot be verified; pass a literal visibility", ownerLine);
       }
       if (makesPublic) {
         if (targetWord === null || targetWord.dynamic || extraTarget) {
-          return publicSays("makes a repository public without a literal OWNER/REPO target", "implicit folder origin or dynamic target is refused; type `gh repo edit OWNER/REPO --visibility public`", ownerLine);
+          return visibilitySays("makes a repository public without a literal OWNER/REPO target", "implicit folder origin or dynamic target is refused; type `gh repo edit OWNER/REPO --visibility public`", ownerLine);
         }
         const slug = parseRepoLiteral(targetWord.text);
         if (slug === null) {
-          return publicSays("makes a repository public with an unrecognized target (" + targetWord.text + ")", "pass a literal OWNER/REPO (e.g. `gh repo edit OWNER/REPO --visibility public`)", ownerLine);
+          return visibilitySays("makes a repository public with an unrecognized target (" + targetWord.text + ")", "pass a literal OWNER/REPO (e.g. `gh repo edit OWNER/REPO --visibility public`)", ownerLine);
         }
         const list = publicKnown();
         const check = checkOutwardGrant(entries, rulingOf(list), list.outward_until ?? null, list.outward_expired ?? null, { slug, slugLow: slug.toLowerCase(), act: "public", tag: null }, now);
-        if (!check.ok) return publicSays("makes " + slug + " public", check.detail, ownerLine);
+        if (!check.ok) return visibilitySays("makes " + slug + " public", check.detail, ownerLine);
       }
       continue;
     }

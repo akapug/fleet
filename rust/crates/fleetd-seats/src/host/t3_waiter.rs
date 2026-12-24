@@ -174,6 +174,7 @@ fn wait_once(cfg: &T3WaiterConfig, stop: &AtomicBool) -> Result<Option<String>, 
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    fleetd_infra::nofile::restore_in_child(&mut cmd);
     let mut child = cmd
         .spawn()
         .map_err(|err| format!("fleet chat wait spawn failed: {err}"))?;

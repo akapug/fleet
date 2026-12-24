@@ -24,6 +24,12 @@ const WaitMuxHeldFeature = "job-wait-mux-held/1"
 
 const waitMuxOp = "job.wait.mux"
 
+// LogWaitFeature is the hello capability of a fabd whose streams follow logs too.
+const LogWaitFeature = "job-log-wait/1"
+
+// errNoLogWait: the stream's fabd holds no log reads, so a follow pages the log between waits as before.
+var errNoLogWait = errors.New("this fabd holds no log reads")
+
 // A post-hello wire refusal is an answer, not connection admission. In
 // particular it cannot trigger another negotiation that might select legacy.
 // The one exception is fabd refusing the read as full (connectionsFull: its
@@ -109,6 +115,10 @@ func waitMuxProtocol(detail string) *Refused {
 	return &Refused{Code: "INVALID", Detail: waitMuxOp + ": " + detail}
 }
 
+// logWaitFields are what a held job.log may say: from which byte (offset) of which attempt's log it reads, for how long
+// (wait_ms), and whether its caller knows already that the log cannot be read (unread).
+var logWaitFields = []string{"project", "job", "offset", "attempt", "unread", "wait_ms"}
+
 func (m *waitMuxBinding) follow(ctx context.Context, request Request, lead bool) (map[string]any, error) {
 	if m.ctx.Err() != nil {
 		return nil, waitMuxClosed()
@@ -119,11 +129,13 @@ func (m *waitMuxBinding) follow(ctx context.Context, request Request, lead bool)
 	if Str(request.Fields["job"]) == "" || request.Event != "" || len(request.Payload) != 0 {
 		return nil, waitMuxProtocol("job.wait must name a job and carry no extra protocol fields")
 	}
+	fields := []string{"project", "job", "seen_revision", "timeout_ms"}
+	if request.Op == "job.log" {
+		fields = logWaitFields
+	}
 	for k := range request.Fields {
-		switch k {
-		case "project", "job", "seen_revision", "timeout_ms":
-		default:
-			return nil, waitMuxProtocol(fmt.Sprintf("unsupported job.wait field %q", k))
+		if !slices.Contains(fields, k) {
+			return nil, waitMuxProtocol(fmt.Sprintf("unsupported %s field %q", request.Op, k))
 		}
 	}
 	ctx, cancel := context.WithCancel(ctx)
@@ -151,6 +163,9 @@ func (m *waitMuxBinding) once(ctx context.Context, request Request, reached func
 		// Use the very channel whose successful hello lacked the capability.
 		// A second dial might reach a different peer; never infer its capabilities.
 		defer legacy.close()
+		if request.Op == "job.log" {
+			return nil, errNoLogWait
+		}
 		reply, err := legacy.exchange(ctx, &m.binding, request, nil, sinkTo{}, callTimeout)
 		m.forgetOnLoss(host, err)
 		return reply, err
@@ -169,6 +184,7 @@ type waitNegotiation struct {
 	conn    *callConn
 	host    string
 	maxJobs int64 // zero only when a successful hello did not advertise mux
+	logs    bool  // the hello names LogWaitFeature
 }
 
 func (m *waitMuxBinding) acquire(ctx context.Context) (*waitMuxStream, *callConn, string, error) {
@@ -217,7 +233,7 @@ func (m *waitMuxBinding) acquire(ctx context.Context) (*waitMuxStream, *callConn
 		return nil, nil, "", unreachable(waitMuxOp, err)
 	}
 	s := &waitMuxStream{
-		conn: c, host: negotiated.host, scope: m, maxJobs: negotiated.maxJobs, done: make(chan struct{}),
+		conn: c, host: negotiated.host, scope: m, maxJobs: negotiated.maxJobs, logs: negotiated.logs, done: make(chan struct{}),
 		pending: make(map[int64]waitMember), jobs: make(map[string]bool),
 	}
 	m.stream = s
@@ -240,7 +256,7 @@ func negotiateWait(ctx context.Context, b *Binding, need string, timeout time.Du
 			c.close()
 		}
 	}()
-	named, needed := false, need == ""
+	named, needed, logs := false, need == "", false
 	if features, ok := c.ack["features"]; ok {
 		list, ok := features.([]any)
 		if !ok {
@@ -253,6 +269,7 @@ func negotiateWait(ctx context.Context, b *Binding, need string, timeout time.Du
 			}
 			named = named || feature == WaitMuxFeature
 			needed = needed || feature == need
+			logs = logs || feature == LogWaitFeature
 		}
 	}
 	if !named || !needed {
@@ -275,7 +292,7 @@ func negotiateWait(ctx context.Context, b *Binding, need string, timeout time.Du
 		return nil, waitMuxProtocol("opener did not return a positive max_jobs")
 	}
 	take = true
-	return &waitNegotiation{conn: c, host: host, maxJobs: maxJobs}, nil
+	return &waitNegotiation{conn: c, host: host, maxJobs: maxJobs, logs: logs}, nil
 }
 
 func positiveWireInt(v any) (int64, bool) {
@@ -292,6 +309,7 @@ type waitMuxStream struct {
 	host    string
 	scope   *waitMuxBinding
 	maxJobs int64
+	logs    bool          // it carries log reads
 	done    chan struct{} // closed only after the failed or closed channel is reaped
 
 	writeMu     sync.Mutex // frames must be whole, and a cancel precedes reuse of its job slot
@@ -359,24 +377,38 @@ func (s *waitMuxStream) sendWait(ctx context.Context, request Request) (int64, <
 		s.mu.Unlock()
 		return 0, nil, err
 	}
-	job := Str(request.Fields["job"])
-	if s.jobs[job] || int64(len(s.pending)) >= s.maxJobs {
+	job, log := Str(request.Fields["job"]), request.Op == "job.log"
+	if log && !s.logs {
+		s.mu.Unlock()
+		return 0, nil, errNoLogWait
+	}
+	if !log && s.jobs[job] || int64(len(s.pending)) >= s.maxJobs {
 		s.mu.Unlock()
 		return 0, nil, &Refused{Code: "BACKPRESSURE", Detail: "job.wait.mux already holds this job or its maximum number of waits"}
 	}
 	id := s.next + 1
 	// Pre-encode before publishing an ID. Caller data that cannot be encoded
 	// must not damage the stream or leave a member waiting for a reply.
-	frame, err := json.Marshal(map[string]any{"op": "wait", "id": id, "job": job,
-		"seen_revision": request.Fields["seen_revision"], "timeout_ms": request.Fields["timeout_ms"]})
+	words := map[string]any{"op": "wait", "id": id, "job": job,
+		"seen_revision": request.Fields["seen_revision"], "timeout_ms": request.Fields["timeout_ms"]}
+	if log {
+		words = maps.Clone(request.Fields)
+		delete(words, "project")
+		words["op"], words["id"] = "log", id
+	}
+	frame, err := json.Marshal(words)
 	if err != nil || len(frame) > MaxFrameBytes {
 		s.mu.Unlock()
 		return 0, nil, waitMuxProtocol("job.wait is not an encodable frame within the size limit")
 	}
 	s.next = id
 	reply := make(chan waitResult, 1)
-	s.pending[id] = waitMember{job: job, reply: reply}
-	s.jobs[job] = true
+	if log {
+		s.pending[id] = waitMember{reply: reply} // readers of one log stand side by side, each at its own byte
+	} else {
+		s.pending[id] = waitMember{job: job, reply: reply}
+		s.jobs[job] = true
+	}
 	s.mu.Unlock()
 	s.writeFrame(json.RawMessage(frame))
 	return id, reply, nil

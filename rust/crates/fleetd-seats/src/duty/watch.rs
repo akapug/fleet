@@ -475,9 +475,15 @@ fn watch_command(plan: &Plan, logs: &Logs, events: &Events, stops: &fleetd_infra
     let (done_tx, done_rx) = mpsc::channel();
     let spawned = if pty {
         // The quoted command is opaque to script(1)'s argument builder, even if it contains "{log}".
-        Command::new(PTY_PROGRAM).args(["-q", "-f", "-e", "-c"]).arg(&line).arg(&logs.log).spawn()
+        let mut cmd = Command::new(PTY_PROGRAM);
+        cmd.args(["-q", "-f", "-e", "-c"]).arg(&line).arg(&logs.log);
+        fleetd_infra::nofile::restore_in_child(&mut cmd);
+        cmd.spawn()
     } else {
-        Command::new(&command[0]).args(&command[1..]).stdin(Stdio::inherit()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
+        let mut cmd = Command::new(&command[0]);
+        cmd.args(&command[1..]).stdin(Stdio::inherit()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        fleetd_infra::nofile::restore_in_child(&mut cmd);
+        cmd.spawn()
     };
     let mut child = match spawned {
         Ok(child) => child,

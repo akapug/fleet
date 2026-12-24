@@ -15,7 +15,7 @@ mod testwait;
 /// The duty this crate owns, as PLAN.md names it (the front's ledger and typed refusals read it).
 pub const DUTY: &str = "fab: jobs, nodes, placement, execution";
 
-pub mod accepts; pub mod client_cli; pub mod compiler_use; pub mod compute_options; pub mod console_follow; pub mod daemon; mod job_feed;
+pub mod accepts; pub mod client_cli; pub mod compiler_use; pub mod compute_options; pub mod console_follow; pub mod daemon; mod job_feed; mod job_log;
 pub mod write_rate;
 pub mod door_bridge; pub mod engine; pub mod fabd_node; pub mod fabd_state; pub mod incremental; pub mod job_tmp; pub mod jobmeter; pub mod kind_identity; pub mod programs;
 pub mod measured_speed;
@@ -24,6 +24,7 @@ mod own_cores;
 pub mod node_gc;
 pub mod node_gc_classes;
 pub mod event_ledger; pub mod gate_calm; pub mod job_kinds; pub mod grant_release; pub mod reserves; pub mod light_node; pub mod land_bridge;
+pub mod run_history;
 pub mod pass_overs;
 pub mod queue_waits;
 pub mod resource_meter;
@@ -31,7 +32,7 @@ pub mod retention; pub mod rows; pub mod spec_text;
 mod requirements;
 pub mod node_contact; pub mod node_drain; pub mod node_lifecycle; pub mod node_power; pub mod node_runner; pub mod mirror; pub mod placement_health; pub mod policy; pub mod probe;
 pub mod policy_file; pub mod project_config; pub mod site_settings; pub mod relay; pub mod route_read; pub mod scoreboard; pub mod server; pub mod sources; pub mod sqlite_store;
-pub mod start_use; pub mod steps; pub mod storage; pub mod store; pub mod test_options; pub mod wire; pub mod worktree;
+mod reds_first; pub mod start_use; pub mod storage; pub mod store; pub mod test_options; pub mod wire;
 
 pub use fleetd_infra::crypto::base64_encode;
 use crate::engine::{Executor, JobEngine, LocalProcessExecutor};
@@ -47,7 +48,6 @@ use crate::wire::{
     handle_connection, is_resend_safe, HelloRequest, HelloResponse, WireConfig,
     WireFrameError, WireStream, SERVER_BANNER,
 };
-use crate::worktree::WorktreeBroker;
 use fleetd_infra::accept::{AcceptLimits, Acceptor, AdmissionSlot, Peer};
 use fleetd_infra::crypto::sha256_hex;
 use fleetd_infra::duty::{Call, Duty, Refusal, Writes, WORDS_OP};
@@ -88,12 +88,13 @@ pub const DEFAULT_INPUT_RETENTION_MIN: u64 = 10080;
 /// input.store_min_free_gb (GiB): the inputs' disk keeps this free, never more than 3% of it
 /// (SourceStore::keep_disk_floor); an upload evicts unheld inputs to keep it, else refuses.
 pub const DEFAULT_INPUT_STORE_MIN_FREE_GB: u64 = 55;
-pub const DEFAULT_SCRATCH_MAX_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 pub const DEFAULT_DRAIN_POLL_MS: u64 = 25; pub const DEFAULT_DRAIN_WAIT_S: u64 = 30;
 pub const DEFAULT_MAX_CONNECTIONS: usize = 128; pub const DEFAULT_MAX_CONNECTIONS_PER_PRINCIPAL: usize = 64;
 pub const WAIT_MUX_OP: &str = "job.wait.mux"; pub const WAIT_MUX_FEATURE: &str = "job-wait-mux/1";
 pub const WAIT_MUX_FOLLOW_FEATURE: &str = "job-wait-mux-follow/1";
 pub const WAIT_MUX_HELD_FEATURE: &str = "job-wait-mux-held/1";
+/// A stream also follows logs: a `log` frame is answered once the job's log holds bytes past its offset or the job ended.
+pub const LOG_WAIT_FEATURE: &str = "job-log-wait/1";
 pub const DEFAULT_MAX_WAITS: usize = 64; pub const DEFAULT_CONN_STACK_BYTES: usize = 2 << 20;
 pub const DEFAULT_STOP_DRAIN_FRACTION: f64 = 1.0;
 /// service.stop_drain_s: one release-stop window for both listeners, as in the node's restart budget.
@@ -102,6 +103,8 @@ pub const DEFAULT_CONN_IO_TIMEOUT_MS: u64 = 120_000;
 pub const DEFAULT_FULL_REFUSAL_TIMEOUT_MS: u64 = 1_000;
 pub const DEFAULT_JOB_WAIT_MAX_MS: u64 = 30_000;
 pub const DEFAULT_DISPATCH_POLL_MS: u64 = 15_000; pub const DEFAULT_PACK_THREADS: u32 = 1;
+/// How many threads of one socket wait a few seconds for their next connection (`Acceptor::keep_threads`).
+const KEPT_CONN_THREADS: usize = 8;
 pub const DEFAULT_OBJECT_HAVES_MAX: usize = 0; pub const DEFAULT_LOG_PAGE_BYTES: usize = 1024 * 1024;
 /// `source.ancestor_haves_max`: how many of its tip's first-parent ancestors (tip~1, ~2, ~4,...) a client whose held haves are none of them ancestors of its tip may ask one source.check about; 0 asks none.
 pub const DEFAULT_ANCESTOR_HAVES_MAX: usize = 16;
@@ -120,13 +123,12 @@ pub const DEFAULT_PROBE_TIMEOUT_MS: u64 = 5_000; pub const DEFAULT_PROBE_INTERVA
 /// `node.first_probe_deadline_s`: every node has a completed probe this long after serve, or fabd logs it with its reason.
 /// Three probe bounds: the first sweep starts at serve and ends within one probe timeout.
 pub const DEFAULT_FIRST_PROBE_DEADLINE_MS: u64 = 15_000;
-pub const DEFAULT_WALL_RATIO_MAX_SAMPLES: usize = 512;
 pub const DEFAULT_ROOM_POST_MAX_BYTES: u64 = 4096; pub const DEFAULT_ROOM_SENDER_POSTS_PER_MIN: u64 = 30;
 pub const DEFAULT_ROOM_POSTS_PER_MIN: u64 = 60; pub const DEFAULT_ROOM_BACKLOG_MAX: u64 = 200;
 pub const DEFAULT_ROOM_PULL_MAX: u64 = 50; pub const DEFAULT_ROOM_FINAL_ACK_WINDOW_S: u64 = 300;
 pub const DEFAULT_LOCK_FILE_NAME: &str = "fabd.lock"; pub const DEFAULT_STATE_FILE_NAME: &str = "state.json";
 pub const DEFAULT_CONFIG_FILE_NAME: &str = "fabd.json";
-pub const DEFAULT_SOCKET_FILE_NAME: &str = "fabd.sock"; pub const DEFAULT_CLAIMS_FILE_NAME: &str = ".claims.json";
+pub const DEFAULT_SOCKET_FILE_NAME: &str = "fabd.sock";
 pub const DEFAULT_DISK_WORK_PATH: &str = "/work"; pub const DEFAULT_DISK_WORK_WARN_PCT: u64 = 90; pub const DEFAULT_DISK_WORK_REFUSE_PCT: u64 = 97;
 pub const DEFAULT_RANK_TIE_MARGIN: f64 = 0.2;
 /// placement.floor_reads_measured_speed: a speed floor reads the speed the ranking reads (declared x measured factor).
@@ -200,36 +202,13 @@ pub const DEFAULT_BOOK_ENDED_LIST_HOURS: u64 = 72;
 pub const DEFAULT_STARTUP_WAIT_MS: u64 = 20_000;
 pub const DEFAULT_CHILD_ENV_ALLOWLIST: &[&str] = &["PATH", "HOME", "LANG", "LC_ALL", "TERM", "TZ", "TMPDIR"];
 
-/// A caller-named path segment (project, repo, rev, worktree slot, scratch name) that stays one level under the
+/// A caller-named path segment (project, repo, rev) that stays one level under the
 /// root it is joined to: not empty, no separator, no `..`, not absolute (an absolute `join` replaces the root).
 pub fn path_segment(seg: &str) -> Result<&str, FabError> {
     if seg.is_empty() || seg.contains(['/', '\\', '\0']) || seg == "." || seg.contains("..") {
         return Err(FabError::bad_request(format!("invalid path segment '{seg}'")));
     }
     Ok(seg)
-}
-
-/// Join a single validated path segment under `root`, refusing symlinks or any resolved path
-/// that escapes `root`.
-pub fn confined_child_path(root: &Path, segment: &str) -> Result<PathBuf, FabError> {
-    let seg = path_segment(segment)?;
-    let canon_root = std::fs::canonicalize(root)?;
-    let candidate = canon_root.join(seg);
-    if let Ok(meta) = std::fs::symlink_metadata(&candidate) {
-        if meta.file_type().is_symlink() { return Err(FabError::bad_request(format!("path segment '{seg}' resolves through a symlink"))); }
-        let canon_cand = std::fs::canonicalize(&candidate)?;
-        if !canon_cand.starts_with(&canon_root) || canon_cand == canon_root { return Err(FabError::bad_request(format!("path segment '{seg}' escapes root"))); }
-    }
-    Ok(candidate)
-}
-
-/// Return the canonical path if `path` exists as a non-symlink strict descendant of `root`.
-/// Returns `None` if `path` is outside `root`, equals `root`, or is a symlink.
-pub fn confined_existing_path(root: &Path, path: &Path) -> Option<PathBuf> {
-    let (canon_root, meta) = (std::fs::canonicalize(root).ok()?, std::fs::symlink_metadata(path).ok()?);
-    if meta.file_type().is_symlink() { return None; }
-    let canon_path = std::fs::canonicalize(path).ok()?;
-    (canon_path.starts_with(&canon_root) && canon_path != canon_root).then_some(canon_path)
 }
 
 /// Whether a job is admitted to the land/p0 reserve slot (`land_priority` OR `priority` in `reserve_priorities`).
@@ -289,7 +268,7 @@ pub struct FabConfig {
     pub max_job_attempts: u32, pub default_job_timeout_secs: u64,
     pub job_wait_default_timeout_ms: u64,
     pub default_booking_ttl_secs: u64, pub booking_drain_max_secs: u64, pub default_state_lease_ttl_secs: u64,
-    pub input_blob_store_max_bytes: u64, pub input_max_bytes: u64, pub input_retention_min: u64, pub input_store_min_free_gb: u64, pub scratch_max_bytes: u64,
+    pub input_blob_store_max_bytes: u64, pub input_max_bytes: u64, pub input_retention_min: u64, pub input_store_min_free_gb: u64,
     pub drain_poll_ms: u64, pub drain_wait_s: u64,
     pub max_connections: usize, pub max_waits: usize, pub conn_stack_bytes: usize,
     pub stop_drain_fraction: f64, pub conn_io_timeout_ms: u64, pub full_refusal_timeout_ms: u64,
@@ -326,7 +305,7 @@ pub struct FabConfig {
     pub measured_gate_enabled: bool, pub reading_max_age_ms: u64,
     pub local_cgroup_root: Option<PathBuf>, pub local_executor_host: Option<String>,
     pub probe_timeout_ms: u64, pub probe_interval_ms: u64, pub probe_initial_delta_ms: u64, pub first_probe_deadline_ms: u64,
-    pub wall_ratio_max_samples: usize, pub auto_probe_on_serve: bool,
+    pub auto_probe_on_serve: bool,
     pub room_post_max_bytes: u64, pub room_sender_posts_per_min: u64,
     pub room_posts_per_min: u64, pub room_backlog_max: u64,
     pub room_pull_max: u64, pub room_final_ack_window_s: u64,
@@ -410,7 +389,7 @@ impl Default for FabConfig {
             max_job_attempts: DEFAULT_JOB_MAX_ATTEMPTS, default_job_timeout_secs: DEFAULT_JOB_TIMEOUT_SECS,
             job_wait_default_timeout_ms: DEFAULT_JOB_WAIT_DEFAULT_TIMEOUT_MS,
             default_booking_ttl_secs: DEFAULT_BOOKING_TTL_SECS, booking_drain_max_secs: DEFAULT_BOOKING_DRAIN_MAX_SECS, default_state_lease_ttl_secs: DEFAULT_STATE_LEASE_TTL_SECS,
-            input_blob_store_max_bytes: DEFAULT_INPUT_BLOB_STORE_MAX_BYTES, input_max_bytes: DEFAULT_INPUT_MAX_BYTES, input_retention_min: DEFAULT_INPUT_RETENTION_MIN, input_store_min_free_gb: DEFAULT_INPUT_STORE_MIN_FREE_GB, scratch_max_bytes: DEFAULT_SCRATCH_MAX_BYTES,
+            input_blob_store_max_bytes: DEFAULT_INPUT_BLOB_STORE_MAX_BYTES, input_max_bytes: DEFAULT_INPUT_MAX_BYTES, input_retention_min: DEFAULT_INPUT_RETENTION_MIN, input_store_min_free_gb: DEFAULT_INPUT_STORE_MIN_FREE_GB,
             drain_poll_ms: DEFAULT_DRAIN_POLL_MS, drain_wait_s: DEFAULT_DRAIN_WAIT_S,
             max_connections: DEFAULT_MAX_CONNECTIONS, max_waits: DEFAULT_MAX_WAITS,
             conn_stack_bytes: DEFAULT_CONN_STACK_BYTES, stop_drain_fraction: DEFAULT_STOP_DRAIN_FRACTION,
@@ -433,7 +412,7 @@ impl Default for FabConfig {
             reading_max_age_ms: DEFAULT_READING_MAX_AGE_MS, local_cgroup_root: None, local_executor_host: None,
             probe_timeout_ms: DEFAULT_PROBE_TIMEOUT_MS, probe_interval_ms: DEFAULT_PROBE_INTERVAL_MS,
             probe_initial_delta_ms: DEFAULT_PROBE_INITIAL_DELTA_MS, first_probe_deadline_ms: DEFAULT_FIRST_PROBE_DEADLINE_MS,
-            wall_ratio_max_samples: DEFAULT_WALL_RATIO_MAX_SAMPLES, auto_probe_on_serve: true,
+            auto_probe_on_serve: true,
             room_post_max_bytes: DEFAULT_ROOM_POST_MAX_BYTES, room_sender_posts_per_min: DEFAULT_ROOM_SENDER_POSTS_PER_MIN,
             room_posts_per_min: DEFAULT_ROOM_POSTS_PER_MIN, room_backlog_max: DEFAULT_ROOM_BACKLOG_MAX,
             room_pull_max: DEFAULT_ROOM_PULL_MAX, room_final_ack_window_s: DEFAULT_ROOM_FINAL_ACK_WINDOW_S,
@@ -735,7 +714,7 @@ enum ConnCred {
 
 pub struct FabService {
     config: FabConfig, store: Arc<Mutex<Box<dyn FabStore>>>, policy: Arc<PolicyEngine>, engine: Arc<JobEngine>,
-    sources: Arc<SourceStore>, storage: Arc<StorageManager>, worktree: Arc<WorktreeBroker>,
+    sources: Arc<SourceStore>, storage: Arc<StorageManager>,
     land_bridge: Option<Arc<dyn LandBridge>>, probe_runner: Arc<NodeProbeRunner>, node_runner: Arc<node_runner::NodeRunner>,
     draining: Arc<AtomicBool>, draining_refusals: Arc<(Mutex<u64>, Condvar)>,
     inventory_error: Mutex<Option<(String, String)>>,
@@ -833,8 +812,7 @@ impl FabService {
         std::fs::create_dir_all(&config.data_dir)?;
         let sources = Arc::new(SourceStore::new(config.data_dir.join("repos"), config.data_dir.join("inputs"), config.input_blob_store_max_bytes, config.state_file_mode)?
             .with_input_limits(config.input_max_bytes, config.input_retention_min, config.input_store_min_free_gb));
-        let storage = Arc::new(StorageManager::new(config.data_dir.join("scratch"), config.scratch_max_bytes)?);
-        let worktree = Arc::new(WorktreeBroker::new(config.data_dir.join("worktrees"), config.data_dir.join(DEFAULT_CLAIMS_FILE_NAME), Duration::from_millis(config.lock_wait_ms), Duration::from_millis(config.lock_poll_ms), config.state_file_mode)?);
+        let storage = Arc::new(StorageManager::new(config.data_dir.clone()));
         let store_arc = Arc::new(Mutex::new(store));
         let held_by = Arc::downgrade(&store_arc);
         sources.set_input_holds(Arc::new(move || {
@@ -861,7 +839,7 @@ impl FabService {
         let node_gc = Arc::new(node_gc::NodeGcBook::new(&config));
         let retention = Arc::new(retention::Retention::new(&config, Arc::clone(&store_arc), Arc::clone(&sources), fleetd_infra::time::clock_synced));
         let mut svc = Self {
-            config, store: store_arc, policy, engine, sources, storage, worktree, land_bridge, probe_runner, node_runner,
+            config, store: store_arc, policy, engine, sources, storage, land_bridge, probe_runner, node_runner,
             draining: Arc::new(AtomicBool::new(false)), draining_refusals: Arc::new((Mutex::new(0), Condvar::new())),
             inventory_error: Mutex::new(None),
             admission_closed: Arc::new(AtomicBool::new(false)), admission_reason: Arc::new(Mutex::new(None)),
@@ -974,7 +952,6 @@ impl FabService {
             engine: &self.engine,
             sources: &self.sources,
             storage: &self.storage,
-            worktree: &self.worktree,
             land_bridge: self.land_bridge.as_ref(),
             conn_accounting: &self.conn_accounting,
             writes_under_way: &self.writes_under_way,
@@ -1016,7 +993,6 @@ impl FabService {
     }
     pub fn sources(&self) -> Arc<SourceStore> { Arc::clone(&self.sources) }
     pub fn storage(&self) -> Arc<StorageManager> { Arc::clone(&self.storage) }
-    pub fn worktree(&self) -> Arc<WorktreeBroker> { Arc::clone(&self.worktree) }
     pub fn is_draining(&self) -> bool { self.draining.load(Ordering::SeqCst) }
     pub fn attach_gateway(&self, gw: Arc<door_bridge::GatewayDaemon>) {
         if let Ok(mut g) = self.gateway.lock() { *g = Some(gw); }
@@ -1285,26 +1261,28 @@ impl FabService {
 
     /// The waits of one `job.wait.mux` stream, all held at once. Each turn takes the store lock once for all it has to
     /// read, and between turns the stream sleeps: a waiting job costs a turn when it is asked for, when it changes and
-    /// when its timeout ends. Each turn judges the caller's key and standing again, and a change to them is a turn of its
+    /// when its timeout ends; a followed log (`job_log`) is looked at besides, without the store. Each turn judges the caller's key and standing again, and a change to them is a turn of its
     /// own: a credential revoked ends the waits it holds. The stream ends with its caller, at a drain, or after `wait.max_ms` with no wait on it.
     fn hold_waits<S: WireStream>(&self, stream: &mut S, mut waiter: job_feed::Waiter, actor: &str, cred: Option<&ConnCred>, project: &str, conn_limit: usize) -> Result<(), FabError> {
         // Naming a job makes nobody its follower: `follower` comes with the first look that finds the caller may read it.
-        struct Member<'a> { job: String, seen: Option<u64>, until: Instant, follower: Option<engine::FollowerGuard<'a>>, _charge: BucketGuard }
+        struct Member<'a> { job: String, seen: Option<u64>, until: Instant, follower: Option<engine::FollowerGuard<'a>>, log: Option<job_log::LogWait>, _charge: BucketGuard }
         let (width, max_frame, idle) = (self.config.wait_mux_max_jobs, self.config.max_frame_bytes, Duration::from_millis(self.config.job_wait_max_ms));
         let mut members: BTreeMap<u64, Member<'_>> = BTreeMap::new();
         let mut idle_until = Instant::now() + idle;
         waiter.vouch(self.engine.lock_store()?.snapshot(), actor);
         loop {
-            let turn = waiter.take(members.values().map(|m| m.until).min().unwrap_or(idle_until));
+            let next_look = members.values().any(|m| m.log.is_some()).then(|| Instant::now() + job_log::LOOK);
+            let turn = waiter.take(members.values().map(|m| m.until).chain(next_look).min().unwrap_or(idle_until));
             let now = Instant::now();
             if turn.over || self.is_draining() || (members.is_empty() && turn.frames.is_empty() && now >= idle_until) { return Ok(()); }
             let mut look: std::collections::BTreeSet<u64> = members.iter().filter(|(id, m)| m.until <= now || turn.ready.contains(*id)).map(|(id, _)| *id).collect();
-            let mut answers: Vec<(u64, Result<crate::store::JobRecord, FabError>)> = Vec::new();
+            let mut answers: Vec<(u64, Result<Value, FabError>)> = Vec::new();
+            let as_job = |job: &crate::store::JobRecord| json!({"job": crate::server::job_doc(job)});
             for frame in turn.frames {
                 let Some(id) = frame.get("id").and_then(Value::as_u64).filter(|i| *i > 0) else { return Ok(()) };
                 match frame.get("op").and_then(Value::as_str) {
                     Some("cancel") => { waiter.unwatch(id); members.remove(&id); look.remove(&id); }
-                    Some("wait") if !members.contains_key(&id) => {
+                    Some(op @ ("wait" | "log")) if !members.contains_key(&id) => {
                         let Some(job) = frame.get("job").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
                             answers.push((id, Err(FabError::bad_request("missing job"))));
                             continue;
@@ -1317,9 +1295,13 @@ impl FabService {
                             Ok(g) => g,
                             Err(e) => { answers.push((id, Err(e))); continue; }
                         };
+                        let log = match (op == "log").then(|| job_log::LogWait::asked(&frame)).transpose() {
+                            Ok(log) => log,
+                            Err(e) => { answers.push((id, Err(e))); continue; }
+                        };
                         let seen = frame.get("seen_revision").and_then(Value::as_u64);
-                        let timeout_ms = frame.get("timeout_ms").and_then(Value::as_u64).unwrap_or(self.config.job_wait_default_timeout_ms).min(self.config.job_wait_max_ms);
-                        members.insert(id, Member { job: job.to_owned(), seen, until: now + Duration::from_millis(timeout_ms), follower: None, _charge: charge });
+                        let timeout_ms = frame.get(if op == "log" { "wait_ms" } else { "timeout_ms" }).and_then(Value::as_u64).unwrap_or(self.config.job_wait_default_timeout_ms).min(self.config.job_wait_max_ms);
+                        members.insert(id, Member { job: job.to_owned(), seen, until: now + Duration::from_millis(timeout_ms), follower: None, log, _charge: charge });
                         look.insert(id);
                     }
                     _ => return Ok(()),
@@ -1344,15 +1326,23 @@ impl FabService {
                                 None => Err(FabError::forbidden("DENIED")),
                                 Some(job) if job.state.is_terminal() => {
                                     if let Some(follower) = &mut m.follower { follower.terminal = true; }
-                                    Ok(job.clone())
+                                    if let Some(log) = &mut m.log { log.job = Some(job.clone()); continue; }
+                                    Ok(as_job(job))
                                 }
                                 Some(job) => {
                                     m.follower.get_or_insert_with(|| self.engine.follow(job_id));
+                                    if let Some(log) = &mut m.log {
+                                        // Read again when the record changes: its attempt may be another, or it ended.
+                                        log.job = Some(job.clone());
+                                        waiter.unwatch(id);
+                                        waiter.watch(guard.snapshot(), id, job_id, Some(job.revision));
+                                        continue;
+                                    }
                                     if m.seen == Some(job.revision) && m.until > now {
                                         waiter.watch(guard.snapshot(), id, job_id, m.seen);
                                         continue;
                                     }
-                                    Ok(job.clone())
+                                    Ok(as_job(job))
                                 }
                             }
                         }
@@ -1360,11 +1350,18 @@ impl FabService {
                     answers.push((id, answer));
                 }
             }
+            if stands.is_ok() {
+                // After the store's lock: a log is read from its file here, and a job read as ended has its whole log there.
+                for (id, m) in &mut members {
+                    let Some(log) = &mut m.log else { continue };
+                    if let Some(answer) = log.look(&self.engine, &self.config, m.until <= now) { answers.push((*id, answer)); }
+                }
+            }
             for (id, answer) in answers {
                 waiter.unwatch(id);
                 members.remove(&id);
                 let reply = match answer {
-                    Ok(job) => json!({"id": id, "ok": true, "job": crate::server::job_doc(&job)}),
+                    Ok(mut said) => { said["id"] = json!(id); said["ok"] = json!(true); said }
                     Err(e) => json!({"id": id, "ok": false, "error": e.code.as_str(), "detail": e.message}),
                 };
                 if wire::write_frame(stream, &reply, max_frame).is_err() { return Ok(()); }
@@ -1398,7 +1395,7 @@ impl FabService {
         let (wire_cfg, writer_epoch, draining) = (self.config.wire_config(), self.writer_epoch()?, self.is_draining());
         let conn_limit = self.config.max_connections_per_principal.min(self.config.max_connections.saturating_sub(1).max(1));
         let mut features = vec!["proto:1".into(), "idempotency:fabd-canon/1".into(), "raw-streams".into(), "relay".into()];
-        if self.config.wait_mux_max_jobs > 0 { features.extend([WAIT_MUX_FEATURE.into(), WAIT_MUX_FOLLOW_FEATURE.into(), WAIT_MUX_HELD_FEATURE.into()]); }
+        if self.config.wait_mux_max_jobs > 0 { features.extend([WAIT_MUX_FEATURE.into(), WAIT_MUX_FOLLOW_FEATURE.into(), WAIT_MUX_HELD_FEATURE.into(), LOG_WAIT_FEATURE.into()]); }
         features.push(gate_calm::PLACEMENT_QUIET_FEATURE.into());
         features.push(job_kinds::FEATURE.into());
         features.push(server::SUBMIT_FIELDS_CLOSED_FEATURE.into());
@@ -1480,6 +1477,7 @@ impl FabService {
         let mut limits = self.config.accept_limits();
         limits.thread_name = "fabd-bridge".to_owned();
         let acceptor = Acceptor::bind(bridge_sock.to_path_buf(), limits).map_err(FabError::internal)?;
+        acceptor.keep_threads(KEPT_CONN_THREADS);
         {
             let mut guard = self.bridge_acceptor.lock().map_err(|_| FabError::internal("bridge acceptor lock poisoned"))?;
             *guard = Some(Arc::clone(&acceptor));
@@ -1528,6 +1526,7 @@ impl FabService {
         }
         let acceptor = Acceptor::bind(sock_path.to_path_buf(), self.config.accept_limits())
             .map_err(FabError::internal)?;
+        acceptor.keep_threads(KEPT_CONN_THREADS);
         {
             let mut guard = self
                 .acceptor
@@ -1671,7 +1670,6 @@ impl Duty for FabService {
     fn census(&self) -> Vec<fleetd_infra::heap::Reading> {
         let mut out = self.engine.census();
         out.push(self.sources.census());
-        out.push(self.storage.census());
         out.push(fleetd_infra::heap::Reading::new("fab.conn_accounting", "lib.rs:ConnAccounting", "open connections").read(&self.conn_accounting, |r, conns| {
             r.entries(conns.principal_conns.len() + conns.job_waits.len())
                 .bytes(fleetd_infra::heap::bytes_of(&conns.principal_conns) + fleetd_infra::heap::bytes_of(&conns.job_waits))

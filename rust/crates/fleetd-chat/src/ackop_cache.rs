@@ -171,7 +171,7 @@ impl IncrementalFold for OwnerRecordIndex {
             let seat_idx = intern_str(
                 &mut self.seats,
                 &mut self.seat_ids,
-                rstr(&obj, "seat").filter(|s| !s.is_empty()),
+                fleetd_infra::ownerwords::sent_to(&obj).or(rstr(&obj, "seat").filter(|s| !s.is_empty())),
             );
             let sess_idx = intern_str(&mut self.sessions, &mut self.session_ids, rstr(&obj, "session"));
             let pair = (seat_idx, sess_idx);
@@ -236,7 +236,7 @@ impl OwnerRecordIndex {
                             None
                         }
                     });
-                    owner == Some(seat)
+                    owner.is_some_and(|owner| owner.eq_ignore_ascii_case(seat))
                 });
                 if !hit {
                     continue;
@@ -675,6 +675,21 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::io::Write;
+
+    /// A private message from his console is closed by its short id at the seat he sent it to.
+    #[test]
+    fn a_console_message_is_found_at_the_seat_he_sent_it_to() {
+        let root = std::env::temp_dir().join(format!("g5-ackop-sent-to-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let record = root.join("owner-words.jsonl");
+        let row = |id: &str, device: &str, to: Option<&str>| json!({"id": id, "seat": null, "session": null, "to": to, "speaker_by": "console", "device": device, "text": "x"}).to_string() + "\n";
+        fs::write(&record, [row("aaaaaa-1", "device", Some("Seat-A")), row("bbbbbb-1", "hub", Some("seat-a")), row("cccccc-1", "device", None)].concat()).unwrap();
+        let at = |id: &str, seat: &str| owner_matches(&record, id, Some((seat, &DirectiveActs::default()))).unwrap().len();
+        let found = [at("aaaaaa", "seat-a"), at("aaaaaa", "seat-b"), at("bbbbbb", "seat-a"), at("cccccc", "seat-a")];
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(found, [1, 0, 0, 0]);
+    }
 
     #[test]
     fn g2_ackop_owner_record_and_directives_incremental_cache() {

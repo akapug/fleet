@@ -412,7 +412,7 @@ fn tokens_in(lines: &[String]) -> Option<i64> {
     None
 }
 
-fn context_window(record: &Map<String, Value>, k: &Knobs, observed: i64) -> (i64, String) {
+fn context_window(global: &Path, record: &Map<String, Value>, k: &Knobs, observed: i64) -> (i64, String) {
     let mut passed = Vec::new();
     let said = |why: &str, passed: &[String]| std::iter::once(why.to_owned()).chain(passed.iter().cloned()).collect::<Vec<_>>().join("; ");
     let held = record.get("context_window").and_then(Value::as_i64).filter(|n| *n > 0);
@@ -422,6 +422,10 @@ fn context_window(record: &Map<String, Value>, k: &Knobs, observed: i64) -> (i64
         } else {
             return (held, said("the record's window", &passed));
         }
+    }
+    if let Some((n, source)) = super::window_said(global, record, text(record, "seat").unwrap_or_default()) {
+        if observed <= n { return (n, said(&source, &passed)); }
+        passed.push(format!("{source} window {n} is below the observed {}k: not binding", (observed as f64 / 1000.0).round() as i64));
     }
     let model = text(record, "model");
     let named = model.and_then(|m| named_window(k, m));
@@ -440,7 +444,7 @@ fn same_live_window(global: &Path, record: &Map<String, Value>, model: &str, tok
     if resolve(global, record, model, k, false).1.is_none() {
         return (None, "the account's accepted-model caches do not name the target".into());
     }
-    let (bound, provenance) = context_window(record, k, tokens);
+    let (bound, provenance) = context_window(global, record, k, tokens);
     if bound >= tokens {
         return (Some(bound), format!("the live session's effective window for {live} ({provenance})"));
     }

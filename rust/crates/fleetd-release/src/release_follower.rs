@@ -84,6 +84,10 @@ pub struct ReleaseFollowerSettings {
     /// flip after the watch replays a finished build (`release.follow.prebuild_during_watch`).
     #[serde(default = "prebuild_default")]
     pub prebuild_during_watch: bool,
+    /// How much older than main's tip a commit may be that the watch's pre-build takes instead, because the landing engine
+    /// asked the whole test list of it (`release.follow.listed_reach_s`, [`listed_head`]); 0 takes the tip.
+    #[serde(default)]
+    pub listed_reach_s: u64,
     /// The fleet global dir whose seat config the release selected by every green flip converges with its own binary
     /// ([`converge_homes`]: hook rows, agy's shared hooks file, skills links, role recipes, guides and harness keys); None
     /// converges nothing.
@@ -753,25 +757,28 @@ impl RealHost<'_> {
             Ok(c) => c,
             Err(e) => return (-1, format!("{first}: {e}")),
         };
-        // Read into a shared buffer: a member that outlives the command can hold the pipe open, and what was said still counts.
-        let drain = |r: Option<Box<dyn Read + Send>>| {
+        let prog = std::path::Path::new(first).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| first.clone());
+        let drain = |r: Option<Box<dyn Read + Send>>, tag: &str| {
             let said = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let into = said.clone();
+            let name = format!("release-cmd-{tag}:{prog}");
             let reader = std::thread::spawn(move || {
-                let (Some(mut r), mut buf) = (r, [0u8; 8192]) else { return };
-                loop {
-                    match r.read(&mut buf) {
-                        Ok(0) => return,
-                        Ok(k) => into.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&buf[..k]),
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                        Err(_) => return,
+                fleetd_infra::dutyio::fold(&name, move || {
+                    let (Some(mut r), mut buf) = (r, [0u8; 8192]) else { return };
+                    loop {
+                        match r.read(&mut buf) {
+                            Ok(0) => return,
+                            Ok(k) => into.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&buf[..k]),
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                            Err(_) => return,
+                        }
                     }
-                }
+                });
             });
             (said, reader)
         };
-        let out = drain(child.stdout.take().map(|r| Box::new(r) as Box<dyn Read + Send>));
-        let err = drain(child.stderr.take().map(|r| Box::new(r) as Box<dyn Read + Send>));
+        let out = drain(child.stdout.take().map(|r| Box::new(r) as Box<dyn Read + Send>), "out");
+        let err = drain(child.stderr.take().map(|r| Box::new(r) as Box<dyn Read + Send>), "err");
         let deadline = std::time::Instant::now() + fleetd_infra::time::safe_duration_secs(limit_s as f64);
         // The leader is reaped last: until then its pid names its group and nothing else.
         let ended = loop {
@@ -831,7 +838,7 @@ pub struct FollowState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watch: Option<Watch>,
     /// How each recent post-flip watch ended (release_follow_watch::WatchEnd, oldest first). A later flip keeps it: the
-    /// export follow takes the newest release whose watch passed from it, and the lag page reads the live release's pass.
+    /// question which release may go out (`source`) goes by it, and the lag page reads the live release's pass.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub watch_ends: Vec<release_follow_watch::WatchEnd>,
     /// Pages the land lead has not taken yet, by key: each is tried again on every tick, says why it did not arrive, and
@@ -2143,7 +2150,23 @@ fn taken_out(message: &str) -> Result<Option<String>, String> {
         .map(|(commit, _)| Some(commit.to_owned())).ok_or_else(|| format!("its change {change:.80} names no commit"))
 }
 
-/// While the watch holds an ordinary follow, main's tip is built (release.follow.prebuild_during_watch): its release
+/// The newest commit of main ahead of live, at most release.follow.listed_reach_s older than the tip, that the landing engine
+/// asked the whole test list of and that nothing failed on yet. It asks that of one head at a time, so the tip nearly always
+/// lies between two of them and no release of it is ever known to be whole (`source`). A preference and never a wait: None, or
+/// anything that does not read, leaves the tip.
+fn listed_head(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &FollowState, live: &str, tip: &str, now: u64) -> Option<String> {
+    if s.listed_reach_s == 0 { return None; }
+    let log = fleetd_land::project::Kept::read(&s.land_settings).ok()?.log;
+    let said = git(host, &s.repo, &["log", "--first-parent", "--format=%H %ct", &format!("{live}..{tip}")]).ok()?;
+    let rows: Vec<(&str, u64)> = said.lines().filter_map(|l| l.split_once(' ')).filter_map(|(c, at)| Some((c, at.parse().ok()?))).collect();
+    let oldest = rows.first()?.1.saturating_sub(s.listed_reach_s);
+    let near: Vec<String> = rows.iter().take_while(|(_, at)| *at >= oldest).map(|(c, _)| (*c).to_owned()).collect();
+    let stands = fleetd_land::answered::on(&log, &near, now.saturating_mul(1000)).ok()?;
+    near.into_iter().find(|c| stands.get(c).is_some_and(|t| t.red.is_empty()) && !state.tried.contains(c)
+        && matches!(reverted_since(host, &s.repo, live, c, tip), Ok(None)) && matches!(carries_live(host, &s.repo, live, c), Ok(true)))
+}
+
+/// While the watch holds an ordinary follow, main's tip, or the head near it that [`listed_head`] prefers, is built (release.follow.prebuild_during_watch): its release
 /// build is submitted detached under the key the follow's own build replays and never waited on, so the watch keeps its tick
 /// rhythm and the flip after it replays a finished job. Nothing is staged, swapped or linked: one release is still judged at
 /// a time. `enabled`, `carries_live`, `state.tried` and `min_behind` gate it. A pre-build the state still names is kept
@@ -2155,7 +2178,10 @@ fn prebuild(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &mut Follow
     if let Some(p) = &state.prebuild {
         return format!("; {} pre-built meanwhile ({})", short(&p.sha), p.job.as_deref().unwrap_or("already staged"));
     }
-    if tip == live || state.tried.contains(tip) { return String::new(); }
+    if tip == live { return String::new(); }
+    let listed = listed_head(s, host, state, live, tip, now);
+    let (tip, taken) = listed.as_ref().map_or((tip, ""), |h| (h.as_str(), ": the landing engine asked every test of it"));
+    if state.tried.contains(tip) { return String::new(); }
     if main != tip {
         match carries_live(host, &s.repo, live, tip) {
             Ok(true) => {}
@@ -2186,7 +2212,7 @@ fn prebuild(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &mut Follow
             Err(e) => return format!("; the pre-build of {} did not submit ({e}): the next tick submits it again", short(tip)),
         }
     };
-    let said = format!("; pre-building {} meanwhile ({}, release.follow.prebuild_during_watch)", short(tip), job.as_deref().unwrap_or("already staged"));
+    let said = format!("; pre-building {} meanwhile ({}, release.follow.prebuild_during_watch){taken}", short(tip), job.as_deref().unwrap_or("already staged"));
     state.prebuild = Some(Prebuild { sha: tip.to_owned(), job, at: now, watched: live.to_owned() });
     said
 }
@@ -2494,7 +2520,7 @@ fn lag_clock(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &mut Follo
 /// Both clocks take the same page lock here. Only the follower persists its end-of-tick reading;
 /// the independent timer shares only arrival times and episode memory with the follower.
 fn release_lag(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &mut FollowState, facts: FollowFact, now: u64) -> String {
-    use crate::releaselag::{evaluate_lag_waiting, plan_page, read_page_memory, LagInput, PageMemory, PageStep, Waiting};
+    use crate::releaselag::{evaluate_lag, plan_page, read_page_memory, LagInput, PageMemory, PageStep, Waiting};
     let now_i = i64::try_from(now).unwrap_or(i64::MAX);
     let (LagReading { live, tip, behind, oldest: arrival, newest }, _page) = match lag_reading(s, host, state, now_i) {
         Ok(r) => r,
@@ -2510,7 +2536,7 @@ fn release_lag(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &mut Fol
         live: live.clone(), arrival_at: arrival, newest_at: newest, now: now_i, facts,
         behind: Some(behind),
     };
-    let lag = evaluate_lag_waiting(&input, &s.lag.settings(s, bar), Waiting {
+    let lag = evaluate_lag(&input, &s.lag.settings(s, bar), Waiting {
         since: waiting.as_ref().map(|w| i64::try_from(w.since).unwrap_or(i64::MAX)),
         stood: waiting.as_ref().and_then(|w| w.stood.as_ref()).map(|(sha, _)| sha.as_str()), bar: &words,
     });
@@ -2932,14 +2958,14 @@ fn pinned_client(wt: &Path) -> Result<PathBuf, String> {
 /// Reconcile `<rel>/artifact-manifest.json` after staging or before flipping a preexisting release:
 /// - Missing manifest: write a verified `door::ArtifactManifest` (`fleet-artifact-content-v1`).
 /// - Hand-minted `schema: 1` manifest (from `scripts/stage-fleetd`): verify `commit == sha`, preserve
-///   `tree`, `package_version`, `staged_by`, and any explicit `home_repo`, and atomically upgrade to
+///   `tree`, `package_version`, `staged_by`, `no_checks_program` and any explicit `home_repo`, and atomically upgrade to
 ///   `fleet-artifact-content-v1` with full `record_digests` and `tree_digest`.
 /// - Any other preexisting manifest: verify via `door::verify_artifact` and require `report.sha == sha`
 ///   (refusing tampered trees, symlinks, unknown schemas, and wrong-sha manifests).
 fn reconcile_manifest(
     rel: &Path,
     sha: &str,
-    default_repo: &Path,
+    default_repo: Option<&Path>,
     freshly_staged: bool,
     now: u64,
 ) -> Result<(), String> {
@@ -2951,7 +2977,7 @@ fn reconcile_manifest(
                 rel,
                 sha,
                 crate::door::Channel::Prod,
-                Some(default_repo),
+                default_repo,
                 BTreeMap::new(),
                 &door_settings,
                 now,
@@ -2980,13 +3006,9 @@ fn reconcile_manifest(
                     ));
                 }
                 let mut extra = BTreeMap::new();
-                for key in ["tree", "package_version", "staged_by"] {
-                    if let Some(val) = doc
-                        .get(key)
-                        .and_then(serde_json::Value::as_str)
-                        .filter(|s| !s.is_empty())
-                    {
-                        extra.insert(key.to_owned(), serde_json::Value::String(val.to_owned()));
+                for key in ["tree", "package_version", "staged_by", "no_checks_program"] {
+                    if let Some(val) = doc.get(key).filter(|v| v.as_bool() == Some(true) || v.as_str().is_some_and(|s| !s.is_empty())) {
+                        extra.insert(key.to_owned(), val.clone());
                     }
                 }
                 let home_override = doc
@@ -2994,12 +3016,12 @@ fn reconcile_manifest(
                     .and_then(serde_json::Value::as_str)
                     .filter(|s| !s.is_empty())
                     .map(PathBuf::from);
-                let home_repo = home_override.as_deref().unwrap_or(default_repo);
+                let home_repo = home_override.as_deref().or(default_repo);
                 crate::door::write_staged_manifest(
                     rel,
                     sha,
                     crate::door::Channel::Prod,
-                    Some(home_repo),
+                    home_repo,
                     extra,
                     &door_settings,
                     now,
@@ -3023,6 +3045,24 @@ fn reconcile_manifest(
                 }
                 Ok(())
             }
+        }
+    }
+}
+
+/// `fleetd release-manifest DIR`: what the follower does to a release it staged, for one scripts/install has just unpacked or
+/// built. DIR is named after its commit.
+pub fn manifest_cli(args: &[String]) -> i32 {
+    let [dir] = args else {
+        eprintln!("usage: fleetd release-manifest DIR");
+        return 2;
+    };
+    let rel = Path::new(dir);
+    let sha = rel.file_name().unwrap_or_default().to_string_lossy();
+    match reconcile_manifest(rel, &sha, None, true, fleetd_infra::time::now_epoch() as u64) {
+        Ok(()) => 0,
+        Err(why) => {
+            eprintln!("fleetd release-manifest: {why}");
+            1
         }
     }
 }
@@ -3112,7 +3152,7 @@ fn follow_in(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedL
     } else {
         false
     };
-    reconcile_manifest(&rel, sha, s.repo.as_path(), freshly_staged, now)?;
+    reconcile_manifest(&rel, sha, Some(s.repo.as_path()), freshly_staged, now)?;
     require_route_scheduler_guard(s, host, &rel)?;
     // No <release>/fleetd -> bin/fleetd link: a --client release's fleetd/ is its catalog directory, and the front runs
     // bin/fleetd by its full path.
@@ -3585,14 +3625,16 @@ mod tests {
     /// A red that comes after the next switch is still its release's red.
     #[test]
     fn a_release_proof_red_after_the_next_switch_is_paged() {
-        use crate::release_follow_proof::{converge, ReleaseProof};
+        use crate::release_follow_proof::{converge, ReleaseProof, RECORD};
         let (root, s, [a, b, _]) = proof_estate("late");
         let (mut host, mut state) = (ProofUnits(Vec::new()), ReleaseProof::default());
         let mut step = |live: &str, now: u64| converge(&s, &mut host, &mut state, &root, live, now, &mut |_| Ok(()));
         step(&a, 1_000);
         proof_row(&root, &a, 1_500, "red");
+        std::fs::write(root.join(RECORD).with_extension("log"), "FAIL reach\nWHOSE a.rs: ada, 0123abc a change\n").unwrap();
         let page = step(&b, 2_000).1.expect("the red of a, with b live");
         assert!(page.0 == a && page.1.contains("went red") && page.1.contains("job_1"), "{page:?}");
+        assert!(page.1.ends_with("; whose: a.rs: ada, 0123abc a change"), "{page:?}");
         assert!(step(&b, 3_000).0.contains("started"));
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -3780,6 +3822,7 @@ mod tests {
             front_state_root: root.join("front-state"),
             watch: WatchSettings::off(),
             prebuild_during_watch: true,
+            listed_reach_s: 1200,
             build_min_cores: BUILD_MIN_CORES_DEFAULT,
             build_strict: BUILD_STRICT_DEFAULT.to_owned(),
             build_priority: BUILD_PRIORITY_DEFAULT.to_owned(),
@@ -4293,8 +4336,6 @@ mod tests {
         let mut state = FollowState { last_flip_at: Some(NOW - 2000), ..FollowState::default() };
         let w = watch_on(OLD, MISSING, NOW - 1900);
         release_follow_watch::record_end(&mut state.watch_ends, &w, NOW - 600, WatchOutcome::Passed);
-        let blind = FollowState { watch_ends: vec![release_follow_watch::WatchEnd { outcome: WatchOutcome::NotJudged, ..state.watch_ends[0].clone() }], ..FollowState::default() };
-        assert_eq!(release_follow_watch::passed_newest_first(&blind.watch_ends).count(), 0);
         // An ordinary flip OLD -> LIVE: no watch was open, so nothing is cut, and OLD's pass stays recorded.
         state.last_flip_at = Some(NOW - 500);
         let off = bare_settings();
@@ -4305,7 +4346,6 @@ mod tests {
         arm_watch(&off, &mut state, Some(watch_on(TIP, LIVE, NOW - 50)), NOW - 50);
         let ends: Vec<_> = state.watch_ends.iter().map(|e| (e.sha.as_str(), e.outcome)).collect();
         assert_eq!(ends, vec![(OLD, WatchOutcome::Passed), (LIVE, WatchOutcome::Cut)]);
-        assert_eq!(release_follow_watch::passed_newest_first(&state.watch_ends).map(|e| e.sha.as_str()).collect::<Vec<_>>(), vec![OLD]);
         assert_eq!(state.watch.as_ref().map(|w| w.sha.as_str()), Some(TIP));
         // A recovery replaying that flip re-arms the same watch: nothing is cut.
         arm_watch(&off, &mut state, Some(watch_on(TIP, LIVE, NOW - 50)), NOW);
@@ -5226,14 +5266,7 @@ Land-Record: {"change":"undo {gone} of undo {landed} of lane/bad-1223","author":
         );
     }
 
-    // danger: release: release_follower::arrivals drops compact catalog-indexed Landed rows when chosen holds integer indices
-    #[test]
-    fn arrivals_reads_mixed_legacy_and_compact_landed_rows() {
-        use fleetd_land::kinds::{Answer, ChangeId, Check, Landed, Oid, Place, Proof, TestId, Touched};
-        use fleetd_land::log::{Entry, Event, Log, Rows};
-
-        let root = test_dir();
-        let log_path = root.join("toy.jsonl");
+    fn toy_landing(root: &Path, log_path: &Path) -> PathBuf {
         let settings_path = root.join("toy.json");
         let settings = serde_json::json!({
             "project": {
@@ -5250,6 +5283,50 @@ Land-Record: {"change":"undo {gone} of undo {landed} of lane/bad-1223","author":
             }
         });
         std::fs::write(&settings_path, settings.to_string()).unwrap();
+        settings_path
+    }
+
+    /// danger: release: what goes to the public needs a whole answer of its own, and a build of main's tip, which lies
+    /// between two of the heads the engine asks every test of, never has one.
+    #[test]
+    fn the_watch_builds_the_newest_head_whose_tests_were_all_asked_and_the_tip_where_none_is_near() {
+        const LISTED: &str = "7777777777777777777777777777777777777777";
+        struct MainHost { listed_at: u64, inner: PrebuildHost }
+        impl Host for MainHost {
+            fn run(&mut self, argv: &[String], cwd: &Path) -> (i32, String) {
+                if argv.iter().any(|a| a == "--first-parent") && argv.iter().any(|a| a == "log") {
+                    return (0, format!("{TIP} {}\n{LISTED} {}\n", NOW - 10, self.listed_at));
+                }
+                self.inner.run(argv, cwd)
+            }
+            fn sleep(&mut self, _: u64) {}
+            front_process!(inner);
+        }
+        for (answer, listed_at, takes) in [("passed", NOW - 1200, LISTED), ("passed", NOW - 1300, TIP), ("failed", NOW - 1200, TIP)] {
+            let root = test_dir();
+            let (log, place) = (root.join("toy.jsonl"), serde_json::json!({"commit": LISTED, "tree": LISTED, "parent": LIVE}));
+            let test = serde_json::json!(["part", "suite", "one"]);
+            let rows = [serde_json::json!({"listed": {"place": place, "reads": [[test, null]]}}),
+                serde_json::json!({"answered": {"check": {"test": test}, "place": place, "answer": answer, "runner": "r", "job": "j", "started_ms": 1, "ended_ms": 2, "core_ms": 1}})];
+            let text: String = rows.iter().enumerate().map(|(n, e)| format!("{}\n", serde_json::json!({"seq": n + 1, "at_ms": listed_at * 1000, "event": e}))).collect();
+            let s = ReleaseFollowerSettings { land_settings: toy_landing(&root, &log), ..watched(&root) };
+            std::fs::write(&log, text).unwrap();
+            let mut host = MainHost { listed_at, inner: PrebuildHost { tip: TIP, ..PrebuildHost::new(LIVE) } };
+            let said = run_tick(&s, &mut host, NOW).expect("the watch holds");
+            assert_eq!(load_state(&s.estate_root.join("follow-state.json")).unwrap().prebuild.map(|p| p.sha).as_deref(), Some(takes), "{answer}: {said}");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    // danger: release: release_follower::arrivals drops compact catalog-indexed Landed rows when chosen holds integer indices
+    #[test]
+    fn arrivals_reads_mixed_legacy_and_compact_landed_rows() {
+        use fleetd_land::kinds::{Answer, ChangeId, Check, Landed, Oid, Place, Proof, TestId, Touched};
+        use fleetd_land::log::{Entry, Event, Log, Rows};
+
+        let root = test_dir();
+        let log_path = root.join("toy.jsonl");
+        let settings_path = toy_landing(&root, &log_path);
 
         let oid = |c: char| Oid::try_from(c.to_string().repeat(40)).unwrap();
         let place = |c: char, p: char| Place { commit: oid(c), tree: oid(c), parent: oid(p) };

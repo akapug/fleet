@@ -99,6 +99,130 @@ impl FileStamp {
     }
 }
 
+/// Head+tail byte fingerprint verifying that a growing append-only file kept its previously read prefix intact.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AppendProbe {
+    pub stamp: FileStamp,
+    pub read_to: u64,
+    head: Vec<u8>,
+    tail: Vec<u8>,
+}
+
+fn read_head_tail(file: &mut fs::File, read_to: u64) -> io::Result<(Vec<u8>, Vec<u8>)> {
+    let n = (read_to as usize).min(AppendProbe::BYTES);
+    if n == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let mut head = vec![0u8; n];
+    file.seek(SeekFrom::Start(0))?;
+    file.read_exact(&mut head)?;
+    if read_to <= AppendProbe::BYTES as u64 {
+        return Ok((head.clone(), head));
+    }
+    let mut tail = vec![0u8; n];
+    file.seek(SeekFrom::Start(read_to - n as u64))?;
+    file.read_exact(&mut tail)?;
+    Ok((head, tail))
+}
+
+impl AppendProbe {
+    const BYTES: usize = 64;
+
+    /// Snapshot head+tail bytes of `[0..read_to]` on `file` beside `stamp`.
+    pub fn capture(file: &mut fs::File, stamp: FileStamp, read_to: u64) -> io::Result<Self> {
+        let (head, tail) = read_head_tail(file, read_to)?;
+        Ok(Self { stamp, read_to, head, tail })
+    }
+
+    /// True if `file` (at `post_stamp`) still holds the exact prefix `[0..self.read_to]` previously folded.
+    pub fn prefix_matches(&self, file: &mut fs::File, post_stamp: FileStamp) -> bool {
+        self.read_to > 0
+            && self.stamp.dev == post_stamp.dev
+            && self.stamp.ino == post_stamp.ino
+            && post_stamp.len >= self.read_to
+            && (post_stamp.len > self.read_to || post_stamp == self.stamp)
+            && read_head_tail(file, self.read_to)
+                .ok()
+                .is_some_and(|(h, t)| h == self.head && t == self.tail)
+    }
+}
+
+#[derive(Clone)]
+struct AppendLogEntry<T> {
+    path: PathBuf,
+    probe: AppendProbe,
+    state: T,
+}
+
+/// Bounded LRU cache for append-only logs holding a folded prefix `T` keyed by `(path, AppendProbe)`.
+pub struct AppendLogCache<T> {
+    cap: usize,
+    entries: Mutex<Vec<AppendLogEntry<T>>>,
+}
+
+impl<T: Clone> AppendLogCache<T> {
+    pub fn new(cap: usize) -> Self {
+        Self { cap: cap.max(1), entries: Mutex::new(Vec::new()) }
+    }
+
+    /// Return the cached state if `path` is settled on disk and matches the cached stamp (zero file reads).
+    pub fn settled_hit(&self, path: &Path) -> Option<T> {
+        let stamp = FileStamp::of_file(path)?;
+        if !stamp.settled() {
+            return None;
+        }
+        let mut held = self.entries.lock().ok()?;
+        let pos = held.iter().position(|e| e.path == path && e.probe.stamp == stamp)?;
+        let state = held[pos].state.clone();
+        touch(&mut held, pos);
+        Some(state)
+    }
+
+    /// Resume from a verified prefix on an already-opened regular file (`post_stamp`):
+    /// `Ok(state)` when the cached prefix already covers `post_stamp.len`, else `Err((state, read_to))`.
+    pub fn resume_or_hit(&self, path: &Path, file: &mut fs::File, post_stamp: FileStamp) -> Result<T, (T, u64)>
+    where
+        T: Default,
+    {
+        let existing = self.entries.lock().ok().and_then(|mut held| {
+            let pos = held.iter().position(|e| e.path == path)?;
+            touch(&mut held, pos);
+            held.last().cloned()
+        });
+        match existing {
+            Some(entry) if entry.probe.prefix_matches(file, post_stamp) => {
+                if post_stamp.len == entry.probe.read_to {
+                    Ok(entry.state)
+                } else {
+                    Err((entry.state, entry.probe.read_to))
+                }
+            }
+            _ => Err((T::default(), 0)),
+        }
+    }
+
+    /// Save the folded prefix `[0..read_to]` when `file` still matches `post_stamp` after scanning.
+    pub fn store(&self, path: &Path, file: &mut fs::File, post_stamp: FileStamp, read_to: u64, state: T) {
+        if read_to == 0 {
+            return;
+        }
+        let Ok(end_meta) = file.metadata() else { return };
+        if FileStamp::from_meta(&end_meta) != post_stamp {
+            return;
+        }
+        if let Ok(probe) = AppendProbe::capture(file, post_stamp, read_to) {
+            if let Ok(mut held) = self.entries.lock() {
+                hold_newest(
+                    &mut held,
+                    self.cap,
+                    AppendLogEntry { path: path.to_path_buf(), probe, state },
+                    |a, b| a.path == b.path,
+                );
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 enum Slice {
     /// The whole file, refused over `max_bytes` like `read_no_follow(.., tail = false)`.

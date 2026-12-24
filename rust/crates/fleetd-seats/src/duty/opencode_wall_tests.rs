@@ -270,3 +270,19 @@ fn a_closed_seat_whose_store_holds_its_session_is_asleep_not_unknown() {
     world.store.execute("drop table session_v2", []).unwrap();
     assert_eq!(closed().1.saved, crate::Fact::Unknown, "a store that does not read proves nothing");
 }
+
+#[test]
+fn the_pane_reader_dates_a_bare_reset_clock_in_the_zone_the_seat_s_vendor_names() {
+    let now = wall_clock();
+    let reset = minute(now + 37.0 * 60.0) + 28.0;
+    let world = World::new(reset);
+    let register = world.duty.register();
+    let seams = ParkSeams::new(&world.duty, &register, None, None, None, now);
+    let clock = move || now;
+    let (rc, lines) = crate::wallpark::Lifecycle::new(&seams, &clock).serve(&crate::wallpark::Caller::worker(), &["park".to_owned(), SEAT.to_owned()]);
+    assert_eq!(rc, 0, "the door parked it: {lines:?} {}", world.park());
+    let held = world.park();
+    // The pane draws its clock to the minute, so the park is cut to it.
+    assert_eq!(held["reset_at"].as_f64(), Some(minute(reset)), "parked to the minute its pane draws, read in the vendor's zone: {}", held);
+    assert_eq!(held["zone"], json!("UTC"), "the park names the zone it read the clock in");
+}

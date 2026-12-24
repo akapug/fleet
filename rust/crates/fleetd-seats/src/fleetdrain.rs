@@ -606,6 +606,11 @@ pub trait DrainPorts {
     fn mark_rest(&self, seat: &str, because: &str, until: Option<f64>, epoch: &str) -> Result<RestRecord, String>;
     fn is_live(&self, seat: &str, record: &Map<String, Value>) -> Option<bool>;
     fn send_exit(&self, seat: &str, record: &Map<String, Value>) -> Result<(), String>;
+    /// Confirm the harness's exit dialog (`seats.relaunch_now_dialog`, e.g. "Exit and stop tasks") if shown
+    /// while waiting for exit. Returns true once confirmed so the loop answers at most once.
+    fn confirm_exit_dialog(&self, _seat: &str, _record: &Map<String, Value>, _step_s: f64) -> bool {
+        false
+    }
     fn boot_id(&self) -> Option<String>;
     fn now(&self) -> f64;
     fn sleep(&self, seconds: f64);
@@ -914,7 +919,16 @@ pub fn drain(ports: &dyn DrainPorts, global: &Path, req: &DrainRequest, cfg: &Dr
         }
         let deadline = ports.now() + cfg.exit_wait_s;
         let mut gone = ports.is_live(&seat, record) == Some(false);
+        let mut confirmed = false;
         while !gone && ports.now() < deadline {
+            let left = (deadline - ports.now()).max(0.0);
+            if !confirmed && left > 0.0 && ports.confirm_exit_dialog(&seat, record, cfg.poll_s.min(left)) {
+                confirmed = true;
+                gone = ports.is_live(&seat, record) == Some(false);
+                if gone {
+                    break;
+                }
+            }
             let step = cfg.poll_s.min((deadline - ports.now()).max(0.0));
             if step > 0.0 {
                 ports.sleep(step);
@@ -1241,7 +1255,7 @@ pub fn wake(ports: &dyn WakePorts, global: &Path, req: &WakeRequest, cfg: &WakeC
             let workers = cfg.resume_concurrency.min(legs.len());
             std::thread::scope(|s| {
                 for _ in 0..workers {
-                    s.spawn(|| loop {
+                    s.spawn(|| fleetd_infra::dutyio::fold("fleetdrain-resume", || loop {
                         let pos = cursor.fetch_add(1, Ordering::Relaxed);
                         if pos >= legs.len() {
                             break;
@@ -1251,7 +1265,7 @@ pub fn wake(ports: &dyn WakePorts, global: &Path, req: &WakeRequest, cfg: &WakeC
                         if let Ok(mut guard) = slots[pos].lock() {
                             *guard = Some(res);
                         }
-                    });
+                    }));
                 }
             });
             slots

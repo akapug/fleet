@@ -1134,23 +1134,3 @@ pub fn pk_slug(s: &str, cap: usize) -> String {
         cut
     }
 }
-
-/// The key `incidents.board_owners` names a progress board section by: its label in ASCII lower case, every other run one `-`.
-/// The board (fleetd-console) and the incident watch that pages the section owner (fleetd-housekeeping) both read it.
-pub fn board_owner_slug(label: &str) -> String {
-    let mut out = String::new();
-    let mut prev_dash = false;
-    for ch in label.trim().chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-            prev_dash = false;
-        } else if !prev_dash && !out.is_empty() {
-            out.push('-');
-            prev_dash = true;
-        }
-    }
-    while out.ends_with('-') {
-        out.pop();
-    }
-    out
-}

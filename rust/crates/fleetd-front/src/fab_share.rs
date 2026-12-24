@@ -1443,7 +1443,7 @@ impl World for System {
     fn probes(&mut self, jobs: &[Probe]) -> Vec<(i64, String)> {
         // Every node at once, its two probes at once: one slow or dark node no longer delays the rest past the unit's bound.
         std::thread::scope(|s| {
-            let running: Vec<_> = jobs.iter().map(|(argv, script, t)| s.spawn(move || run_bounded(argv, script, *t))).collect();
+            let running: Vec<_> = jobs.iter().map(|(argv, script, t)| s.spawn(move || fleetd_infra::dutyio::fold("fab-share-probe", move || run_bounded(argv, script, *t)))).collect();
             running.into_iter().map(|h| h.join().unwrap_or((1, String::new()))).collect()
         })
     }

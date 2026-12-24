@@ -27,7 +27,6 @@ const NARROW_DEVIN_1217: &str = "\
 ──────────────────────────────────────────────────────────────────────────────────────────
 SWE-2 Flash Medium · bypass · 48 subagents ↓                        ctrl+o to expand edits
 ";
-const DEVIN_WORD: &str = "devin=(?i:reached free model rate limit|reached request rate limit|your (?:daily|weekly|monthly) usage quota has been exhausted)";
 const T0: f64 = 1_797_197_040.0;
 
 /// The swe21 pane redrawn NOW: the park's guard and every typer's gate read the seat's line on the real clock (as they
@@ -80,7 +79,8 @@ impl World {
         }
         fs::write(global.join("settings.json"), json!({
             "seats.wall_park_enabled": true, "seats.integrator_seat": "operator", "seats.pane_host": "headless",
-            "seats.vendor_cli_limit_regex": [DEVIN_WORD], "seats.pane_tail_lines": 40, "seats.wall_regex": "",
+            // No limit word of its own: a live estate sets none, so the pane is read by the shipped one.
+            "seats.pane_tail_lines": 40, "seats.wall_regex": "",
             "seats.wall_regex_by_harness": [], "seats.hook_recent_s": 300, "seats.pane_list_max_age_s": 0,
         }).to_string()).unwrap();
         if let Some(money) = money { fs::write(global.join(".state/money-readers.json"), money.to_string()).unwrap(); }

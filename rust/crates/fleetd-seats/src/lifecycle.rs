@@ -405,7 +405,7 @@ pub fn read_freeze(
     }
     let path = freeze_path(global_dir, dir, seat);
     let why = |what: &str| (None, Some(format!("the freeze record {} {what}", path.display())));
-    let bytes = match fleetd_infra::fs::read_regular(&path) {
+    let bytes = match fleetd_infra::filecache::read_bounded(&path, 1 << 20) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return (None, None),
         Err(_) => return why("will not read (OSError)"),

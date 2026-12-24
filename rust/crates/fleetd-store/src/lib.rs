@@ -23,6 +23,7 @@ pub mod map_duty;
 pub mod map_index;
 pub mod notes;
 pub mod resident;
+pub mod secret_names;
 pub mod settings;
 pub mod settings_catalog;
 pub mod settings_ops;

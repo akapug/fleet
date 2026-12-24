@@ -1,5 +1,4 @@
 
-use crate::steps::is_sha256_hex;
 use fleetd_infra::json::truthy_opt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -168,7 +167,7 @@ pub fn push_context(value: &Value) -> Result<PushContext, TestOptionsRefusal> {
                 "push_qualification.{key} must be SHA256"
             )));
         };
-        if !is_sha256_hex(s) {
+        if !fleetd_infra::crypto::is_lower_hex(s, 64) {
             return Err(TestOptionsRefusal::invalid(format!(
                 "push_qualification.{key} must be SHA256"
             )));

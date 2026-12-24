@@ -86,15 +86,6 @@ fn freeze_words(rest: &[String], verb: &str) -> Result<(String, BTreeMap<String,
     }
 }
 
-/// The turn a rest reads: a live process of the seat's is mid-turn. None seen by a walk that did not read whole is said so,
-/// never plainly "no live process".
-fn rest_turn(duty: &SeatsDuty, seat: &str) -> crate::wake::rest::TurnState {
-    use crate::wake::rest::TurnState;
-    let census = duty.walk_census();
-    if census.by_seat.get(seat).is_some_and(|p| !p.is_empty()) { return TurnState::MidTurn; }
-    TurnState::Idle(if census.complete() { "no live process" } else { "no live process was seen, but the process list did not read whole, so whether one still runs is UNKNOWN" }.to_owned())
-}
-
 pub(super) fn seat_freeze(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAnswer {
     let (seat, flags) = match freeze_words(rest, "freeze") { Ok(got) => got, Err(answer) => return answer };
     if let Some(denied) = may_act(duty, call, "freeze", &seat) { return denied; }
@@ -113,7 +104,7 @@ pub(super) fn seat_freeze(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) ->
     if !duty.may_interrupt(&seat, hand) && !duty.owner_pause_freezes(&seat, hand, now) {
         let role = if hand.eq_ignore_ascii_case("owner") { "owner" } else if hand == seat { "seat" } else { "integrator" };
         let rec = match duty.rest_mark(&seat, because, hand, role, Some(until), now) { Ok(rec) => rec, Err(err) => return CliAnswer::refuse(1, err) };
-        let turn = rest_turn(duty, &seat);
+        let turn = duty.turn_by_census(&seat);
         let (lines, notes, _) = duty.rest_quiet(&seat, hand, &rec, turn, 5.0, || Err("a freeze's rest ends no turn".to_owned()), || crate::wake::rest::FreezeStep::Refused("this hand may not end the turn".to_owned()));
         let head = format!("fleet seat freeze: {hand} may not end {seat}'s turn (only the seat, its lead or the owner may), so NOTHING WAS FROZEN; it rests until the same instant from its turn end instead:");
         if flags.contains_key("--json") {
@@ -406,7 +397,7 @@ pub(super) fn seat_rest(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
     }
     match duty.rest_mark(seat, &because, by, role, until, now) {
         Ok(rec) => {
-            let turn = rest_turn(duty, seat);
+            let turn = duty.turn_by_census(seat);
             let (mut lines, mut notes, _) = duty.rest_quiet(seat, by, &rec, turn, 5.0, || Err("no pane host bound for interrupt".to_owned()), || duty.freeze_for_rest(seat, rec.until, &rec.because, by, now));
             match crate::notes::leave_rest(&duty.global_dir, seat, by, &rec.because, now) {
                 Ok(_) => lines.push(format!("{seat} reads why on its next prompt, and its waiter does not re-arm while it rests.")),
@@ -1713,10 +1704,24 @@ pub(super) fn seat_stop(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
     // Its process is waited on up to seats.relaunch_now_exit_s, past a request's deadline: answered by the deadline.
     let pending = told(format!("fleet seat stop: {seat}: its stop started (its pane is closed and its process waited on up to seats.relaunch_now_exit_s), and it was still running when this answer was due, so it runs on in fleetd. Its outcome goes to {}", duty.state_root.join("seats").join(format!("{seat}.relaunch.log")).display()));
     let seat_o = seat.to_owned();
-    answer_by_deadline(duty, call.deadline, seat, "fleet seat stop", pending, move |duty| match end_seat_pane(duty, &seat_o, &record, "stop", &|| Ok(())) {
-        Ok(true) => told(format!("fleet seat stop: {seat_o} stopped")),
-        Ok(false) => seatset::unchanged(&format!("fleet seat stop {seat_o}"), "stopped (no pane and no process)"),
-        Err(why) => CliAnswer::refuse(1, why),
+    let mut mark = json!({"by": call.caller_text("name").unwrap_or("an unnamed caller")});
+    if let Some(why) = flags.get("--reason").and_then(Option::as_deref) { mark["reason"] = json!(why); }
+    answer_by_deadline(duty, call.deadline, seat, "fleet seat stop", pending, move |duty| {
+        let ended = match end_seat_pane(duty, &seat_o, &record, "stop", &|| Ok(())) {
+            Ok(ended) => ended,
+            Err(why) => return CliAnswer::refuse(1, why),
+        };
+        // What the state reads later: somebody meant this seat to be down (crate::wake::rest::STOPPED).
+        let marked_before = crate::wake::rest::stop_words(&record).is_some();
+        if !ended && marked_before {
+            return seatset::unchanged(&format!("fleet seat stop {seat_o}"), "stopped (no pane and no process)");
+        }
+        let mut mark = mark.clone();
+        mark["at"] = json!(crate::record::epoch_ts(crate::record::now_epoch()));
+        if let Err(err) = duty.register().update_map(&seat_o, |current| { current.insert(crate::wake::rest::STOPPED.into(), mark); true }) {
+            return CliAnswer::refuse(1, format!("fleet seat stop: {seat_o} is stopped, but that it was stopped on purpose could not be written ({err}), so its state may read Crashed; run it again"));
+        }
+        told(if ended { format!("fleet seat stop: {seat_o} stopped") } else { format!("fleet seat stop: {seat_o} had no pane and no process; it is marked stopped") })
     })
 }
 
@@ -1772,30 +1777,56 @@ pub(super) fn end_seat_pane(duty: &SeatsDuty, seat: &str, record: &Map<String, V
         return Ok(true);
     }
     let live_pane = match host.list(None) {
-        Ok(panes) => handle.filter(|h| panes.iter().any(|p| p.handle == *h && p.live())),
+        Ok(panes) => panes.into_iter().find(|p| Some(p.handle.as_str()) == handle && p.live()),
         Err(e) => return Err(format!("fleet seat {verb}: {seat}'s pane host did not answer ({e}); nothing was stopped")),
     };
-    match live_pane {
-        Some(h) => host.stop(h).map(|()| true).map_err(|e| format!("fleet seat {verb}: the pane host refused to close {seat}'s pane {h} ({e})")),
-        None => Ok(false),
+    let Some(pane) = live_pane else { return Ok(false); };
+    if let Some(why) = census.held_by_stranger(seat, &pane.handle, pane.leader) {
+        return Err(format!("fleet seat {verb}: {seat} has no process of its own, and {why}; nothing was stopped"));
     }
+    // Read before the close: the leader whose exit is waited on, and signalled if it outlives its pane, is the proven one.
+    let leader_birth = crate::relaunchstop::proven_pane(host.as_ref(), seat, record, &census, &duty.proc_root, &pane)
+        .map_err(|why| format!("fleet seat {verb}: {seat} has no process of its own, and {why}; nothing was closed or signalled"))?;
+    host.close_proven(&pane).map_err(|e| format!("fleet seat {verb}: the pane host refused to close {seat}'s pane {} ({e})", pane.handle))?;
+    if let Some((leader, born)) = leader_birth {
+        let hs = DutyHostSettings { global: &duty.global_dir, state_root: &duty.state_root };
+        let bounds = crate::relaunchstop::Bounds::read(&hs).map_err(|e| format!("fleet seat {verb}: {seat}: {e}; pane {} was closed but pid {leader} could not be waited on — check or `kill -9 {leader}`", pane.handle))?;
+        let t0 = std::time::Instant::now();
+        let (mut sleep, mut now) = (|s: f64| std::thread::sleep(fleetd_infra::time::safe_duration_secs(s.max(0.0))), move || t0.elapsed().as_secs_f64());
+        let mut clock = crate::host::BoxClock { sleep: &mut sleep, now: &mut now };
+        crate::relaunchstop::wait_pane_leader_ended(seat, &pane.handle, leader, born, &duty.proc_root, &bounds, &format!("fleet seat {verb}"), &mut clock)?;
+    }
+    Ok(true)
 }
 
 impl SeatsDuty {
+    /// The turn of `seat` as the census alone tells it: none in flight unless a process is the seat's or may be. None seen by a
+    /// walk that did not read whole is said so, never plainly "no live process".
+    fn turn_by_census(&self, seat: &str) -> crate::wake::rest::TurnState {
+        use crate::wake::rest::TurnState;
+        let census = self.walk_census();
+        if census.by_seat.get(seat).is_some_and(|p| !p.is_empty()) || census.unproven(seat).is_some() { return TurnState::MidTurn; }
+        TurnState::Idle(if census.complete() { "no live process" } else { "no live process was seen, but the process list did not read whole, so whether one still runs is UNKNOWN" }.to_owned())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn freeze_seat(&self, seat: &str, until: f64, because: &str, by: Option<&str>, ask: &crate::notes::Ask<'_>, required: bool, now: f64) -> Result<crate::freezer::Froze, String> {
         use crate::freezer::{freeze_noted, has_slice, Knobs, Target, SWEEP_DEADMAN};
         let k = Knobs::read(&self.global_dir);
-        if has_slice(&k, seat) {
-            return freeze_noted(&k, seat, until, because, by, SWEEP_DEADMAN, &Target::Slice, ask, required, now);
-        }
         let census = self.walk_census();
+        let foreign = census.untouchable();
+        if has_slice(&k, seat) {
+            return freeze_noted(&k, seat, until, because, by, SWEEP_DEADMAN, &Target::Slice { foreign: &foreign }, ask, required, now);
+        }
         let mine: Vec<&crate::census::Row> = census.rows.iter().filter(|r| r.seat.as_deref() == Some(seat) && !r.headless).collect();
         let pids: Vec<i32> = mine.iter().map(|r| r.pid).collect();
         let handle = mine.iter().find_map(|r| r.pane.clone())
             .or_else(|| self.register().get_map(seat).ok().flatten().and_then(|r| r.get("handle").and_then(Value::as_str).map(str::to_owned)))
             .unwrap_or_default();
-        let target = if pids.is_empty() { Target::Slice } else { Target::Pane { pids: &pids, handle: &handle, proc_root: &self.proc_root } };
+        if let (true, Some(why)) = (pids.is_empty(), census.unproven(seat)) {
+            return Ok(crate::freezer::Froze::NoTarget(format!("no process is proven {seat}'s: {why}; nothing was frozen")));
+        }
+        let target = if pids.is_empty() { Target::Slice { foreign: &foreign } } else { Target::Pane { pids: &pids, handle: &handle, proc_root: &self.proc_root, foreign: &foreign } };
         freeze_noted(&k, seat, until, because, by, SWEEP_DEADMAN, &target, ask, required, now)
     }
 
@@ -1810,7 +1841,7 @@ impl SeatsDuty {
     pub fn freeze_for_rest(&self, seat: &str, until: Option<f64>, because: &str, by: &str, now: f64) -> crate::wake::rest::FreezeStep {
         use crate::wake::rest::FreezeStep;
         let k = crate::freezer::Knobs::read(&self.global_dir);
-        let horizon = until.unwrap_or_else(|| now + read_settings_map(&self.global_dir).ok().and_then(|m| m.get("seats.rest_freeze_s").and_then(Value::as_f64)).unwrap_or(21_600.0));
+        let horizon = until.unwrap_or_else(|| now + read_settings_map(&self.global_dir).ok().and_then(|m| m.get("seats.rest_freeze_s").and_then(Value::as_f64)).unwrap_or_else(|| super::settings::shipped_num("seats.rest_freeze_s")));
         match crate::lifecycle::read_freeze(&k.global, &k.freeze_dir, seat) {
             (_, Some(why)) => return FreezeStep::Refused(format!("its freeze record will not read ({why}), so no second freeze is applied")),
             (Some(standing), None) if standing.reason.as_deref().unwrap_or("") != because.trim().chars().take(400).collect::<String>() => {
@@ -1837,7 +1868,7 @@ impl SeatsDuty {
             crate::wake::Reader::Read(r) if !crate::wake::rest::over(&r, now) && r.role.as_deref() == Some("owner") && r.kind.is_none() && r.by == by);
         if !owner_pause { return false; }
         let census = self.walk_census();
-        if census.by_seat.get(seat).is_none_or(|p| p.is_empty()) { return census.complete(); }
+        if census.by_seat.get(seat).is_none_or(|p| p.is_empty()) { return census.absence(seat).is_ok(); }
         let Some(record) = self.register().get_map(seat).ok().flatten() else { return false };
         let Some(session) = record.get("session").and_then(Value::as_str).filter(|s| !s.is_empty()) else { return false };
         matches!(self.session_turn(session, now, &record).0, Some("IDLE" | "ERRORED"))
@@ -1849,7 +1880,14 @@ impl SeatsDuty {
     pub fn rest_quiet(&self, seat: &str, by: &str, rec: &crate::wake::rest::RestRecord, turn: crate::wake::rest::TurnState, quiet_s: f64, interrupt_pane: impl FnMut() -> Result<bool, String>, freeze_seat: impl FnMut() -> crate::wake::rest::FreezeStep) -> (Vec<String>, Vec<String>, crate::wake::rest::AtRest) {
         let record = self.register().get_map(seat).ok().flatten();
         let harness = record.as_ref().and_then(|r| r.get("harness")).and_then(Value::as_str);
-        let at_rest = crate::wake::rest::quiet(seat, harness, &self.relaunch_at_once(seat, record.as_ref()), "fleet seat rest", turn, self.may_interrupt(seat, by), quiet_s, interrupt_pane, freeze_seat);
+        // A SEAT THAT RESTS ITSELF IS HELD FROM ITS TURN'S END: the asking command is one of its own processes, so a
+        // freeze stops the client before it reads this answer and what follows never runs. It chose the rest; it needs no
+        // force. Another hand's rest still types or freezes.
+        let at_rest = if by == seat && matches!(turn, crate::wake::rest::TurnState::MidTurn) {
+            crate::wake::rest::AtRest { sentence: Some("It asked for this itself, so nothing is typed or frozen: the rest holds from its turn's end.".to_owned()), notes: Vec::new(), outcome: "turn-end", not_ended: None }
+        } else {
+            crate::wake::rest::quiet(seat, harness, &self.relaunch_at_once(seat, record.as_ref()), "fleet seat rest", turn, self.may_interrupt(seat, by), quiet_s, interrupt_pane, freeze_seat)
+        };
         let (lines, notes) = crate::wake::rest::format_rest_answer(seat, &crate::wake::rest::phrase_named(rec, &crate::wake::rest::owner_names(&self.global_dir)), &at_rest);
         (lines, notes, at_rest)
     }
@@ -1944,10 +1982,10 @@ impl SeatsDuty {
     }
 
     pub fn at_rest_pressed(&self, seat: &str, interrupt: bool, label: &str) -> Value {
-        let quiet_s = read_setting(&self.global_dir, "seats.rest_quiet_s").and_then(|v| v.as_f64()).filter(|s| s.is_finite()).unwrap_or(30.0);
+        let quiet_s = read_setting(&self.global_dir, "seats.rest_quiet_s").and_then(|v| v.as_f64()).filter(|s| s.is_finite()).unwrap_or_else(|| super::settings::shipped_num("seats.rest_quiet_s"));
         let named = self.register().get_map(seat).ok().flatten().and_then(|r| r.get("pane_host").and_then(Value::as_str).map(str::to_owned));
         let host = resolve_host(self, named.as_deref(), "rest").ok();
-        let settle_s = read_setting(&self.global_dir, "seats.presence_settle_s").and_then(|v| v.as_f64()).unwrap_or(1.5);
+        let settle_s = read_setting(&self.global_dir, "seats.presence_settle_s").and_then(|v| v.as_f64()).unwrap_or_else(|| super::settings::shipped_num("seats.presence_settle_s"));
         let begun = std::time::Instant::now();
         let mut sleep = |s: f64| std::thread::sleep(fleetd_infra::time::safe_duration_secs(s.max(0.0)));
         let mut now = || begun.elapsed().as_secs_f64();
@@ -2275,16 +2313,37 @@ impl SeatsDuty {
     pub(crate) fn send_seat_exit(&self, seat: &str, record: &Map<String, Value>) -> Result<(), String> {
         let census = self.walk_census();
         let host = resolve_host(self, record.get("pane_host").and_then(Value::as_str), "drain")?;
-        let (handle, _) = crate::relaunchstop::custody_pane(host.as_ref(), seat, record, &census, &self.proc_root, "fleet fleet drain")?;
+        let (pane, _) = crate::relaunchstop::custody_target(host.as_ref(), seat, record, &census, &self.proc_root, "fleet fleet drain")?;
         let hs = DutyHostSettings { global: &self.global_dir, state_root: &self.state_root };
         // A drain must end: its helpers are listed, never waited for, and the start that brings the seat back names them.
         let was = super::relaunch::door_ending(self, seat, record, "fleet fleet drain");
         let sent = if let Some(exit) = crate::relaunchstop::exit_text(record, &hs) {
-            host.send(&handle, &exit, true).map_err(|e| format!("pane host refused exit for {seat}: {e}"))
+            host.send(&pane.handle, &exit, true).map_err(|e| format!("pane host refused exit for {seat}: {e}"))
         } else {
-            host.stop(&handle).map_err(|e| format!("pane host refused stop for {seat}: {e}"))
+            host.close_proven(&pane).map_err(|e| format!("pane host refused stop for {seat}: {e}"))
         };
         if sent.is_err() { super::relaunch::door_kept(self, seat, was); }
         sent
+    }
+
+    /// Confirm a live seat's exit dialog ("Exit and stop tasks", `seats.relaunch_now_dialog`) through its proved
+    /// custody pane using relaunch's own [`crate::relaunchstop::confirm_exit_dialog`]. Returns true once confirmed.
+    pub(crate) fn confirm_seat_exit_dialog(&self, seat: &str, record: &Map<String, Value>, step_s: f64) -> bool {
+        let hs = DutyHostSettings { global: &self.global_dir, state_root: &self.state_root };
+        if crate::relaunchstop::exit_text(record, &hs).is_none() {
+            return false;
+        }
+        let Ok(bounds) = crate::relaunchstop::Bounds::read(&hs) else { return false };
+        if bounds.dialog.is_empty() {
+            return false;
+        }
+        let census = self.walk_census();
+        let Ok(host) = resolve_host(self, record.get("pane_host").and_then(Value::as_str), "drain") else { return false };
+        let Ok((handle, _)) = crate::relaunchstop::custody_pane(host.as_ref(), seat, record, &census, &self.proc_root, "fleet fleet drain") else { return false };
+        let t0 = std::time::Instant::now();
+        let (mut sleep, mut now) = (|s: f64| std::thread::sleep(fleetd_infra::time::safe_duration_secs(s.max(0.0))), move || t0.elapsed().as_secs_f64());
+        let mut clock = crate::host::BoxClock { sleep: &mut sleep, now: &mut now };
+        let look_s = if bounds.look_s.is_finite() { bounds.look_s.max(0.01) } else { 0.01 };
+        crate::relaunchstop::confirm_exit_dialog(host.as_ref(), &handle, &bounds, step_s.min(look_s).max(0.001), &mut clock)
     }
 }

@@ -5,6 +5,7 @@
 
 use crate::ackop_cache::load_directive_acts;
 use crate::render::py_repr;
+use fleetd_infra::ownerwords::SentFrom;
 use fleetd_infra::fs::{open_no_follow, read_regular, LockGuard};
 use fleetd_infra::time::UtcTimestamp;
 use serde_json::{json, Map, Value};
@@ -33,6 +34,8 @@ pub(crate) struct OwnerRow {
     /// The chat room of a message he typed in his console, where `place` is the row, and the seat it was sent to.
     pub(crate) console: Option<String>,
     pub(crate) to: Option<String>,
+    /// What that message was sent from, as his own page names it.
+    pub(crate) device: Option<String>,
     /// A DM he typed in the console: only he and that seat are shown its words.
     pub(crate) private: bool,
     /// Whom the words are from when no trusted source gives them to a person: such a prompt backs nothing.
@@ -54,17 +57,27 @@ impl OwnerRow {
             place: m.get("place").and_then(|p| p.get("record")).and_then(Value::as_str).unwrap_or(id).to_string(),
             line: m.get("place").and_then(|p| Some((PathBuf::from(p.get("file")?.as_str()?), p.get("offset")?.as_u64()?))),
             console: m.get("place").and_then(|p| p.get("room")).and_then(Value::as_str).map(str::to_owned),
+            device: match m.get("device").and_then(Value::as_str) {
+                Some(d) if d == SentFrom::Hub.word() => Some("the hub itself".to_owned()),
+                _ => m.get("device_name").and_then(Value::as_str).map(str::to_owned),
+            },
             private: fleetd_infra::ownerwords::private(m),
-            to: m.get("to").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned),
+            to: fleetd_infra::ownerwords::sent_to(m).map(str::to_owned),
             seat: m.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned),
             session: m.get("session").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned),
             text: given.map_or_else(|_| m.get("text").and_then(Value::as_str).unwrap_or("").to_string(), |his| his.into_owned()),
         })
     }
 
-    /// The seat the prompt was typed at: the row's own, else the one its session is bound to in the directives file.
+    /// The seat the prompt was typed at: the one a private message from his console was sent to, the row's own, else the one its
+    /// session is bound to in the directives file.
     pub(crate) fn typed_at<'a>(&'a self, acts: &'a crate::ackop_cache::DirectiveActs) -> Option<&'a str> {
-        self.seat.as_deref().or_else(|| self.session.as_ref().and_then(|s| acts.sessions.get(s).map(String::as_str)))
+        self.to.as_deref().or(self.seat.as_deref()).or_else(|| self.session.as_ref().and_then(|s| acts.sessions.get(s).map(String::as_str)))
+    }
+
+    /// Whether that seat is `seat`; what he sent from his console names it in any case.
+    pub(crate) fn is_typed_at(&self, seat: &str, acts: &crate::ackop_cache::DirectiveActs) -> bool {
+        self.typed_at(acts).is_some_and(|at| at == seat || (self.to.is_some() && at.eq_ignore_ascii_case(seat)))
     }
 }
 
@@ -150,7 +163,7 @@ pub fn resolve_owner_source(record: &Path, word: &str, sender: Option<&str>) -> 
         let acts_path = fleetd_infra::ownerwords::acts_path(record);
         let acts = load_directive_acts(&acts_path).map_err(|e| format!("the directives file {} does not read: {e}", acts_path.display()))?;
         let owner_seat = row.typed_at(&acts);
-        if owner_seat != Some(sender) {
+        if !row.is_typed_at(sender, &acts) {
             return Err(format!(
                 "sender {} is not authorized to relay owner record {ident} (owned by {})",
                 py_repr(&json!(sender)),

@@ -257,7 +257,7 @@ pub fn precompact_in(
         let withdrawn = condense::active_withdrawals(global_dir, settings, session, None);
         let words = condense::substitute_withdrawn_owner_words(&owners::cached(global_dir, session), &withdrawn);
         let witness = witness_sha(session, &epoch, &attempt, position.map_or(0, |p| p.0));
-        let instructions = knobs.summary_instructions(session);
+        let instructions = knobs.summary_instructions(seat, session);
         render::steering_hint(&Carry {
             session_id: session, compact_epoch: &epoch, carry_attempt: &attempt, witness_sha: &witness,
             owner_words: &words, relayed: &[], obligations: &obligations, workers: &workers,

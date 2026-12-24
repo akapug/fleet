@@ -107,6 +107,7 @@ pub(crate) fn read_at(gauges: Option<&dyn FrontHealth>, metrics: &PageMetrics, s
             let mut held = Vec::new();
             if chat_win.stale > 0 { held.push(format!("{} expired", chat_win.stale)); }
             if chat_win.warmup > 0 { held.push(format!("{} in start grace", chat_win.warmup)); }
+            if chat_win.cold_fills > 0 { held.push(format!("{} cold-fill", chat_win.cold_fills)); }
             if let Some(cold) = chat_win.cold_ms { held.push(format!("cold {cold:.2} ms")); }
             let held = if held.is_empty() { String::new() } else { format!(" ({})", held.join(", ")) };
             notes.push(no_sample("chat page latency", window_s, chat_win.newest_age_s, held));
@@ -155,6 +156,7 @@ pub(crate) fn read_at(gauges: Option<&dyn FrontHealth>, metrics: &PageMetrics, s
 /// onto a `/health` [`PageData`]. Overdue seats (>= `seats.version_lag_days`, default 1 day) degrade Health
 /// with an explicit reason; younger mixed seats appear as a note; 0 seats keeps Health clean.
 pub fn attach_old_orca_daemons(data: &mut PageData, report: Value) {
+    let status = report.get("status").and_then(Value::as_str).unwrap_or("ok").to_owned();
     let count = report.get("count").and_then(Value::as_u64).unwrap_or(0);
     let overdue_count = report.get("overdue_count").and_then(Value::as_u64).unwrap_or(0);
     let drifted_count = report.get("drifted_count").and_then(Value::as_u64).unwrap_or(0);
@@ -179,7 +181,7 @@ pub fn attach_old_orca_daemons(data: &mut PageData, report: Value) {
         data.facts.insert("degraded".into(), json!(true));
         data.facts.insert("status".into(), json!("degraded"));
         data.state = "degraded".into();
-    } else if count > 0 {
+    } else if count > 0 || status == "unread" {
         let mut notes = data
             .facts
             .get("notes")
@@ -251,8 +253,8 @@ mod tests {
         let g = ok_gauges();
 
         // Cold draw (843.8 ms) + warm draw past start grace (843.8 ms at +100 s).
-        metrics.note_page_wall_at("chat", 843.8, Some(0.0), false, started);
-        metrics.note_page_wall_at("chat", 843.8, Some(0.0), false, started + 100.0);
+        metrics.note_page_wall_at("chat", 843.8, Some(0.0), false, started, false);
+        metrics.note_page_wall_at("chat", 843.8, Some(0.0), false, started + 100.0, false);
 
         // Inside 1800 s window -> degraded on the warm 843.8 ms sample.
         let inside = read_at(Some(&g), &metrics, &settings, started + 200.0);
@@ -407,8 +409,8 @@ mod hardening_tests {
             ..Default::default()
         };
         settings_nan_chat.budgets.p95_ms.insert("chat".into(), f64::NAN);
-        metrics.note_page_wall_at("chat", 50_000.0, Some(0.0), false, started);
-        metrics.note_page_wall_at("chat", 50_000.0, Some(0.0), false, started + 20.0);
+        metrics.note_page_wall_at("chat", 50_000.0, Some(0.0), false, started, false);
+        metrics.note_page_wall_at("chat", 50_000.0, Some(0.0), false, started + 20.0, false);
         let chat_page = read_at(Some(&gauges), &metrics, &settings_nan_chat, started + 30.0);
         assert_eq!(
             chat_page.state, "degraded",

@@ -83,7 +83,7 @@ impl Held {
             // Owned, because the closure outlives this call: `read` takes `&Path` and the Activity it returns lives in
             // the `Held` beside it.
             let reader_root: std::path::PathBuf = root.to_path_buf();
-            inputs = inputs.with_activity(crate::familylanes::gone_activity(
+            inputs = inputs.with_activity(crate::capacity::gone_activity(
                 room.gone.clone(),
                 std::sync::Arc::new(move |seats: &[String], now: f64| {
                     crate::proxy429::activity_of(&reader_root, seats, now, window_min)
@@ -343,8 +343,8 @@ impl Resident {
         self.shared.rounds.load(Ordering::SeqCst)
     }
 
-    /// Hosted `capacity.read` for `rules/capacity_note.ts`: skips the unused `tokencost-usage.json` read
-    /// that `facts::capacity_note_read` immediately discards, while preserving exact field parity.
+    /// Hosted `capacity.read` for `rules/capacity_note.ts`: the fields `facts::capacity_note_read` keeps, with exact
+    /// field parity to `capacity.read`.
     pub(crate) fn fact_for_capacity_note(&self, args: &Value, payload: &Value) -> Result<Value, String> {
         let held = self.held();
         if let (Some(s), Some(dir)) = (
@@ -385,11 +385,16 @@ impl Resident {
         let payload = payload.as_ref();
         let unread = |reader: &str, what: &str, why: &str| json!({"live": null, "why": {"what": what, "how": format!("did not read ({why})"),
                                                                                        "reader": reader}, "parts": {}});
+        let named = ["_fleet_seat", "seat"].iter().find_map(|key| payload.get(*key)?.as_str()).unwrap_or(seat);
+        let record = held.inputs.register.as_ref().ok().and_then(|r| r.get(named)?.record.as_ref());
+        let devin = crate::census::devin_live(record, payload);
+        let is_devin = devin.is_some();
         let mut census = match held.inputs.settings.as_ref() {
+            Ok(_) if is_devin => devin.unwrap_or_default(),
             Ok(s) => self.shared.census.lock().unwrap_or_else(|p| p.into_inner()).live(payload, enough, at, &Knobs::of(s)),
             Err(why) => return unread("settings", "the settings", why),
         };
-        let seat = payload.get("_fleet_seat").and_then(Value::as_str).unwrap_or(seat);
+        let seat = if is_devin { named } else { payload.get("_fleet_seat").and_then(Value::as_str).unwrap_or(seat) };
         let Some(own) = census["live"].as_i64().filter(|_| !seat.is_empty()) else { return census };
         match self.helpers(seat) {
             Ok(0) => {}
@@ -437,6 +442,9 @@ impl Resident {
             });
             return Some(Ok(wakes.into()));
         }
+        if name == facts::FULL {
+            return Some(Ok(self.nearly_full(&held, seat, canonical_census_payload(&held, "", payload, at).as_ref()).unwrap_or(Value::Null)));
+        }
         let k = &held.knobs;
         let answer = match name {
             facts::PACE => pace::pace(&held.pace.held, seat, now(), k),
@@ -452,6 +460,22 @@ impl Resident {
             _ => return facts::fact(&held.inputs, name, seat).map(|v| Ok(facts::aged(v, now() - held.at))),
         };
         Some(Ok(answer))
+    }
+
+    /// `{held, window}` when the helper the message wakes holds `subagent_cap.full_share` of its seat's window less the
+    /// 20,000 tokens Claude Code keeps for a reply. None for any other seat, one no word names, and what does not read.
+    fn nearly_full(&self, held: &Held, seat: &str, payload: &Value) -> Option<Value> {
+        let settings = held.inputs.settings.as_ref().ok()?;
+        let record = held.inputs.register.as_ref().ok()?.get(seat)?.record.as_ref()?.as_object()?;
+        if record.get("harness").and_then(Value::as_str) != Some(fleetd_seats::recipe::CLAUDE_PROXY) {
+            return None;
+        }
+        let words = settings.words("subagent_cap.full_share");
+        let who = fleetd_infra::scoped_words::Who { seat: Some(seat), family: record.get("family").and_then(Value::as_str), tier: None };
+        let share = fleetd_infra::scoped_words::pick(words.iter().map(String::as_str), who, fleetd_infra::scoped_words::fraction)?;
+        let tokens = crate::census::Census::held_tokens(payload, &Knobs::of(settings))?;
+        let (window, _) = fleetd_seats::duty::window_said(&self.shared.root, record, seat)?;
+        (tokens as f64 >= share * (window - 20_000) as f64).then(|| json!({"held": tokens, "window": window}))
     }
 
     /// The session's live subagents by the spawn door's own count (`subagents.live`, under the held settings), and how
@@ -497,7 +521,7 @@ impl Resident {
             .ok()?
             .flatten()
             .filter(|e| e.file_name().to_string_lossy().starts_with(reading::MEMO_PREFIX))
-            .filter_map(|e| fleetd_infra::json::decode::<Value>(&fleetd_infra::fs::read_regular(&e.path()).ok()?).ok())
+            .filter_map(|e| fleetd_infra::json::decode::<Value>(&fleetd_infra::filecache::read_bounded(&e.path(), 1 << 20).ok()?).ok())
             .filter_map(|memo| Some((memo["seat"].as_str()?.to_owned(), memo.get("subagents")?.clone())))
             .collect();
         self.shared.census.lock().unwrap_or_else(|p| p.into_inner()).name_pid(&seats, asker, pid, room, now, &k)
@@ -522,28 +546,50 @@ impl Drop for Resident {
     }
 }
 
-type WatchList = Vec<(PathBuf, Option<Vec<std::ffi::OsString>>)>;
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WatchEntry {
+    Exact(std::ffi::OsString),
+    Prefix(String),
+    /// Matches `<seat>.json` register records (`capacity::read_register_at`), ignoring lock/log/tmp files.
+    RegisterJson,
+}
+
+impl WatchEntry {
+    fn matches(&self, name: &std::ffi::OsStr) -> bool {
+        match self {
+            WatchEntry::Exact(want) => want == name,
+            WatchEntry::Prefix(prefix) => name.to_str().is_some_and(|n| n.starts_with(prefix)),
+            WatchEntry::RegisterJson => name
+                .to_str()
+                .and_then(|n| n.strip_suffix(".json"))
+                .is_some_and(crate::words::is_name),
+        }
+    }
+}
+
+type WatchList = Vec<(PathBuf, Option<Vec<WatchEntry>>)>;
 
 /// The directories whose entries this duty reads, and the entry names that matter in each (None: every entry).
 fn watched_with(root: &Path, s: &Settings) -> WatchList {
     // Which directories to watch, not a reading: settings that do not read watch the default places (the settings file's own
     // directory always), and every reading says them UNKNOWN until they read.
-    let seats = s.path(root, "planner.seats_dir");
+    let seats = crate::capacity::register_dir(root, s);
     let catalog = s.path(root, "planner.catalog_file");
-    let mut out: Vec<(PathBuf, Option<Vec<std::ffi::OsString>>)> = Vec::new();
-    let mut name_in = |dir: PathBuf, name: Option<&std::ffi::OsStr>| {
+    let mut out: WatchList = Vec::new();
+    let mut add_in = |dir: PathBuf, entry: Option<WatchEntry>| {
         match out.iter_mut().find(|(d, _)| *d == dir) {
-            Some((_, names)) => {
-                if let (Some(names), Some(n)) = (names.as_mut(), name) {
-                    names.push(n.to_owned());
+            Some((_, entries)) => {
+                if let (Some(entries), Some(e)) = (entries.as_mut(), entry) {
+                    entries.push(e);
                 } else {
-                    *names = None;
+                    *entries = None;
                 }
             }
-            None => out.push((dir, name.map(|n| vec![n.to_owned()]))),
+            None => out.push((dir, entry.map(|e| vec![e]))),
         }
     };
-    name_in(root.to_path_buf(), Some(std::ffi::OsStr::new(OVERRIDES)));
+    let mut name_in = |dir: PathBuf, name: &std::ffi::OsStr| add_in(dir, Some(WatchEntry::Exact(name.to_owned())));
+    name_in(root.to_path_buf(), std::ffi::OsStr::new(OVERRIDES));
     // Expiry wakes a held cut, but a fresh cut or early lift changes only the autoswitch record.
     for file in [
         s.path(root, "planner.pace_record"),
@@ -552,23 +598,23 @@ fn watched_with(root: &Path, s: &Settings) -> WatchList {
         crate::agymeter::record_path(root, s),
     ] {
         if let (Some(dir), Some(name)) = (file.parent(), file.file_name()) {
-            name_in(dir.to_path_buf(), Some(name));
+            name_in(dir.to_path_buf(), name);
         }
     }
     if let (Some(dir), Some(name)) = (catalog.parent(), catalog.file_name()) {
-        name_in(dir.to_path_buf(), Some(name));
+        name_in(dir.to_path_buf(), name);
     }
     // The register's directory, and its own entry in its parent (so a register made after the start is seen).
     if let (Some(dir), Some(name)) = (seats.parent(), seats.file_name()) {
-        name_in(dir.to_path_buf(), Some(name));
+        name_in(dir.to_path_buf(), name);
     }
-    name_in(seats, None);
+    add_in(seats, Some(WatchEntry::RegisterJson));
     out
 }
 
 /// The free-slots memos: every seat's memo writer restamps on its own hook events, so a memo that moved is read at most once per `planner.memo_round_floor_s` after the last round, never a round per write.
 fn memo_watched_with(root: &Path, s: &Settings) -> WatchList {
-    vec![(s.path(root, "planner.slots_dir"), Some(vec![format!("{MEMO_PREFIX}*").into()]))]
+    vec![(s.path(root, "planner.slots_dir"), Some(vec![WatchEntry::Prefix(MEMO_PREFIX.to_owned())]))]
 }
 
 /// The plan-pace inputs' directories: the collector's usage folder (every entry), the limits record's and the kept
@@ -579,7 +625,7 @@ fn pace_watched_with(root: &Path, s: &Settings) -> WatchList {
     // The usage folder's own entry in its parent too, so a folder made after the start is seen.
     for file in [&k.usage_dir, &k.limits_file, &k.state_file] {
         if let (Some(dir), Some(name)) = (file.parent(), file.file_name()) {
-            out.push((dir.to_path_buf(), Some(vec![name.to_owned()])));
+            out.push((dir.to_path_buf(), Some(vec![WatchEntry::Exact(name.to_owned())])));
         }
     }
     out
@@ -606,16 +652,13 @@ fn memo_floor_s(held: &Held) -> f64 {
 }
 
 /// Whether a signal names an entry of one of `dirs`.
-fn names(dirs: &[(PathBuf, Option<Vec<std::ffi::OsString>>)], sig: &Signal) -> bool {
+fn names(dirs: &[(PathBuf, Option<Vec<WatchEntry>>)], sig: &Signal) -> bool {
     match sig {
-        Signal::Dir { dir, name, .. } => dirs.iter().any(|(d, names)| {
+        Signal::Dir { dir, name, .. } => dirs.iter().any(|(d, entries)| {
             d == dir
-                && match (names, name) {
+                && match (entries, name) {
                     (None, _) | (_, None) => true,
-                    (Some(names), Some(n)) => names.iter().any(|w| match w.to_str().and_then(|w| w.strip_suffix('*')) {
-                        Some(prefix) => n.to_str().is_some_and(|n| n.starts_with(prefix)),
-                        None => w == n,
-                    }),
+                    (Some(entries), Some(n)) => entries.iter().any(|w| w.matches(n)),
                 }
         }),
         Signal::Overflow => true,
@@ -738,6 +781,27 @@ mod tests {
         settle(&r, "a seat written after start, in its 1-lane class", |r| limit_b(r)["source"] == class);
         let b = limit_b(&r);
         assert_eq!(b["source"], class, "{b}");
+        r.stop();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_message_to_a_nearly_full_helper_of_a_local_seat_says_what_it_holds() {
+        let root = root();
+        for (seat, harness) in [("seat-q", "claude-proxy"), ("seat-c", "claude")] {
+            fs::write(root.join(format!("seats/{seat}.json")), json!({"seat": seat, "family": "qwen4", "harness": harness}).to_string()).unwrap();
+        }
+        fs::write(root.join("settings.json"), json!({"compaction.seat_windows": ["seat-q=220000", "seat-c=220000"]}).to_string()).unwrap();
+        let subs = root.join("chat/s1/subagents");
+        fs::create_dir_all(&subs).unwrap();
+        for (id, held) in [("full", 119_000), ("half", 118_000)] {
+            let row = |n: i64| json!({"type": "assistant", "message": {"usage": {"input_tokens": 500, "cache_read_input_tokens": n, "output_tokens": 500}}});
+            fs::write(subs.join(format!("agent-{id}.jsonl")), format!("{}\n{}\n{}\n{}\n", row(150_000), row(held), json!({"type": "assistant", "message": {"usage": {"input_tokens": 0, "output_tokens": 9}}}), json!({"type": "user", "message": {"content": "\"usage\""}}))).unwrap();
+        }
+        let r = Resident::start(&root);
+        let full = |seat: &str, to: &str| r.fact(facts::FULL, &json!(seat), &json!({"transcript_path": root.join("chat/s1.jsonl"), "session_id": "s1", "tool_input": {"to": to}})).unwrap().unwrap();
+        assert_eq!(full("seat-q", "full"), json!({"held": 120_000, "window": 220_000}), "0.60 of the window less 20,000 is 120,000");
+        assert_eq!([full("seat-q", "half"), full("seat-q", "gone"), full("seat-c", "full")], [Value::Null, Value::Null, Value::Null], "under it, not read, a Claude seat");
         r.stop();
         let _ = fs::remove_dir_all(root);
     }
@@ -937,6 +1001,45 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    // danger: refusal: a keyless Devin seat with fleet-launched helpers undercounts them and overshoots its cap
+    #[test]
+    fn devin_keyless_census_counts_fleet_helpers() {
+        let root = root();
+        fs::create_dir_all(root.join("seats")).unwrap();
+        fs::create_dir_all(root.join("devin/cli")).unwrap();
+        fs::write(
+            root.join("seats/dv.json"),
+            fleetd_infra::json::encode(&json!({
+                "seat": "dv",
+                "family": "devin",
+                "project": "proj",
+                "harness": "vendor-cli",
+                "cli": "devin",
+                "agent_cmd": format!("env XDG_DATA_HOME={} devin", root.display()),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let con = rusqlite::Connection::open(root.join(fleetd_seats::devinstore::STORE)).unwrap();
+        con.execute_batch(
+            "create table message_nodes (session_id text, node_id integer, chat_message text);
+             create table subagent_heads (session_id text, agent_id text, chain_node_id integer, updated_at integer);
+             insert into message_nodes values ('s', 2, '{\"role\":\"assistant\",\"metadata\":{\"finish_reason\":\"tool_calls\"}}');
+             insert into subagent_heads values ('s', 'h1', 2, 4000000000);",
+        )
+        .unwrap();
+        let r = Resident::start(&root);
+        r.count_helpers(Arc::new(|seat: &str| Ok(i64::from(seat == "dv"))));
+        let got = r
+            .fact(facts::CENSUS, &json!({"enough": 2}), &json!({"session_id": "s", "seat": "dv"}))
+            .unwrap()
+            .unwrap();
+        assert_eq!(got["live"], json!(2), "keyless Devin census must add fleet helpers: {got}");
+        assert_eq!(got["parts"]["helpers"], json!(1), "helpers part must be reported: {got}");
+        r.stop();
+        let _ = fs::remove_dir_all(root);
+    }
+
     #[test]
     fn watched_with_includes_agy_usage_record() {
         let root = root();
@@ -947,7 +1050,7 @@ mod tests {
             Some(dir.as_path()) == agy_path.parent()
                 && match names {
                     None => true,
-                    Some(list) => agy_path.file_name().is_some_and(|n| list.iter().any(|w| w == n)),
+                    Some(list) => agy_path.file_name().is_some_and(|n| list.iter().any(|w| w.matches(n))),
                 }
         });
         let _ = fs::remove_dir_all(root);
@@ -1050,5 +1153,27 @@ mod tests {
             expired_tick["sample"],
             from_held["sample"]
         );
+    }
+
+    /// danger: stuck: register_dir watch matching lock/log/tmp files wakes planner-resident and native-capacity-writer every 5s
+    #[test]
+    fn register_dir_watch_ignores_locks_and_logs_while_matching_seat_records() {
+        let root = root();
+        let seats = root.join("fleetd-front").join("seats");
+        fs::create_dir_all(&seats).unwrap();
+        let s = Settings::empty();
+        let dirs = watched_with(&root, &s);
+        let sig = |name: &str| Signal::Dir {
+            dir: seats.clone(),
+            name: Some(std::ffi::OsString::from(name)),
+            settled: true,
+        };
+        assert!(!names(&dirs, &sig("alpha.lifecycle.lock")), "lifecycle lock must not wake resident");
+        assert!(!names(&dirs, &sig("alpha.helpers.json.lock")), "helpers lock must not wake resident");
+        assert!(!names(&dirs, &sig("alpha.relaunch.log")), "relaunch log must not wake resident");
+        assert!(!names(&dirs, &sig("alpha.json.tmp")), "temp file must not wake resident");
+        assert!(names(&dirs, &sig("alpha.json")), "seat register record must wake resident");
+        assert!(names(&dirs, &sig("seat_1-a.json")), "valid seat register record must wake resident");
+        let _ = fs::remove_dir_all(&root);
     }
 }

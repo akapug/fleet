@@ -889,7 +889,7 @@ func CallFollowing(b *Binding, request Request) (map[string]any, error) {
 // CallFollowingContext is CallFollowing with a caller-controlled lifetime.
 // Canceling releases only this read; it never cancels the Fab job.
 func CallFollowingContext(ctx context.Context, b *Binding, request Request) (map[string]any, error) {
-	if scope := b.waitMux; scope != nil && request.Op == "job.wait" {
+	if scope := b.waitMux; scope != nil && (request.Op == "job.wait" || request.Op == "job.log" && request.Fields["wait_ms"] != nil) {
 		return scope.follow(ctx, request, b.lead)
 	}
 	once := func(ctx context.Context, _ func()) (map[string]any, error) {

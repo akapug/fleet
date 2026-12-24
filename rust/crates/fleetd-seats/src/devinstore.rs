@@ -656,7 +656,8 @@ pub fn subagent_of_call(record: &Map<String, Value>, session: &str, call: &str) 
                 .query_map(params![session, HEADS_READ], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<Result<_, _>>()?;
             for (agent, head) in heads {
-                if above(&mut idx, head, under)? {
+                // The subagent head may also stand behind the call before it advances, just like main_chain_id.
+                if above(&mut idx, head, under)? || above(&mut idx, under, head)? {
                     return Ok(Some(agent));
                 }
             }
@@ -832,6 +833,7 @@ mod tests {
               ('s', 4, null, '{"role":"system"}'), ('s', 5, 4, '{"tool_calls":[{"id":"batch-a"},{"id":"batch-b"}]}'),
               ('s', 6, 5, '{"tool_call_id":"batch-a"}'), ('s', 7, 6, '{"tool_calls":[{"id":"sub-runs"}]}'),
               ('s', 8, 3, '{"tool_calls":[{"id":"main-runs"}]}'), ('s', 9, null, '{"role":"system"}'), ('s', 10, 9, '{"tool_calls":[{"id":"first-call"}]}'),
+              ('s', 11, 6, '{"role":"system"}'), ('s', 12, 11, '{"tool_calls":[{"id":"sub-ahead"}]}'),
               ('alone', 1, null, '{"role":"system"}'), ('alone', 2, 1, '{"tool_calls":[{"id":"only"}]}'), ('alone', 3, 2, '{"tool_call_id":"only"}'),
               ('alone', 4, 3, '{"tool_calls":[{"id":"ahead"}]}'),
               ('waited', 1, null, '{"role":"system"}'), ('waited', 2, 1, '{"tool_calls":[{"id":"early"}]}'), ('waited', 3, 2, '{"tool_call_id":"early"}'),
@@ -843,7 +845,7 @@ mod tests {
         for (session, call, agent) in [
             // A subagent wrote 1,995 nodes while the main agent's own call waited: both of its calls are still its own.
             ("waited", "long-wait", None), ("waited", "early", None), ("waited", "sub-old", Some(UNNAMED)),
-            ("s", "sub-runs", Some("ag1")), ("s", "batch-a", Some("ag1")), ("s", "batch-b", Some("ag1")),
+            ("s", "sub-runs", Some("ag1")), ("s", "sub-ahead", Some("ag1")), ("s", "batch-a", Some("ag1")), ("s", "batch-b", Some("ag1")),
             ("s", "main-runs", None), ("s", "main-done", None), ("alone", "only", None), ("alone", "ahead", None),
             // Off the main chain with no head written yet, or not in the store yet: some subagent's, so the rows stay owed.
             ("s", "first-call", Some(UNNAMED)), ("fresh", "first-ever", Some(UNNAMED)), ("s", "absent", Some(UNNAMED)),

@@ -200,8 +200,9 @@ struct DeepProc {
     fd1_size: Option<u64>,
 }
 
-/// One process's `/proc/<pid>` row. Cheap fields (`stat`, `comm`, `cmdline`, `environ`, `cwd`) are
-/// eager; deep fields (`fd/` walk, `syscall`, `fd0`/`fd1`, `fd1_size`) load lazily on first need.
+/// One process's `/proc/<pid>` row. Cheap fields (`stat`, `comm`, `cmdline`, `cwd`) are eager;
+/// heavy/deep fields (`environ`, `fd/` walk, `syscall`, `fd0`/`fd1`, `fd1_size`) load lazily on
+/// first need so ineligible processes never pull tens of MB of `/proc/<pid>/environ` per tick.
 #[derive(Clone, Debug)]
 pub struct ProcRow {
     proc_root: PathBuf,
@@ -212,12 +213,24 @@ pub struct ProcRow {
     pub age_s: f64,
     pub comm: String,
     pub argv: Vec<String>,
-    pub env: BTreeMap<String, String>,
+    env: OnceCell<BTreeMap<String, String>>,
     pub cwd: Option<String>,
     deep: OnceCell<DeepProc>,
 }
 
 impl ProcRow {
+    pub fn env(&self) -> &BTreeMap<String, String> {
+        self.env.get_or_init(|| load_env(&self.proc_root, self.pid))
+    }
+
+    fn fd0_is_socket(&self) -> bool {
+        if let Some(deep) = self.deep.get() {
+            return deep.fd0.as_deref().is_some_and(|s| s.starts_with("socket:"));
+        }
+        read_link_string(&self.proc_root.join(self.pid.to_string()).join("fd").join("0"))
+            .is_some_and(|s| s.starts_with("socket:"))
+    }
+
     fn deep(&self) -> &DeepProc {
         self.deep.get_or_init(|| load_deep(&self.proc_root, self.pid))
     }
@@ -243,7 +256,7 @@ impl ProcRow {
     }
 
     fn seat(&self) -> Option<&str> {
-        self.env
+        self.env()
             .get("FLEET_CHAT_NAME")
             .map(String::as_str)
             .filter(|s| !s.is_empty())
@@ -309,6 +322,19 @@ fn parse_stat(raw: &[u8]) -> Option<(u32, u32, u64)> {
     Some((ppid, sid, start))
 }
 
+fn load_env(proc_root: &Path, pid: u32) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    let path = proc_root.join(pid.to_string()).join("environ");
+    if let Some(raw) = read_proc_bytes(&path, PROC_READ_LIMIT) {
+        for item in String::from_utf8_lossy(&raw).split('\0') {
+            if let Some((k, v)) = item.split_once('=') {
+                env.insert(k.to_owned(), v.to_owned());
+            }
+        }
+    }
+    env
+}
+
 fn read_row(proc_root: &Path, pid: u32, uptime: f64, hz: f64) -> Option<ProcRow> {
     let base = proc_root.join(pid.to_string());
     let stat_raw = read_proc_bytes(&base.join("stat"), 4096)?;
@@ -322,14 +348,6 @@ fn read_row(proc_root: &Path, pid: u32, uptime: f64, hz: f64) -> Option<ProcRow>
                 .collect()
         })
         .unwrap_or_default();
-    let mut env = BTreeMap::new();
-    if let Some(raw) = read_proc_bytes(&base.join("environ"), PROC_READ_LIMIT) {
-        for item in String::from_utf8_lossy(&raw).split('\0') {
-            if let Some((k, v)) = item.split_once('=') {
-                env.insert(k.to_owned(), v.to_owned());
-            }
-        }
-    }
     let comm = read_proc_bytes(&base.join("comm"), 256)
         .map(|raw| String::from_utf8_lossy(&raw).trim().to_owned())
         .unwrap_or_default();
@@ -343,7 +361,7 @@ fn read_row(proc_root: &Path, pid: u32, uptime: f64, hz: f64) -> Option<ProcRow>
         age_s,
         comm,
         argv,
-        env,
+        env: OnceCell::new(),
         cwd: read_link_string(&base.join("cwd")),
         deep: OnceCell::new(),
     })
@@ -462,8 +480,9 @@ fn session_of(path: &str, rx: &Regex) -> Option<String> {
 
 fn scratch_session(row: &ProcRow, rx: &Regex, env_keys: Option<&[String]>) -> Option<String> {
     if let Some(keys) = env_keys {
+        let env = row.env();
         for key in keys {
-            if let Some(val) = row.env.get(key) {
+            if let Some(val) = env.get(key) {
                 if let Some(sess) = session_of(val, rx) {
                     return Some(sess);
                 }
@@ -525,7 +544,7 @@ fn sessions_named(table: &ProcTable, exclude: &BTreeSet<u32>) -> BTreeSet<String
         for arg in &row.argv {
             collect_uuids(arg, &mut out);
         }
-        for val in row.env.values() {
+        for val in row.env().values() {
             collect_uuids(val, &mut out);
         }
         if let Some(cwd) = &row.cwd {
@@ -659,7 +678,11 @@ pub fn candidates(
     // 1. Cheap-filter hung-stdin candidates and load deep fields only for them + their ancestors.
     let mut deep_pids = BTreeSet::new();
     for row in table.values() {
-        if row.seat().is_some() && !could_be_seat(&row.comm) && row.age_s >= cfg.hung_stdin_s {
+        if !could_be_seat(&row.comm)
+            && row.age_s >= cfg.hung_stdin_s
+            && row.fd0_is_socket()
+            && row.seat().is_some()
+        {
             deep_pids.insert(row.pid);
             for anc in ancestors(table, row) {
                 deep_pids.insert(anc);
@@ -681,16 +704,17 @@ pub fn candidates(
                         raw_orphans.push((row.pid, sess));
                     }
                 }
-                if row.seat().is_some() && row.age_s >= cfg.probe_s {
+                if row.age_s >= cfg.probe_s {
                     let argv0 = row
                         .argv
                         .first()
                         .and_then(|a| Path::new(a).file_name())
                         .and_then(|n| n.to_str())
                         .unwrap_or("");
-                    if is_agent
+                    if (is_agent
                         || cfg.agent_names.contains(&row.comm)
-                        || cfg.agent_names.contains(argv0)
+                        || cfg.agent_names.contains(argv0))
+                        && row.seat().is_some()
                     {
                         if let Some(sess) = scratch_session(row, &rx, Some(&cfg.probe_env)) {
                             raw_probes.insert(row.pid, sess);
@@ -741,7 +765,11 @@ pub fn candidates(
                 comm: row.comm.clone(),
                 argv: row.argv.clone(),
                 age_s: row.age_s,
-                seat: row.seat().map(str::to_owned),
+                seat: if load_deep_here || dead_orphans.contains_key(&row.pid) {
+                    row.seat().map(str::to_owned)
+                } else {
+                    None
+                },
                 is_agent: could_be_seat(&row.comm),
                 syscall: if load_deep_here { row.syscall().to_vec() } else { Vec::new() },
                 fd0: if load_deep_here { row.fd0().map(str::to_owned) } else { None },
@@ -1280,6 +1308,50 @@ mod atomic_append_tests {
             .collect();
         expected.sort_unstable();
         assert_eq!(lines, expected.iter().map(String::as_str).collect::<Vec<_>>());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leftovers_scan_skips_environ_for_ineligible_processes() {
+        let dir = std::env::temp_dir().join(format!("leftovers-lazy-env-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("uptime"), "100000.00 100000.00\n").unwrap();
+        let pad = "X".repeat(32_768);
+        let big_env = format!("HOME=/tmp\0BIG={pad}\0");
+        for pid in 2000u32..2040 {
+            let pdir = dir.join(pid.to_string());
+            fs::create_dir_all(pdir.join("fd")).unwrap();
+            // Recent process (age ~10s) with normal non-agent comm: ineligible for hung-stdin, orphan, and probe.
+            let start_ticks = 9_999_000u64;
+            fs::write(
+                pdir.join("stat"),
+                format!("{pid} (worker) S 1000 {pid} 1000 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 {start_ticks} 0 0\n"),
+            ).unwrap();
+            fs::write(pdir.join("comm"), "worker\n").unwrap();
+            fs::write(pdir.join("cmdline"), "worker\0--run\0").unwrap();
+            fs::write(pdir.join("environ"), &big_env).unwrap();
+        }
+        let setting: Setting = Arc::new(|_| Value::Null);
+        let cfg = ResolvedConfig::from_setting(&setting);
+        #[cfg(target_os = "linux")]
+        {
+            let rchar = || -> u64 {
+                fs::read_to_string("/proc/thread-self/io")
+                    .ok()
+                    .and_then(|s| s.lines().find_map(|l| l.strip_prefix("rchar:")?.trim().parse().ok()))
+                    .unwrap_or(0)
+            };
+            let before = rchar();
+            let table = read_table(&dir);
+            let (items, _notes) = candidates(&table, &cfg, None, false);
+            let delta = rchar().saturating_sub(before);
+            assert!(items.is_empty());
+            assert!(
+                delta < 256_000,
+                "leftovers read_table+candidates must not eagerly read 32 KiB environ of 40 ineligible procs (read {delta} bytes)"
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

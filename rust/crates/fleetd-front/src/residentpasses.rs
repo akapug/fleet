@@ -75,16 +75,48 @@ pub struct CvSource {
     setting: Setting,
 }
 
+/// What the listing says while cv is absent and no path was set: a part that is not installed is off, not broken.
+const CV_ABSENT: &str = "cv is not installed, so the cv listing is off and `fleet q sessions` shows no lane's last activity; it starts by itself once cv is on PATH (https://github.com/emberian/cv)";
+const CV_NONE: &str = "the cv listing is off (sessions.cv_exe = none)";
+const CV_PAUSED: &str = "the cv listing is off (bones.cv.every_s = 0)";
+/// How often a listing switched off by `bones.cv.every_s` 0 looks at the setting again.
+const CV_PAUSED_LOOK_S: f64 = 300.0;
+
+/// One tick's read, or why the listing is off. `run` starts the named program; whether there is a cv here is
+/// [`fleetd_seats::sessions::with_cv`]'s to say.
+fn cv_listing(every: f64, exe: &str, run: impl FnOnce(&str) -> Result<Vec<Value>, String>) -> Result<Result<Vec<Value>, String>, &'static str> {
+    if every <= 0.0 {
+        return Err(CV_PAUSED);
+    }
+    fleetd_seats::sessions::with_cv(exe, run).map_err(|off| match off {
+        fleetd_seats::sessions::CvOff::Chosen => CV_NONE,
+        fleetd_seats::sessions::CvOff::Absent => CV_ABSENT,
+    })
+}
+
 impl Body for CvSource {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
         let every = self.setting.num("bones.cv.every_s").unwrap_or(0.0);
         let rows = self.setting.num("bones.cv.rows").unwrap_or(1.0).max(1.0) as u64;
         let timeout = fleetd_infra::time::safe_duration_secs(self.setting.num("bones.read_timeout_s").unwrap_or(60.0).max(1.0));
-        let exe = self.setting.text("sessions.cv_exe").filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "cv".into());
+        let exe = self.setting.text("sessions.cv_exe").unwrap_or_default();
         let tmpdir = self.setting.text("sessions.cv_tmpdir");
         let argv = ["ls", "--json", "--limit"].iter().map(|s| (*s).to_owned()).chain([rows.to_string()]).collect::<Vec<_>>();
         let lock_wait = self.setting.num("bones.cv.lock_wait_s").unwrap_or(2.0).max(0.0);
-        let read = fleetd_seats::sessions::cv_run(&exe, &argv, tmpdir.as_deref(), Some(timeout), Some(lock_wait));
+        let read = match cv_listing(every, &exe, |exe| fleetd_seats::sessions::cv_run(exe, &argv, tmpdir.as_deref(), Some(timeout), Some(lock_wait))) {
+            Ok(read) => read,
+            Err(off) => {
+                let mut held = hold(&self.sessions);
+                // Said once, and only for the absence nobody chose.
+                if off == CV_ABSENT && held.off != Some(off) {
+                    eprintln!("fleetd: {off}");
+                }
+                held.off = Some(off);
+                held.why = None;
+                ctx.wake_in(fleetd_infra::time::safe_duration_secs(if every > 0.0 { every } else { CV_PAUSED_LOOK_S }));
+                return Outcome::Unchanged;
+            }
+        };
         let busy = matches!(&read, Err(why) if why == fleetd_seats::sessions::CV_BUSY);
         let (seen, why) = {
             let mut held = hold(&self.sessions);
@@ -94,10 +126,8 @@ impl Body for CvSource {
         for s in &seen {
             ctx.emit_at("session.seen", &s.key(), s.data(), fleetd_infra::time::safe_system_time(s.updated.max(0.0)));
         }
-        if every > 0.0 {
-            let retry = self.setting.num("bones.cv.busy_retry_s").unwrap_or(60.0).max(1.0);
-            ctx.wake_in(fleetd_infra::time::safe_duration_secs(if busy { retry.min(every) } else { every }));
-        }
+        let retry = self.setting.num("bones.cv.busy_retry_s").unwrap_or(60.0).max(1.0);
+        ctx.wake_in(fleetd_infra::time::safe_duration_secs(if busy { retry.min(every) } else { every }));
         match why {
             Some(why) => Outcome::Failed(why),
             None if seen.is_empty() => Outcome::Unchanged,
@@ -626,7 +656,7 @@ fn mount_proxyaddr(bones: &fleetd_bones::Bones, roots: &Roots, setting: &Setting
         (None, None)
     };
     let due_in = watcher.is_some().then(|| fleetd_infra::time::safe_duration_secs(every));
-    let at_start = refused.is_some();
+    let at_start = watcher.is_none();
     bones
         .mount("timer:pass:proxyaddr", Mount {
             inputs: Vec::new(),
@@ -869,13 +899,6 @@ pub(crate) fn mount_incidents_pass(
             None => Err("no repair connected: tailnet rebinder not bound yet".into()),
         }) as Arc<dyn Fn() -> Result<String, String> + Send + Sync>
     });
-    let board_digest = web_slots.as_ref().map(|ws| {
-        let slot = Arc::clone(&ws.board_doc);
-        Arc::new(move |_now: f64| match slot.get() {
-            Some(read) => read(),
-            None => Err("the console is not up yet".to_owned()),
-        }) as fleetd_housekeeping::incidents::BoardDigestFn
-    });
     let restart_setting = setting.clone();
     let restart_residents: Arc<dyn Fn() -> Result<String, String> + Send + Sync> = Arc::new(move || {
         let timeout_s = restart_setting.num("incidents.remedy_timeout_s").unwrap_or(60.0).clamp(5.0, 300.0);
@@ -886,7 +909,7 @@ pub(crate) fn mount_incidents_pass(
     let console_port = setting.num("console.port").map(|n| n as u16).unwrap_or(7433);
     let tailnet_bind = setting.text("console.tailnet_bind").unwrap_or_default();
     let loopback_health_addr = console_enabled.then(|| format!("127.0.0.1:{console_port}"));
-    let tailnet_probe_addr = (!tailnet_bind.trim().is_empty())
+    let tailnet_probe_addr = (console_enabled && !tailnet_bind.trim().is_empty())
         .then(|| format!("{}:{console_port}", tailnet_bind.trim()));
 
     let landing = stands.map(|held| {
@@ -954,8 +977,7 @@ pub(crate) fn mount_incidents_pass(
             .collect())
     });
 
-    // Point 1: wire real `dead-lead` sampler over lead seats ONLY (filters cached records to lead seats
-    // before walking census/facts so a 70-seat estate does not compute full facts for ~60 non-leads).
+    // The lead seats, each with what seat-health's last look says of it: `dead-lead` judges no seat itself.
     let lead_roots = roots.clone();
     let lead_setting = setting.clone();
     let lead_samples: Arc<dyn Fn() -> Result<Vec<LeadSample>, String> + Send + Sync> = Arc::new(move || {
@@ -984,34 +1006,10 @@ pub(crate) fn mount_incidents_pass(
                 lead_seats.push(seat.clone());
             }
         }
-        if lead_seats.is_empty() {
-            return Ok(Vec::new());
-        }
-        // Pass `all_records` (not the lead-only subset) so `WalkOptions.vendored` matches the shared
-        // `/proc` census cache key used by the rest of the front instead of triggering a cold full walk.
-        let census = lead_roots.seats.walk_census_cached_with_records(&all_records);
-        let proc_root = Path::new("/proc");
-        let mut facts_pass = lead_roots.seats.beacon_facts_pass();
-        let mut out = Vec::with_capacity(lead_seats.len());
-        for seat in lead_seats {
-            let Ok(facts) = lead_roots.seats.beacon_facts_with(&seat, &census, proc_root, &mut facts_pass) else {
-                continue;
-            };
-            let newest_api_error = facts.turn.as_word() == Some(fleetd_seats::state::TURN_ERRORED);
-            // A lead at rest or stopped answers nobody and is not dead: its transcript is read only while it runs.
-            let running = facts.program.as_word() == Some(fleetd_seats::state::RUNNING);
-            let said = if running { lead_roots.seats.answering(&seat, &census) } else { Default::default() };
+        Ok(lead_seats.into_iter().map(|seat| {
             let rewind = lead_roots.global.join("seats").join(&seat).join(".rewind.json");
-            out.push(LeadSample {
-                seat,
-                trailing_failed_deliveries: said.failed_deliveries,
-                newest_api_error,
-                context_pct: said.context_pct,
-                unread: said.unread,
-                rewind_path: rewind.is_file().then_some(rewind),
-            });
-        }
-        Ok(out)
+            LeadSample { why_no_answer: lead_roots.seats.why_no_answer(&seat), rewind_path: rewind.is_file().then_some(rewind), seat }
+        }).collect())
     });
 
     // Point 1: wire real non-proxied credential paths (metadata-only expiry check).
@@ -1076,16 +1074,6 @@ pub(crate) fn mount_incidents_pass(
         flip_hold_active(&decision, opened, now, unread_max_s)
     });
 
-    // Wire canonical seat rest reader so `board-unowned-red` detects rested duty/gate owners.
-    let rest_global = global.clone();
-    let seat_is_rested: fleetd_housekeeping::incidents::SeatRestedFn = Arc::new(move |seat: &str, now: f64| {
-        match fleetd_seats::wake::read::rest_record(&rest_global, seat) {
-            fleetd_seats::wake::Reader::Read(rec) => Some(!fleetd_seats::wake::rest::over(&rec, now)),
-            fleetd_seats::wake::Reader::Absent => Some(false),
-            fleetd_seats::wake::Reader::Unknown(_) => None,
-        }
-    });
-
     let seams = IncidentSeams {
         alert: Some(alert),
         chat_dir: Some(roots.chat_dir.clone()),
@@ -1095,7 +1083,6 @@ pub(crate) fn mount_incidents_pass(
         loopback_health_addr,
         tailnet_probe_addr,
         tailnet_rebind,
-        board_digest,
         restart_residents: Some(restart_residents),
         handing_over: Some(handing_over),
         landing,
@@ -1104,7 +1091,6 @@ pub(crate) fn mount_incidents_pass(
         lead_samples: Some(lead_samples),
         login_cred_paths: Some(login_cred_paths),
         hog_candidates: Some(hog_candidates),
-        seat_is_rested: Some(seat_is_rested),
         unit_uptime_s: Some(unit_uptime_s),
         socket_hello: Some(socket_hello),
         flip_hold: Some(flip_hold),
@@ -1530,13 +1516,14 @@ pub fn mount(bones: &fleetd_bones::Bones, roots: &Roots, setting: &Setting) -> R
     });
     fleetd_housekeeping::proxyfork::mount(bones, roots.global.clone(), pf_setting, pf_post)?;
     // The first cv read comes one period after the start, not at it: a release restarts the front every few minutes, and
-    // a read at each start (about 1 s wall and 1.5 CPU-s) would be paid at every one. `bones.cv.every_s` 0 reads never.
-    let every = setting.num("bones.cv.every_s").unwrap_or(0.0);
+    // a read at each start (about 1 s wall and 1.5 CPU-s) would be paid at every one. The job is mounted whatever
+    // `bones.cv.every_s` says and reads it at each tick, so 0 and back take effect without a restart.
+    let every = Some(setting.num("bones.cv.every_s").unwrap_or(0.0)).filter(|s| *s > 0.0).unwrap_or(CV_PAUSED_LOOK_S);
     let sessions = Arc::new(Mutex::new(CvSessions::default()));
     bones
         .mount("timer:kernel:source:cv", Mount {
             inputs: Vec::new(),
-            due_in: (every > 0.0).then(|| fleetd_infra::time::safe_duration_secs(every)),
+            due_in: Some(fleetd_infra::time::safe_duration_secs(every)),
             at_start: false,
             doc: "cv's session list, every bones.cv.every_s".into(),
             body: Box::new(CvSource { sessions: Arc::clone(&sessions), setting: setting.clone() }),
@@ -1557,6 +1544,19 @@ pub fn mount(bones: &fleetd_bones::Bones, roots: &Roots, setting: &Setting) -> R
 mod tests {
     use super::*;
     use fleetd_seats::seatevents::{Config, Owner, SeatRead};
+
+    #[test]
+    fn an_absent_cv_nobody_asked_for_is_off_and_a_set_path_that_fails_is_a_fault() {
+        let absent = |_: &str| Err(fleetd_seats::sessions::CV_CLAUSE.to_owned());
+        for unset in ["", "cv"] {
+            assert_eq!(cv_listing(300.0, unset, absent), Err(CV_ABSENT));
+            assert_eq!(cv_listing(300.0, unset, |exe| Ok(vec![Value::from(exe)])), Ok(Ok(vec![Value::from("cv")])), "cv appeared: read");
+        }
+        assert!(matches!(cv_listing(300.0, "/opt/cv", absent), Ok(Err(why)) if why.starts_with("sessions.cv_exe /opt/cv: ")));
+        let never = |_: &str| -> Result<Vec<Value>, String> { panic!("an off listing starts nothing") };
+        assert_eq!(cv_listing(300.0, "none", never), Err(CV_NONE));
+        assert_eq!(cv_listing(0.0, "cv", never), Err(CV_PAUSED));
+    }
 
     fn scratch(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("residentpasses-{tag}-{}", std::process::id()));

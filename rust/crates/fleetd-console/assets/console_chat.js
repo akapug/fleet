@@ -121,7 +121,7 @@ const send=async(path,body)=>{
   try{
     const r=await fetch("/api/owner/"+path,{method:"POST",headers:{"Content-Type":"application/json","X-Fleet-Page":key,...win?.headers()},body:JSON.stringify(body)});
     const a=await r.json().catch(()=>({error:"the console answered "+r.status}));
-    told=a.said;ans=a;return a.error||"";
+    told=a.note?a.said+" "+a.note:a.said;ans=a;return a.error||"";
   }catch{return "no answer from the console";}
 };
 const say=(why,fine)=>{const s=$("#said");if(s){s.textContent=why||fine||"";s.className=why?"said bad":"said";}};
@@ -200,6 +200,7 @@ on("submit",async ev=>{
     ev.preventDefault();
     const x=new FormData(f),e=await send(p,p[0]=="m"?{seats:x.getAll("seat"),topic:x.get("topic")}:Object.fromEntries(x));
     if(e)return $(".said",f).textContent=e;
+    if(ans.note)sessionStorage.said=told;
     location="/chat/"+ans.room;
     return
   }
@@ -211,7 +212,7 @@ on("submit",async ev=>{
   a.append(el("div","meta","sending…"),el("div","txt",words));fl.add(a);$(R).append(a);bottom();
   t.value="";sr(rp=null);drawAc();say("");
   const r=ds(rm())?.room,why=await(ds(f).seat?send("dm",{seat:ds(f).seat,text:words}):was?send("reply",{room:r,to:was.id,text:words}):send("chat",{room:r,text:words}));
-  if(!why){if(win||ans?.context)say("",told);a.done=1;return pull();}
+  if(!why){if(win||ans?.context||ans?.note)say("",told);a.done=1;return pull();}
   fl.delete(a);a.remove();t.value=words+(t.value&&"\n"+t.value);rp=was;
   say("Not sent: "+why+". Your words are back in the box.");pull();
 });
@@ -223,6 +224,8 @@ const seen=async ev=>{
   else{delete ds(r).unread;all(".room h2 .pill, [data-read]").forEach(e=>e.remove());}
 };
 for(const k of["pointerdown","keydown","wheel","touchmove"])on(k,seen,cap);
+// What the page before this one was told of the message that opened this room.
+if(sessionStorage.said){say("",sessionStorage.said);delete sessionStorage.said;}
 }
 rd();
 })();

@@ -20,7 +20,7 @@ const SAFE: &[&str] = &[
 const WORDS_IN: &[(&str, &str)] = &[("agents", "task"), ("agents", "title"), ("options", "label"), ("record", "line"), ("record", "values"), ("regions", "name"), ("sent", "label"), ("verdict", "label")];
 
 /// State lines the console makes itself, under a name that holds somebody's words elsewhere.
-const STATES: &[(&str, &str)] = &[("bar", "text"), ("can_work", "text"), ("lands", "text"), ("record", "command")];
+const STATES: &[(&str, &str)] = &[("bar", "text"), ("can_work", "text"), ("lands", "text"), ("record", "command"), ("signals", "signal")];
 
 /// Names that hold somebody's words even where they hold only one: a one-word note is no state.
 const WORDS: &[&str] = &[
@@ -106,7 +106,12 @@ fn inside(v: &mut Value, key: &str) -> bool {
 /// Take the words off a page's data: its facts, and what the reason a source did not read quotes of it. The page then says
 /// so ([`line`]). Returns true when any field or reason changed.
 pub(crate) fn hide(data: &mut PageData) -> bool {
+    // Health's reasons keep their number: each is a line it counts, and Home counts them before the words are off.
+    let reasons = data.facts.get("reasons").and_then(Value::as_array).map(Vec::len);
     let mut hid = pass(&mut data.facts, "");
+    if let Some(n) = reasons.filter(|_| !data.facts.contains_key("reasons")) {
+        data.facts.insert("reasons".into(), vec![Value::from(""); n].into());
+    }
     for why in data.sources.iter_mut().filter_map(|s| s.why.as_mut()) {
         if let Some(kept) = without_quotes(why) { *why = kept; hid = true; }
     }

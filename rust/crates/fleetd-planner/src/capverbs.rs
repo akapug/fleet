@@ -8,7 +8,7 @@ use fleetd_store::settings::scoped::{BY_FAMILY, SCOPED_CAP};
 use fleetd_store::SettingsDuty;
 use serde_json::{json, Map, Value};
 
-pub const USAGE: &str = "capacity [board [--project P] [--all] [--json] | longtail [--json] | tokens [--json] | rules [--json] | \
+pub const USAGE: &str = "capacity [board [--project P] [--all] [--json] | longtail [--json] | rules [--json] | \
 probe [--dry] [--json] | lanes [--json] | standby [--json] [BATCH ROOT]... | set <seat-or-family> (<n>|default) --because TEXT [--until YYYY-MM-DD] \
 [--premise <store-id>] | stated [--json] | stated add ... | stated paste ...]";
 const SET_USAGE: &str =
@@ -22,6 +22,10 @@ up\" — read YOUR seat's own line, never the key's AGGREGATE line over every se
 const AUTOROUTE: &str = "fleet capacity autoroute is consolidated into run-next: `fleet plan` prints \
 what to run next with the room each seat has, and the resident's hourly tick sends the project lead its top picks. \
 Autoroute timers are retired; run-next names work and never claims a row for a seat";
+const TOKENS: &str = "fleet capacity tokens is retired (12-22): its record (.state/tokencost-usage.json) was written only by \
+prior's hand-run token-cost study (staging/tokencost.py, last run 2026-11-12), so it read UNKNOWN from 11-14 on. Read the \
+ledger's live folds instead: the board's opencode-go usage and api-credit lines (`fleet capacity board`), and `fleet q cost` \
+and `fleet q cost-plan` for what tokens cost";
 const SHARE_LEVERS: &str = "the family share binds, so raising this word changes nothing; the levers are that budget's N or its split weights (subagent_cap.family_lanes, a settings.set holder's write)";
 const UNCHANGED_TAIL: &str = "nothing was written and nobody was told";
 
@@ -39,15 +43,14 @@ pub(crate) fn serve_in(call: &Verb, args: &[String], store: Option<(&SettingsDut
     match verb {
         "-h" | "--help" | "help" => CliAnswer::out(0, vec![format!("usage: fleet {USAGE}"), WIDTH_RULE.into()]),
         "autoroute" => refuse(2, "retired", AUTOROUTE.into(), json_out),
+        "tokens" => refuse(2, "retired", TOKENS.into(), json_out),
         "set" => set_in(call, rest, store),
         "rules" => rules(call, rest),
         "probe" => crate::probe::serve(call, rest),
         "board" => crate::board::serve(call, rest),
-        "longtail" => crate::longtail::serve(call, rest),
         "lanes" => crate::lanes::serve(call, rest),
         "standby" => crate::standby::serve(call, rest),
         "stated" => crate::stated::serve(call, rest),
-        "tokens" => crate::tokens::serve(call, rest),
         v => refuse(2, "unknown_subverb", format!("fleet capacity {v:?}: unknown subverb ({USAGE})"), json_out),
     }
 }

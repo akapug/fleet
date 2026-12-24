@@ -284,7 +284,7 @@ mod tests {
                 "duty": {
                     "duty": "context-bounded",
                     "state": "held-by",
-                    "holder": "compaction.fold_auto",
+                    "holder": "seatconfig.auto_compact_enabled",
                     "loss": null,
                     "why": "ok",
                     "at": 1700000100.5
@@ -300,7 +300,7 @@ mod tests {
         assert_eq!(ev.data["product"], "fleet");
         assert_eq!(ev.data["old"], true);
         assert_eq!(ev.data["value"], false);
-        assert_eq!(ev.data["holder"], "compaction.fold_auto");
+        assert_eq!(ev.data["holder"], "seatconfig.auto_compact_enabled");
         assert_eq!(ev.data["loss"], Value::Null);
 
         // Integer timestamp & empty change array -> old/value null, integer formatting in key.

@@ -3,17 +3,83 @@
 //! take; the answers are published under it in one assignment. Unbound (no git, no ref) or unreadable, every item reads
 //! present: presence only ever quiets an item, so a doubt keeps it judged.
 
-use super::keeperlogs::{declared_owner, git_out, git_show, holds, module_file, slug_pattern};
 use super::pytop::PyTop;
 use super::{Fold, HealNow};
 use crate::clock::{hold, Body, Ctx, Input, Mount, Outcome};
 use crate::land_passes::{Checkout, GitRun, Measured};
 use crate::tails;
 use crate::{Bones, Mounter};
+use fleetd_infra::regex::{python, Regex};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+
+const SEP: &str = "[^a-z0-9_]+";
+const HOLE: &str = "%[-#0-9.]*[a-z]|%\\([a-z_]+\\)[-#0-9.]*[a-z]|\\{[a-z0-9_.!:]*\\}";
+
+fn git_out(git: &GitRun, args: &[&str]) -> Result<String, String> {
+    let a = (git)(args)?;
+    if a.code == 0 {
+        Ok(a.out)
+    } else {
+        let said = a.err.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+        Err(format!("git {} exited {}{}", args.join(" "), a.code, if said.is_empty() { String::new() } else { format!(": {said}") }))
+    }
+}
+
+fn git_show(git: &GitRun, spec: &str) -> Result<Option<String>, String> {
+    let a = (git)(&["show", spec])?;
+    Ok((a.code == 0).then_some(a.out))
+}
+
+fn module_file(module: &str) -> String {
+    format!("{}.py", module.replace('.', "/"))
+}
+
+fn slug_pattern(slug: &str) -> Option<(Regex, Vec<String>)> {
+    let words: Vec<String> = slug
+        .split('-')
+        .filter(|w| !w.is_empty() && w.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'))
+        .map(str::to_owned)
+        .collect();
+    if words.is_empty() {
+        return None;
+    }
+    let pattern = words.iter().map(|w| format!("({w}|{HOLE})")).collect::<Vec<_>>().join(SEP);
+    python(&format!("(?i){pattern}")).ok().map(|re| (re, words))
+}
+
+fn holds(line: &str, pattern: &Regex, words: &[String]) -> bool {
+    let need = words.len().div_ceil(2);
+    for caps in pattern.captures_iter(line) {
+        let mut n = 0usize;
+        for (i, w) in words.iter().enumerate() {
+            if let Some(m) = caps.get(i + 1) {
+                if m.as_str().to_lowercase() == *w {
+                    n += 1;
+                }
+            }
+        }
+        if n >= need {
+            return true;
+        }
+    }
+    false
+}
+
+fn owner_seat(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn declared_owner(source: Option<&str>) -> Option<String> {
+    let top = PyTop::scan(source.unwrap_or(""));
+    top.strings
+        .iter()
+        .find(|(k, _)| k == "FLEET_TEST_OWNER")
+        .map(|(_, v)| v.clone())
+        .filter(|v| owner_seat(v))
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Look {
@@ -394,25 +460,9 @@ impl Body for DeferredHeal {
         if let Err(e) = tails::mount_land_cost(&self.mounter, &checkout.land_ledger, &self.fold, s.window_days) {
             return Outcome::Failed(format!("land-cost: {e}"));
         }
-        // keeper-logs: the judge logs under the checkout's state.
-        let body = Box::new(super::keeperlogs::Keeper::new(
-            checkout.keeper_logs.clone(),
-            checkout.git.clone(),
-            Arc::clone(&self.fold),
-            s.window_days,
-            s.log_settle_s,
-            s.drift_paths.clone(),
-            s.product_paths.clone(),
-        ).reading(Arc::clone(&self.now)));
-        let inputs = vec![Input::Dir(checkout.keeper_logs.clone())];
-        let m = Mount { inputs, due_in: None, at_start: true, doc: "the keeper's judge logs, as check.outcome and check.fixed".into(), body };
-        if let Err(e) = self.mounter.mount("timer:kernel:source:keeper-logs", m) {
-            return Outcome::Failed(format!("keeper-logs: {e}"));
-        }
         // heal-presence: the code that runs at the published commit.
         let body = Box::new(PresenceJob::new(Arc::clone(&self.presence)));
         let inputs = vec![
-            Input::Job("timer:kernel:source:keeper-logs".into()),
             Input::Job("timer:kernel:tail:labels".into()),
             Input::Job("timer:kernel:tail:inject".into()),
             Input::File(checkout.land_ledger.clone()),
@@ -445,7 +495,7 @@ pub fn mount_deferred(bones: &Bones, presence: Arc<Presence>, fold: &Fold, now: 
         Input::File(bones.state_root().join("settings.json")),
         Input::Job("timer:kernel:deferred:land".into()),
     ];
-    let doc = "resolve the measured checkout, then mount heal's presence, keeper-logs and land-cost".into();
+    let doc = "resolve the measured checkout, then mount heal's presence and land-cost".into();
     bones.mount("timer:kernel:deferred:heal", Mount { inputs, due_in: None, at_start: true, doc, body })
 }
 
@@ -490,5 +540,13 @@ mod tests {
             Look::Gone(_) => {}
             other => panic!("expected gone, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn slug_pattern_and_holds() {
+        let (re, words) = slug_pattern("uncommitted-edits-in-worktree").unwrap();
+        assert!(holds("refuse: uncommitted edits in worktree", &re, &words));
+        assert!(holds("refuse: uncommitted edits in %s", &re, &words));
+        assert!(!holds("refuse: %s %s %s %s", &re, &words));
     }
 }

@@ -7,7 +7,7 @@ use crate::cursor;
 use crate::deliverable::{hold_row, pair_fyi, pair_row};
 use crate::delivery;
 use crate::error::{ChatError, Result};
-use crate::names::{names_match, scrub_cut, MAX_BYTES, PEER_HEADER, SERVICE_HEADER};
+use crate::names::{names_match, owner_header, scrub_cut, MAX_BYTES, OWNER_HEADER, PEER_HEADER, SERVICE_HEADER};
 use crate::needs_act;
 use crate::render::{launder, py_str, truthy, whole_command, Row};
 use crate::rows::read_checked;
@@ -185,7 +185,7 @@ fn pull_id_ok(rid: &str) -> bool {
     (1..=64).contains(&rid.len()) && rid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-fn strip_tail(mut s: &str) -> &str {
+pub(crate) fn strip_tail(mut s: &str) -> &str {
     const TAILS: [&str; 3] = [" waiting \u{2014} ", " broadcast row held back \u{2014} ", " broadcast rows held back \u{2014} "];
     loop {
         let trimmed = s.trim_end();
@@ -209,12 +209,22 @@ fn chars_cut(text: &str, rid: Option<&str>) -> String {
     format!("{head}{suffix}")
 }
 
-fn join_body(text: &str) -> String {
+/// A text on one line as the doorbell shows it: each line laundered, and [`BREAK`] where he broke it.
+pub(crate) fn join_body(text: &str) -> String {
     text.split('\n').map(|p| launder(p).trim().to_string()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join(BREAK)
 }
 
-fn body_cut(settings: &Settings, text: &str, rid: Option<&str>) -> (String, bool) {
+fn body_cut(settings: &Settings, text: &str, rid: Option<&str>, byte_cap: Option<usize>) -> (String, bool) {
     let joined = join_body(text);
+    if let Some(cap) = byte_cap {
+        if joined.len() <= cap { return (joined, true); }
+        let mut end = cap;
+        while end > 0 && !joined.is_char_boundary(end) { end -= 1; }
+        let rest_chars = joined[end..].chars().count();
+        let rid = launder(rid.unwrap_or(""));
+        let pull = if pull_id_ok(&rid) { format!(": {}", whole_command(&rid)) } else { String::new() };
+        return (format!("{} (cut, {rest_chars} more chars{pull})", joined[..end].trim_end()), false);
+    }
     let chars: Vec<char> = joined.chars().collect();
     let cap = settings.usize("beacon_doorbell.lead_chars");
     if chars.len() <= cap { return (joined, true); }
@@ -228,11 +238,23 @@ fn body_cut(settings: &Settings, text: &str, rid: Option<&str>) -> (String, bool
 pub fn headline(settings: &Settings, line: &str, rows: &[Row]) -> (String, bool) {
     let Some(row) = rows.first() else { return (line.trim().to_string(), false) };
     let (head_len, text, rid) = (line.find("] ").map_or(0, |i| i + 2), mstr_or(row, "text", ""), mstr(row, "id"));
-    let rendered = if !text.is_empty() && !truthy(row.get("react")) { scrub_cut(text, MAX_BYTES).0 } else { String::new() };
-    if !rendered.is_empty() {
+    if !text.is_empty() && !truthy(row.get("react")) {
+        let his = line[head_len..].find(OWNER_HEADER).map_or("", |at| owner_header(&line[head_len + at..]));
+        if !his.is_empty() {
+            let cap = crate::wake::owner_row_bytes(settings);
+            let rendered = scrub_cut(text, cap).0;
+            let rendered_cut = crate::names::row_text(text, rid, cap);
+            for cand in [rendered.as_str(), rendered_cut.as_str()] {
+                if let Some(rel) = line[head_len..].find(&format!(": {his}{cand}")) {
+                    let (body, whole) = body_cut(settings, text, rid, Some(cap));
+                    return (format!("{}{body}", &line[..head_len + rel + 2 + his.len()]), whole);
+                }
+            }
+        }
+        let rendered = scrub_cut(text, MAX_BYTES).0;
         for hdr in ["", PEER_HEADER, SERVICE_HEADER] {
             if let Some(rel) = line[head_len..].find(&format!(": {hdr}{rendered}")) {
-                let (body, whole) = body_cut(settings, text, rid);
+                let (body, whole) = body_cut(settings, text, rid, None);
                 return (format!("{}{body}", &line[..head_len + rel + 2 + hdr.len()]), whole);
             }
         }

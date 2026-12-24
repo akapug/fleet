@@ -17,7 +17,7 @@ pub mod rule;
 use crate::settings::Settings;
 use crate::Verb;
 use fleetd_infra::duty::CliAnswer;
-use fleetd_infra::fs::{read_no_follow, replace_atomic, LockGuard, ReplaceOptions};
+use fleetd_infra::fs::{replace_atomic, LockGuard, ReplaceOptions};
 use rule::{Held, Reading, Row, Rule, MEASURED, OBSERVED, PENDING, UNMEASURED};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -188,10 +188,12 @@ pub(crate) fn state_path(root: &Path, s: &Settings) -> PathBuf {
 fn read_doc_with(root: &Path, s: &Settings) -> Result<Option<Value>, String> {
     let path = state_path(root, s);
     let max = s.number("autoswitch.state_max_bytes").unwrap_or_default().max(0.0) as u64;
-    let bytes = match read_no_follow(&path, max, false) {
-        Ok((bytes, false)) => bytes,
-        Ok((_, true)) => return Err(format!("{} is past autoswitch.state_max_bytes", path.display())),
+    let bytes = match fleetd_infra::filecache::read_bounded(&path, max) {
+        Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            return Err(format!("{} is past autoswitch.state_max_bytes", path.display()));
+        }
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
     fleetd_infra::json::decode::<Value>(&bytes).map(Some).map_err(|e| format!("{}: {e}", path.display()))
@@ -248,6 +250,12 @@ pub trait Seams: Send + Sync {
     fn census_with_gap(&self) -> Result<(Vec<Proc>, Option<String>), String> {
         self.census().map(|procs| (procs, None))
     }
+    /// Open a pass-scoped fresh census window on the current thread (no-op for seams without a census cache).
+    fn begin_pass(&self) {}
+    /// Invalidate any pass-scoped census held on the current thread (called on seam mutations and after slow proofs).
+    fn invalidate_pass(&self) {}
+    /// Close the pass-scoped census window on the current thread when the pass ends.
+    fn end_pass(&self) {}
     fn records(&self) -> Result<Vec<(String, Value)>, String> { Err(NOT_BOUND.into()) }
     /// Write `now` under the seat's custody fence when its record still reads `was` (compare-and-swap).
     fn put_record(&self, _seat: &str, _was: &Value, _now: &Value) -> Result<(), String> { Err(NOT_BOUND.into()) }
@@ -269,6 +277,9 @@ pub trait Seams: Send + Sync {
     /// `Ok(None)` means no live pane, which is not proof that a debt's original dialog cleared.
     /// The front does not bind this today. A future binding must supply live proof, not record or census fallbacks.
     fn pane(&self, _seat: &str) -> Result<Option<DialogPane>, String> { Err(NOT_BOUND.into()) }
+    /// Optional read-only screen peek (no census walk / owner fence) used by quiet-seat looks to skip fenced `pane()` when
+    /// the screen shows no question, prompt, unknown page, or dialog. `None` means unbound (fall back to `pane()`).
+    fn pane_screen(&self, _seat: &str) -> Option<Result<Option<String>, String>> { None }
     /// One Enter only while `binding` still owns the pane, the seat is not held and the screen read last still passes
     /// `expect` (option 1 selected). Check and press under pane custody; `Err` must mean no Enter was sent. `Ok` with
     /// `confirmed` false is an Enter the host may have typed: spent, never pressed again.
@@ -859,12 +870,23 @@ type PassCensus = Result<(Vec<Proc>, Option<String>), String>;
 type PassRecords = Result<Vec<(String, Value)>, String>;
 type PassModes = Result<BTreeMap<String, crate::modes::Mode>, String>;
 
+/// Drops the pass-scoped census window on the current thread when [`Pass`] ends, without implementing `Drop`
+/// directly on `Pass` (callers move non-Copy fields like `p.s` out of `Pass`).
+struct PassScope<'a>(&'a dyn Seams);
+
+impl Drop for PassScope<'_> {
+    fn drop(&mut self) {
+        self.0.end_pass();
+    }
+}
+
 /// One pass: its settings, rule, seams, clock and the state file it merges into.
 pub struct Pass<'a> {
     pub root: PathBuf,
     pub s: Settings,
     pub rule: Rule,
     pub seams: &'a dyn Seams,
+    _pass_scope: PassScope<'a>,
     pub now: f64,
     pub dry: bool,
     /// Whether this pass may move a running seat (`may_move_seats`); a pass that may not says which move waited.
@@ -893,9 +915,10 @@ const RETIRING: &str = "retiring account";
 
 impl<'a> Pass<'a> {
     pub fn new(root: &Path, s: Settings, seams: &'a dyn Seams, now: f64, dry: bool) -> Pass<'a> {
+        seams.begin_pass();
         let rule = Rule::of(&s);
         let mut p = Pass {
-            root: root.to_path_buf(), s, rule, seams, now, dry, moves: true,
+            root: root.to_path_buf(), s, rule, seams, _pass_scope: PassScope(seams), now, dry, moves: true,
             state: Map::new(), state_readable: false, state_err: None, dirty: BTreeSet::new(),
             pass_census: std::cell::RefCell::new(None),
             pass_records: std::cell::RefCell::new(None),
@@ -946,8 +969,8 @@ impl<'a> Pass<'a> {
     }
 
     fn read_state(&self, path: &Path) -> Result<Map<String, Value>, String> {
-        match read_no_follow(path, self.bytes("autoswitch.state_max_bytes"), false) {
-            Ok((bytes, _)) => match fleetd_infra::json::decode::<Value>(&bytes) {
+        match fleetd_infra::filecache::read_bounded(path, self.bytes("autoswitch.state_max_bytes")) {
+            Ok(bytes) => match fleetd_infra::json::decode::<Value>(&bytes) {
                 Ok(Value::Object(m)) => Ok(m),
                 Ok(_) => Err("not a JSON object".into()),
                 Err(e) => Err(format!("existing state unreadable: {e}")),
@@ -999,11 +1022,12 @@ impl<'a> Pass<'a> {
         self.pass_census.borrow_mut().take();
         self.pass_records.borrow_mut().take();
         self.pass_modes.borrow_mut().take();
+        self.seams.invalidate_pass();
     }
 
-    /// Merge one key into the state file at the pass's end; a dry pass writes nothing.
+    /// Merge one key into the state file at the pass's end; a dry pass or unchanged value writes nothing.
     pub fn set(&mut self, key: &str, value: Value) {
-        if !self.dry {
+        if !self.dry && self.state.get(key) != Some(&value) {
             self.state.insert(key.into(), value);
             self.dirty.insert(key.into());
         }
@@ -1176,7 +1200,7 @@ pub fn resting(root: &Path, seat: &str, now: f64) -> bool {
 
 /// A bounded no-follow JSON read; NotFound and every other failure carried to the caller.
 pub fn read_json(path: &Path, max: u64) -> Result<Value, String> {
-    let (bytes, _) = read_no_follow(path, max, false).map_err(|e| e.to_string())?;
+    let bytes = fleetd_infra::filecache::read_bounded(path, max).map_err(|e| e.to_string())?;
     fleetd_infra::json::decode(&bytes).map_err(|e| e.to_string())
 }
 
@@ -1931,10 +1955,19 @@ impl Pass<'_> {
         (target, rows, proofs)
     }
 
-    /// Opaque keys and the switch's own reasons only, bound to the active account and the settings stamp.
+    /// Opaque keys and the switch's own reasons only, bound to the active account and the settings stamp. The host can list
+    /// one account twice: its answer is the copy a switch would take, never a dead copy listed beside a living one.
     fn evidence(&self, rows: &[Row], retiring: &str) -> (Value, Value) {
         let ok: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].ok && rows[i].switchable).collect();
-        let order: Vec<String> = self.rule.rank(&ok, rows, self.now).iter().map(|&i| rule::measured_key(&rows[i].email)).collect();
+        let mut order: Vec<String> = Vec::new();
+        for key in self.rule.rank(&ok, rows, self.now).iter().map(|&i| rule::measured_key(&rows[i].email)) {
+            if !order.contains(&key) { order.push(key); }
+        }
+        let mut answers: BTreeMap<String, &Row> = BTreeMap::new();
+        for r in rows.iter().filter(|r| !r.email.is_empty()) {
+            let held = answers.entry(rule::measured_key(&r.email)).or_insert(r);
+            if (r.switchable, r.ok) > (held.switchable, held.ok) { *held = r; }
+        }
         let mut ends = vec![self.now + self.rule.max_age_s];
         for r in rows {
             let w = r.w.clone().unwrap_or_default();
@@ -1942,13 +1975,13 @@ impl Pass<'_> {
             ends.extend(r.reading_until.filter(|_| r.ok));
         }
         let config = evidence::config_stamp(&self.s);
-        let reasons: Map<String, Value> = rows.iter().filter(|r| !r.email.is_empty()).map(|r| (rule::measured_key(&r.email), json!(r.why))).collect();
+        let reasons: Map<String, Value> = answers.iter().map(|(key, r)| (key.clone(), json!(r.why))).collect();
         let evidence = json!({"v": 1, "at": self.now, "until": ends.iter().copied().fold(f64::INFINITY, f64::min), "current": rule::measured_key(retiring),
                               "config": config, "order": order, "reasons": reasons});
         let mut proven = self.get("switch_proven").as_object().cloned().unwrap_or_default();
-        for r in rows.iter().filter(|r| !r.email.is_empty() && r.email != retiring) {
-            proven.insert(rule::measured_key(&r.email), json!({"switchable": r.switchable, "why": if r.switchable { None } else { r.why.clone() },
-                                                               "at": self.now, "until": r.switch_until.filter(|_| r.switchable)}));
+        for (key, r) in answers.into_iter().filter(|(_, r)| r.email != retiring) {
+            proven.insert(key, json!({"switchable": r.switchable, "why": if r.switchable { None } else { r.why.clone() },
+                                     "at": self.now, "until": r.switch_until.filter(|_| r.switchable)}));
         }
         (evidence, Value::Object(proven))
     }
@@ -2770,6 +2803,40 @@ relaunch carries the transcript.", from.display());
                 continue;
             }
             let debt = pending.get(&seat);
+            if look && debt.is_none() && !asked.contains_key(&seat) {
+                let could_be_walled = match (target.as_deref(), moved) {
+                    (Some(home), Some(m)) => {
+                        if census_gap.is_some() {
+                            true
+                        } else {
+                            let main_procs: Vec<&Proc> = procs.iter()
+                                .filter(|p| !p.child && !p.headless && (p.seat.as_ref() == Some(&seat) || (session.is_some() && p.session.as_deref() == session)))
+                                .collect();
+                            let any_unnamed = main_procs.iter().any(|p| p.session.as_deref().filter(|s| !s.is_empty()).is_none());
+                            any_unnamed || main_procs.iter().filter_map(|p| p.session.as_deref().filter(|s| !s.is_empty())).chain(session).any(|s| {
+                                self.walled_at(home, s).is_some_and(|(_, at)| {
+                                    at < m + grace && done.get(&seat).and_then(|d| d["at"].as_f64()).is_none_or(|told| told < m || at < told)
+                                })
+                            })
+                        }
+                    }
+                    _ => false,
+                };
+                if !could_be_walled {
+                    if let Some(Ok(Some(screen))) = self.seams.pane_screen(&seat) {
+                        if !screen.trim().is_empty()
+                            && !self.asks_account(&screen)
+                            && fleetd_seats::cliprompt::asking(&screen, &cli_questions).is_none()
+                            && !self.screen_may_be_unknown(&screen, &cli_questions)
+                            && rule::dialog_state(&screen, last_rows) == "none"
+                        {
+                            if !self.dry { fleetd_seats::accountpage::forget_told(&self.root, &seat); }
+                            quiet.push(seat.clone());
+                            continue;
+                        }
+                    }
+                }
+            }
             let read = self.seams.pane(&seat);
             let nobodys = match &read {
                 Ok(Some(pane)) => pane.screen.trim().is_empty() || !pane.binding.as_ref().is_some_and(DialogBinding::known),
@@ -4610,5 +4677,65 @@ mod unreadable_state_warning_tests {
         let dr = fleetd_infra::proc::thread_read_bytes().unwrap().saturating_sub(r0);
         assert!(dr < 64 * 1024, "rotated off-home symlinked read must resume cursor (< 64 KiB), got {dr} B");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// danger: stuck: uncached read_doc_with re-reads autoswitch.json on every planner-resident and capacity-board round
+    #[test]
+    fn lane_cuts_with_caches_settled_autoswitch_state() {
+        let _clock = fleetd_infra::time::advance_test_clock(Duration::from_secs(5));
+        let root = std::env::temp_dir().join(format!("g5-asw-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let settings = Settings::load(&root).unwrap();
+        let path = state_path(&root, &settings);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let body = json!({
+            pace::TRIM_KEY: {"seat-a": {"lanes": 2, "until": 2_000_000_000.0}},
+            "dialog_stuck": {"seat-a": {"why": "ok"}},
+            "pad": "a".repeat(32 * 1024),
+        });
+        std::fs::write(&path, body.to_string()).unwrap();
+
+        assert_eq!(lane_cuts_with(&root, &settings, 1_900_000_000.0).unwrap().get("seat-a").map(|v| v.0), Some(2));
+        assert!(dialog_debt(&root).unwrap().contains_key("seat-a"));
+        let before = fleetd_infra::proc::thread_read_bytes().unwrap();
+        for _ in 0..20 {
+            assert_eq!(lane_cuts_with(&root, &settings, 1_900_000_000.0).unwrap().get("seat-a").map(|v| v.0), Some(2));
+        }
+        let read_b = fleetd_infra::proc::thread_read_bytes().unwrap().saturating_sub(before);
+        assert!(read_b < 4096, "20 warm lane_cuts_with calls on settled 32 KiB autoswitch.json must hit filecache (< 4 KiB), read {read_b} B");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// danger: stuck: Pass::set marking unchanged keys dirty rewrites autoswitch.json and wakes planner-resident
+    #[test]
+    fn pass_set_unchanged_value_does_not_dirty_or_rewrite_state_file() {
+        use std::os::unix::fs::MetadataExt;
+        struct EmptySeams;
+        impl Seams for EmptySeams {
+            fn host_accounts(&self) -> Result<Vec<HostAccount>, String> { Ok(Vec::new()) }
+            fn census(&self) -> Result<Vec<Proc>, String> { Ok(Vec::new()) }
+            fn records(&self) -> Result<Vec<(String, Value)>, String> { Ok(Vec::new()) }
+            fn pane(&self, _: &str) -> Result<Option<DialogPane>, String> { Ok(None) }
+            fn held(&self, _: &str) -> Result<Option<String>, String> { Ok(None) }
+        }
+        let dir = std::env::temp_dir().join(format!("g5-asw-nodirty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = Settings::load(&dir).unwrap();
+        let state_file = state_path(&dir, &cfg);
+        std::fs::create_dir_all(state_file.parent().unwrap()).unwrap();
+        std::fs::write(&state_file, json!({"target": "acct-a"}).to_string()).unwrap();
+        let ino_before = std::fs::metadata(&state_file).unwrap().ino();
+
+        let mut pass = Pass::new(&dir, cfg, &EmptySeams, 1_750_000_000.0, false);
+        pass.set("target", json!("acct-a"));
+        let mut lines = Vec::new();
+        pass.flush(&mut lines);
+        assert_eq!(std::fs::metadata(&state_file).unwrap().ino(), ino_before, "unchanged Pass::set must not rewrite autoswitch.json");
+
+        pass.set("target", json!("acct-b"));
+        pass.flush(&mut lines);
+        let after: Value = serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
+        assert_eq!(after["target"], json!("acct-b"), "changed Pass::set must persist new value");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

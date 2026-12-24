@@ -134,6 +134,23 @@ fn main() {
         say(n, "the choice of tests, first time (FromLog)", || choose.choose(&place, &touched, &past, 1000));
         say(n, "the choice of tests, each later one", || choose.choose(&place, &touched, &past, 1000));
         drop((past, choose));
+        drop(say(n, "heads cache", || fleetd_land::heads::main_snapshot(&path).unwrap()));
+        drop(say(n, "heads cache, once more", || fleetd_land::heads::main_snapshot(&path).unwrap()));
+        drop(say(n, "lifecycle rows", || { let mut l = fleetd_land::log::Lifecycle::default(); l.read(&path, false).unwrap(); l }));
+        drop(say(n, "lifecycle rows as held", || all.iter().filter(|e| matches!(e.event, Event::Asked(_) | Event::Landed(_) | Event::Refused { .. } | Event::TakenOut { .. })).map(|e| (**e).clone()).collect::<Vec<_>>()));
+        drop(say(n, "failed answers kept", || all.iter().filter(|e| matches!(&e.event, Event::Answered(Proof { answer: Answer::Failed, .. }))).map(|e| (**e).clone()).collect::<Vec<_>>()));
+        drop(say(n, "lands of a tail", || { let mut l = fleetd_land::lands::Lands::default(); l.read(&path).unwrap(); l }));
+        {
+            let mut c = Clocks::default();
+            c.read(&all);
+            let tests = c.all().count();
+            let all_reads: Vec<&String> = c.listed().filter_map(|t| c.reads(t)?.as_ref()).collect();
+            let (red, last_red) = (c.all().filter(|(_, k)| k.first_red().is_some()).count(), c.all().filter(|(_, k)| k.last_red.is_some()).count());
+            println!("SIZES {tests} clocks, {} listed, digests {} of them {} different, open red {red}, last red {last_red}", c.listed().count(), all_reads.len(), all_reads.iter().collect::<BTreeSet<_>>().len());
+        }
+        println!("SIZES clock {} mark {} place {} tests {} of a clock", std::mem::size_of::<fleetd_land::clocks::Clock>(), std::mem::size_of::<fleetd_land::clocks::Mark>(), std::mem::size_of::<Place>(), { let mut c = Clocks::default(); c.read(&all); c.all().count() });
+        say(n, "a tail alone", || { let mut t = fleetd_land::log::Tail::default(); t.fold(&path, |_| {}).unwrap(); Box::leak(Box::new(t)); });
+        say(n, "Reds of a tail", || { let mut t = fleetd_land::log::Tail::default(); let mut r = Reds::default(); t.fold(&path, |e| r.read(std::slice::from_ref(&e))).unwrap(); Box::leak(Box::new((t, r))); });
         drop(say(n, "Clocks", || {
             let mut c = Clocks::default();
             c.read(&all);

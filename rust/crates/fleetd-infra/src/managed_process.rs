@@ -463,6 +463,7 @@ fn install_session_hook(command: &mut Command, child: UnixStream, parent: RawFd)
                 return Err(io::Error::last_os_error());
             }
             restore_control_signals()?;
+            crate::nofile::restore_current_process_after_fork();
             let raw = libc::syscall(libc::SYS_pidfd_open, libc::getpid(), 0u32);
             if raw == -1 {
                 return Err(io::Error::last_os_error());
@@ -705,6 +706,7 @@ fn install_session_hook_macos(command: &mut Command, child: UnixStream, parent: 
                 return Err(io::Error::last_os_error());
             }
             restore_control_signals()?;
+            crate::nofile::restore_current_process_after_fork();
             if retry_syscall(|| {
                 libc::send(child.as_raw_fd(), (&READY as *const u8).cast(), 1, 0)
             })? != 1

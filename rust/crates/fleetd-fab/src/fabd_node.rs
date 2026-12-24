@@ -425,7 +425,6 @@ const PRIOR_FLOAT_POLICY_KEYS: &[&str] = &[
     "placement.learned_claim_max_factor", "placement.meter_factor", "placement.rank_tie_margin",
     "placement.role_weight", "placement.saturation_load_per_thread",
     "placement.timing_max_load_per_thread",
-    "steps.reuse_recheck_fraction",
 ];
 
 fn default_float_policy_keys() -> BTreeSet<String> {

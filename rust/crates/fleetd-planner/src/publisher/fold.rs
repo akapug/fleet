@@ -229,7 +229,7 @@ fn drawn_word(base: bool, drawn: &Value) -> &'static str {
     if base || *drawn == true { "drawn" } else if *drawn == false { "idle" } else { "its draw unread" }
 }
 
-fn account(a: &Account, now: f64, cfg: &FoldCfg, base_key: Option<&str>) -> Value {
+pub(super) fn account(a: &Account, now: f64, cfg: &FoldCfg, base_key: Option<&str>) -> Value {
     let pts = sorted(&a.series);
     let base = base_key == Some(a.key.as_str());
     let meters: Vec<Value> = a.meters.iter().filter(|m| m["kind"].is_string()).map(|m| {

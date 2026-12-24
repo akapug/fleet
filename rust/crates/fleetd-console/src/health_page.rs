@@ -13,7 +13,13 @@ use std::fmt::Write as _;
 
 const PATH: &str = "/health";
 /// The page's sections: the word in the address and the word on the tab. The menu's table (crate::navplan) draws them.
-pub(crate) const TABS: [(&str, &str); 4] = [("now", "Now"), ("agents", "Readiness"), ("orca", "Orca"), ("speed", "Speed")];
+pub(crate) const TABS: [(&str, &str); 5] = [
+    ("now", "Now"),
+    ("agents", "Readiness"),
+    ("orca", "Orca"),
+    ("speed", "Speed"),
+    ("release", "Release"),
+];
 /// Under this uptime the counts say they began at the restart.
 const RECENT_START_S: u64 = 1800;
 /// Lines of one kind on Now, agent names in one row, and claims on one page, before the rest is a count and a link.
@@ -29,6 +35,7 @@ pub fn draw(data: &PageData, query: &Map<String, Value>) -> String {
         "agents" => agents(&ops, query),
         "orca" => orca(data, &ops),
         "speed" => speed(data),
+        "release" => release(data),
         _ => now(data, &ops),
     };
     format!(
@@ -56,7 +63,7 @@ fn items(lines: &[String]) -> String {
 fn unread(what: &str, why: &str) -> String { format!("<p class=\"notice warn\">{} not read: {}</p>", esc(what), esc(why)) }
 
 /// What the agents' own records say, or why they were not read.
-struct Ops<'a> { facts: Option<&'a Map<String, Value>>, why: &'a str }
+struct Ops<'a> { facts: Option<&'a Map<String, Value>>, why: &'a str, hidden: bool }
 
 /// One agent that should be up and is not proven so.
 struct Down { seat: String, state: String, reason: String }
@@ -68,10 +75,41 @@ struct Notary { altered: Vec<String>, unproved: Vec<String>, sound: BTreeSet<Str
 
 struct Claim { what: String, holder: String, left_s: Option<u64> }
 
+/// The agents' records Health judges, laid on the front's reading: what /health and Home's count of it both read.
+pub(crate) fn attach_ops(store: &crate::backing::BackingStore, page: &mut PageData, seats: &PageData) {
+    if seats.state != "ok" {
+        let why = seats.sources.iter().find_map(|s| s.why.as_deref()).unwrap_or("the agents' records did not read and gave no reason");
+        page.facts.insert("ops_why".into(), Value::from(why));
+        return;
+    }
+    let mut ops = Map::new();
+    for k in ["readiness", "orca", "notary", "claims", "claims_why", "panes", "pane_error"] {
+        if let Some(v) = seats.facts.get(k) {
+            ops.insert(k.into(), v.clone());
+        }
+    }
+    if let Some(records) = seats.facts.get("records") {
+        ops.insert("records".into(), crate::http::project_health_ops_records(records));
+    }
+    // The seat read carries no claims of its own, so this page said "No live claims." over 79 live leases: it asks the
+    // custody book, as every reader of claims does.
+    if !["claims", "claims_why"].iter().any(|k| ops.contains_key(*k)) {
+        match crate::estate_readers::live_claims(store, crate::cache::now_unix_s()) {
+            Ok(claims) => ops.insert("claims".into(), Value::Array(claims)),
+            Err(why) => ops.insert("claims_why".into(), Value::from(why)),
+        };
+    }
+    page.facts.insert("ops".into(), Value::Object(ops));
+}
+
+/// What a reader who is not signed in gets in place of words taken off (crate::signed).
+const SIGN_IN: &str = "sign in to read it";
+
 impl<'a> Ops<'a> {
     fn of(data: &'a PageData) -> Self {
         Ops {
             facts: data.facts.get("ops").and_then(Value::as_object),
+            hidden: data.facts.contains_key("hidden"),
             why: data.facts.get("ops_why").and_then(Value::as_str).unwrap_or("the agents' records are not bound to this console"),
         }
     }
@@ -87,7 +125,10 @@ impl<'a> Ops<'a> {
             let by_seat: BTreeMap<&str, &Value> = self.records().iter().map(|r| (sv(r, "seat"), r)).collect();
             return Some(Readiness {
                 verdict: sopt(read, "verdict").unwrap_or("CAN'T TELL").to_owned(),
-                signals: arr_field(read, "signals").iter().map(|s| (sv(s, "signal").to_owned(), sv(s, "state").to_owned(), sv(s, "said").to_owned())).collect(),
+                signals: arr_field(read, "signals").iter().map(|s| {
+                    let said = match sv(s, "said") { "" if self.hidden => SIGN_IN, said => said };
+                    (sv(s, "signal").to_owned(), sv(s, "state").to_owned(), said.to_owned())
+                }).collect(),
                 down: arr_field(read, "trouble").iter().filter_map(Value::as_str).map(|seat| by_seat.get(seat).map_or_else(
                     || Down { seat: seat.to_owned(), state: String::new(), reason: String::new() }, |r| down(r))).collect(),
             });
@@ -134,7 +175,7 @@ impl<'a> Ops<'a> {
         let shared = arr_field(held, "lines").iter().map(|l| (sv(l, "seat"), l)).filter(|(s, _)| s.is_empty() || names.contains(s));
         for (seat, n) in shared.chain(own) {
             let line = n.as_str().or_else(|| sopt(n, "line")).map_or_else(
-                || format!("{seat} notary: {} entries recorded; check: {}", uopt(n, "entries").map_or_else(|| "unknown".into(), |e| e.to_string()), sopt(n, "check").unwrap_or("not stated")),
+                || if self.hidden { format!("{seat}'s signed record: {SIGN_IN}") } else { format!("{seat} notary: {} entries recorded; check: {}", uopt(n, "entries").map_or_else(|| "unknown".into(), |e| e.to_string()), sopt(n, "check").unwrap_or("not stated")) },
                 str::to_owned,
             );
             match n.get("rc").and_then(Value::as_i64) {
@@ -193,11 +234,25 @@ fn tile(t: &Tile<'_>) -> String {
     format!("<a class=\"tile {}\"{id} href=\"{}\"><span class=\"lab\">{}</span><span class=\"big\">{}</span><span class=\"sub\">{}</span></a>", t.tone, esc(t.href), esc(t.lab), esc(&t.big), esc(&t.sub))
 }
 
-fn now(data: &PageData, ops: &Ops<'_>) -> String {
-    let front_why = (data.state == "unknown").then(|| data.sources.first().and_then(|s| s.why.as_deref()).unwrap_or("front gauges unavailable"));
-    let status = data.facts.get("status").and_then(Value::as_str).unwrap_or(if front_why.is_some() { "UNKNOWN" } else { &data.state });
+fn front_why(data: &PageData) -> Option<&str> {
+    (data.state == "unknown").then(|| data.sources.first().and_then(|s| s.why.as_deref()).unwrap_or("front gauges unavailable"))
+}
+
+fn front_status(data: &PageData) -> &str {
+    data.facts.get("status").and_then(Value::as_str).unwrap_or(if data.state == "unknown" { "UNKNOWN" } else { &data.state })
+}
+
+/// How many things Health lists as wrong and as not known: the count Home says, made where Health makes its own.
+pub(crate) fn counts(data: &PageData) -> (usize, usize) {
+    let (wrong, dark) = findings(data, &Ops::of(data));
+    (wrong.len(), dark.len())
+}
+
+/// The lines under "Wrong" and "Not known".
+fn findings(data: &PageData, ops: &Ops<'_>) -> (Vec<String>, Vec<String>) {
+    let (front_why, status) = (front_why(data), front_status(data));
     let old = data.facts.get("old_orca_daemons").unwrap_or(&Value::Null);
-    let (ready, notary, (claims, claims_why)) = (ops.readiness(), ops.notary(), ops.claims());
+    let (ready, notary, (_, claims_why)) = (ops.readiness(), ops.notary(), ops.claims());
     let ask = ops.orca_ask();
 
     let mut wrong = Vec::new();
@@ -206,12 +261,15 @@ fn now(data: &PageData, ops: &Ops<'_>) -> String {
     for line in &notary.altered { wrong.push(format!("{} {}", pill("bad", "ALTERED"), esc(&clip(line, 220)))); }
     if status != "UNKNOWN" {
         for r in strings(&data.facts, "reasons") {
-            wrong.push(if Some(r) == sopt(old, "line") { old_daemons_line(old) } else { reason_line(r) });
+            wrong.push(if r.is_empty() { SIGN_IN.to_owned() } else if Some(r) == sopt(old, "line") { old_daemons_line(old) } else { reason_line(r) });
         }
     } else if let Some(why) = front_why {
         dark.push(format!("speed and calls: {}", esc(why)));
     } else {
-        dark.extend(strings(&data.facts, "reasons").iter().map(|r| esc(r.trim_start_matches("UNKNOWN: "))));
+        dark.extend(strings(&data.facts, "reasons").iter().map(|r| if r.is_empty() { SIGN_IN.to_owned() } else { esc(r.trim_start_matches("UNKNOWN: ")) }));
+    }
+    if sopt(old, "status") == Some("unread") {
+        dark.push(old_daemons_line(old));
     }
     match &ready {
         Some(r) => {
@@ -233,6 +291,16 @@ fn now(data: &PageData, ops: &Ops<'_>) -> String {
             wrong.push(format!("Orca on {} runs {}, another release than the hub's window: panes typed there may not reach the hub", esc(sopt(c, "host").unwrap_or("a client")), esc(sopt(c, "version").unwrap_or("an unread release"))));
         }
     }
+
+    (wrong, dark)
+}
+
+fn now(data: &PageData, ops: &Ops<'_>) -> String {
+    let front_why = front_why(data);
+    let status = front_status(data);
+    let (ready, notary, (claims, claims_why)) = (ops.readiness(), ops.notary(), ops.claims());
+    let ask = ops.orca_ask();
+    let (wrong, dark) = findings(data, ops);
 
     let gaps = if dark.is_empty() { String::new() } else { format!(" {} not known.", count(dark.len(), "thing is", "things are")) };
     let (mood, word, says) = if !wrong.is_empty() { (look_feed::Mood::Bad, "Needs attention.", format!("Fleet has {} wrong.{gaps}", count(wrong.len(), "thing", "things"))) }
@@ -516,7 +584,7 @@ fn orca(data: &PageData, ops: &Ops<'_>) -> String {
         out.push_str(&format!("<h2>Agents on an old daemon</h2>{}", unread("Which daemon each agent runs on was", "no daemon sensor answered this console")));
         return out;
     };
-    let (tone, word) = match sopt(old, "status").unwrap_or("ok") { "overdue" => ("bad", "OVERDUE"), "drifted" => ("bad", "STUCK"), "stale" => ("warn", "MIXED"), _ => ("ok", "CLEAN") };
+    let (tone, word) = match sopt(old, "status").unwrap_or("ok") { "overdue" => ("bad", "OVERDUE"), "drifted" => ("bad", "STUCK"), "stale" => ("warn", "MIXED"), "unread" => ("warn", "UNREAD"), _ => ("ok", "CLEAN") };
     let mut rows = String::new();
     for r in arr_field(old, "seats") {
         let exe = sopt(r, "daemon_exe").or_else(|| sopt(r, "host_exe")).unwrap_or("not read");
@@ -562,6 +630,18 @@ fn speed(data: &PageData) -> String {
     for (title, key) in [("Unanswered calls", "unanswered"), ("Refused frames", "refused")] {
         let lines: Vec<String> = arr_field(g, key).iter().rev().filter_map(|c| serde_json::from_value::<crate::health::UnansweredCall>(c.clone()).ok()).map(|c| esc(&crate::health::name_call(&c))).collect();
         if !lines.is_empty() { let _ = write!(out, "<h2>{title}</h2><ul class=\"lines\">{}</ul>", items(&lines)); }
+    }
+    if let Some(host_readings) = data.facts.get("host_readings").and_then(Value::as_array).filter(|a| !a.is_empty()) {
+        let _ = write!(out, "<h2>Host &amp; daemon guards</h2>{}", crate::ops_readings::draw_readings_table(host_readings));
+    }
+    out
+}
+
+fn release(data: &PageData) -> String {
+    let mut out = String::from("<h2>Release, export &amp; recovery <small>live readings with their configured bars</small></h2>");
+    match data.facts.get("release_readings").and_then(Value::as_array) {
+        Some(rows) if !rows.is_empty() => out.push_str(&crate::ops_readings::draw_readings_table(rows)),
+        _ => out.push_str("<p class=\"notice warn\">Release readings are not bound to this console.</p>"),
     }
     out
 }

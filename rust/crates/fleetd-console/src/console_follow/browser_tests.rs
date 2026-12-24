@@ -137,6 +137,8 @@ struct Served {
     console: Arc<Console>,
     http: HttpServerHandle,
     keep: bool,
+    /// What agents' own windows ask, as seat-health's last look would read them.
+    panes: Arc<std::sync::Mutex<fleetd_seats::healthtick::PaneQuestions>>,
     /// Raised when the test ends: the tailnet door stops taking connections.
     stop: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -177,6 +179,7 @@ impl Served {
         for dir in [&global, &chat] { std::fs::create_dir_all(dir).unwrap(); }
         // The agents' own verb, as a resting agent answers it.
         let seats = root.join("seats");
+        let panes: Arc<std::sync::Mutex<fleetd_seats::healthtick::PaneQuestions>> = Arc::default();
         let verb: crate::live::OwnerVerb = Arc::new(move |words: &[&str]| Some(match words {
             ["seat", "resume", seat] => (1, format!("fleet seat resume: REFUSED - {seat} is RESTING (/srv/x/rest.json); end the rest first; no session was started")),
             // The verb moves the record; what it prints is for a terminal, paths and all.
@@ -192,7 +195,21 @@ impl Served {
             }
             _ => (0, String::new()),
         }));
-        let decisions = Arc::new(DecisionStore::new(global.clone(), chat.clone(), root.clone()).with_seat_verb(verb));
+        // The task rows, where a fixture wrote some.
+        let rows = root.join("tasks.json");
+        let mut store = DecisionStore::new(global.clone(), chat.clone(), root.clone()).with_seat_verb(verb)
+            .with_pane_questions({ let panes = Arc::clone(&panes); Arc::new(move || Ok(panes.lock().unwrap().clone())) })
+            // One chosen leaves the window, as the seats duty has it.
+            .with_pane_choose({ let panes = Arc::clone(&panes); Arc::new(move |seat: &str, id: &str, choice: &str| {
+                let mut panes = panes.lock().unwrap();
+                let at = panes.waiting.iter().position(|q| q.seat == seat && q.id() == id).ok_or("The question has changed. Nothing was chosen.")?;
+                panes.waiting.remove(at);
+                Ok(format!("{seat} has your answer: {choice}."))
+            }) });
+        if rows.is_file() {
+            store = store.with_tasks(Arc::new(move || std::fs::read_to_string(&rows).map_err(|e| e.to_string()).and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string()))));
+        }
+        let decisions = Arc::new(store);
         let backend = Arc::new(ConsoleDoorBackend::new(Arc::clone(&decisions)));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -216,7 +233,7 @@ impl Served {
             .with_tailnet_name(HUB.into());
         let console = Arc::new(console);
         let http = start_console_http(listener, Arc::clone(&console), ListenerKind::Loopback).unwrap();
-        Self { root, port, session, console, http, keep, stop: Arc::default() }
+        Self { root, port, session, console, http, keep, panes, stop: Arc::default() }
     }
 
     /// The whole answer to a write from the person's own device.
@@ -320,10 +337,52 @@ fn sams_settings(window_ttl_s: u64) -> String {
     json!({"chat.owner_names": ["sam"], "console.window_ttl_s": window_ttl_s, "console.owner_devices": ["sam@example.invalid/phone"], "console.worker_devices": ["build/worker"]}).to_string()
 }
 
-/// A busy room: forty rows of agents, long ones among them, and a run of automatic ones.
-fn estate(tag: &str) -> Served {
+fn new_root(tag: &str) -> PathBuf {
     let root = std::env::temp_dir().join(format!("console-browser-{tag}-{}-{}", std::process::id(), CDP_PROFILE_SEQ.fetch_add(1, Ordering::Relaxed)));
     std::fs::create_dir_all(root.join("_global")).unwrap();
+    root
+}
+
+/// Everything On You can hold, made up: a question with its options, an errand, two task rows marked `waits:owner` (one
+/// late, one that says in its next step what he should do) and an ask that does not say what to do.
+fn waiting(root: &Path) {
+    let now = fleetd_infra::time::UtcTimestamp::now().unwrap().unix_parts().0;
+    let at = |secs: i64| fleetd_infra::time::UtcTimestamp::from_unix_parts(now + secs, 0).unwrap().format_utc_seconds();
+    let card = json!({"id": "c1", "ts": at(-7_200), "kind": "decision", "title": "Which day do we move the website?",
+        "context": "The new server is ready. The site is off for about ten minutes while it moves, and both days are free.",
+        "options": [{"key": "thu", "label": "Thursday", "consequence": "Leaves Friday to put anything right.", "recommended": true},
+            {"key": "fri", "label": "Friday", "consequence": "One more day to prepare, none to repair.", "recommended": false}],
+        "asker": "website-lead", "refs": [], "source": "cli", "status": "open", "verdict": null, "comments": [], "rev": 1, "revisions": [],
+        "owner_pushed_ts": at(-7_200), "last_updated": at(-7_200), "rev_ts": at(-7_200)});
+    let ask = |id: &str, words: &str, more: Value| {
+        let mut row = json!({"id": id, "ts": at(-18_000), "ask": words, "source": "backup-helper", "seat": "backup-helper", "needs": "him", "hold_kind": "owner-input",
+            "status": "open", "done_ref": null, "report_ref": null, "last_updated": at(-18_000)});
+        row.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        row
+    };
+    let asks = [
+        ask("a1", "The nightly copy has no room left on the old disk.", json!({"do": "Plug in the new backup disk", "where": "the computer in the kitchen, any free port", "takes": "about 5 minutes", "due": at(93_600)})),
+        ask("a2", "The laptop gets its old name back.", json!({})),
+    ];
+    let tasks = json!([
+        {"id": "task/24801", "state": "open", "owner": "billing-lead", "title": "Renew the domain example.org before it runs out", "labels": ["waits:owner"], "due": now - 86_400,
+            "created": now - 400_000, "label_update": {"added": ["waits:owner"], "at": now - 180_000}, "next": "Pay the renewal at the registrar, or say that we let it go."},
+        {"id": "task/24802", "state": "active", "owner": "photo-helper", "title": "Pick the cover photo for the spring album", "labels": ["waits:owner"], "due": now + 260_000,
+            "created": now - 90_000, "label_update": {"added": ["waits:owner"], "at": now - 80_000}, "next": "Look at the three photos in the album and say which one goes on the cover."},
+        {"id": "task/24803", "state": "active", "owner": "website-lead", "title": "Make the front page load faster", "labels": ["owner-ask"], "due": now + 400_000, "created": now - 90_000, "next": "website-lead measures it again"},
+    ]);
+    let global = root.join("_global");
+    std::fs::write(global.join("owner-decisions.jsonl"), format!("{card}\n")).unwrap();
+    std::fs::write(global.join("owner-asks.jsonl"), asks.map(|r| format!("{r}\n")).concat()).unwrap();
+    std::fs::create_dir_all(global.join(".state")).unwrap();
+    std::fs::write(global.join(".state/owner-words.jsonl"), "").unwrap();
+    std::fs::write(root.join("tasks.json"), tasks.to_string()).unwrap();
+}
+
+/// A busy room: forty rows of agents, long ones among them, and a run of automatic ones.
+fn estate(tag: &str) -> Served { estate_over(new_root(tag)) }
+
+fn estate_over(root: PathBuf) -> Served {
     std::fs::create_dir_all(root.join("chat/dm")).unwrap();
     // The longest time he may set for a window: past what one browser timer holds (about 24.8 days).
     std::fs::write(root.join("_global/settings.json"), sams_settings(2_592_000)).unwrap();
@@ -395,7 +454,7 @@ fn an_open_chat_page_never_holds_up_a_restart_nor_keeps_its_place_after_leaving(
         assert!(n > 0, "the stream closed after {beats} beats");
         beats += String::from_utf8_lossy(&part[..n]).matches(":\n\n").count();
     }
-    // A reader who left is only noticed when its next quiet beat write fails (~5 s each, STREAM_BEAT in http.rs),
+    // A reader who left is only noticed when its next quiet beat write fails (STREAM_BEAT in http.rs),
     // and a HEAD probe holds no stream of its own to fail, so ask again until a place frees rather than racing
     // the second beat. Two steps cover two beats plus slack; a refusal past that is the bug this guards.
     let deadline = Instant::now() + STEP * 2;
@@ -1205,6 +1264,7 @@ fn the_nodes_page_fits_every_width_and_its_charts_answer_the_pointer() {
     }
     // The bare page is one screen: all eight boxes are in sight without scrolling.
     p.size(1440, 900);
+    p.js("localStorage.clear()"); // the boxes opened above are kept by the browser and would come back
     p.open(&s.url("/nodes"));
     let foot = p.js("[...document.querySelectorAll('table.boxes .box')].pop().getBoundingClientRect().bottom").as_f64().unwrap();
     assert!(foot <= 900.0, "the last of eight boxes ends at {foot} px");
@@ -1390,6 +1450,45 @@ fn he_changes_a_setting_and_an_agent_where_they_stand() {
     both_ways(&mut p, "chat");
 }
 
+// danger: stuck: an agent waits at a question in its window and the page he reads on his phone does not show it.
+#[test]
+fn a_question_in_an_agents_window_is_read_on_a_phone() {
+    // skip-vacuity-allow: as above, the land gate's node has the browser
+    let rule = format!("--host-resolver-rules=MAP {HUB} {HUB_AT}");
+    let Some(mut p) = Page::launch_with("a_question_in_an_agents_window_is_read_on_a_phone", &[&rule]) else { return };
+    let s = estate("window-asks");
+    let since = fleetd_infra::time::UtcTimestamp::now().unwrap().as_unix_f64() - 90.0;
+    let ask = |seat: &str, words: &str| fleetd_seats::healthtick::PaneQuestion { seat: seat.into(), words: words.into(), since, choices: Vec::new() };
+    let option = |label: &str, more: &str, offered| fleetd_seats::cliprompt::Choice { label: label.into(), more: more.into(), offered };
+    *s.panes.lock().unwrap() = fleetd_seats::healthtick::PaneQuestions {
+        waiting: vec![ask("worker-one", "Which day do we move the machines? Both days are free, and Thursday leaves a day to put it right."), ask("worker-two", "Do you trust the files in this folder?")],
+        unread: vec!["worker-three".into()],
+    };
+    s.panes.lock().unwrap().waiting[0].choices = vec![option("Thursday (Recommended)", "A day is left before the weekend.", true), option("Friday", "One more day to prepare.", true), option("Type something.", "", false)];
+    s.sign_in(&mut p);
+    p.size(390, 844);
+    p.open(&s.url("/on-you"));
+    assert_eq!(p.js("[...document.querySelectorAll('[data-pane]')].map(c => c.dataset.pane).join()"), json!("worker-one,worker-two"));
+    assert!(p.is("document.documentElement.scrollWidth <= innerWidth && document.querySelector('.lead').textContent === '2 things need you: 2 questions to answer.'"), "{}", p.js("document.querySelector('main').textContent"));
+    assert!(p.is("!document.querySelector('[data-pane] button')"), "the hub's own address answers for nobody");
+    // On his own device the options of the plain question are buttons; a press answers it and it leaves the page.
+    assert!(s.tailnet_door(), "the tailnet door opens on {HUB_AT}:{}", s.port);
+    p.open(&s.at(Door::Device, "/on-you"));
+    assert!(p.mouse("#owner-device-sign-in", true) && p.within(STEP, "document.readyState === 'complete' && document.querySelector('[data-pane] button')"), "{}", p.js("document.querySelector('main').textContent"));
+    assert_eq!(p.js("[...document.querySelectorAll('[data-pane] button')].map(b => b.value).join()"), json!("Thursday (Recommended),Friday"));
+    assert!(p.is("document.documentElement.scrollWidth <= innerWidth"));
+    both_ways(&mut p, "window-asks");
+    p.size(390, 844);
+    let asked = s.panes.lock().unwrap().clone();
+    assert!(p.mouse("[data-pane] button[value=Friday]", true) && p.within(STEP, "document.querySelector('.press-said')?.textContent === 'worker-one has your answer: Friday.' && document.querySelectorAll('[data-pane]').length === 1"), "{}", p.js("document.querySelector('main').textContent"));
+    *s.panes.lock().unwrap() = asked;
+    p.open(&s.url("/"));
+    assert!(p.is("document.querySelector('main').textContent.includes('2 things need you. First:')"), "{}", p.js("document.querySelector('main').textContent"));
+    *s.panes.lock().unwrap() = Default::default();
+    p.open(&s.url("/on-you"));
+    assert!(p.is("!document.querySelector('[data-pane]') && document.querySelector('main').textContent.includes('Nothing needs you right now.')"), "{}", p.js("document.querySelector('main').textContent"));
+}
+
 /// Each press says what it does and answers at the agent it was made on, in sight.
 #[test]
 fn a_press_far_down_the_list_answers_at_that_agent_in_plain_words() {
@@ -1505,14 +1604,75 @@ fn a_theme_chosen_in_the_menu_is_kept_on_every_page() {
     assert!(p.is("document.documentElement.scrollWidth <= innerWidth && document.querySelector('.themes .drop').getBoundingClientRect().left >= 0"), "390 px: nothing off the side");
 }
 
+// danger: money: a walk's press writes on the owner's console
+#[test]
+fn a_walks_press_names_the_dead_and_writes_nothing() {
+    // skip-vacuity-allow: as above, the land gate's node has the browser
+    let Some(p) = Page::launch("a_walks_press_names_the_dead_and_writes_nothing") else { return };
+    const PLANT: &str = r#"<!doctype html><meta charset="utf-8"><title>plant</title><main>
+        <button id="dead" onclick="void 0">Dead</button><button id="live" onclick="this.textContent='Done'">Live</button>
+        <details id="throws" ontoggle="null.x"><summary>Throwing</summary><p>words</p></details>
+        <details id="nothing"><summary>Hollow</summary><div></div></details>
+        <details id="good"><summary>Good</summary><button id="inside" onclick="navigator.sendBeacon('/w/beacon','x')">Beacon</button></details>
+        <form method="post" action="/w/form"><button>Form</button></form>
+        <form method="post" action="/w/tab" target="_blank" rel="noopener"><button>Form in a tab</button></form>
+        <form method="post" action="/w/named" target="other"><button>Form in a named tab</button></form>
+        <button onclick="fetch('/w/fetch',{method:'POST'}).then(r=>r.json())">Fetch</button>
+        <button onclick="open('/child')">Window</button>
+        <button onclick="new SharedWorker('/worker.js')">Shared worker</button>
+        <button onclick="new WebSocket('ws://'+location.host+'/w/socket').onopen=e=>e.target.send('x')">Socket</button>
+        <button onclick="confirm('Sure?')">Ask</button><button onclick="location='/elsewhere'">Leave</button></main>"#;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let asked: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let log = Arc::clone(&asked);
+    // The test process ends this server with itself.
+    std::thread::spawn(move || for conn in listener.incoming() {
+        let (Ok(mut conn), log) = (conn, Arc::clone(&log)) else { break };
+        std::thread::spawn(move || {
+            let mut part = [0u8; 4096];
+            let n = read_piece(&mut conn, &mut part);
+            let head = String::from_utf8_lossy(&part[..n]);
+            let Some(line) = head.lines().next() else { return };
+            log.lock().unwrap().push(line.to_owned());
+            let (kind, body) = if line.contains("/worker.js") { ("text/javascript", "fetch('/w/worker',{method:'POST'})") }
+                else if line.contains("/child") { ("text/html", "<script>fetch('/w/child',{method:'POST'})</script>") } else { ("text/html", PLANT) };
+            let _ = write!(conn, "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        });
+    });
+
+    let mut found = Vec::new();
+    let done = presses::press_pages(Ok((p._browser, p.port)), port, 1440, &["/plant"], presses::Bound::default(), &mut found);
+    let named: Vec<(&str, &str)> = found.iter().map(|f| (f["rule"].as_str().unwrap(), f["selector"].as_str().unwrap_or(""))).collect();
+    let want = [("control-throws", "#throws > summary"), ("dead-control", "#dead"), ("empty-fold", "#nothing > summary")];
+    assert_eq!(named.iter().copied().collect::<std::collections::BTreeSet<_>>(), want.into(), "{found:#?}\n{done}");
+    assert_eq!((&done["pressed"], &done["folds"], &done["past_bound"]), (&json!(15), &json!(3), &json!(0)), "{done}");
+    let stopped = done["writes_stopped"].as_object().unwrap();
+    assert!(["form", "tab", "named", "fetch", "beacon"].iter().all(|w| stopped.contains_key(&format!("POST http://127.0.0.1:{port}/w/{w}"))), "each was pressed, and stopped in the browser: {done}");
+    let asked = std::mem::take(&mut *asked.lock().unwrap());
+    assert!(asked.iter().any(|l| l.contains("/elsewhere")), "a press that reads is let through: {asked:?}");
+    assert!(asked.iter().all(|l| l.starts_with("GET ") && !l.contains("/w/")), "a press wrote: {asked:?}");
+
+    // Past the bound: counted and said.
+    let (mut found, p) = (Vec::new(), Page::launch("the bound").unwrap());
+    let done = presses::press_pages(Ok((p._browser, p.port)), port, 1440, &["/plant"], presses::Bound { a_page: 2, whole: STEP }, &mut found);
+    assert!(done["past_bound"] == 13 && found.iter().any(|f| f["rule"] == "press-unfinished"), "{done} {found:?}");
+}
+
 /// Pictures for a person's eyes, over the fixture or a copied estate.
 #[test]
 fn pictures_of_the_pages_when_asked() {
     let Some(out) = std::env::var_os("CONSOLE_PICTURES").map(PathBuf::from) else { return };
-    let mut p = Page::launch("pictures_of_the_pages_when_asked").expect("pictures need a browser");
+    let rule = format!("--host-resolver-rules=MAP {HUB} {HUB_AT}");
+    let mut p = Page::launch_with("pictures_of_the_pages_when_asked", &[&rule]).expect("pictures need a browser");
     let s = match std::env::var_os("CONSOLE_PICTURES_ESTATE") {
         Some(root) => Served::over(PathBuf::from(root), true),
-        None => estate("pictures"),
+        None => {
+            let root = new_root("pictures");
+            // CONSOLE_PICTURES_EMPTY draws On You with nothing waiting.
+            if std::env::var_os("CONSOLE_PICTURES_EMPTY").is_none() { waiting(&root); }
+            estate_over(root)
+        }
     };
     std::fs::create_dir_all(&out).unwrap();
     let pages = std::env::var("CONSOLE_PICTURES_PAGES").unwrap_or_else(|_| "/chat,/chat/alpha".into());
@@ -1521,11 +1681,19 @@ fn pictures_of_the_pages_when_asked() {
         .map(|v| v.split(',').map(|w| w.trim().parse().expect("CONSOLE_PICTURES_WIDTHS wants comma-separated numbers")).collect())
         .unwrap_or_else(|_| vec![2576, 1920, 1440, 1100, 760, 390]);
     if let Ok(zone) = std::env::var("CONSOLE_PICTURES_ZONE") { p.call("Emulation.setTimezoneOverride", json!({"timezoneId": zone})); }
-    // CONSOLE_PICTURES_READERS picks the readers to draw (default: all three).
+    // CONSOLE_PICTURES_READERS picks the readers to draw (default: these three; phone-out and phone are his own device over
+    // the tailnet, before and after its one press).
     let readers_env = std::env::var("CONSOLE_PICTURES_READERS").ok();
     let readers: Vec<&str> = readers_env.as_deref().map(|v| v.split(',').map(str::trim).collect())
         .unwrap_or_else(|| vec!["out", "window", "in"]);
     for reader in readers {
+        let door = if reader.starts_with("phone") { Door::Device } else { Door::Owner };
+        if reader == "phone-out" { assert!(s.tailnet_door(), "the tailnet door opens"); }
+        if reader == "phone" {
+            // After phone-out, whose door it uses.
+            p.open(&s.at(door, "/on-you"));
+            assert!(p.mouse("#owner-device-sign-in", true) && p.within(STEP, "document.readyState === 'complete' && document.querySelector('.me')"));
+        }
         if reader == "in" { s.sign_in(&mut p); }
         if reader == "window" {
             p.size(1440, 900);
@@ -1536,9 +1704,9 @@ fn pictures_of_the_pages_when_asked() {
         if let Ok(theme) = std::env::var("CONSOLE_PICTURES_THEME") { p.open(&s.url(&format!("/chat?theme={theme}"))); }
         for path in pages.split(',') {
             for (w, scheme) in widths.iter().copied().flat_map(|w| [(w, "light"), (w, "dark")]) {
-                p.size(w, if w > 2000 { 1300 } else { 900 });
+                p.size(w, if w > 2000 { 1300 } else if w < 768 { 844 } else { 900 });
                 p.call("Emulation.setEmulatedMedia", json!({"features": [{"name": "prefers-color-scheme", "value": scheme}]}));
-                p.open(&s.url(path));
+                p.open(&s.at(door, path));
                 if reader == "window" { p.within(STEP, "document.querySelector('#approved-window')"); }
                 p.js("new Promise(drawn => requestAnimationFrame(() => requestAnimationFrame(() => drawn(1))))");
                 let name = format!("{}-{}-{w}-{scheme}.png", path.trim_matches('/').replace(['/', '?', '='], "-"), reader);
@@ -1546,6 +1714,15 @@ fn pictures_of_the_pages_when_asked() {
                 let seen = p.js("(async () => { try { return {bytes: (await (await fetch(location.href)).blob()).size, ms: Math.round(performance.getEntriesByType('navigation')[0].responseEnd - performance.getEntriesByType('navigation')[0].requestStart), side: document.documentElement.scrollWidth, articles: document.querySelectorAll('#rows article').length, in_sight: [...document.querySelectorAll('#rows article')].filter(a => { const r = a.getBoundingClientRect(); return r.height && r.bottom > 0 && r.top < innerHeight; }).length, exchanges: [...document.querySelectorAll('section.exchanges article')].map(a => a.className.replace('turn ', '') + ':' + a.textContent.replace(/\\s+/g, ' ').trim().slice(0, 90)), said: (await (await fetch(location.pathname + (location.search ? '&' : '?') + 'format=json')).json())?.data?.room?.said ?? null}; } catch (e) { return {error: String(e)}; } })()");
                 println!("PICTURE {name} {seen}");
             }
+        }
+        // One answer to a task card, pressed as he presses it: it is sent, and the card no longer waits.
+        if reader == "phone" && p.is("document.querySelector('.tell') && location.pathname === '/on-you'") {
+            assert!(p.mouse(".tell summary", true) && p.mouse(".tell textarea", true));
+            p.type_text("Renew it for two years.");
+            both_ways(&mut p, "answering");
+            assert!(p.mouse(".tell[open] button", true) && p.within(STEP, "document.querySelector('#said').textContent.startsWith('Sent to ')"), "{}", p.js("document.querySelector('main').textContent"));
+            assert!(p.within(STEP, "[...document.querySelectorAll('.fold')].some(f => !f.open && f.textContent.includes('Renew it for two years.'))"), "the answered card stands folded");
+            both_ways(&mut p, "answer-sent");
         }
     }
 }

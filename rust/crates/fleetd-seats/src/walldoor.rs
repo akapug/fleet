@@ -86,6 +86,32 @@ pub enum PoolLook {
 /// `(the refused account, when it refused, now)` -> [`PoolLook`], or why the pool does not read.
 pub type PoolFn = std::sync::Arc<dyn Fn(&str, f64, f64) -> Result<PoolLook, String> + Send + Sync>;
 
+/// Freeze seam: `(seat, until, because, now)` -> `Ok(true)` frozen, `Ok(false)` no cgroup slice, `Err` refused.
+pub type FreezeFn = std::sync::Arc<dyn Fn(&str, f64, &str, f64) -> Result<bool, String> + Send + Sync>;
+/// Retained-freeze check after a freeze refusal: `Ok(true)` record still stands, `Ok(false)` clean refusal.
+pub type FreezeRetainedFn = std::sync::Arc<dyn Fn(&str) -> Result<bool, String> + Send + Sync>;
+/// Thaw seam: `(seat, now)` -> `Ok(true)` thawed (or not frozen), `Ok(false)` / `Err` thaw unproven or failed.
+pub type ThawFn = std::sync::Arc<dyn Fn(&str, f64) -> Result<bool, String> + Send + Sync>;
+
+/// Optional cgroup freeze/thaw hooks bound onto [`Door`] (`walldoor` step 3 hold and step 4 release/wake).
+#[derive(Clone)]
+pub struct FreezerSeam {
+    pub freeze: FreezeFn,
+    pub retained: FreezeRetainedFn,
+    pub thaw: ThawFn,
+}
+
+/// Outcome of carrying a live `wall_park` episode into `walldoor` ([`Door::carry_over_wall_park`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CarryOver {
+    /// Carried into a `walldoor` rest record and open `wall-door.json` entry.
+    Adopted,
+    /// Seat already holds a standing rest (e.g. an owner's pause); left untouched and tombstoned.
+    KeptStandingRest,
+    /// `wall-door.json` already holds an open entry for the seat.
+    AlreadyHeld,
+}
+
 /// Seat -> the login its running process is proven to use and how, or why it is UNKNOWN ([`crate::served::running_login`]).
 pub(crate) type LoginFn<'a> = dyn Fn(&str) -> Result<(String, String), String> + 'a;
 
@@ -170,8 +196,10 @@ pub struct Door {
     global_dir: PathBuf,
     path: PathBuf,
     rows: Option<(crate::healthtick::RowsFn, crate::duty::RoomNotice)>,
+    stood_down: Option<crate::healthtick::StoodDownFn>,
     answered: Option<AnsweredFn>,
     pool: Option<PoolFn>,
+    freezer: Option<FreezerSeam>,
 }
 
 /// How long a hand on the door's record waits for another: its tick may be typing a seat's first line under the lock.
@@ -259,7 +287,48 @@ fn needs_cover(row: &Map<String, Value>, seat: &str) -> bool {
 
 impl Door {
     pub fn new(global_dir: &Path) -> Door {
-        Door { global_dir: global_dir.to_owned(), path: global_dir.join(".state").join(RECORD), rows: None, answered: None, pool: None }
+        Door { global_dir: global_dir.to_owned(), path: global_dir.join(".state").join(RECORD), rows: None, stood_down: None, answered: None, pool: None, freezer: None }
+    }
+
+    /// Bind optional cgroup freeze/thaw hooks so step 3 can hold a seat in its cgroup and step 4 / release thaws it.
+    pub fn with_freezer(mut self, freezer: FreezerSeam) -> Self {
+        self.freezer = Some(freezer);
+        self
+    }
+
+    /// Thaw `seat` when a cgroup freeze was taken: uses the bound [`FreezerSeam`] when present, else falls back to
+    /// [`crate::freezer::thaw`] over this global dir so early `fleet seat rest --end` never leaves a seat frozen.
+    fn thaw_seat(&self, seat: &str, now: f64) -> Result<bool, String> {
+        if let Some(f) = &self.freezer {
+            return (f.thaw)(seat, now);
+        }
+        let knobs = crate::freezer::Knobs::read(&self.global_dir);
+        match crate::freezer::thaw(&knobs, seat, Some(BY), now)? {
+            crate::freezer::Thawed::Unproven(why) => Err(why),
+            _ => Ok(true),
+        }
+    }
+
+    /// Step 3 hold: try cgroup freeze first when bound; fall back to [`Self::stop_step`] on no slice or clean refusal.
+    /// -> `(frozen, stopped, tickets, hold_kind, freeze_why, words)`.
+    fn hold_step(&self, seams: &Seams<'_>, seat: &str, until: f64, because: &str, length: f64, now: f64) -> (bool, bool, Vec<String>, &'static str, Option<String>, String) {
+        let mut freeze_why = None;
+        if let Some(f) = &self.freezer {
+            match (f.freeze)(seat, until, because, now) {
+                Ok(true) => return (true, false, Vec::new(), "freeze", None, "frozen in its cgroup".to_owned()),
+                Ok(false) => {}
+                Err(why) => {
+                    let msg = if why.is_empty() { "the freeze refused with no stated reason".to_owned() } else { why };
+                    match (f.retained)(seat) {
+                        Ok(false) => freeze_why = Some(msg),
+                        Ok(true) => return (true, false, Vec::new(), "freeze", Some(msg.clone()), format!("not stopped: freeze custody retained after refusal ({msg})")),
+                        Err(err) => return (true, false, Vec::new(), "freeze", Some(format!("{msg}; {err}")), format!("not stopped: freeze custody UNKNOWN after refusal ({msg}; {err})")),
+                    }
+                }
+            }
+        }
+        let (stopped, tickets, said) = self.stop_step(seams, seat, because, length);
+        (false, stopped, tickets, if stopped { "stop" } else { "watch" }, freeze_why, said)
     }
 
     /// Bind the reader of the switched fleet home's account pool. Unbound, the pool reads UNKNOWN.
@@ -271,6 +340,11 @@ impl Door {
     /// Bind the seat-health task fold and project-room writer only on the mounted door.
     pub fn with_rows(mut self, read: crate::healthtick::RowsFn, post: crate::duty::RoomNotice) -> Self {
         self.rows = Some((read, post));
+        self
+    }
+
+    pub fn with_stood_down(mut self, held: crate::healthtick::StoodDownFn) -> Self {
+        self.stood_down = Some(held);
         self
     }
 
@@ -315,6 +389,7 @@ impl Door {
         let (end, since) = (wall_end(entry), num(entry, "since").unwrap_or(f64::MAX));
         open(entry) && hand(entry).is_none() && tries(entry) == 0
             && entry.get("stopped").and_then(Value::as_bool) != Some(true)
+            && entry.get("frozen").and_then(Value::as_bool) != Some(true)
             && end - since >= self.number(STOP_MIN_KEY, STOP_MIN_DEFAULT_S) && end - now >= self.number(MIN_KEY, 1800.0)
             && self.moved_off(seat, entry, sight) == Moved::No
             && matches!(read::rest_record(&self.global_dir, seat), Reader::Read(r) if r.by == BY && Some(r.at) == num(entry, "rest_at") && r.ended.is_none())
@@ -390,14 +465,14 @@ impl Door {
             let key = format!("bones/wall-door/{seat}@{}", num(entry, "since").unwrap_or(now) as i64);
             let source = entry.get("source").and_then(Value::as_str).unwrap_or("its error").to_owned();
             let (moved, lanes_why) = self.reroute(seams, &seat, end, &source, &key);
-            let tasks = self.post_rows(&seat, stated, end);
+            let tasks = self.post_rows(&seat, stated, end, now);
             let said = format!("{} in-flight lane(s) posted for reroute; {tasks}", moved.len());
             entry.insert("rerouted".into(), json!(moved));
             entry.insert("lanes_why".into(), json!(lanes_why));
             entry.insert("tasks".into(), json!(tasks));
             entry.insert("cover_at".into(), Value::Null);
             // Nothing of it is anyone else's to take: its lead heard the wall once, when it was entered.
-            if moved.is_empty() && (self.rows.is_none() || tasks == NOTHING_POSTED) { continue; }
+            if moved.is_empty() && (self.rows.is_none() || (tasks.starts_with(NOTHING_POSTED) && !tasks.contains("not posted:"))) { continue; }
             (seams.tell)(&seat, &format!("[fleet wall door] @{seat}'s wall has held with no served turn: {said}."), &format!("{key}/cover"));
             lines.push(format!("{seat}: wall door: {said}"));
         }
@@ -406,16 +481,22 @@ impl Door {
     }
 
     /// Step 2's second half: the seat's undone tasks, posted to their project rooms for cover without changing who holds
-    /// them.
-    fn post_rows(&self, seat: &str, stated: f64, until: f64) -> String {
+    /// them. A row a live stand-down holds is left out and counted, as every nudge and the placer leave it out.
+    fn post_rows(&self, seat: &str, stated: f64, until: f64, now: f64) -> String {
         let Some((read, post)) = &self.rows else { return "no task reader is bound here".into() };
         let rows = match read() {
             Ok(rows) => rows,
             Err(why) => return format!("the task record did not read ({why})"),
         };
+        let held = self.stood_down.as_ref().map(|held| held(&rows, now)).unwrap_or_default();
         let mut posted = 0;
+        let mut held_back = 0;
         let mut failed = Vec::new();
         for (id, row) in rows.iter().filter(|(_, row)| needs_cover(row, seat)) {
+            if held.contains(id) {
+                held_back += 1;
+                continue;
+            }
             let field = |k: &str| row.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
             let Some(room) = field("project") else { failed.push(format!("{id}: no project room")); continue };
             let priority = field("priority").unwrap_or("UNKNOWN");
@@ -434,6 +515,9 @@ impl Door {
             }
         }
         let mut said = format!("{posted} open task(s) posted for cover");
+        if held_back > 0 {
+            said.push_str(&format!("; {held_back} under a stand-down {} not (it is work for no seat while the hold stands)", if held_back == 1 { "was" } else { "were" }));
+        }
         if !failed.is_empty() { said.push_str(&format!("; not posted: {}", failed.join(", "))); }
         said
     }
@@ -453,6 +537,84 @@ impl Door {
             Ok(None) => Some(Map::new()),
             Err(_) => None,
         }
+    }
+
+    /// Open wall entries whose rest record is currently standing at `now`, shaped as minimal wall episodes for
+    /// `wallhandoff` (`{id, observed_at, phase, reset_at}`). Err when `wall-door.json` does not read.
+    pub fn standing_walls(&self, now: f64) -> Result<std::collections::BTreeMap<String, Value>, String> {
+        let held = self.held().ok_or("wall-door: its record does not read")?;
+        let mut out = std::collections::BTreeMap::new();
+        for (seat, val) in &held {
+            let Some(entry) = val.as_object().filter(|e| open(e)) else { continue };
+            let end = wall_end(entry);
+            if !end.is_finite() || end <= now { continue; }
+            if !matches!(read::rest_record(&self.global_dir, seat), Reader::Read(r) if r.ended.is_none() && !rest::over(&r, now)) {
+                continue;
+            }
+            let since = num(entry, "since").or_else(|| num(entry, "rest_at")).unwrap_or(now);
+            out.insert(seat.clone(), json!({
+                "id": format!("walldoor:{seat}@{}", since as i64),
+                "observed_at": since,
+                "phase": "parked",
+                "reset_at": end,
+            }));
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn carry_over_wall_park(&self, seat: &str, id: &str, phase: &str, hold: &str, reset_at: f64, observed_at: f64, now: f64) -> Result<CarryOver, String> {
+        if !reset_at.is_finite() || !now.is_finite() {
+            return Err("non-finite timestamp in wall_park episode".into());
+        }
+        let _held_lock = self.locked()?;
+        let mut held = self.held().ok_or("wall-door: its record does not read")?;
+        match read::rest_record(&self.global_dir, seat) {
+            Reader::Unknown(why) => return Err(format!("rest record unreadable ({why})")),
+            Reader::Read(r) if r.ended.is_none() && !rest::over(&r, now) => {
+                if hold == "freeze" {
+                    match self.thaw_seat(seat, now) {
+                        Ok(true) => {}
+                        Ok(false) => return Err("the freeze did not read thawed".into()),
+                        Err(why) => return Err(format!("the freeze did not thaw ({why})")),
+                    }
+                }
+                if !held.get(seat).and_then(Value::as_object).is_some_and(open) {
+                    held.insert(seat.to_owned(), json!({
+                        "until": reset_at, "since": observed_at, "rest_at": null,
+                        "reading": format!("carried over from wall_park {id} (phase {phase})"),
+                        "tasks": "none posted: carried over under standing rest", "rerouted": [], "lanes_why": null,
+                        "stopped": false, "frozen": false, "hold": hold, "tickets": [],
+                        "stop": "not stopped: standing rest kept", "quiet": null, "resume_at": reset_at,
+                        "resumed": null, "released": now,
+                        "release_why": "carried over from wall_park under standing rest",
+                        "source": "carried over from wall_park", "migrated_from_wall_park": id, "migrated_phase": phase,
+                    }));
+                    self.save(&held).map_err(|e| format!("its record did not write: {e}"))?;
+                }
+                return Ok(CarryOver::KeptStandingRest);
+            }
+            _ => {}
+        }
+        if held.get(seat).and_then(Value::as_object).is_some_and(open) {
+            return Ok(CarryOver::AlreadyHeld);
+        }
+        let since = if observed_at.is_finite() && observed_at > 0.0 { observed_at } else { now };
+        let because = format!("walled until {} (carried over from wall_park {id}, phase {phase})", rest::epoch_ts(reset_at));
+        let record = rest::mark(&self.global_dir, seat, &because, BY, ROLE, Some(reset_at), now)?;
+        let (frozen, stopped) = (hold == "freeze", hold == "stop");
+        held.insert(seat.to_owned(), json!({
+            "until": reset_at, "since": since, "rest_at": record.at,
+            "reading": format!("carried over from wall_park {id} (phase {phase})"),
+            "tasks": "none posted: carried over from wall_park", "rerouted": [], "lanes_why": null,
+            "stopped": stopped, "frozen": frozen, "hold": hold, "tickets": [],
+            "stop": if stopped { "stopped by wall_park" } else if frozen { "frozen by wall_park" } else { "watched by wall_park" },
+            "quiet": null, "resume_at": reset_at, "resumed": null, "released": null,
+            "source": "carried over from wall_park", "pane_told": null,
+            "migrated_from_wall_park": id, "migrated_phase": phase,
+        }));
+        self.save(&held).map_err(|e| format!("its record did not write: {e}"))?;
+        Ok(CarryOver::Adopted)
     }
 
     /// Whether the door holds `seat` at `now`: its entry is open and its rest has not ended. Err when the record does not read.
@@ -558,17 +720,22 @@ impl Door {
             let cover_after = self.number(COVER_AFTER_KEY, COVER_AFTER_DEFAULT_S);
             let cover_at = (cover_after > 0.0).then_some(now + cover_after);
             let ((moved, lanes_why), tasks) = match cover_at {
-                None => (self.reroute(seams, seat, until, source, &key), self.post_rows(seat, stated, until)),
+                None => (self.reroute(seams, seat, until, source, &key), self.post_rows(seat, stated, until, now)),
                 Some(at) => ((Vec::new(), None), format!("its work is offered to others from {} if no model has answered it by then", rest::epoch_ts(at))),
             };
-            let (stopped, tickets, stop_said) = self.stop_step(seams, seat, &because, until - since);
-            held.insert(seat.to_owned(), json!({
+            let (frozen, stopped, tickets, hold_kind, freeze_why, stop_said) = self.hold_step(seams, seat, until, &because, until - since, now);
+            let mut doc = json!({
                 "until": stated, "since": since, "rest_at": record.at, "reading": reading.chars().take(300).collect::<String>(),
-                "tasks": tasks, "rerouted": moved, "lanes_why": lanes_why, "stopped": stopped, "tickets": tickets, "stop": stop_said,
-                "quiet": quiet, "resume_at": until, "resumed": null, "released": null, "source": source, "pane_told": told,
+                "tasks": tasks, "rerouted": moved, "lanes_why": lanes_why, "stopped": stopped, "frozen": frozen, "hold": hold_kind,
+                "tickets": tickets, "stop": stop_said, "quiet": quiet, "resume_at": until, "resumed": null, "released": null,
+                "source": source, "pane_told": told,
                 "home": login.map(|(home, _)| home), "account": login.map(|(_, account)| account),
                 "cover_at": cover_at, "pooled": pooled.is_some(),
-            }));
+            });
+            if let (Some(why), Some(obj)) = (freeze_why, doc.as_object_mut()) {
+                obj.insert("freeze_why".into(), json!(why));
+            }
+            held.insert(seat.to_owned(), doc);
             if let Err(why) = self.save(&held) {
                 let said = format!("{seat} rests until {}, but the wall door's record did not write ({why}), so fleet will not resume it", rest::epoch_ts(until));
                 (seams.tell)(seat, &format!("[ACT] @{seat}: {said}."), &format!("{key}/failed"));
@@ -592,7 +759,19 @@ impl Door {
         let _held_lock = self.locked()?;
         let mut held = self.held().ok_or("its record does not read")?;
         match held.get_mut(seat).and_then(Value::as_object_mut) {
-            Some(entry) if open(entry) && num(entry, "rest_at") == Some(rest_at) => let_go(entry, why, now),
+            Some(entry) if open(entry) && num(entry, "rest_at") == Some(rest_at) => {
+                if entry.get("frozen").and_then(Value::as_bool) == Some(true) {
+                    match self.thaw_seat(seat, now) {
+                        Ok(true) => {
+                            entry.insert("frozen".into(), json!(false));
+                            entry.insert("was_frozen".into(), json!(true));
+                        }
+                        Ok(false) => return Err("the freeze did not read thawed".into()),
+                        Err(why) => return Err(format!("the freeze did not thaw: {why}")),
+                    }
+                }
+                let_go(entry, why, now);
+            }
             _ => return Ok(()),
         }
         self.save(&held).map_err(|e| format!("its record did not write: {e}"))
@@ -610,6 +789,10 @@ impl Door {
         let mut held = self.held().ok_or("its record does not read")?;
         match held.get_mut(seat).and_then(Value::as_object_mut) {
             Some(entry) if num(entry, "rest_at") == Some(lapsed.at) && entry.get("released").is_none_or(Value::is_null) => {
+                if entry.get("frozen").and_then(Value::as_bool) == Some(true) && self.thaw_seat(seat, now) == Ok(true) {
+                    entry.insert("frozen".into(), json!(false));
+                    entry.insert("was_frozen".into(), json!(true));
+                }
                 entry.insert("served".into(), json!(ran));
                 let_go(entry, &why, now);
             }
@@ -794,7 +977,7 @@ impl Door {
     /// switches between. A seat on any other home is pinned to that home's account. Unread settings make no home the pool's.
     pub(crate) fn on_pool_home(&self, home: &Path) -> bool {
         let Ok(settings) = crate::duty::read_settings_cached(&self.global_dir) else { return false };
-        let shipped = json!("{fleet}/fleet-claude-home");
+        let shipped = json!("{fleet}/fleet-demopb-claude-home");
         crate::rehome::fleet_home(Some(settings.get("accounts.fleet_home_path").unwrap_or(&shipped)), &self.global_dir).is_some_and(|pool| pool == home)
     }
 
@@ -920,19 +1103,28 @@ impl Door {
             // `seats.wall_continue_max_misses` tries its lead is told once.
             let mut unread = false;
             if tried > 0 {
-                let past = num(entry, "resume_from").unwrap_or(now);
-                let why = match self.answered.as_ref().map(|read| read(seat, past, now)) {
-                    Some(Answer::Answered(how)) => {
-                        let did = format!("{}; it answered: {how}", entry.get("resume_said").and_then(Value::as_str).unwrap_or("resumed"));
-                        lines.push(resumed(seams, entry, seat, &did, now));
-                        continue;
+                let still_frozen = entry.get("frozen").and_then(Value::as_bool) == Some(true);
+                let why = if still_frozen {
+                    entry.get("thaw_why").and_then(Value::as_str).unwrap_or("its cgroup is still frozen").to_owned()
+                } else {
+                    let past = num(entry, "resume_from").unwrap_or(now);
+                    match self.answered.as_ref().map(|read| read(seat, past, now)) {
+                        Some(Answer::Answered(how)) => {
+                            let did = format!("{}; it answered: {how}", entry.get("resume_said").and_then(Value::as_str).unwrap_or("resumed"));
+                            lines.push(resumed(seams, entry, seat, &did, now));
+                            continue;
+                        }
+                        Some(Answer::Not(why)) => why,
+                        Some(Answer::Unread(why)) => { unread = true; format!("whether it answered is UNKNOWN: {why}") }
+                        None => "no reader of its answers is bound here".to_owned(),
                     }
-                    Some(Answer::Not(why)) => why,
-                    Some(Answer::Unread(why)) => { unread = true; format!("whether it answered is UNKNOWN: {why}") }
-                    None => "no reader of its answers is bound here".to_owned(),
                 };
                 if num(entry, "resume_next_at").is_some_and(|at| now < at) { continue; }
                 if tried >= max_tries || entry.get("resume_final").and_then(Value::as_bool) == Some(true) {
+                    if unread && entry.get("resume_reached").and_then(Value::as_bool) == Some(true) {
+                        lines.push(resumed(seams, entry, seat, "its line is in; whether it answered cannot be read", now));
+                        continue;
+                    }
                     let did = entry.get("resume_said").and_then(Value::as_str).unwrap_or("nothing").to_owned();
                     let said = format!("not resumed: no answer after {tried} tries (last: {did}; {why})");
                     (seams.tell)(seat, &format!("[ACT] @{seat}'s wall passed at {}, but fleet could not bring it back: {said}. Look at its pane or run `fleet seat doctor {seat}`.", rest::epoch_ts(wall_end(entry))), &format!("bones/wall-door/{seat}@{since}/unanswered"));
@@ -998,6 +1190,27 @@ impl Door {
                     lines.push(resumed(seams, entry, seat, &format!("typed nothing: it had answered already ({how})"), now));
                     continue;
                 }
+            }
+            if entry.get("frozen").and_then(Value::as_bool) == Some(true) {
+                let thaw_err = match self.thaw_seat(seat, now) {
+                    Ok(true) => None,
+                    Ok(false) => Some("the kernel did not read thawed".to_owned()),
+                    Err(why) => Some(why),
+                };
+                if let Some(why) = thaw_err {
+                    let did = format!("did not thaw: {why}");
+                    entry.insert("thaw_why".into(), json!(why));
+                    entry.insert("resume_tries".into(), json!(tried + 1));
+                    entry.insert("resume_next_at".into(), json!(now + retry_s));
+                    entry.insert("resume_reached".into(), json!(false));
+                    entry.insert("resume_final".into(), json!(false));
+                    entry.insert("resume_said".into(), json!(did));
+                    lines.push(format!("{seat}: wall door {did}; try {} of {max_tries}", tried + 1));
+                    continue;
+                }
+                entry.insert("frozen".into(), json!(false));
+                entry.insert("was_frozen".into(), json!(true));
+                entry.remove("thaw_why");
             }
             let why = match &moved {
                 Some((home, was, onto)) => format!("its home {home} moved off {was}, onto {onto}"),
@@ -1293,8 +1506,8 @@ mod resume_tests {
         let end = AT + 86_400.0;
         r.enter(end, AT);
         for n in 0..8 { r.tick(end + LOOK * f64::from(n)); }
-        assert_eq!((r.pane.keys.borrow().len(), r.acts()), (1, 1), "{}", r.entry());
-        assert!(r.entry()["release_why"].as_str().unwrap().contains("UNKNOWN"), "{}", r.entry());
+        assert_eq!((r.pane.keys.borrow().len(), r.acts()), (1, 0), "{}", r.entry());
+        assert!(r.entry()["resumed"].is_number() && r.entry()["resume_said"] == json!("its line is in; whether it answered cannot be read"), "{}", r.entry());
     }
 
     /// The door stopped it; its first resume failed, the second took, it answered, and a new wall opens a new entry.
@@ -1420,6 +1633,80 @@ mod row_tests {
         let said = broken.enter(&seams, "builder", &Wall { until: 7000.0, ..wall }, 106.0);
         assert!(said.contains("bad ledger"), "{said}");
         assert_eq!(posts.lock().unwrap().len(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_row_a_stand_down_holds_is_never_offered_for_cover() {
+        let dir = std::env::temp_dir().join(format!("wall-held-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        offered_at_once(&dir);
+        let rows: crate::healthtick::RowsFn = Arc::new(|| {
+            let planted = [
+                ("task/1", json!({"status":"open", "owner":"builder", "project":"alpha", "priority":"P1"})),
+                ("task/2", json!({"status":"open", "owner":"builder", "project":"alpha", "priority":"P1",
+                    "standdown": {"by": "lead", "reason": "a provider's safety refusal", "until": 9000.0}})),
+            ];
+            Ok(Arc::new(planted.into_iter().map(|(id, row)| (id.into(), Arc::new(row.as_object().unwrap().clone()))).collect()))
+        });
+        let posts = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&posts);
+        let room: crate::duty::RoomNotice = Arc::new(move |_, text, _| {
+            sink.lock().unwrap().push(text.to_owned());
+            Ok(())
+        });
+        let seams = Seams {
+            lanes: &|_| (vec![], None), tickets: &|_| (Some(vec![]), None),
+            stop: None, resume: None, waker: None, quiet: None, tell: &|_, _, _| {}, hands: None,
+        };
+        let wall = Wall { until: 5000.0, since: 100.0, reading: "429", meter: &|| Err("no meter".into()), login: None };
+        // The binding reads a hold as the task door does: one whose end lies ahead holds its row.
+        let held: crate::healthtick::StoodDownFn = Arc::new(|rows, now| {
+            rows.iter()
+                .filter(|(_, row)| row.get("standdown").and_then(|s| s.get("until")).and_then(Value::as_f64).is_some_and(|until| until > now))
+                .map(|(id, _)| id.clone())
+                .collect()
+        });
+        let said = Door::new(&dir).with_rows(Arc::clone(&rows), Arc::clone(&room)).with_stood_down(Arc::clone(&held)).enter(&seams, "builder", &wall, 101.0);
+        {
+            let sent = posts.lock().unwrap();
+            assert_eq!(sent.len(), 1, "{said}: {sent:?}");
+            assert!(sent[0].contains("task/1") && !sent[0].contains("task/2"), "{sent:?}");
+        }
+        assert!(said.contains("1 open task(s) posted for cover; 1 under a stand-down was not"), "{said}");
+        // The tooth: a binding that holds the other row leaves task/1 out and offers task/2.
+        let other: crate::healthtick::StoodDownFn = Arc::new(|rows, _| rows.keys().filter(|id| id.as_str() == "task/1").cloned().collect());
+        Door::new(&dir).with_rows(Arc::clone(&rows), Arc::clone(&room)).with_stood_down(other).enter(&seams, "builder", &Wall { until: 6000.0, ..wall }, 105.0);
+        {
+            let sent = posts.lock().unwrap();
+            assert_eq!(sent.len(), 2, "{sent:?}");
+            assert!(sent[1].contains("task/2") && !sent[1].contains("task/1"), "{sent:?}");
+        }
+        // Unbound, a stand-down is not read: the door does what it did before the binding.
+        Door::new(&dir).with_rows(Arc::clone(&rows), Arc::clone(&room)).enter(&seams, "builder", &Wall { until: 7000.0, ..wall }, 106.0);
+        assert_eq!(posts.lock().unwrap().len(), 4, "both rows again, as before the binding");
+
+        // Delayed cover path (`seats.wall_cover_after_s > 0`): `cover_later` also leaves held rows out.
+        let later_dir = std::env::temp_dir().join(format!("wall-held-later-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&later_dir);
+        std::fs::create_dir_all(&later_dir).unwrap();
+        std::fs::write(later_dir.join("settings.json"), json!({(COVER_AFTER_KEY): 300}).to_string()).unwrap();
+        let later_posts = Arc::new(Mutex::new(Vec::new()));
+        let later_sink = Arc::clone(&later_posts);
+        let later_room: crate::duty::RoomNotice = Arc::new(move |_, text, _| {
+            later_sink.lock().unwrap().push(text.to_owned());
+            Ok(())
+        });
+        let door = Door::new(&later_dir).with_rows(rows, later_room).with_stood_down(held);
+        door.enter(&seams, "builder", &wall, 101.0);
+        assert!(later_posts.lock().unwrap().is_empty(), "deferred until cover_at");
+        let lines = door.cover_later(&seams, 402.0, None);
+        {
+            let sent = later_posts.lock().unwrap();
+            assert_eq!(sent.len(), 1, "{lines:?}: {sent:?}");
+            assert!(sent[0].contains("task/1") && !sent[0].contains("task/2"), "{sent:?}");
+        }
+        std::fs::remove_dir_all(later_dir).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

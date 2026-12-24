@@ -5,14 +5,11 @@
 //! the keeper, so the keeper's work would only mute a real stall. What it does wait for (its build, its trial, the watch) is
 //! what the bar is made of.
 
-use crate::follow::FollowSettings;
 use fleetd_infra::fs::read_regular;
 use fleetd_infra::time::UtcTimestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
-
-pub const FOLLOW_ENABLED_KEY: &str = "release.follow_enabled";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LagSettings {
@@ -22,7 +19,7 @@ pub struct LagSettings {
 
 impl LagSettings {
     pub const DEFAULT_LAG_PAGE_AFTER_SECS: u64 = 1200;
-    pub const DEFAULT_MIN_INTERVAL_SECS: u64 = FollowSettings::DEFAULT_MIN_INTERVAL_SECS;
+    pub const DEFAULT_MIN_INTERVAL_SECS: u64 = 1800;
     pub const DEFAULT_FOLLOWER_TICK_SECS: u64 = 60;
     pub fn stuck_after_secs(&self) -> u64 { self.min_interval_secs.saturating_add(self.follower_tick_secs) }
     pub fn page_after_secs(&self) -> u64 { self.lag_page_after_secs }
@@ -46,13 +43,12 @@ pub enum FollowFact {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
-pub enum LagState { Ok, Held, Stuck, Breach }
+pub enum LagState { Ok, Stuck, Breach }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DeclaredPause { pub seat: String, pub reason: String, pub since: String, #[serde(default)] pub until: Option<i64>, #[serde(default)] pub recheck: Option<i64> }
+pub struct DeclaredPause { pub seat: String, pub reason: String, pub since: String }
 
 impl DeclaredPause {
-    pub fn is_active(&self, now: i64) -> bool { !self.seat.trim().is_empty() && !self.reason.trim().is_empty() && !self.since.trim().is_empty() && self.until.is_none_or(|u| now < u) && self.recheck.is_none_or(|r| now < r) }
     pub fn held_line(&self) -> String { format!("paused by {} for {}, since {}", self.seat.trim(), self.reason.trim(), self.since.trim()) }
 }
 
@@ -67,9 +63,6 @@ fn parse_ts_secs(v: &Value) -> Option<i64> {
 fn parse_opt_deadline(row: &Value, key: &str) -> Option<Option<i64>> {
     match row.get(key) { None | Some(Value::Null) => Some(None), Some(Value::String(s)) if s.trim().is_empty() => Some(None), Some(v) => parse_ts_secs(v).map(Some) }
 }
-
-/// Read the latest declared `release.follow_enabled=false` settings-door ledger row across `ledgers`.
-pub fn read_declared_follow_pause(ledgers: &[&Path]) -> Result<Option<DeclaredPause>, String> { read_declared_pause(ledgers, FOLLOW_ENABLED_KEY) }
 
 /// Who turned the switch `key` off, why and since when: its newest settings-door ledger row across `ledgers`, when that sets it off.
 pub fn read_declared_pause(ledgers: &[&Path], key: &str) -> Result<Option<DeclaredPause>, String> {
@@ -92,9 +85,10 @@ pub fn read_declared_pause(ledgers: &[&Path], key: &str) -> Result<Option<Declar
     let Some((_, row)) = newest else { return Ok(None) };
     if field_str(&row, "op", "action") != "set" || row.get("change").and_then(Value::as_array).and_then(|c| c.get(1)).and_then(Value::as_bool) != Some(false) { return Ok(None); }
     let (seat, reason, since) = (field_str(&row, "who", "seat").trim().to_owned(), field_str(&row, "why", "because").split_whitespace().collect::<Vec<_>>().join(" "), field_str(&row, "ts", "since").trim().to_owned());
-    let (Some(until), Some(recheck)) = (parse_opt_deadline(&row, "until"), parse_opt_deadline(&row, "recheck")) else { return Ok(None) };
+    // A deadline that does not read makes no declared pause.
+    if ["until", "recheck"].iter().any(|key| parse_opt_deadline(&row, key).is_none()) { return Ok(None); }
     if seat.is_empty() || reason.is_empty() || since.is_empty() { return Ok(None); }
-    Ok(Some(DeclaredPause { seat, reason, since, until, recheck }))
+    Ok(Some(DeclaredPause { seat, reason, since }))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,7 +102,6 @@ pub struct LagInput {
 pub struct LagRecord {
     pub state: LagState, pub release: String, pub arrival_at: Option<i64>, pub age_s: i64, pub newest_age_s: i64, pub stuck_after_s: u64, pub page_after_s: u64,
     #[serde(skip_serializing_if = "Option::is_none")] pub reason: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")] pub held_line: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub behind: Option<u64>,
     /// Seconds main has waited for a release that stands ([`Waiting`]); the arrival's age where no release is watched.
     #[serde(default)] pub waiting_s: i64,
@@ -143,29 +136,13 @@ fn cause(facts: &FollowFact, stuck_after_s: u64) -> Option<String> {
     }
 }
 
-pub fn evaluate_lag(input: &LagInput, settings: &LagSettings) -> LagRecord { evaluate_lag_with_pause(input, settings, true, None) }
-
-pub fn evaluate_lag_with_pause(input: &LagInput, settings: &LagSettings, follow_enabled: bool, pause: Option<&DeclaredPause>) -> LagRecord {
-    evaluate(input, settings, follow_enabled, pause, None)
-}
-
 /// The follower's reading: its time backstop counts from `waiting`, a cause from the land.
-pub fn evaluate_lag_waiting(input: &LagInput, settings: &LagSettings, waiting: Waiting<'_>) -> LagRecord { evaluate(input, settings, true, None, Some(waiting)) }
-
-fn evaluate(input: &LagInput, settings: &LagSettings, follow_enabled: bool, pause: Option<&DeclaredPause>, waiting: Option<Waiting<'_>>) -> LagRecord {
+pub fn evaluate_lag(input: &LagInput, settings: &LagSettings, waiting: Waiting<'_>) -> LagRecord {
     let (stuck_after, page_after) = (settings.stuck_after_secs(), settings.page_after_secs());
     let (stuck_i, page_i) = (sat_i64(stuck_after), sat_i64(page_after));
     let (age, newest_age) = (input.arrival_at.map_or(0, |a| input.now.saturating_sub(a)), input.newest_at.map_or(0, |n| input.now.saturating_sub(n)));
-    let since = waiting.map_or(input.arrival_at, |w| w.since);
-    let waiting_s = since.map_or(0, |at| input.now.saturating_sub(at));
-    let mut out = LagRecord { state: LagState::Ok, release: input.live.clone(), arrival_at: input.arrival_at, age_s: age, newest_age_s: newest_age, stuck_after_s: stuck_after, page_after_s: page_after, reason: None, held_line: None, behind: input.behind, waiting_s, episode: String::new(), key: String::new() };
-    if !follow_enabled {
-        match pause.filter(|p| p.is_active(input.now)) {
-            Some(p) => { let l = p.held_line(); (out.state, out.reason, out.held_line) = (LagState::Held, Some(l.clone()), Some(l)); }
-            None => { (out.state, out.reason) = (LagState::Stuck, Some(if pause.is_some() { "release.follow_enabled is off (declared pause expired)" } else { "release.follow_enabled is off" }.to_owned())); }
-        }
-        return out;
-    }
+    let waiting_s = waiting.since.map_or(0, |at| input.now.saturating_sub(at));
+    let mut out = LagRecord { state: LagState::Ok, release: input.live.clone(), arrival_at: input.arrival_at, age_s: age, newest_age_s: newest_age, stuck_after_s: stuck_after, page_after_s: page_after, reason: None, behind: input.behind, waiting_s, episode: String::new(), key: String::new() };
     let silent = matches!(input.facts, FollowFact::Silent { .. });
     let why = cause(&input.facts, stuck_after).filter(|_| silent || age > stuck_i);
     let over = waiting_s > page_i;
@@ -178,15 +155,14 @@ fn evaluate(input: &LagInput, settings: &LagSettings, follow_enabled: bool, paus
         let since = since.unwrap_or(0);
         (format!("silent@{since}"), format!("release-lag/{}-silent-{since}", twelve(&input.live)))
     } else if over {
-        let (stood, since) = (waiting.map_or(Some(input.live.as_str()), |w| w.stood).map_or_else(|| "unproven".to_owned(), twelve), since.unwrap_or(0));
+        let (stood, since) = (waiting.stood.map_or_else(|| "unproven".to_owned(), twelve), waiting.since.unwrap_or(0));
         (format!("{stood}@{since}"), format!("release-lag/{stood}-{since}"))
     } else {
         let arrival = input.arrival_at.unwrap_or(0);
         (format!("cause:{}@{arrival}", input.live), format!("release-lag/{}-{arrival}-cause", twelve(&input.live)))
     };
-    out.reason = Some(why.unwrap_or_else(|| match waiting {
-        Some(w) => format!("no release has stood its watch for {} min while main waited, over {} min ({})", waiting_s / 60, page_after / 60, w.bar),
-        None => format!("over the backstop release.lag_page_after_s={page_after}"),
+    out.reason = Some(why.unwrap_or_else(|| {
+        format!("no release has stood its watch for {} min while main waited, over {} min ({})", waiting_s / 60, page_after / 60, waiting.bar)
     }));
     out
 }
@@ -309,6 +285,7 @@ mod hardening_tests {
                 behind: None,
             },
             &huge,
+            Waiting { since: Some(1000), stood: None, bar: "" },
         );
         assert_eq!(busy.state, LagState::Ok);
 
@@ -326,6 +303,7 @@ mod hardening_tests {
                 behind: None,
             },
             &huge,
+            Waiting { since: Some(1000), stood: None, bar: "" },
         );
         assert_eq!(caught_up.state, LagState::Ok);
     }
@@ -346,6 +324,7 @@ mod hardening_tests {
                 behind: None,
             },
             &LagSettings::default(),
+            Waiting { since: Some(i64::MIN), stood: None, bar: "" },
         );
         assert_eq!(res.age_s, i64::MAX);
         assert_eq!(res.newest_age_s, i64::MAX);
@@ -353,7 +332,8 @@ mod hardening_tests {
     }
 
     #[test]
-    fn read_declared_follow_pause_fails_closed_on_malformed_or_overflow_deadline() {
+    fn read_declared_pause_fails_closed_on_malformed_or_overflow_deadline() {
+        const KEY: &str = "release.follow.enabled";
         let path = std::env::temp_dir().join(format!(
             "fleetd-releaselag-hardening-{}-{:?}.jsonl",
             std::process::id(),
@@ -362,7 +342,7 @@ mod hardening_tests {
         let bad_until = json!({
             "ts": "2026-12-07T02:00:00Z",
             "op": "set",
-            "key": FOLLOW_ENABLED_KEY,
+            "key": KEY,
             "change": [true, false],
             "who": "seat-a",
             "why": "hold",
@@ -370,14 +350,14 @@ mod hardening_tests {
         });
         std::fs::write(&path, format!("{bad_until}\n")).expect("write bad_until");
         assert!(
-            read_declared_follow_pause(&[path.as_path()]).expect("read").is_none(),
+            read_declared_pause(&[path.as_path()], KEY).expect("read").is_none(),
             "malformed until must fail closed, never become an unbounded pause"
         );
 
         let overflow_recheck = json!({
             "ts": "2026-12-07T02:00:00Z",
             "op": "set",
-            "key": FOLLOW_ENABLED_KEY,
+            "key": KEY,
             "change": [true, false],
             "who": "seat-a",
             "why": "hold",
@@ -385,7 +365,7 @@ mod hardening_tests {
         });
         std::fs::write(&path, format!("{overflow_recheck}\n")).expect("write overflow_recheck");
         assert!(
-            read_declared_follow_pause(&[path.as_path()]).expect("read").is_none(),
+            read_declared_pause(&[path.as_path()], KEY).expect("read").is_none(),
             "out-of-range float recheck must fail closed, never saturate to i64::MAX"
         );
 

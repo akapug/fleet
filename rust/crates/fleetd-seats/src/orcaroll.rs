@@ -450,6 +450,9 @@ impl<R: Readers> Pass for Watch<R> {
         if let Err(e) = keep_record(&self.path(), &roll.doc()) {
             self.why = Some(format!("{RECORD} not written ({e})"));
         }
+        if self.why.is_none() && report.get("status").and_then(Value::as_str) == Some("unread") {
+            self.why = report.get("line").and_then(Value::as_str).map(str::to_owned);
+        }
         out
     }
 

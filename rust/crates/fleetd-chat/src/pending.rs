@@ -321,10 +321,18 @@ fn ack_line(line: &[u8]) -> AckLine {
     AckLine::Act(act)
 }
 
-/// Compact parsed ack line for [`MAP_TAILS`]: extracts only `(row_ids, seat/withdrawn token)` directly
-/// from JSONL without materializing `serde_json::Map<String, Value>` or cloning `note`/`evidence`/`ts`.
+/// Compact parsed ack line for [`MAP_TAILS`]: extracts `(row_ids, seat/withdrawn token, canonical seat, state, session)`
+/// directly from JSONL without materializing `serde_json::Map<String, Value>` or cloning `note`/`evidence`/`ts`.
+struct AckLineCompact {
+    ids: Vec<String>,
+    token: Option<String>,
+    who: Option<String>,
+    state: Option<String>,
+    session: Option<String>,
+}
+
 enum AckMapLine {
-    Fold(Vec<String>, Option<String>),
+    Fold(AckLineCompact),
     Skip,
     Torn,
 }
@@ -437,6 +445,7 @@ enum AckField {
     Rows,
     Seat,
     State,
+    Session,
     Id,
     Other,
 }
@@ -455,6 +464,7 @@ impl<'de> serde::Deserialize<'de> for AckField {
                     "rows" => AckField::Rows,
                     "seat" => AckField::Seat,
                     "state" => AckField::State,
+                    "session" => AckField::Session,
                     "id" => AckField::Id,
                     _ => AckField::Other,
                 })
@@ -470,6 +480,7 @@ struct RawAckObj {
     rows: RawRows,
     seat: Option<String>,
     state: Option<String>,
+    session: Option<String>,
     id: Option<String>,
 }
 
@@ -519,6 +530,7 @@ impl<'de> serde::Deserialize<'de> for RawAckJson {
                         AckField::Rows => obj.rows = map.next_value::<RawRows>()?,
                         AckField::Seat => obj.seat = map.next_value::<OptJsonStr>()?.0,
                         AckField::State => obj.state = map.next_value::<OptJsonStr>()?.0,
+                        AckField::Session => obj.session = map.next_value::<OptJsonStr>()?.0,
                         AckField::Id => obj.id = map.next_value::<OptJsonStr>()?.0,
                         AckField::Other => {
                             let _ = map.next_value::<serde::de::IgnoredAny>()?;
@@ -576,9 +588,10 @@ fn ack_map_line(line: &[u8]) -> AckMapLine {
     let token = if parsed.state.as_deref() == Some("withdrawn") {
         Some(format!("withdrawn:{}", who.as_deref().unwrap_or("None")))
     } else {
-        who
+        who.clone()
     };
-    AckMapLine::Fold(ids, token)
+    let session = parsed.session.filter(|s| !s.is_empty());
+    AckMapLine::Fold(AckLineCompact { ids, token, who, state: parsed.state, session })
 }
 
 /// Compact per-room interned token set for [`AckMap`]: avoids allocating a 376-byte `BTreeSet`
@@ -771,9 +784,230 @@ impl PartialEq for AckMap {
 
 impl Eq for AckMap {}
 
-fn fold_ack_map_entry(map: &mut AckMap, ids: Vec<String>, token: Option<String>) {
+fn fold_ack_map_entry(map: &mut AckMap, ids: &[String], token: Option<&str>) {
     for id in ids {
-        map.insert(&id, token.as_deref());
+        map.insert(id, token);
+    }
+}
+
+/// 12-byte compact ack record (interned indices into [`AckMeta`]), avoiding `serde_json::Map` retention
+/// for `backlog_rooms::recorded`, `delivery::ack_view`, `stopread`, `inbox`, and `withdraw_room`.
+#[derive(Clone, Copy, Debug)]
+struct CompactAckRec {
+    row_idx: u32,
+    /// `0` = missing/non-canonical seat; `id > 0` indexes `AckMeta::strings[id - 1]`.
+    seat_id: u32,
+    /// `0` = missing state (defaults to `"done"` in state views); `id > 0` indexes `AckMeta::strings[id - 1]`.
+    state_id: u32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AckMeta {
+    strings: Vec<Arc<str>>,
+    string_ids: HashMap<Arc<str>, u32>,
+    row_ids: Vec<Box<str>>,
+    row_id_ids: HashMap<Box<str>, u32>,
+    records: Vec<CompactAckRec>,
+    by_session: HashMap<u32, Vec<u32>>,
+    withdrawn: Vec<(u32, u32)>,
+}
+
+impl AckMeta {
+    fn intern_str(&mut self, s: Option<&str>) -> u32 {
+        let Some(s) = s else { return 0 };
+        if let Some(&id) = self.string_ids.get(s) {
+            return id;
+        }
+        let id = u32::try_from(self.strings.len().saturating_add(1)).unwrap_or(u32::MAX);
+        let shared: Arc<str> = Arc::from(s);
+        self.strings.push(Arc::clone(&shared));
+        self.string_ids.insert(shared, id);
+        id
+    }
+
+    fn intern_row(&mut self, rid: &str) -> u32 {
+        if let Some(&idx) = self.row_id_ids.get(rid) {
+            return idx;
+        }
+        let idx = u32::try_from(self.row_ids.len()).unwrap_or(u32::MAX);
+        let owned = Box::<str>::from(rid);
+        self.row_ids.push(owned.clone());
+        self.row_id_ids.insert(owned, idx);
+        idx
+    }
+
+    fn str_of(&self, id: u32) -> Option<&str> {
+        (id > 0).then(|| self.strings.get((id - 1) as usize).map(Arc::as_ref)).flatten()
+    }
+
+    fn fold_entry(&mut self, entry: &AckLineCompact) {
+        let is_withdrawn = entry.state.as_deref() == Some("withdrawn");
+        let seat_id = self.intern_str(entry.who.as_deref());
+        let session_id = self.intern_str(entry.session.as_deref());
+        let state_id = self.intern_str(entry.state.as_deref());
+        for rid in &entry.ids {
+            let row_idx = self.intern_row(rid);
+            let rec_idx = u32::try_from(self.records.len()).unwrap_or(u32::MAX);
+            self.records.push(CompactAckRec { row_idx, seat_id, state_id });
+            if is_withdrawn {
+                self.withdrawn.push((row_idx, seat_id));
+            } else if session_id > 0 {
+                self.by_session.entry(session_id).or_default().push(rec_idx);
+            }
+        }
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.strings.shrink_to_fit();
+        self.string_ids.shrink_to_fit();
+        self.row_ids.shrink_to_fit();
+        self.row_id_ids.shrink_to_fit();
+        self.records.shrink_to_fit();
+        for v in self.by_session.values_mut() {
+            v.shrink_to_fit();
+        }
+        self.by_session.shrink_to_fit();
+        self.withdrawn.shrink_to_fit();
+    }
+
+    fn recorded_for_session(&self, seat: &str, session: &str) -> BTreeSet<String> {
+        let (Some(want_seat), Some(sid8)) = (canonical(seat), crate::cursor::sid8(Some(session))) else {
+            return BTreeSet::new();
+        };
+        let (Some(&seat_id), Some(&sid_id)) = (self.string_ids.get(want_seat.as_str()), self.string_ids.get(sid8.as_str())) else {
+            return BTreeSet::new();
+        };
+        let Some(indices) = self.by_session.get(&sid_id) else {
+            return BTreeSet::new();
+        };
+        indices
+            .iter()
+            .filter_map(|&idx| self.records.get(idx as usize))
+            .filter(|rec| rec.seat_id == seat_id)
+            .filter_map(|rec| self.row_ids.get(rec.row_idx as usize).map(|s| s.to_string()))
+            .collect()
+    }
+
+    fn ack_view(
+        &self,
+        seat: Option<&str>,
+        session: &crate::delivery::SessionKey,
+    ) -> (BTreeSet<String>, HashMap<String, BTreeSet<String>>) {
+        let mut withdrawn: HashMap<String, BTreeSet<String>> = HashMap::new();
+        for &(row_idx, seat_id) in &self.withdrawn {
+            if let Some(rid) = self.row_ids.get(row_idx as usize) {
+                let who = self.str_of(seat_id).unwrap_or("").to_owned();
+                withdrawn.entry(rid.to_string()).or_default().insert(who);
+            }
+        }
+        let mine = match (seat.and_then(canonical), session) {
+            (None, _) | (_, crate::delivery::SessionKey::Of(None)) => BTreeSet::new(),
+            (Some(want_seat), crate::delivery::SessionKey::Of(Some(s))) => {
+                match (
+                    self.string_ids.get(want_seat.as_str()).copied(),
+                    crate::cursor::sid8(Some(s)).and_then(|sid8| self.string_ids.get(sid8.as_str()).copied()),
+                ) {
+                    (Some(seat_id), Some(sid_id)) => self
+                        .by_session
+                        .get(&sid_id)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|&idx| self.records.get(idx as usize))
+                        .filter(|rec| rec.seat_id == seat_id)
+                        .filter_map(|rec| self.row_ids.get(rec.row_idx as usize).map(|r| r.to_string()))
+                        .collect(),
+                    _ => BTreeSet::new(),
+                }
+            }
+            (Some(want_seat), crate::delivery::SessionKey::Every) => {
+                match self.string_ids.get(want_seat.as_str()).copied() {
+                    Some(seat_id) => {
+                        let withdrawn_id = self.string_ids.get("withdrawn").copied();
+                        self.records
+                            .iter()
+                            .filter(|rec| rec.seat_id == seat_id && (withdrawn_id.is_none() || Some(rec.state_id) != withdrawn_id))
+                            .filter_map(|rec| self.row_ids.get(rec.row_idx as usize).map(|r| r.to_string()))
+                            .collect()
+                    }
+                    None => BTreeSet::new(),
+                }
+            }
+        };
+        (mine, withdrawn)
+    }
+
+    fn states_for_names(&self, canon_names: &BTreeSet<String>) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        for rec in &self.records {
+            if let Some(who) = self.str_of(rec.seat_id) {
+                if canon_names.contains(who) {
+                    if let Some(rid) = self.row_ids.get(rec.row_idx as usize) {
+                        let state = self.str_of(rec.state_id).unwrap_or("done");
+                        out.insert(rid.to_string(), state.to_owned());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn states_by_sender(&self) -> BTreeMap<(String, String), String> {
+        let mut out = BTreeMap::new();
+        for rec in &self.records {
+            if let Some(rid) = self.row_ids.get(rec.row_idx as usize) {
+                let sender = self.str_of(rec.seat_id).unwrap_or("");
+                let state = self.str_of(rec.state_id).unwrap_or("done");
+                out.insert((rid.to_string(), sender.to_owned()), state.to_owned());
+            }
+        }
+        out
+    }
+
+    fn withdrawn_by_aliases(&self, aliases: &BTreeSet<String>) -> BTreeSet<String> {
+        let canon: BTreeSet<String> = aliases.iter().filter_map(|a| canonical(a)).collect();
+        let mut out = BTreeSet::new();
+        for &(row_idx, seat_id) in &self.withdrawn {
+            if let Some(who) = self.str_of(seat_id) {
+                if canon.contains(who) {
+                    if let Some(rid) = self.row_ids.get(row_idx as usize) {
+                        out.insert(rid.to_string());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn heap_bytes(&self) -> u64 {
+        let hash_table = |cap: usize, slot: usize| -> usize {
+            if cap == 0 {
+                return 0;
+            }
+            let scaled = usize::try_from((cap as u128).saturating_mul(8) / 7).unwrap_or(usize::MAX);
+            let buckets = scaled.checked_next_power_of_two().unwrap_or(usize::MAX);
+            buckets.saturating_mul(slot.saturating_add(1))
+        };
+        let mut total = 2 * std::mem::size_of::<usize>() + std::mem::size_of::<AckMeta>();
+        total = total.saturating_add(self.strings.capacity().saturating_mul(std::mem::size_of::<Arc<str>>()));
+        for s in &self.strings {
+            total = total.saturating_add(2 * std::mem::size_of::<usize>() + s.len());
+        }
+        total = total.saturating_add(hash_table(self.string_ids.capacity(), std::mem::size_of::<(Arc<str>, u32)>()));
+        total = total.saturating_add(self.row_ids.capacity().saturating_mul(std::mem::size_of::<Box<str>>()));
+        for r in &self.row_ids {
+            total = total.saturating_add(r.len());
+        }
+        total = total.saturating_add(hash_table(self.row_id_ids.capacity(), std::mem::size_of::<(Box<str>, u32)>()));
+        for r in self.row_id_ids.keys() {
+            total = total.saturating_add(r.len());
+        }
+        total = total.saturating_add(self.records.capacity().saturating_mul(std::mem::size_of::<CompactAckRec>()));
+        total = total.saturating_add(hash_table(self.by_session.capacity(), std::mem::size_of::<(u32, Vec<u32>)>()));
+        for v in self.by_session.values() {
+            total = total.saturating_add(v.capacity().saturating_mul(std::mem::size_of::<u32>()));
+        }
+        total = total.saturating_add(self.withdrawn.capacity().saturating_mul(std::mem::size_of::<(u32, u32)>()));
+        total as u64
     }
 }
 
@@ -981,6 +1215,7 @@ struct AckMapSnap {
     ctime_ns: i64,
     settled: Option<crate::statkey::Stamp>,
     by_row: Arc<AckMap>,
+    meta: Arc<AckMeta>,
     heap_bytes: u64,
     torn: bool,
 }
@@ -1189,9 +1424,11 @@ fn census_in(tails: &AckTails, max_files: usize, max_bytes: u64) -> fleetd_infra
     }
 }
 
-fn compute_map_snap_heap_bytes(by_row: &AckMap) -> u64 {
+fn compute_map_snap_heap_bytes(by_row: &AckMap, meta: &AckMeta) -> u64 {
     let arc_snap = (2 * std::mem::size_of::<usize>() + std::mem::size_of::<AckMapSnap>()) as u64;
-    arc_snap.saturating_add(exact_ack_map_bytes(by_row))
+    arc_snap
+        .saturating_add(exact_ack_map_bytes(by_row))
+        .saturating_add(meta.heap_bytes())
 }
 
 fn map_census_in(tails: &AckMapTails, max_files: usize, max_bytes: u64) -> fleetd_infra::heap::Reading {
@@ -1235,6 +1472,11 @@ fn empty_acts() -> Arc<Vec<Row>> {
 fn empty_ack_map() -> Arc<AckMap> {
     static EMPTY: std::sync::OnceLock<Arc<AckMap>> = std::sync::OnceLock::new();
     Arc::clone(EMPTY.get_or_init(|| Arc::new(AckMap::new())))
+}
+
+fn empty_ack_meta() -> Arc<AckMeta> {
+    static EMPTY: std::sync::OnceLock<Arc<AckMeta>> = std::sync::OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(AckMeta::default())))
 }
 
 fn empty_session_map() -> Arc<AckSessionMap> {
@@ -1615,12 +1857,6 @@ pub fn ack_acts_shared(store: &ChatStore, room: &str) -> (Arc<Vec<Row>>, Option<
     (acts, fault)
 }
 
-/// Shared zero-clone view of a room's ack records alongside its `{sid8 -> [indices]}` session index.
-pub(crate) fn ack_acts_by_session(store: &ChatStore, room: &str) -> (Arc<Vec<Row>>, Arc<AckSessionMap>, Option<String>) {
-    let (acts, _, by_session, fault) = ack_state(store, room, false);
-    (acts, by_session, fault)
-}
-
 fn evict_ack_map_snap(tails: &AckMapTails, path: &std::path::Path) {
     if let Ok(mut held) = tails.lock() {
         held.remove(path);
@@ -1644,23 +1880,23 @@ fn ack_map_state_in(
     store: &ChatStore,
     room: &str,
     publish_globals: bool,
-) -> (Arc<AckMap>, Option<String>) {
+) -> (Arc<AckMap>, Arc<AckMeta>, Option<String>) {
     use std::io::{ErrorKind, Read, Seek, SeekFrom};
     use std::os::unix::fs::MetadataExt;
     let path = store.ack_path(room);
     let (max_files, max_bytes) = ack_tail_limits(store, publish_globals);
     let now = std::time::Instant::now();
     let unreadable = |e: std::io::Error| {
-        (empty_ack_map(), Some(format!("ack state unreadable ({})", crate::readop::py_exc_name(&e))))
+        (empty_ack_map(), empty_ack_meta(), Some(format!("ack state unreadable ({})", crate::readop::py_exc_name(&e))))
     };
-    let not_regular = || (empty_ack_map(), Some("ack state unreadable (OSError)".into()));
-    let torn_err = || (empty_ack_map(), Some("torn ack state".into()));
+    let not_regular = || (empty_ack_map(), empty_ack_meta(), Some("ack state unreadable (OSError)".into()));
+    let torn_err = || (empty_ack_map(), empty_ack_meta(), Some("torn ack state".into()));
 
     let pre_meta = match std::fs::symlink_metadata(&path) {
         Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => {
             evict_ack_map_snap(tails, &path);
-            return (empty_ack_map(), None);
+            return (empty_ack_map(), empty_ack_meta(), None);
         }
         Err(e) => return unreadable(e),
     };
@@ -1674,7 +1910,7 @@ fn ack_map_state_in(
                     if snap.torn {
                         return torn_err();
                     }
-                    return (Arc::clone(&snap.by_row), None);
+                    return (Arc::clone(&snap.by_row), Arc::clone(&snap.meta), None);
                 }
             }
         }
@@ -1686,7 +1922,7 @@ fn ack_map_state_in(
         Ok(f) => f,
         Err(e) if e.kind() == ErrorKind::NotFound => {
             evict_ack_map_snap(tails, &path);
-            return (empty_ack_map(), None);
+            return (empty_ack_map(), empty_ack_meta(), None);
         }
         Err(e) => return unreadable(e),
     };
@@ -1740,6 +1976,7 @@ fn ack_map_state_in(
                     ctime_ns,
                     settled: settled_now,
                     by_row: Arc::clone(&snap.by_row),
+                    meta: Arc::clone(&snap.meta),
                     heap_bytes: snap.heap_bytes,
                     torn: snap.torn,
                 });
@@ -1748,41 +1985,48 @@ fn ack_map_state_in(
             if snap.torn {
                 return torn_err();
             }
-            return (Arc::clone(&snap.by_row), None);
+            return (Arc::clone(&snap.by_row), Arc::clone(&snap.meta), None);
         }
     }
 
     let whole = slice.iter().rposition(|b| *b == b'\n').map_or(0, |at| at + 1);
-    let (map_arc, torn) = if whole > 0 {
-        let mut parsed_new: Vec<(Vec<String>, Option<String>)> = Vec::new();
+    let (map_arc, meta_arc, torn) = if whole > 0 {
+        let mut parsed_new: Vec<AckLineCompact> = Vec::new();
         let mut torn = resumed.as_ref().is_some_and(|s| s.torn);
         for line in slice[..whole].split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
             match ack_map_line(line) {
                 _ if torn => break,
-                AckMapLine::Fold(ids, token) => parsed_new.push((ids, token)),
+                AckMapLine::Fold(entry) => parsed_new.push(entry),
                 AckMapLine::Skip => {}
                 AckMapLine::Torn => torn = true,
             }
         }
         if parsed_new.is_empty() && !torn {
-            (resumed.as_ref().map_or_else(empty_ack_map, |s| Arc::clone(&s.by_row)), false)
+            (
+                resumed.as_ref().map_or_else(empty_ack_map, |s| Arc::clone(&s.by_row)),
+                resumed.as_ref().map_or_else(empty_ack_meta, |s| Arc::clone(&s.meta)),
+                false,
+            )
         } else {
             let mut by_row = resumed.as_ref().map_or_else(AckMap::new, |s| (*s.by_row).clone());
-            for (ids, token) in parsed_new {
-                fold_ack_map_entry(&mut by_row, ids, token);
+            let mut ack_meta = resumed.as_ref().map_or_else(AckMeta::default, |s| (*s.meta).clone());
+            for entry in &parsed_new {
+                fold_ack_map_entry(&mut by_row, &entry.ids, entry.token.as_deref());
+                ack_meta.fold_entry(entry);
             }
             by_row.shrink_to_fit();
-            (Arc::new(by_row), torn)
+            ack_meta.shrink_to_fit();
+            (Arc::new(by_row), Arc::new(ack_meta), torn)
         }
     } else if let Some(snap) = &resumed {
-        (Arc::clone(&snap.by_row), snap.torn)
+        (Arc::clone(&snap.by_row), Arc::clone(&snap.meta), snap.torn)
     } else {
-        (empty_ack_map(), false)
+        (empty_ack_map(), empty_ack_meta(), false)
     };
 
     let next_off = base_off + whole as u64;
     let snap_settled = settled_now.filter(|_| whole == slice.len() && next_off == size);
-    let heap_bytes = compute_map_snap_heap_bytes(&map_arc);
+    let heap_bytes = compute_map_snap_heap_bytes(&map_arc, &meta_arc);
     let next_snap = Arc::new(AckMapSnap {
         dev,
         ino,
@@ -1791,6 +2035,7 @@ fn ack_map_state_in(
         ctime_ns,
         settled: snap_settled,
         by_row: Arc::clone(&map_arc),
+        meta: Arc::clone(&meta_arc),
         heap_bytes,
         torn,
     });
@@ -1801,23 +2046,84 @@ fn ack_map_state_in(
     }
     if whole < slice.len() {
         return match ack_map_line(&slice[whole..]) {
-            AckMapLine::Fold(ids, token) => {
+            AckMapLine::Fold(entry) => {
                 let mut by_row = (*map_arc).clone();
-                fold_ack_map_entry(&mut by_row, ids, token);
-                (Arc::new(by_row), None)
+                let mut ack_meta = (*meta_arc).clone();
+                fold_ack_map_entry(&mut by_row, &entry.ids, entry.token.as_deref());
+                ack_meta.fold_entry(&entry);
+                (Arc::new(by_row), Arc::new(ack_meta), None)
             }
-            AckMapLine::Skip => (map_arc, None),
+            AckMapLine::Skip => (map_arc, meta_arc, None),
             AckMapLine::Torn => torn_err(),
         };
     }
-    (map_arc, None)
+    (map_arc, meta_arc, None)
+}
+
+fn ack_map_and_meta_shared(store: &ChatStore, room: &str) -> (Arc<AckMap>, Arc<AckMeta>, Option<String>) {
+    let map_tails = MAP_TAILS.get_or_init(Default::default);
+    ack_map_state_in(map_tails, store, room, true)
 }
 
 /// Shared zero-clone `{row id: {canonical seat / withdrawn:<seat>}}` ack index, backed by the compact
 /// [`MAP_TAILS`] cache so multi-room steady-state passes avoid `Vec<Row>` LRU thrashing.
 pub fn ack_map_shared(store: &ChatStore, room: &str) -> (Arc<AckMap>, Option<String>) {
-    let map_tails = MAP_TAILS.get_or_init(Default::default);
-    ack_map_state_in(map_tails, store, room, true)
+    let (map, _, fault) = ack_map_and_meta_shared(store, room);
+    (map, fault)
+}
+
+/// Session-scoped acked row ids for `(seat, session)` backed by compact [`MAP_TAILS`] (`backlog_rooms::recorded`).
+pub(crate) fn ack_recorded_for_session(
+    store: &ChatStore,
+    room: &str,
+    seat: &str,
+    session: &str,
+) -> (BTreeSet<String>, Option<String>) {
+    let (_, meta, fault) = ack_map_and_meta_shared(store, room);
+    if fault.is_some() {
+        return (BTreeSet::new(), fault);
+    }
+    (meta.recorded_for_session(seat, session), None)
+}
+
+/// Compact `(mine, withdrawn, fault)` view backed by [`MAP_TAILS`] (`delivery::ack_view_in`).
+pub(crate) fn ack_view_compact(
+    store: &ChatStore,
+    room: &str,
+    seat: Option<&str>,
+    session: &crate::delivery::SessionKey,
+) -> (BTreeSet<String>, HashMap<String, BTreeSet<String>>, Option<String>) {
+    let (_, meta, fault) = ack_map_and_meta_shared(store, room);
+    if fault.is_some() {
+        return (BTreeSet::new(), HashMap::new(), fault);
+    }
+    let (mine, withdrawn) = meta.ack_view(seat, session);
+    (mine, withdrawn, None)
+}
+
+/// Latest ack state per row id for any sender in `canon_names`, backed by compact [`MAP_TAILS`] (`stopread`).
+pub(crate) fn ack_states_for_names(
+    store: &ChatStore,
+    room: &str,
+    canon_names: &BTreeSet<String>,
+) -> (BTreeMap<String, String>, Option<String>) {
+    let (_, meta, fault) = ack_map_and_meta_shared(store, room);
+    if fault.is_some() {
+        return (BTreeMap::new(), fault);
+    }
+    (meta.states_for_names(canon_names), None)
+}
+
+/// Latest ack state per `(row_id, canonical_sender)` backed by compact [`MAP_TAILS`] (`inbox`).
+pub(crate) fn ack_states_by_sender(
+    store: &ChatStore,
+    room: &str,
+) -> (BTreeMap<(String, String), String>, Option<String>) {
+    let (_, meta, fault) = ack_map_and_meta_shared(store, room);
+    if fault.is_some() {
+        return (BTreeMap::new(), fault);
+    }
+    (meta.states_by_sender(), None)
 }
 
 fn seat_shaped(name: &str) -> bool {
@@ -2999,19 +3305,12 @@ pub fn record(store: &ChatStore, room: &str, act: &Act<'_>) -> std::io::Result<(
 
 impl Pending<'_> {
     fn withdraw_room(&self, room: &str, targets: &[String], seat: &str, session: Option<&str>) -> Result<(Vec<String>, Vec<String>), String> {
-        let (acts, f) = ack_acts_shared(self.store, room);
+        let (_, meta, f) = ack_map_and_meta_shared(self.store, room);
         if let Some(f) = f {
             return Err(format!("the withdraw in #{room} was not recorded ({f}); nothing in that room was withdrawn, retry"));
         }
         let aliases = roster::aliases_for(self.store, seat);
-        let mut already_set = BTreeSet::new();
-        for x in acts.iter() {
-            if get(x, "ackstate") == "withdrawn"
-                && aliases.iter().any(|a| recipient_matches(get(x, "from"), a))
-            {
-                already_set.extend(ack_ids(x));
-            }
-        }
+        let already_set = meta.withdrawn_by_aliases(&aliases);
         let (already, fresh): (Vec<String>, Vec<String>) = targets.iter().cloned().partition(|t| already_set.contains(t));
         if !fresh.is_empty() {
             record(self.store, room, &Act { seat, keys: &fresh, state: "withdrawn", session, note: None, evidence: None }).map_err(|e| {
@@ -4070,7 +4369,7 @@ mod tests {
         let (acts, act_fault) = ack_acts_shared(&store, "parity");
         assert!(act_fault.is_none());
         let expected = build_ack_map(&acts);
-        let (got, map_fault) = ack_map_state_in(&map_tails, &store, "parity", false);
+        let (got, _, map_fault) = ack_map_state_in(&map_tails, &store, "parity", false);
         assert!(map_fault.is_none());
         assert_eq!(*got, expected, "compact ack_map_line must match ack_line+fold_ack_act exactly");
 
@@ -4078,7 +4377,7 @@ mod tests {
         content.push_str(r#"{"row":"r10","seat":"seat-four","state":"done"}"#);
         std::fs::write(&ack_path, &content).unwrap();
         let (acts2, _) = ack_acts_shared(&store, "parity");
-        let (got2, f2) = ack_map_state_in(&map_tails, &store, "parity", false);
+        let (got2, _, f2) = ack_map_state_in(&map_tails, &store, "parity", false);
         assert!(f2.is_none());
         assert_eq!(*got2, build_ack_map(&acts2));
         assert!(got2.contains_key("r10"));
@@ -4088,21 +4387,21 @@ mod tests {
         content.push_str("{\"row\":\"r11\",\"seat\":\"seat-five\",\"state\":\"done\"}\n");
         std::fs::write(&ack_path, &content).unwrap();
         let (acts3, _) = ack_acts_shared(&store, "parity");
-        let (got3, f3) = ack_map_state_in(&map_tails, &store, "parity", false);
+        let (got3, _, f3) = ack_map_state_in(&map_tails, &store, "parity", false);
         assert!(f3.is_none());
         assert_eq!(*got3, build_ack_map(&acts3));
         assert!(got3.contains_key("r11"));
 
         // Truncation/replacement invalidates immediately.
         std::fs::write(&ack_path, "{\"row\":\"fresh1\",\"seat\":\"seat-six\",\"state\":\"done\"}\n").unwrap();
-        let (got4, f4) = ack_map_state_in(&map_tails, &store, "parity", false);
+        let (got4, _, f4) = ack_map_state_in(&map_tails, &store, "parity", false);
         assert!(f4.is_none());
         assert_eq!(got4.len(), 1);
         assert!(got4.contains_key("fresh1"));
 
         // Torn JSON fails closed.
         std::fs::write(&ack_path, "{\"row\":\"fresh1\",\"seat\":\"seat-six\"}\n{broken\n").unwrap();
-        let (got5, f5) = ack_map_state_in(&map_tails, &store, "parity", false);
+        let (got5, _, f5) = ack_map_state_in(&map_tails, &store, "parity", false);
         assert!(got5.is_empty());
         assert_eq!(f5.as_deref(), Some("torn ack state"));
 
@@ -4113,7 +4412,7 @@ mod tests {
             json!({"chat.ack_tails_max": 32, "chat.ack_tails_hold_bytes": 0}).to_string(),
         )
         .unwrap();
-        let (got6, f6) = ack_map_state_in(&map_tails, &store, "parity", false);
+        let (got6, _, f6) = ack_map_state_in(&map_tails, &store, "parity", false);
         assert!(f6.is_none());
         assert!(got6.contains_key("rb1"));
         let r = map_census_in(&map_tails, 32, 0);

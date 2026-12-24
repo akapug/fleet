@@ -1462,7 +1462,7 @@ func chatPrint(data chatAnswer) {
 func parseChatReadArgs(args []string) (fields map[string]any, sock string, timeoutMs int, keyFile string, deliver bool, errMsg string) {
 	fields = map[string]any{"client": chatClientFacts()}
 	timeoutMs = -1 // auto: the op's client.op_deadline_ms; an explicit --timeout is >= 0
-	valued := map[string]bool{"room": true, "seat": true, "last": true, "limit": true, "since": true, "after": true, "recent": true, "id": true, "offset": true, "artifact": true, "reviewed-tip": true, "output": true, "sock": true, "key-file": true, "timeout": true}
+	valued := map[string]bool{"room": true, "seat": true, "last": true, "limit": true, "since": true, "after": true, "recent": true, "id": true, "seq": true, "offset": true, "artifact": true, "reviewed-tip": true, "output": true, "sock": true, "key-file": true, "timeout": true}
 	var positional []string
 	dmSeen := false
 	for i := 0; i < len(args); i++ {
@@ -2140,11 +2140,11 @@ func chatNoText(rest []string, verb string) bool {
 	words := 0
 	for i := 0; i < len(rest); i++ {
 		switch rest[i] {
-		case "--room", "--dm", "--reply-to", "--seat",
+		case "--room", "--dm", "--reply-to", "--seat", "--hold-why", "--relay-owner", "--idempotency-key",
 			"--foreign-service", "--foreign-channel", "--foreign-author", "--foreign-id":
 			i++
 			continue
-		case "--measured", "--inferred", "--unverified":
+		case "--measured", "--inferred", "--unverified", "--to-integrator", "--require-recipient", "--clear":
 			continue
 		}
 		words++
@@ -2650,7 +2650,7 @@ func runChatWait(args []string) {
 			ackUntil, bounded := time.Now().Add(chatPatience), !carryUntil.IsZero()
 			if bounded && until.Before(ackUntil) {
 				// A carry owed bounds the acknowledgement by the loop's one cutoff, the earlier of the carry window and
-				// --timeout (fleet-demopb-codex, meld-1795650172, meld-1795650609).
+				// --timeout (fleet-demoqb-codex, meld-1795650172, meld-1795650609).
 				ackUntil = until
 			}
 			if *data.Ring == printed {

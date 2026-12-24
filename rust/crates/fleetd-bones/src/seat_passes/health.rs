@@ -17,6 +17,12 @@ pub const SENSORS: [&str; 5] = ["api", "pane", "fold", "hang", "write"];
 pub const SPINNER_SAYS: &str = "its pane shows a busy spinner: ";
 pub const OVERSIZE_CLASS: &str = "request over its cap";
 
+/// The class of a request the provider HELD: it stayed open with no token until the client gave up (a 499 at least
+/// `PROVIDER_HOLD_MS` long that carries no output), or the proxy's own first-content bound cut it (a 504 whose body
+/// says "stalled in first-content"). A hold is the provider's throttle, so it counts with the rate-limit and
+/// overload answers ([`is_upstream_overload`]).
+pub const HOLD_CLASS: &str = "provider hold";
+
 struct HealthRegexes {
     turn_auth_or_proxy: Regex,
     turn_overload_or_rate: Regex,
@@ -219,9 +225,9 @@ pub fn oversize_of(sign: &str) -> bool {
 }
 
 pub fn refusal_of(sign: &str) -> Option<String> {
-    let rest = sign.split_once(" content refusal (")?.1;
-    let code = rest.split_once(") #")?.0;
-    (!code.is_empty()).then(|| code.to_string())
+    let code = sign.split_once(' ')?.1.strip_prefix("content refusal (")?.split_once(") #")?.0;
+    let ok = !code.is_empty() && code.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '.' | '-'));
+    ok.then(|| code.to_owned())
 }
 
 pub fn is_upstream_overload(sign: &str) -> bool {
@@ -230,7 +236,7 @@ pub fn is_upstream_overload(sign: &str) -> bool {
     }
     let head = sign.split_once(" #").map_or(sign, |(h, _)| h);
     let (status, cls) = head.split_once(' ').unwrap_or((head, ""));
-    matches!(status, "429" | "529" | "503") || matches!(cls, "rate_limit_error" | "overloaded_error")
+    matches!(status, "429" | "529" | "503") || matches!(cls, "rate_limit_error" | "overloaded_error" | HOLD_CLASS)
 }
 
 pub fn foldable_cause(cause: &str) -> bool {
@@ -300,6 +306,8 @@ pub const NONE_BROKEN: &str = "seat-health: no seat reads broken on any of its t
 #[derive(Clone, Debug, Default)]
 pub struct SeatHealthState {
     pub seats: BTreeMap<String, BTreeMap<String, FiringSensor>>,
+    /// {seat: (when, for how long)}: its newest api reading, firing or not, so a seat nobody read is never taken for a well one.
+    pub read: BTreeMap<String, (f64, Option<f64>)>,
     pub ok: BTreeMap<String, (f64, Option<String>)>,
     pub held: BTreeMap<String, GateHeld>,
     pub rested: BTreeMap<String, RestedEntry>,
@@ -331,6 +339,7 @@ impl SeatHealthState {
         }
         let fresh_s = data.get("fresh_s").and_then(Value::as_f64);
         if sensor == "api" {
+            self.read.insert(seat.to_string(), (ev_at, fresh_s));
             if let Some(last_ok) = data.get("last_ok").and_then(Value::as_f64) {
                 let prev = self.ok.get(seat).map_or(0.0, |(t, _)| *t);
                 if last_ok > prev {
@@ -396,6 +405,15 @@ impl SeatHealthState {
                 self.seats.remove(seat);
             }
         }
+    }
+
+    /// Why `seat` does not answer, as it was read last: each sensor that fires, but `write` (it says what a seat costs the
+    /// disk). Empty: read, and nothing fires. None: no reading of it is still fresh, so nothing is known.
+    pub fn broken(&self, seat: &str, now: f64) -> Option<Vec<String>> {
+        let fresh = |at: f64, fresh_s: Option<f64>| fresh_s.is_none_or(|w| now - at < w);
+        self.read.get(seat).filter(|(at, fresh_s)| fresh(*at, *fresh_s))?;
+        let firing = self.seats.get(seat).into_iter().flatten().filter(|(sensor, r)| *sensor != "write" && fresh(r.at, r.fresh_s));
+        Some(firing.map(|(sensor, r)| format!("{sensor}: {}", r.reading.as_deref().unwrap_or("?"))).collect())
     }
 
     pub fn query(&self, now: f64) -> Vec<String> {

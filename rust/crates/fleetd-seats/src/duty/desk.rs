@@ -5,6 +5,22 @@ use super::*;
 use crate::desk::{self, Ask, Said, State, When};
 use std::time::{Duration, Instant};
 
+/// Seconds one home's read for the daily telling may take, the same bound one git call takes elsewhere ([`crate::seattree`]).
+const WAIT_READ: Duration = Duration::from_secs(10);
+/// How long a home left in state waits may go without its seat being told again; 0 turns the telling off (the rollback).
+const WAIT_TELL_KEY: &str = "seats.desk_wait_tell_s";
+/// The shipped catalog's default of [`WAIT_TELL_KEY`]: a day.
+const WAIT_TELL_DEFAULT: i64 = 86_400;
+const LOOK_AT_ONCE: usize = 2;
+
+/// One span as a person reads it, for the daily telling's line.
+fn age_word(secs: f64) -> String {
+    if secs >= 172_800.0 { format!("{} days", (secs / 86_400.0).round().max(1.0) as i64) }
+    else if secs >= 7_200.0 { format!("{} hours", (secs / 3600.0).round().max(1.0) as i64) }
+    else if secs >= 120.0 { format!("{} minutes", (secs / 60.0).round().max(1.0) as i64) }
+    else { format!("{} seconds", secs.round().max(1.0) as i64) }
+}
+
 const USAGE: &str = "usage: fleet seat refresh [--dry-run]\n  Puts your own home on freshly fetched main, detached, at a quiet moment you choose. Everything in it (staged, unstaged and untracked files) is saved first as commits on a desk/<seat>/<time> branch and compared byte for byte; the branch is pushed only when it holds no untracked file, else it stays local. The branch you stood on is not moved. A repository's main checkout that has worktrees or stands on its trunk branch is only fast-forwarded, clean and on that branch. Your own running processes do not hold it, and the answer says how many stayed; another seat's do. Anything that fails leaves your home as it was and says why.";
 /// The share of a start's request the refresh may use: the pane's start and its proof need the rest.
 const START_SHARE: f64 = 0.5;
@@ -57,8 +73,6 @@ pub(super) fn before_start(duty: &SeatsDuty, seat: &str, record: &Map<String, Va
     (said.state != State::Current).then_some(said.line)
 }
 
-/// What the last flip's pass still owes, on disk so a new daemon goes on with it: `release`, `wait` (each seat not judged
-/// on it yet, with the time of its next look, and whether a process held its home at the last), and `unfetched` (the seats told on it that their trunk cannot be fetched).
 const LOOKS: &str = ".state/desk-looks.json";
 /// How long a home that a process holds is left before it is looked at again.
 pub(super) const HELD_S: f64 = 300.0;
@@ -77,6 +91,19 @@ fn change_looks<T>(global_dir: &Path, change: impl FnOnce(&mut Map<String, Value
     let answer = change(&mut doc);
     fleetd_infra::fs::replace_atomic(&path, Value::Object(doc).to_string().as_bytes(), fleetd_infra::fs::ReplaceOptions { mode: 0o600 }).ok()?;
     Some(answer)
+}
+
+/// The second `seat`'s home the daily telling last looked at, by [`LOOKS`] as read, or None when it never did.
+fn judged_at(looked: &Map<String, Value>, seat: &str) -> Option<f64> {
+    looked.get("judged").and_then(Value::as_object).and_then(|one| one.get(seat)).and_then(crate::facts::num)
+}
+
+fn mark_judged(global_dir: &Path, seat: &str, now: f64) {
+    change_looks(global_dir, |doc| {
+        let judged = doc.entry("judged".to_owned()).or_insert_with(|| json!({}));
+        if !judged.is_object() { *judged = json!({}); }
+        if let Some(rows) = judged.as_object_mut() { rows.insert(seat.to_owned(), json!(now)); }
+    });
 }
 
 /// Whether this is the first time on this release that `seat` hears its trunk cannot be fetched.
@@ -218,6 +245,59 @@ impl SeatsDuty {
     /// The seat waker's look at the homes the last flip's pass could not judge: the first whose seat's own turn is over now, one
     /// home a look. At rest it is one read of a small file.
     pub fn desks_again(&self) -> Vec<String> { self.desks_again_at(epoch()) }
+
+    pub fn desk_waits(&self) -> Vec<String> { self.desk_waits_at(epoch()) }
+
+    pub(super) fn desk_waits_at(&self, now: f64) -> Vec<String> {
+        let Some(tell) = &self.seat_tell else { return Vec::new() };
+        let every = crate::host::Settings::count(&DutyHostSettings { global: &self.global_dir, state_root: &self.state_root }, WAIT_TELL_KEY)
+            .unwrap_or(WAIT_TELL_DEFAULT);
+        if every <= 0 { return Vec::new(); }
+        let Ok(records) = self.records_shared() else { return Vec::new() };
+        let looked = looks(&self.global_dir);
+        let mut due: Vec<_> = records.iter().filter_map(|(seat, record)| {
+            let home = record.get("worktree").and_then(Value::as_str).filter(|w| !w.is_empty())?;
+            let last = judged_at(&looked, seat).unwrap_or(0.0);
+            (!super::observations::is_remote_node(record) && now - last >= every as f64).then_some((seat, record, home, last))
+        }).collect();
+        if due.is_empty() { return Vec::new(); }
+        // The oldest looked-at first, and no more than [`LOOK_AT_ONCE`] a look: the rest wait for the next one.
+        due.sort_unstable_by(|a, b| a.3.partial_cmp(&b.3).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.0.cmp(b.0)));
+        due.truncate(LOOK_AT_ONCE);
+        let Ok(settings) = read_settings_map(&self.global_dir) else { return Vec::new() };
+        let (census, mut facts) = (self.walk_census_cached(), self.beacon_facts_pass());
+        let mut said = Vec::new();
+        for (seat, record, home, _) in due {
+            match self.process_gone(seat, record, &census).0 {
+                crate::wake::relaunch::ProcessGone::Live => {}
+                // Its next start looks at its home itself, so a seat with no live process is not judged here.
+                crate::wake::relaunch::ProcessGone::Gone | crate::wake::relaunch::ProcessGone::Unknown => continue,
+            }
+            if !turn_over(self, seat, record, &census, &mut facts) { continue; }
+            let got = match desk::waiting(&settings, record, Path::new(home), Instant::now() + WAIT_READ) {
+                Ok(got) => got,
+                // A home nobody may judge now owes no line, and is looked at again at the next one.
+                Err(_) => continue
+            };
+            // Nothing to say of it, and this home has been judged: the record keeps the next look inside the window from
+            // reading it again.
+            let Some(got) = got else { mark_judged(&self.global_dir, seat, now); continue };
+            let age = if got.behind < 0 { "an unknown number of commits".to_owned() }
+                else { desk::plural(got.behind.unsigned_abs() as usize, "commit") };
+            let why = format!("{} of it waited over {} for its refresh", desk::plural(got.files, "changed file"), age_word(every as f64));
+            let line = desk::waits_line(&got.top, &age, &got.short, &why, "");
+            // A key of its own, so the release follow's one-per-stretch key does not hold this one, and a window's key
+            // lets the next day's telling go out.
+            let key = format!("desk-wait:{seat}:{}", (now / every as f64) as i64);
+            let told = tell(seat, &line, &key).or_else(|why| if why.starts_with(fleetd_bones::bnw::REUSED) { Ok(()) } else { Err(why) });
+            // A line that could not go is said at the next look: what the record holds is what was judged and said.
+            if told.is_ok() {
+                mark_judged(&self.global_dir, seat, now);
+                said.push(format!("{seat}: {} waits for its own refresh", desk::plural(got.files, "changed file")));
+            }
+        }
+        said
+    }
 
     pub(super) fn desks_again_at(&self, now: f64) -> Vec<String> {
         let Some(tell) = &self.seat_tell else { return Vec::new() };

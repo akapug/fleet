@@ -9,16 +9,14 @@
 
 use crate::programs::Programs;
 use crate::store::{FailureClass, JobRecord, JobState};
-use fleetd_infra::crypto::sha256_hex;
 use serde_json::{json, Value};
 
 /// A list of words, each kind's one: `check=` (jobs whose programs are only cargo check and cargo clippy) and `test=`
-/// (cargo test or nextest, beside those), `on`, `off`, or `again`: from the second test run of one seat in the same warm
-/// slot, and then for every test run there, whose units it can use. `min_free_gb=`: under this much free on the slot's disk no
-/// job is, its incremental data being about as large as the build. A kind left out is off; [] is all off.
+/// (cargo test or nextest, beside those), `on` or `off`. `min_free_gb=`: under this much free on the slot's disk no job is, its
+/// incremental data being about as large as the build. A kind left out is off; [] is all off.
 pub const SETTING: &str = "job.incremental";
 pub const DEFAULT: &[&str] = &["check=on", "test=off", "min_free_gb=120"];
-/// The env pair that hands REMOTE_RUN_SH its word, `<on|again> <who> <least free GiB>`: the engine's alone.
+/// The env pair that hands REMOTE_RUN_SH its word, `<least free GiB>`: the engine's alone.
 pub const ENV: &str = "FAB_INCREMENTAL";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,19 +25,18 @@ pub enum Kind { Check, Test }
 impl Kind { fn word(self) -> &'static str { match self { Self::Check => "check", Self::Test => "test" } } }
 
 #[derive(Debug, Default)]
-struct Rules { check: Option<&'static str>, test: Option<&'static str>, min_free_gb: u64 }
+struct Rules { check: bool, test: bool, min_free_gb: u64 }
 
 fn rules(v: &Value) -> Result<Rules, String> {
-    let bad = |w: &str| format!("policy.{SETTING}: {w} is none of check=on|off, test=on|again|off, min_free_gb=GiB");
+    let bad = |w: &str| format!("policy.{SETTING}: {w} is none of check=on|off, test=on|off, min_free_gb=GiB");
     let mut out = Rules::default();
     for word in v.as_array().ok_or_else(|| format!("policy.{SETTING} must be a list of words"))? {
         let word = word.as_str().ok_or_else(|| bad(&word.to_string()))?;
         match word.split_once('=').ok_or_else(|| bad(word))? {
-            ("check", "on") => out.check = Some("on"),
-            ("test", "on") => out.test = Some("on"),
-            ("test", "again") => out.test = Some("again"),
-            ("check", "off") => out.check = None,
-            ("test", "off") => out.test = None,
+            ("check", "on") => out.check = true,
+            ("test", "on") => out.test = true,
+            ("check", "off") => out.check = false,
+            ("test", "off") => out.test = false,
             ("min_free_gb", n) => out.min_free_gb = n.parse().map_err(|_| bad(word))?,
             _ => return Err(bad(word)),
         }
@@ -70,11 +67,10 @@ pub fn kind(command: &[String]) -> Option<Kind> {
 pub(crate) fn word<'a>(setting: Option<&Value>, job: &JobRecord, jobs: impl Iterator<Item = &'a JobRecord>) -> Option<String> {
     let shipped = json!(DEFAULT);
     let rules = rules(held(setting, &shipped)).ok()?;
-    let when = match kind(&job.command)? { Kind::Check => rules.check, Kind::Test => rules.test }?;
-    if judges(job) { return None; }
+    let on = match kind(&job.command)? { Kind::Check => rules.check, Kind::Test => rules.test };
+    if !on || judges(job) { return None; }
     if jobs.filter(|o| same_work(o, job)).any(|o| answer(o) == Some((true, false))) { return None; }
-    let seat = job.extra.get("serves").and_then(|s| s.get("seat")).and_then(Value::as_str).unwrap_or(&job.submitted_by);
-    Some(format!("{when} {} {}", &sha256_hex(seat.as_bytes())[..12], rules.min_free_gb))
+    Some(rules.min_free_gb.to_string())
 }
 
 /// A gate or land job: what it compiles of the project's own code it compiles from its source.
@@ -112,18 +108,18 @@ pub(crate) fn without(setting: Option<&Value>, kind: Kind) -> Option<Value> {
     let shipped = json!(DEFAULT);
     let now = held(setting, &shipped);
     let on = rules(now).ok()?;
-    match kind { Kind::Check => on.check, Kind::Test => on.test }?;
+    if !(match kind { Kind::Check => on.check, Kind::Test => on.test }) { return None; }
     let mut words: Vec<Value> = now.as_array()?.iter().filter(|w| w.as_str().and_then(|w| w.split_once('=')).is_none_or(|(k, _)| k != kind.word())).cloned().collect();
     words.push(json!(format!("{}=off", kind.word())));
     Some(Value::Array(words))
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::store::StoreSnapshot;
 
-    fn job(id: &str, command: &[&str], state: &str, incremental: bool) -> JobRecord {
+    pub(crate) fn job(id: &str, command: &[&str], state: &str, incremental: bool) -> JobRecord {
         serde_json::from_value(json!({ "job_id": id, "project": "p", "repo": "r", "submitted_by": "ann", "command": command, "workdir": null,
             "env": {}, "state": state, "min_cores": 1, "max_cores": 1, "allocated_cores": 1, "pin_host": null, "strict": false,
             "exclude_hosts": [], "land_priority": false, "assigned_host": null, "current_attempt_id": null, "attempt_count": 1,
@@ -134,22 +130,22 @@ mod tests {
 
     #[test]
     fn the_kind_of_a_job_decides_whether_it_is_asked_for() {
-        let asked = |setting: &Value, command: &[&str]| word(Some(setting), &job("j", command, "ACCEPTED", false), std::iter::empty()).map(|w| w.split(' ').next().unwrap().to_owned());
+        let asked = |setting: &Value, command: &[&str]| word(Some(setting), &job("j", command, "ACCEPTED", false), std::iter::empty()).is_some();
         let shipped = json!(DEFAULT);
         let check = ["bash", "-c", "cd rust && cargo check -p app && cargo clippy -p app 2>&1 | tail -5"];
-        assert_eq!(asked(&shipped, &check).as_deref(), Some("on"));
-        assert_eq!(asked(&Value::Null, &check).as_deref(), Some("on"), "reverted");
-        assert_eq!(asked(&shipped, &["cargo", "test", "-p", "app"]), None, "tests ship off");
-        let tests = json!(["check=off", "test=again"]);
-        assert_eq!(asked(&tests, &["cargo", "test", "-p", "app"]).as_deref(), Some("again"));
-        assert_eq!(asked(&tests, &check), None);
+        assert!(asked(&shipped, &check));
+        assert!(asked(&Value::Null, &check), "reverted");
+        assert!(!asked(&shipped, &["cargo", "test", "-p", "app"]), "tests ship off");
+        let tests = json!(["check=off", "test=on"]);
+        assert!(asked(&tests, &["cargo", "test", "-p", "app"]));
+        assert!(!asked(&tests, &check));
         for plain in [&["cargo", "test", "--release"][..], &["cargo", "build"], &["scripts/land-gate"], &["bash", "-c", "cargo test; scripts/land-gate"]] {
-            assert_eq!(asked(&tests, plain), None, "{plain:?}");
+            assert!(!asked(&tests, plain), "{plain:?}");
         }
         let mut gate = job("g", &["cargo", "check"], "ACCEPTED", false);
         gate.extra.insert("gate".into(), json!({ "class": "ordinary" }));
         assert_eq!(word(None, &gate, std::iter::empty()), None);
-        for bad in [json!("on"), json!(["check"]), json!(["check=again"]), json!(["min_free_gb=much"])] { assert!(validate(&bad).is_err(), "{bad}"); }
+        for bad in [json!("on"), json!(["check"]), json!(["check=again"]), json!(["test=again"]), json!(["min_free_gb=much"])] { assert!(validate(&bad).is_err(), "{bad}"); }
     }
 
     /// A red with it on is run again without it, and a different answer then turns its kind off, in fabd's policy file too.

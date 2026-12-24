@@ -4,12 +4,12 @@
 //! [`crate::census::walk`] and [`crate::lifecycle::RealStat`].
 
 use crate::pytext::{self, clip, one_line, py_repr};
-use crate::census::{Census, Row};
+use crate::census::{Census, ProcFs, Row};
 use crate::facts::{self, Bounds, Inputs, Loadout, RecordInput, Source};
 use crate::host::{Pane, Settings};
 use crate::lifecycle::{self, Liveness, PaneView, ProcessRow, ProcessView, ProgramInputs, StatSource};
 use crate::recipe;
-use crate::state::{self, Facts, Verdict};
+use crate::state::{self, Facts};
 use crate::{Fact, SeatRecord};
 // state.py `_age` (344), the seat readings' age word.
 use fleetd_infra::time::state_age as age;
@@ -143,13 +143,6 @@ pub struct Gatherer<'a> {
     cache: LiveCache,
 }
 
-/// One seat's gathered read.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Gathered {
-    pub facts: Facts,
-    pub verdict: Verdict,
-}
-
 impl<'a> Gatherer<'a> {
     /// Open a walk: the roster and the live sets are read here, once.
     pub fn new(inst: Instruments<'a>) -> Self {
@@ -170,13 +163,7 @@ impl<'a> Gatherer<'a> {
         }
     }
 
-    /// The seat's facts and its verdict. `record` is the seat record's JSON: absent, read, or why it would not read.
-    pub fn gather(&self, seat: &str, record: &Result<Option<Value>, String>) -> Gathered {
-        let facts = self.facts(seat, record);
-        let verdict = facts.classify();
-        Gathered { facts, verdict }
-    }
-
+    /// The seat's facts, for [`Facts::classify`].
     pub fn facts(&self, seat: &str, record: &Result<Option<Value>, String>) -> Facts {
         let now = self.inst.now;
         let (raw, typed, record_error) = match record {
@@ -239,7 +226,7 @@ impl<'a> Gatherer<'a> {
         }
         det.retain(|_, why| !why.is_empty());
         f.details = det;
-        crate::duty::elsewhere(&mut f, self.inst.settings.get(crate::duty::GUEST_SESSIONS_KEY).ok(), &[seat], now, || {
+        crate::duty::elsewhere(&mut f, self.inst.settings.get(crate::duty::GUEST_SESSIONS_KEY).ok(), &[seat], self.inst.global_dir, now, || {
             self.inst.chat.last_seen(seat, row.unwrap_or(&Rows::new()))
         });
         f
@@ -417,11 +404,7 @@ impl<'a> Gatherer<'a> {
             Ok(census) => *census,
             Err(why) => return (Fact::Unknown, Some(why.clone())),
         };
-        let processes = ProcessView {
-            rows: mine.iter().map(|row| process_row(row)).collect(),
-            complete: census.complete(),
-            unreadable: census.unreadable().first().map(|(source, why)| format!("{source:?}: {why}")),
-        };
+        let processes = process_view(census, seat, mine);
         let everyone: Vec<ProcessRow> = census.rows.iter().map(process_row).collect();
         let driver = rec
             .and_then(|r| r.get("driver_state"))
@@ -1464,6 +1447,16 @@ pub(crate) fn rows_of<'c>(census: &'c Census, seat: &str) -> Vec<&'c Row> {
     census.rows.iter().filter(|row| pids.contains(&row.pid)).collect()
 }
 
+/// `seat`'s own rows `mine` as a verb reads them. An empty set is whole only when the census proves the seat has none.
+pub(crate) fn process_view(census: &Census, seat: &str, mine: &[&Row]) -> ProcessView {
+    let absent = if mine.is_empty() { census.absence(seat) } else { Ok(()) };
+    ProcessView {
+        rows: mine.iter().map(|row| process_row(row)).collect(),
+        complete: census.complete() && absent.is_ok(),
+        unreadable: census.unreadable().first().map(|(source, why)| format!("{source:?}: {why}")).or(absent.err()),
+    }
+}
+
 pub(crate) fn process_row(row: &Row) -> ProcessRow {
     ProcessRow {
         pid: i64::from(row.pid),
@@ -2203,38 +2196,13 @@ fn store_tail_entry(path: &Path, mut entry: TailEntry) {
     cache.entries.insert(path.to_path_buf(), entry);
 }
 
-/// [`tail_window`] of a packed transcript: decoded whole once, then served from the held window while the file is the one
-/// it was read from (`end` counts plain bytes), so a pass over the seats does not decode it again.
+/// [`tail_window`] of a packed transcript: delegates directly to [`fleetd_infra::transcript::tail_and_length`],
+/// which maintains the shared bounded cost-aware `PACKED_TAIL_CACHE` across all crates without duplicating
+/// packed windows into `TAIL_CACHE` or evicting active plain transcripts.
 fn packed_window(path: &Path, limit: u64) -> Option<(Vec<u8>, bool)> {
-    use std::os::unix::fs::MetadataExt as _;
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    let has_plain_twin = fleetd_infra::transcript::is_packed(path)
-        && std::fs::symlink_metadata(fleetd_infra::transcript::plain_name(path)).is_ok();
-    let nanos = |s: i64, ns: i64| s.saturating_mul(1_000_000_000).saturating_add(ns);
-    let (mtime_ns, ctime_ns) = (nanos(meta.mtime(), meta.mtime_nsec()), nanos(meta.ctime(), meta.ctime_nsec()));
-    let mut entry = if has_plain_twin {
-        None
-    } else {
-        let mut cache = tail_cache().lock().unwrap_or_else(|p| p.into_inner());
-        cache.seq = cache.seq.wrapping_add(1);
-        let seq = cache.seq;
-        cache.entries.get_mut(path)
-            .filter(|e| (e.dev, e.ino, e.mtime_ns, e.ctime_ns) == (meta.dev(), meta.ino(), mtime_ns, ctime_ns) && e.window.len() as u64 >= limit.min(e.end))
-            .map(|e| { e.seq = seq; e.clone() })
-    };
-    if entry.is_none() {
-        // fail-open-allow: tail_lines answers None for a transcript that does not read, and each caller says it did not
-        let (window, end) = fleetd_infra::transcript::tail_and_length(path, limit).ok()?;
-        let window = Arc::from(window);
-        let read = TailEntry { dev: meta.dev(), ino: meta.ino(), end, mtime_ns, ctime_ns, limit_cap: limit.min(TAIL_WINDOW_CAP), window, seq: 0 };
-        if !has_plain_twin && limit.min(end) <= TAIL_WINDOW_CAP {
-            store_tail_entry(path, read.clone());
-        }
-        entry = Some(read);
-    }
-    let entry = entry?;
-    let want = limit.min(entry.end) as usize;
-    Some((entry.window[entry.window.len() - want..].to_vec(), entry.end > limit))
+    // fail-open-allow: tail_lines answers None for a transcript that does not read, and each caller says it did not
+    let (window, end) = fleetd_infra::transcript::tail_and_length(path, limit).ok()?;
+    Some((window, end > limit))
 }
 
 /// The file's last `limit` bytes (the whole file when smaller) and whether it was cut, as
@@ -2497,8 +2465,8 @@ fn proc_stat(proc_root: &Path, pid: i64) -> Option<(i64, u64)> {
     Some((fields.get(1)?.parse().ok()?, fields.get(19)?.parse().ok()?))
 }
 
-fn proc_cmdline(proc_root: &Path, pid: i64) -> String {
-    std::fs::read(proc_root.join(pid.to_string()).join("cmdline"))
+fn proc_cmdline(proc: &dyn ProcFs, pid: i64) -> String {
+    i32::try_from(pid).map_err(std::io::Error::other).and_then(|pid| proc.file(pid, "cmdline"))
         .map(|raw| String::from_utf8_lossy(&raw).replace('\0', " ").split_whitespace().collect::<Vec<_>>().join(" "))
         .unwrap_or_default()
 }
@@ -2524,16 +2492,22 @@ pub(crate) fn gone(e: &std::io::Error) -> bool {
     e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(3) // ESRCH: it ended between the open and the read
 }
 
-fn children_map(proc_root: &Path) -> Option<ProcTable> {
+fn children_map(proc: &dyn ProcFs) -> Option<(ProcTable, Vec<i64>)> {
     let (mut children, mut ppids): ProcTable = (BTreeMap::new(), BTreeMap::new());
-    for entry in std::fs::read_dir(proc_root).ok()?.flatten() {
-        let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<i64>().ok()) else { continue };
-        if let Some((ppid, _)) = proc_stat(proc_root, pid) {
-            children.entry(ppid).or_default().push(pid);
-            ppids.insert(pid, ppid);
+    let mut unread = Vec::new();
+    for name in proc.list().ok()? {
+        let Ok(pid) = name.parse::<i32>() else { continue };
+        match proc.stat(pid) {
+            Ok(Some(stat)) => {
+                children.entry(i64::from(stat.ppid)).or_default().push(i64::from(pid));
+                ppids.insert(i64::from(pid), i64::from(stat.ppid));
+            }
+            Ok(None) => {}
+            Err(e) if gone(&e) => {}
+            Err(_) => unread.push(i64::from(pid)),
         }
     }
-    Some((children, ppids))
+    Some(((children, ppids), unread))
 }
 
 fn pane_tree(children: &BTreeMap<i64, Vec<i64>>, leader: i64) -> BTreeSet<i64> {
@@ -2552,11 +2526,9 @@ fn pane_tree(children: &BTreeMap<i64, Vec<i64>>, leader: i64) -> BTreeSet<i64> {
 
 const CALL_HEAD: usize = 120;
 
-fn proven_waiter(proc_root: &Path, pid: i64) -> bool {
-    use crate::census::ProcFs;
+fn proven_waiter(proc: &dyn ProcFs, pid: i64) -> bool {
     use crate::wake::waiters;
     let Ok(pid) = i32::try_from(pid) else { return false };
-    let proc = crate::census::RealProc { root: proc_root.to_path_buf() };
     let life = || proc.stat(pid).ok().flatten().map(|s| s.starttime);
     let owned = proc.owned(pid).map_err(|e| e.to_string());
     let before = life();
@@ -2565,17 +2537,14 @@ fn proven_waiter(proc_root: &Path, pid: i64) -> bool {
     matches!(waiters::prove(owned, before, life(), argv, env), waiters::Proven::Waiter { .. })
 }
 
-pub fn open_calls(proc_root: &Path, pid: i64) -> Option<Vec<(i64, String)>> {
-    let (children, parent) = children_map(proc_root)?;
-    // fail-open-allow: it fails closed: any error but a process gone makes the whole answer None, which its callers hold on
-    let unread = |pid: i64, name: &str| std::fs::read(proc_root.join(pid.to_string()).join(name)).is_err_and(|e| !gone(&e));
+pub fn open_calls(proc: &dyn ProcFs, pid: i64) -> Option<Vec<(i64, String)>> {
     // A process left out of the table for a stat that does not read may be a call of this tree: whose it is nobody can say.
-    // fail-open-allow: an unlisted table is None here, which every caller holds on as UNKNOWN
-    let listed = std::fs::read_dir(proc_root).ok()?.flatten().filter_map(|e| e.file_name().to_str()?.parse::<i64>().ok());
-    if listed.filter(|p| !parent.contains_key(p)).any(|p| unread(p, "stat")) { return None; }
+    let ((children, parent), unread) = children_map(proc)?;
+    if !unread.is_empty() { return None; }
     let tree: Vec<i64> = pane_tree(&children, pid).into_iter().filter(|m| *m != pid).collect();
-    if tree.iter().any(|m| unread(*m, "cmdline")) { return None; }
-    let lines: BTreeMap<i64, String> = tree.into_iter().map(|m| (m, proc_cmdline(proc_root, m))).collect();
+    // fail-open-allow: it fails closed: any error but a process gone makes the whole answer None, which its callers hold on
+    if tree.iter().any(|m| i32::try_from(*m).is_ok_and(|m| proc.file(m, "cmdline").is_err_and(|e| !gone(&e)))) { return None; }
+    let lines: BTreeMap<i64, String> = tree.into_iter().map(|m| (m, proc_cmdline(proc, m))).collect();
     let wrapped: BTreeSet<i64> = lines.iter().filter(|(_, line)| call_sh_end(line).is_some()).map(|(m, _)| *m).collect();
     let mut out = Vec::new();
     for &call in &wrapped {
@@ -2586,7 +2555,7 @@ pub fn open_calls(proc_root: &Path, pid: i64) -> Option<Vec<(i64, String)>> {
         if above.is_some_and(|a| wrapped.contains(&a)) {
             continue; // a wrapper under a wrapper is the same call
         }
-        if pane_tree(&children, call).into_iter().any(|m| proven_waiter(proc_root, m)) {
+        if pane_tree(&children, call).into_iter().any(|m| proven_waiter(proc, m)) {
             continue;
         }
         let first = children.get(&call).into_iter().flatten().copied()
@@ -2602,20 +2571,21 @@ pub fn open_tool(proc_root: &Path, leader: Option<i64>, now: f64, bar: f64) -> O
     if bar.is_nan() || bar <= 0.0 {
         return None;
     }
-    let (children, ppids) = children_map(proc_root)?;
+    let proc = crate::census::RealProc { root: proc_root.to_path_buf() };
+    let (children, ppids) = children_map(&proc)?.0;
     let matched: BTreeSet<i64> = pane_tree(&children, leader).into_iter().filter(|pid| {
-        let command = proc_cmdline(proc_root, *pid);
+        let command = proc_cmdline(&proc, *pid);
         call_sh_end(&command).is_some() || gate_join(&command)
     }).collect();
     let outer: Vec<i64> = matched.iter().copied().filter(|pid| !ppids.get(pid).is_some_and(|p| matched.contains(p)))
-        .filter(|pid| !pane_tree(&children, *pid).into_iter().any(|m| proven_waiter(proc_root, m))).collect();
+        .filter(|pid| !pane_tree(&children, *pid).into_iter().any(|m| proven_waiter(&proc, m))).collect();
     let [pid] = outer[..] else { return None };
     let (_, ticks) = proc_stat(proc_root, pid)?;
     let held = now - crate::census::started_at(proc_root, ticks)?;
     if held < bar {
         return None;
     }
-    let command = proc_cmdline(proc_root, pid);
+    let command = proc_cmdline(&proc, pid);
     let head = call_sh_end(&command).map_or(command.as_str(), |end| command[end..].trim());
     let head = if head.is_empty() { "shell" } else { head };
     Some((pid, held, head.chars().take(160).collect()))

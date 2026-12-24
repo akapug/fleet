@@ -1,4 +1,4 @@
-//! The words the five parts exchange. All of them are written to the log as JSON, so a field is added, never renamed.
+//! The words the parts of this crate exchange. The log keeps them as JSON, so a field is added, never renamed.
 
 use crate::danger::Pattern;
 use crate::enter_merge::Join;
@@ -8,17 +8,18 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
-/// A full Git object id: 40 or 64 lower-case hex digits, never an abbreviation, a ref or the null id.
+/// A full Git object id: 40 or 64 lower-case hex digits, never an abbreviation, a ref or the null id. Its digits are held once.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
-pub struct Oid(String);
+pub struct Oid(Arc<str>);
 
 impl TryFrom<String> for Oid {
     type Error = String;
     fn try_from(s: String) -> Result<Self, String> {
         let hex = s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
         if matches!(s.len(), 40 | 64) && hex && s.bytes().any(|b| b != b'0') {
-            Ok(Self(s))
+            static COMMITS: Once<str> = LazyLock::new(Default::default);
+            Ok(Self(held_once(&COMMITS, s)))
         } else {
             Err(format!("not a full Git object id: {s:?}"))
         }
@@ -27,7 +28,7 @@ impl TryFrom<String> for Oid {
 
 impl From<Oid> for String {
     fn from(o: Oid) -> String {
-        o.0
+        o.0.as_ref().to_owned()
     }
 }
 
@@ -53,28 +54,33 @@ pub struct ChangeId(pub String);
 #[serde(try_from = "[String; 3]", into = "[String; 3]")]
 pub struct TestId(Arc<[String; 3]>);
 
+/// What is held, and how many they may be before the next sweep.
+type Once<T> = LazyLock<Mutex<(HashSet<Arc<T>>, usize)>>;
+
 /// Each name is held once: a day of the log names 18,000 tests 650,000 times, and as strings of their own they were more than
-/// half of what the log took in memory. A name that nothing holds any more goes when the set has doubled.
-fn held_once(name: [String; 3]) -> Arc<[String; 3]> {
-    // The names held, and how many they may be before the next sweep.
-    type Names = (HashSet<Arc<[String; 3]>>, usize);
-    static NAMES: LazyLock<Mutex<Names>> = LazyLock::new(Default::default);
-    let mut names = NAMES.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(held) = names.0.get(&name) {
+/// half of what the log took in memory; each of those tests then remembers up to seven commits. What nothing holds any more goes
+/// when the set has doubled.
+fn held_once<T: ?Sized + Eq + std::hash::Hash>(all: &Once<T>, name: impl std::borrow::Borrow<T> + Into<Arc<T>>) -> Arc<T> {
+    let mut all = all.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(held) = all.0.get(name.borrow()) {
         return held.clone();
     }
-    if names.0.len() >= names.1 {
-        names.0.retain(|n| Arc::strong_count(n) > 1);
-        names.1 = 1024.max(names.0.len() * 2);
+    if all.0.len() >= all.1 {
+        all.0.retain(|n| Arc::strong_count(n) > 1);
+        all.1 = 1024.max(all.0.len() * 2);
     }
-    let held = Arc::new(name);
-    names.0.insert(held.clone());
+    let held = name.into();
+    all.0.insert(held.clone());
     held
 }
 
 impl TestId {
     pub fn part(&self) -> &str {
         &self.0[0]
+    }
+    /// Its package and the program in it.
+    pub fn program(&self) -> &[String] {
+        &self.0[..2]
     }
     pub fn name(&self) -> &str {
         &self.0[2]
@@ -87,7 +93,8 @@ impl TryFrom<[String; 3]> for TestId {
         if s.iter().any(|w| w.trim().is_empty() || w.trim_matches(|c| ".*%:/".contains(c)).is_empty()) {
             return Err(format!("not one test (part, program, name): {s:?}"));
         }
-        Ok(Self(held_once(s)))
+        static NAMES: Once<[String; 3]> = LazyLock::new(Default::default);
+        Ok(Self(held_once(&NAMES, s)))
     }
 }
 
@@ -131,6 +138,19 @@ pub enum Danger {
     Login,
     Public,
     Guard,
+}
+
+impl Danger {
+    /// [Touched::needs_a_word], of one danger.
+    pub fn needs_a_word(self) -> Option<&'static str> {
+        match self {
+            Danger::Deletes => Some("deletes data"),
+            Danger::OneWayMigration => Some("migrates one way"),
+            Danger::Money => Some("touches money"),
+            Danger::Login => Some("touches a login"),
+            Danger::Public | Danger::Guard => None,
+        }
+    }
 }
 
 /// Another family's yes to one exact tip. A newer commit has none of its own; the door looks whether it holds the same change.
@@ -191,6 +211,48 @@ pub struct Jobs {
     pub tests: Option<Vec<String>>,
 }
 
+/// A name and address as they are published.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Person {
+    pub name: String,
+    pub email: String,
+}
+
+/// Whose tests run behind main.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TestsBehind {
+    /// The engine's: it lists them by `tests` and runs them.
+    #[default]
+    Engine,
+    /// The project has a keeper of its own. The engine lists and runs none, and `tests` is empty.
+    Own,
+}
+
+impl TestsBehind {
+    fn usual(&self) -> bool {
+        *self == Self::Engine
+    }
+}
+
+/// What a landing is on main.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Commits {
+    /// A merge whose second parent is the author's tip.
+    #[default]
+    Merge,
+    /// One commit with one parent: the same merged tree, and the author's words as its message.
+    Squash,
+}
+
+impl Commits {
+    fn usual(&self) -> bool {
+        *self == Self::Merge
+    }
+}
+
 /// What the landing system knows of one repository. All of it comes from that project's settings; nothing here is built in.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Project {
@@ -238,6 +300,22 @@ pub struct Project {
     pub joined: Joined,
     #[serde(default)]
     pub readers: Readers,
+    /// The model family of an author whom no seat record names one of, by the name the engine knows him by: that of his seat, or
+    /// what stands in his address before the "@". What a record says stands before this. An author who is in neither needs two
+    /// readers ([crate::readers]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub families: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Commits::usual")]
+    pub commits: Commits,
+    /// With `"commits": "squash"`: who every commit made here names as author and committer, in place of the lane's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person: Option<Person>,
+    /// The project's own look at a change's lines ([crate::judge]). It can add a danger to those of `dangers`, and take none
+    /// away. Empty: none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub judge: Vec<String>,
+    #[serde(default, skip_serializing_if = "TestsBehind::usual")]
+    pub tests_behind: TestsBehind,
     /// Words for the runner of the jobs, before the command: how urgent, on how many cores. For every job without its own.
     #[serde(default)]
     pub job: Vec<String>,
@@ -248,6 +326,21 @@ pub struct Project {
     pub door_core_ms: u64,
     /// The most core time its chosen tests may take after it.
     pub chosen_core_ms: u64,
+}
+
+impl Project {
+    /// The family of an author: as it is recorded, else as `families` has it, else [crate::readers::UNKNOWN].
+    pub fn family_of(&self, author: &str, recorded: &str) -> String {
+        if !crate::readers::is_unknown(recorded) {
+            return recorded.to_owned();
+        }
+        let name = crate::desk::seat_of(author).trim();
+        // "Name <local@host>" and "local@host". A forge writes its own addresses as NUMBER+LOGIN@host.
+        let (before, address) = name.strip_suffix('>').and_then(|n| n.rsplit_once('<')).map_or((name, name), |(n, a)| (n.trim(), a));
+        let local = address.split_once('@').map(|(local, _)| local.split_once('+').filter(|(n, _)| n.bytes().all(|b| b.is_ascii_digit())).map_or(local, |(_, login)| login));
+        let named = |who: &str| self.families.iter().find(|(n, _)| n.trim().eq_ignore_ascii_case(who)).map(|(_, family)| family.trim().to_owned());
+        [Some(before), Some(address), local].into_iter().flatten().filter(|w| !w.is_empty()).find_map(named).unwrap_or_else(|| crate::readers::UNKNOWN.into())
+    }
 }
 
 /// What an author hands in.
@@ -267,6 +360,12 @@ pub struct Change {
     /// Set when it is on main without a commit of its own: another one brought it. It goes out with that one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub through: Option<Through>,
+    /// The author's title, empty line and body for the commit on main of a project that squashes ([Commits::Squash]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// What `--because` said: it takes a change that is not read first past a no that its author was refused for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub because: Option<String>,
 }
 
 /// The landing that brought another change's commits with its own.
@@ -276,6 +375,11 @@ pub struct Through {
     pub commit: Oid,
 }
 
+/// So many of its chosen tests a row names, the first. A round of the standing runner asks all that is due, so the
+/// rank only orders one job: of the tests that had a rank and went red in that day's log, 95 in 100 stood among the
+/// first 512, of about 2,800 chosen a change. All the names were 4 of every 7 bytes of a log.
+pub const NAMED_CHOSEN: usize = 512;
+
 /// What a change touches, read from the merged tree and never from its author.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Touched {
@@ -284,12 +388,16 @@ pub struct Touched {
     pub parts: BTreeSet<String>,
     #[serde(default)]
     pub dangers: BTreeSet<Danger>,
+    /// Tests chosen for all this that the row does not name: those past [NAMED_CHOSEN].
+    #[serde(default, skip_serializing_if = "crate::log::is_zero")]
+    pub unnamed: u64,
 }
 
 impl Touched {
-    /// Whether taking the commit out does not take back what it did.
-    pub fn for_good(&self) -> bool {
-        self.dangers.iter().any(|d| matches!(d, Danger::Deletes | Danger::OneWayMigration))
+    /// Why no machine takes it out by itself. What deleted or migrated one way does not come back with the commit. Money and
+    /// logins do, but putting their older code back while nobody looks can cost more than a red test.
+    pub fn needs_a_word(&self) -> Option<&'static str> {
+        self.dangers.iter().find_map(|d| d.needs_a_word())
     }
 }
 
@@ -364,10 +472,10 @@ pub enum WaitedOn {
     ChosenTests,
 }
 
-/// One command, two legs: for fleet's own project `scripts/land-secrets-check` runs checks' `--only leak` scan and
-/// the kept-client patch check, and a failure of either answers as this one check. Every name of it has to say both
-/// legs, or a patch that no longer applies reads as a secret finding.
-pub const SECRETS: &str = "the look at what the change adds (names, secrets, kept patches)";
+/// One command, several legs: for fleet's own project `scripts/land-secrets-check` runs checks' leak,
+/// outside-writers and danger-tests and the kept-client patch check, and a failure of either answers as this one
+/// check. Every name of it has to say both legs, or a patch that no longer applies reads as a secret finding.
+pub const SECRETS: &str = "the look at what the change adds (names, secrets, kept patches, danger tests)";
 
 impl fmt::Display for WaitedOn {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -393,7 +501,7 @@ pub struct Landed {
     pub author: String,
     pub place: Place,
     pub touched: Touched,
-    /// The tests `choose` named for it. They run behind it, first in line.
+    /// The tests `choose` named for it, the first [NAMED_CHOSEN] of them. They run behind it, first in line.
     #[serde(default)]
     pub chosen: Vec<TestId>,
     pub asked_at_ms: u64,
@@ -403,6 +511,21 @@ pub struct Landed {
     /// Set when this commit takes another change out.
     #[serde(default)]
     pub undoes: Option<ChangeId>,
+}
+
+impl Landed {
+    /// The row as it is kept: the names past [NAMED_CHOSEN] only counted.
+    pub fn kept(mut self) -> Self {
+        self.touched.unnamed += self.chosen.len().saturating_sub(NAMED_CHOSEN) as u64;
+        self.chosen.truncate(NAMED_CHOSEN);
+        self.chosen.shrink_to_fit();
+        self
+    }
+
+    /// How many tests were chosen for it, named here or not.
+    pub fn chosen_count(&self) -> u64 {
+        self.chosen.len() as u64 + self.touched.unnamed
+    }
 }
 
 /// Why a change did not enter. Its author gets it at once, with what to do.
@@ -416,7 +539,7 @@ pub enum Refusal {
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         words: BTreeMap<String, String>,
     },
-    /// The look at what the change adds (names, secrets, kept patches) or the type check of the merged tree failed.
+    /// The look at what the change adds (names, secrets, kept patches, danger tests) or the type check of the merged tree failed.
     Red(Box<Proof>),
     /// Another family reads this tip first.
     ReadFirst(BTreeSet<Danger>),

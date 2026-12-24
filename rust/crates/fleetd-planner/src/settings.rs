@@ -16,13 +16,8 @@ pub const OVERRIDES_MAX_BYTES: u64 = 16 << 20;
 pub const DEFAULTS: &[(&str, &str)] = &[
     ("subagent_cap.by_family", r#"["none"]"#),
     ("subagent_cap.family_lanes", r#"["none"]"#),
-    ("subagent_cap.family_lanes_derive_s", "3600"),
-    ("subagent_cap.family_lanes_unread_retries", "3"),
-    ("subagent_cap.family_lanes_floor", "1"),
-    ("subagent_cap.family_lanes_ceiling", "15"),
-    ("subagent_cap.family_lanes_max_read_age_s", "7200"),
-    ("subagent_cap.family_lanes_per_lane_max_age_s", "86400"),
     ("subagent_cap.family_plan_lanes", "[]"),
+    // Divide a family budget among the seats spending it (capacity::ACTIVE_KEY, shipped on).
     ("subagent_cap.family_lanes_active_share", "true"),
     ("runnext.tick_s", "3600"),
     ("runnext.tick_first_s", "600"),
@@ -33,6 +28,8 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("runnext.starved_again_s", "21600"),
     // The rows the tick hands to a seat with room (crate::rowmove).
     ("runnext.move_seats", "[]"),
+    ("runnext.move_settle_s", "900"),
+    ("runnext.keep_free_h", "2"),
     ("runnext.move_rows", "2"),
     ("chat.owner_names", "[]"),
     ("console.owner_ask_label", r#""owner-ask""#),
@@ -56,8 +53,6 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("alive.feedback", "true"),
     ("plan.reliability_window_s", "3600"),
     ("plan.reliability_low", "0.75"),
-    ("bones.family_rest.enabled", "true"),
-    ("bones.family_rest.look_s", "120"),
     ("subagent_cap.default", "1"),
     ("subagent_cap.declared_uncapped_width", "12"),
     ("subagent_cap.live_max_age_s", "14400"),
@@ -74,7 +69,11 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     // When a finished helper and a silent background task are named to their seat (census.rs).
     ("subagent_cap.reported_quiet_s", "600"),
     ("subagent_cap.quiet_task_s", "1800"),
-    ("subagent_cap.waiting_ceiling_x", "2"),
+    ("subagent_cap.unasked_call_s", "900"),
+    ("subagent_cap.asked_call_s", "120"),
+    ("subagent_cap.waiting_ceiling_x", r#"["*=2"]"#),
+    // From how much of its window a finished helper counts as nearly full when a message wakes it (resident.rs `nearly_full`).
+    ("subagent_cap.full_share", r#"["qwen4=0.60"]"#),
     ("subagent_cap.count_budget_s", "0.7"),
     ("lane_ledger.shell_search_max", "400"),
     ("proxydrift.enabled", "true"),
@@ -138,6 +137,8 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("clock.zone", r#""America/Los_Angeles""#),
     ("clock.zoneinfo_dir", r#""/usr/share/zoneinfo""#),
     ("planner.seats_dir", r#""seats""#),
+    // Duty 2's live seat records. Where this folder stands the records are read from it alone; the folder above is then
+    // only the seats' own folders' root (capacity.rs `register_dir`). Empty reads none.
     ("planner.front_seats_dir", r#""fleetd-front/seats""#),
     ("planner.catalog_file", r#""seat-catalog.json""#),
     ("planner.pace_record", r#"".state/even-pace.json""#),
@@ -261,8 +262,6 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("lane_plan.seat_floor_lanes", "1"),
     ("capacity.measured_ceiling_binds", "true"),
     ("capacity.held_statuses", r#"["open", "in_progress"]"#),
-    ("capacity.baseload_families", r#"["anthropic", "codex"]"#),
-    ("capacity.presence_floor", r#"["none"]"#),
     ("capacity.under_width_obligation_s", "1800"),
     ("capacity.owing_resurface_s", "300"),
     ("capacity.owing_retell_s", "0"),
@@ -438,7 +437,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("accounts.store", "true"),
     ("accounts.store_root", r#""{global}/accounts/claude""#),
     ("accounts.retire_suffix", r#"".retired-%Y-%m-%d""#),
-    ("accounts.fleet_home_path", r#""{fleet}/fleet-claude-home""#),
+    ("accounts.fleet_home_path", r#""{fleet}/fleet-demopb-claude-home""#),
     ("accounts.fleet_home_history_file", r#""fleet-home-targets.json""#),
     ("accounts.fleet_home_history_max", r#"8"#),
     ("autoswitch.state_file", r#""autoswitch.json""#),
@@ -569,9 +568,8 @@ pub const DEFAULTS: &[(&str, &str)] = &[
         "tokencost.model_prices",
         r#"["claude-opus-5-6:4/20", "claude-opus-5-5:4/20", "claude-fable-5-2:8/40", "claude-sonnet-5-6:2/10", "claude-sonnet-5-5:2/10", "claude-haiku-5-5:0.1/0.5", "claude-haiku-4-5-20251001:1/5", "deepseek-v4.1-flash:0.3/1.2", "glm-5.3:1.4/4.4", "gpt-6.1-sol:2/10", "gpt-6.2-sol:2/10", "gpt-6-luna:0.1/0.5", "gpt-6.2-astra:8/40", "gpt-image-2:8/30"]"#,
     ),
-    ("tokencost.record_max_age_s", "172800"),
     ("seatconfig.code_mode_seats", "[]"),
-    ("seatconfig.claude_homes", r#"["{fleet_home}/fleet-claude-home"]"#),
+    ("seatconfig.claude_homes", r#"["{fleet_home}/fleet-demopb-claude-home"]"#),
     ("codemode.hours", "24.0"),
     ("codemode.lookback_hours", "48.0"),
     ("codemode.slack_s", "3600.0"),
@@ -761,6 +759,11 @@ impl Settings {
 
     pub fn from_doc(doc: Map<String, Value>) -> Settings {
         Settings { doc: by_word(&std::sync::Arc::new(doc)) }
+    }
+
+    /// Whether a setting of this root names the key, so its value is not only the shipped one.
+    pub(crate) fn overridden(&self, key: &str) -> bool {
+        self.doc.contains_key(key)
     }
 
     /// A key's value: the override, else its default (Null for a key this duty does not declare).

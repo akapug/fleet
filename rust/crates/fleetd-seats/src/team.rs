@@ -453,6 +453,19 @@ pub const SET_USAGE: &str = "usage: fleet team set PROJECT --expect V [--add SEA
 /// `fleet team`'s usage: the read, and where the write is.
 pub const USAGE: &str = "usage: fleet team PROJECT [--json]\n  Who is on the project's team, in which role, the version, who set it and why, and the line that puts a seat on it. Reads only; fleet projects list names the projects.\n  fleet team set --help changes a team.";
 
+/// Who may land in the project without being on its team. The right (fleetd-land right.rs) lets a key land in the checkout it
+/// is bound to, and every ordinary seat's is the server's own repository. The server takes the only local project of the list
+/// for that one (fleetd-front derived_estate_home); with several, only its start says which, and that is not read here.
+fn also_lands(key: &str, project: &Value, listed: usize) -> String {
+    let external = project["external"].as_bool() == Some(true) || ["kind", "status"].iter().any(|f| project[*f] == "external");
+    let path = project["path"].as_str().unwrap_or("FOLDER");
+    if listed == 1 && !external && Path::new(path).is_dir() {
+        format!("May land without being on the team: every agent of this install, because {key} is its only project")
+    } else {
+        format!("May land without being on the team: every agent of this install, if the server was started for this project. To ask for one agent, in its own window: fleet land may {path}")
+    }
+}
+
 fn show(global: &Path, args: &[String], now: f64) -> Result<Vec<String>, (i32, String)> {
     let json = args.iter().any(|a| a == "--json");
     let words: Vec<&String> = args.iter().filter(|a| *a != "--json").collect();
@@ -461,9 +474,10 @@ fn show(global: &Path, args: &[String], now: f64) -> Result<Vec<String>, (i32, S
         return Err((2, format!("fleet team: unknown flag {key}\n{USAGE}")));
     }
     let unknown = |why: String| (1, format!("fleet team {key}: UNKNOWN: {why}"));
-    if !registered(global).map_err(unknown)?.contains_key(key.as_str()) {
+    let projects = registered(global).map_err(unknown)?;
+    let Some(project) = projects.get(key.as_str()) else {
         return Err((1, format!("fleet team {key}: no such project. Next: fleet projects list")));
-    }
+    };
     let team = home_policy(global).and_then(|policy| team_of(global, key, &policy)).map_err(unknown)?;
     let said = |k: &str| team.as_ref().and_then(|t| t.said.get(k)).cloned().unwrap_or(Value::Null);
     let (v, members) = team.as_ref().map_or((0, Vec::new()), |t| (t.v, t.members.clone()));
@@ -485,6 +499,7 @@ fn show(global: &Path, args: &[String], now: f64) -> Result<Vec<String>, (i32, S
     if let Some(why) = said("reason").as_str().filter(|r| !r.is_empty()) {
         lines.push(format!("  why: {why}"));
     }
+    lines.push(also_lands(key, project, projects.len()));
     lines.push(format!("Put a seat on it: fleet team set {key} --expect {v} --add SEAT:builder:FAMILY --reason TEXT --apply"));
     lines.push(format!("Who may: its lead, a seat holding {TEAM_GRANT}, or the owner on the Projects page"));
     Ok(lines)

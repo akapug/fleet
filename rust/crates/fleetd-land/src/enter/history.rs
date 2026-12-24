@@ -12,6 +12,8 @@ pub struct Commit {
     pub author: String,
     pub at_ms: u64,
     pub message: String,
+    /// Its note under [super::squash::NOTES], empty where it has none.
+    pub note: String,
 }
 
 pub fn holds(git: &Merger, head: &Oid, commit: &Oid) -> Said<bool> {
@@ -79,21 +81,23 @@ pub fn commit(git: &Merger, at: &Oid) -> Said<Commit> {
     commits(git, &["--no-walk", at.as_str()])?.pop().ok_or_else(|| format!("git does not read {at}"))
 }
 
-fn commits(git: &Merger, which: &[&str]) -> Said<Vec<Commit>> {
-    let mut args = vec!["log", "-z", "--format=%H%x01%T%x01%P%x01%an%x01%ct%x01%B"];
+pub(super) fn commits(git: &Merger, which: &[&str]) -> Said<Vec<Commit>> {
+    let notes = format!("--notes={}", super::squash::NOTES);
+    let mut args = vec!["log", "-z", &notes, "--format=%H%x01%T%x01%P%x01%an%x01%ct%x01%N%x01%B"];
     args.extend(which);
     let out = git.run(git.command(&args), None)?;
     let mut all = Vec::new();
     for row in out.split(|b| *b == 0).filter(|r| !r.is_empty()) {
         let row = String::from_utf8_lossy(row);
-        let mut f = row.splitn(6, '\u{1}');
+        let mut f = row.splitn(7, '\u{1}');
         let mut next = || f.next().ok_or("git log gave a short row");
         let (commit, tree, parents) = (oid(next()?)?, oid(next()?)?, next()?);
         // The first commit of a repository stands on itself.
         let parent = parents.split(' ').next().filter(|p| !p.is_empty()).map_or_else(|| Ok(commit.clone()), oid)?;
         let author = next()?.to_string();
         let at_ms = next()?.trim().parse::<u64>().unwrap_or(0) * 1000;
-        all.push(Commit { place: Place { commit, tree, parent }, author, at_ms, message: next()?.to_string() });
+        let note = next()?.to_string();
+        all.push(Commit { place: Place { commit, tree, parent }, author, at_ms, note, message: next()?.to_string() });
     }
     Ok(all)
 }

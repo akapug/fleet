@@ -173,6 +173,12 @@ sha256_file() {
     printf '%s\n' "${1:-}"
 }
 
+# The digest of every file, in the release's own record: Fleet copies a plugin out of a release only by them, so without them
+# a Claude Code seat starts without the plugin that keeps a person's words. Written here and not when the archive is packed:
+# this is the first machine the release's own program surely runs on (the Mac archive is packed on Linux), and the archive's
+# one digest was read just before.
+digests_of() { "$1/bin/fleetd" release-manifest "$1"; }
+
 # 2. Fetch the built release, or build one (under ~/.fleet so nothing is written beside the source) and stage it.
 already=0
 if [ -x "$rel/bin/fleetd" ] && [ -x "$rel/bin/fabd" ] && [ -x "$rel/bin/fleetc" ] && [ -L "$live" ] && [ "$(readlink "$live")" = "releases/$commit" ]; then
@@ -208,6 +214,7 @@ elif [ "$already" = 0 ] && [ "$is_prebuilt" = 1 ]; then
         printf 'install: the downloaded programs do not run on this machine; nothing was changed\n' >&2
         exit 1
     }
+    digests_of "$fetched/$commit" || die 'the release could not record the digests of its files, for the reason given above'
     rm -rf -- "$rel"   # a release folder without its programs: a leftover of an interrupted run
     mv -- "$fetched/$commit" "$rel"
 elif [ "$already" = 0 ]; then
@@ -222,6 +229,7 @@ elif [ "$already" = 0 ]; then
         rm -rf -- "$rel"
         mkdir -p "$rel"
         sh "$root/scripts/stage-fleetd" --client "$built_fleetd" "$rel" "$built_fabd" >&2 || { rm -rf -- "$rel"; printf 'install: stage-fleetd failed; nothing is live from this run\n' >&2; exit 1; }
+        digests_of "$rel" || { rm -rf -- "$rel"; printf 'install: the release could not record the digests of its files; nothing is live from this run\n' >&2; exit 1; }
     fi
 fi
 was=$(readlink "$live" 2>/dev/null) || was=''
@@ -388,10 +396,30 @@ fi
 if [ "${FLEET_ARTIFACT_ROOT:-}" = "$runtime" ] && [ -n "${FLEETD_KEY_FILE:-}" ]; then
     printf 'install: this terminal has the three export lines already\n'
     exit 0
-elif [ "$os" = 'Darwin' ]; then
-    printf 'install: add these lines to your shell profile (~/.zshrc or ~/.zprofile), then open a new terminal:\n'
+elif [ -n "${profile_hint:-}" ]; then
+    printf 'install: add these lines to your shell profile (%s), then open a new terminal:\n' "$profile_hint"
 else
-    printf 'install: add these lines to your shell profile (~/.profile or ~/.bashrc), then open a new terminal:\n'
+    shell_name=${SHELL:-}
+    shell_name=${shell_name##*/}
+    case "$shell_name" in
+        zsh) profile_hint='~/.zshrc or ~/.zprofile' ;;
+        bash)
+            if [ "$os" = 'Darwin' ]; then
+                profile_hint='~/.bash_profile or ~/.bashrc'
+            else
+                profile_hint='~/.bashrc or ~/.profile'
+            fi
+            ;;
+        '')
+            if [ "$os" = 'Darwin' ]; then
+                profile_hint='~/.zshrc or ~/.zprofile'
+            else
+                profile_hint='~/.profile or ~/.bashrc'
+            fi
+            ;;
+        *) profile_hint='~/.profile' ;;
+    esac
+    printf 'install: add these lines to your shell profile (%s), then open a new terminal:\n' "$profile_hint"
 fi
 printf '%s\n' "$profile_root_line" "$profile_path_line" "$profile_key_line"
 [ -n "$was" ] || printf 'install: next: start the server in its own terminal with `fleetd`, then run `fab init-local` from your repository to set up Fab\n'

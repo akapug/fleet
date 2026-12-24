@@ -31,11 +31,19 @@ func unitRig(t *testing.T) (record, key string) {
 
 func envOf(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
 
-// A delegated sub-cgroup reads as no unit: the leaf rule never walks up, so nothing under user@N.service can read as it.
-func TestUnitOfReadsTheServiceLeafAndNothingElse(t *testing.T) {
+// The unit is the outermost .service below the user manager: a cgroup the unit made below itself is still the unit's, whatever
+// its name, and nothing reads as user@N.service because it lives under it.
+func TestUnitOfReadsTheOutermostServiceBelowTheUserManager(t *testing.T) {
 	for cgroup, want := range map[string]string{
 		gcCgroup: "fleet-gc.service",
-		"0::/user.slice/user-1000.slice/user@1000.service/app.slice/box.service/payload\n":            "",
+		"0::/user.slice/user-1000.slice/user@1000.service/app.slice/box.service/payload\n":            "box.service",
+		"0::/user.slice/user-1000.slice/user@1000.service/app.slice/box.service/a/b.scope\n":          "box.service",
+		"0::/user.slice/user-1000.slice/user@1000.service/app.slice/box.service/fleet-gc.service\n":   "box.service",
+		"0::/user.slice/user-1000.slice/user@1000.service/app.slice/user@7.service/payload\n":         "user@7.service",
+		"0::/user.slice/user-1000.slice/user@1000.service/app.slice/box@1.service/user@7.service/x\n": "box@1.service",
+		"0::/system.slice/box.service/payload\n":                                                      "box.service",
+		"0::/user.slice/user-1000.slice/user@1000.service/init.scope\n":                               "",
+		"0::/user.slice/user-1000.slice/user@1000.service/app.slice/box.service.d/run-p1.scope\n":     "",
 		"0::/user.slice/user-1000.slice/user@1000.service/agents.slice/agents-x.slice/run-p1.scope\n": "",
 		"0::/user.slice/user-1000.slice/session-2.scope\n":                                            "",
 		"12:pids:/x.service\n": "",

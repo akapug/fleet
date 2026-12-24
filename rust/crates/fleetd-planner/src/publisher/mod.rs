@@ -8,6 +8,7 @@ mod cache;
 pub mod claude;
 pub mod fold;
 pub mod history;
+mod holds;
 pub mod kernel;
 mod spent;
 
@@ -695,13 +696,14 @@ fn stated_points<'a>(rows: &'a [crate::stated::Reading], family: &str, member: &
 }
 
 #[allow(clippy::too_many_arguments)]
-fn fold_pool(root: &Path, counts: &mut RequestCounts, cfg: &Cfg, family: &str, p: &mut Value, members: &[Value], facts: &Facts, prior: Option<&Value>, now: f64) {
+fn fold_pool(root: &Path, counts: &mut RequestCounts, cfg: &Cfg, family: &str, p: &mut Value, members: &[Value], kept_out: &[Value], facts: &Facts, prior: Option<&Value>, now: f64) {
     let hours = n(&p["window_h"]).unwrap_or_else(|| cfg.window_h(family));
     let fcfg = cfg.fold_cfg(hours);
     let named: Vec<String> = p["members"].as_array().into_iter().flatten().map(text).collect();
     let ours: Vec<Value> = members.iter().filter(|m| named.contains(&text(&m["label"]))).cloned().collect();
     let (sizes, _) = kernel::sizes(&ours, &cfg.plan_weights);
-    let accounts: Vec<fold::Account> = ours.iter().map(|m| {
+    let (all_sizes, _) = kernel::sizes(&ours.iter().chain(kept_out).cloned().collect::<Vec<_>>(), &cfg.plan_weights);
+    let account = |m: &Value, sizes: &BTreeMap<String, f64>| {
         let key = text(&m["key"]);
         let mut series = facts.series.get(&key).cloned().unwrap_or_default();
         let w = kernel::window_of(m, hours).cloned().unwrap_or(Value::Null);
@@ -736,7 +738,8 @@ fn fold_pool(root: &Path, counts: &mut RequestCounts, cfg: &Cfg, family: &str, p
             ),
             label: text(&m["label"]), source: m["source"].clone(), takeable, why, series, key,
         }
-    }).collect();
+    };
+    let accounts: Vec<fold::Account> = ours.iter().map(|m| account(m, &sizes)).collect();
     let keys: Vec<&str> = accounts.iter().map(|a| a.key.as_str()).collect();
     let live: Vec<&Value> = ours.iter().filter(|m| m["current"] == true && keys.contains(&m["key"].as_str().unwrap_or_default())).collect();
     let claude_base = (family == "anthropic").then(|| facts.claude.as_ref().and_then(|c| claude::base(c, &keys))).flatten();
@@ -752,6 +755,12 @@ fn fold_pool(root: &Path, counts: &mut RequestCounts, cfg: &Cfg, family: &str, p
         p["actual_pct_per_h"] = json!(rate);
         p["burn_span_h"] = json!(secs as f64 / kernel::HOUR);
         p["rate_basis"] = json!(kernel::RATE_BASIS.replace("{}", &word));
+    }
+    let held_rows: Vec<Value> = kept_out.iter().map(|m| fold::account(&account(m, &all_sizes), now, &fcfg, None)).collect();
+    let pool_rows = fig["accounts"].as_array().cloned().unwrap_or_default();
+    let name = text(&p["name"]);
+    if let Some(walk) = holds::walk(cfg, &name, &pool_rows, &held_rows, n(&fig["dry"]["pct_per_h"]), now, hours) {
+        p["order_walk"] = walk;
     }
     p["fold"] = fig;
 }
@@ -771,6 +780,8 @@ pub fn produce(root: &Path, user: &Path, s: &Settings, now: f64, prior: Option<&
             "kimi" => adapters::kimi(&cfg, &mut facts, now),
             _ => adapters::longtail(&cfg, &mut facts, now, family),
         };
+        // An account a hold keeps out of the switch pool is in no pool's sum; its shared pool's walk still counts it.
+        let (kept_out, accounts): (Vec<Value>, Vec<Value>) = accounts.into_iter().partition(|a| a["held"] == true);
         let grouped = kernel::group(family, accounts, &cfg);
         let own_meter = |members: &Vec<Value>| members.iter().any(|m| n(&m["pace_hours"]).is_some());
         let shared = grouped.iter().filter(|((scope, _), members)| scope == kernel::SHARED && !own_meter(members)).count();
@@ -823,7 +834,8 @@ pub fn produce(root: &Path, user: &Path, s: &Settings, now: f64, prior: Option<&
                 p["homed"] = json!(true);
                 p["project"] = json!(first);
             }
-            fold_pool(root, &mut counts, &cfg, family, &mut p, members, &facts, old.get(&identity).copied(), now);
+            let beside: &[Value] = if scope == kernel::SHARED && shared == 1 && pace_hours.is_none() { &kept_out } else { &[] };
+            fold_pool(root, &mut counts, &cfg, family, &mut p, members, beside, &facts, old.get(&identity).copied(), now);
             if let (true, Some(c)) = (family == "anthropic", facts.claude.as_ref()) {
                 // Between gauge fires: the switch's own rule over the pool's members and their carried switch answers.
                 if let Some(projection) = claude::projected_failover(&cfg, &p, c, now) {

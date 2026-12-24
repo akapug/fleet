@@ -270,7 +270,7 @@ impl Pass {
     }
 
     fn dirs(&self, s: &Settings) -> Vec<PathBuf> {
-        self.record_dirs.clone().unwrap_or_else(|| crate::capacity::register_dirs(&self.root, s))
+        self.record_dirs.clone().unwrap_or_else(|| vec![crate::capacity::register_dir(&self.root, s)])
     }
 
     fn read_live(&mut self, s: &Settings, now: f64, window: i64, tail_bytes: u64) -> Rows {

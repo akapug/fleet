@@ -1,8 +1,13 @@
 
 #file-card label{display:block;margin:6px 0}#file-card input{display:block;box-sizing:border-box;margin:4px 0 0;padding:6px 8px;font:inherit;color:inherit;background:var(--elev);border:1px solid var(--line2);border-radius:6px}
 .card button[data-decide]{padding:6px 12px;font:inherit;background:var(--elev);border:1px solid var(--accent);border-radius:8px;color:inherit;cursor:pointer}.card button[data-decide]+button[data-decide]{margin-left:8px}.card button[data-decide]:hover{background:var(--hover)}.card label textarea{display:block;width:100%;box-sizing:border-box;margin:4px 0 6px;padding:6px 8px;font:inherit;color:inherit;background:var(--elev);border:1px solid var(--line2);border-radius:6px}
-main .lead,.needs,.fold,.quiet,.sent{max-width:46rem}
-.lead{margin:0 0 14px;font-size:var(--t-md);font-weight:600}
+.needs,.fold,.quiet,.sent{max-width:46rem}
+main .lead{max-width:none;margin:0 0 14px;font-size:var(--t-lg);font-weight:600;line-height:1.3}
+/* The one thing to press on a card is filled; everything else on it is quiet. */
+.card :is(button.go[data-decide],.tell:not([open])>summary){display:inline-block;padding:9px 22px;font-weight:600;color:var(--bg);background:var(--accent);border:1px solid var(--accent);border-radius:8px}.card button.go[data-decide]:hover{background:var(--accent);filter:brightness(1.08)}
+.tell>summary{width:fit-content;list-style:none}.tell>summary::-webkit-details-marker{display:none}.needs .card>details:last-child{margin-bottom:0}.words textarea{display:block;width:100%;margin:8px 0;padding:6px 8px;font:inherit;color:inherit;background:var(--elev);border:1px solid var(--line2);border-radius:6px}
+/* A time that is not known is said in the page's own words. */
+.asof:has(.unknown){visibility:hidden}main>.me:first-of-type,main>#device-windows{margin-top:16px}
 .said:not(:empty){position:sticky;top:calc(var(--bar) + 8px);z-index:4;width:fit-content;margin:0 0 12px;padding:8px 14px;color:var(--fg);background:var(--elev);border:1px solid var(--accent);border-radius:8px}.said.bad:not(:empty){border-color:var(--bad)}
 .notice.sent{border-color:var(--ok)}.sent small{display:block}
 .needs .card{padding:16px 18px}.needs h3{font-size:var(--t-md)}.needs h3+.sub{margin:0}
@@ -18,9 +23,8 @@ main .lead,.needs,.fold,.quiet,.sent{max-width:46rem}
 details.fold{margin:0;padding:12px 0;border-top:1px solid var(--line)}.needs+.fold{margin-top:20px}.fold>summary small{margin-left:4px}.fold[open]>summary{margin-bottom:10px}
 details.quiet{margin:12px 0}.quiet>summary{font-size:var(--t-sm);font-weight:400;color:var(--mut)}
 main :is(button,summary):focus-visible{outline:2px solid var(--accent);outline-offset:2px}
-
-.needs .card .sub .st::after,.needs .card .sub .by::after{content:", "}
-.needs .card .sub .st:empty,.needs .card .sub .by:empty{display:none}
+/* The date, the state and who asked are one worded line at every width: "By tomorrow 6am. Asked by ...". */
+.needs .card .sub :is(.st,.by)::after{content:".\a0"}.needs :is(.st,.by){display:inline-block;color:var(--fg)}.needs :is(.st,.by)::first-letter{text-transform:uppercase}.needs .late{color:var(--bad)}
 .needs .card h3{margin-top:0}
 
 @media (min-width:1100px){.cards.needs{max-width:none;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.cards.needs>.card{margin:0}.cards.needs>.card:last-child:nth-child(odd){grid-column:1/-1}.fold:has(.needs){max-width:none}}

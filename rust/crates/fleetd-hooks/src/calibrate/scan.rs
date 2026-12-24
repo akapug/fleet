@@ -327,7 +327,7 @@ fn walk_jsonl_depth(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
 
 fn transcript_files(cfg: &Cfg) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    for raw in cfg.words("calibrate.roots", &["{fleet}/fleet-claude-home/projects"]) {
+    for raw in cfg.words("calibrate.roots", &["{fleet}/fleet-demopb-claude-home/projects"]) {
         walk_jsonl(&cfg.expand(&raw), &mut out);
     }
     out.sort();

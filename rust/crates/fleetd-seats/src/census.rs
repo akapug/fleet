@@ -58,6 +58,12 @@ pub const WAITER_WRAPPERS_KEY: &str = "seats.waiter_wrappers";
 
 const PANE_ENV: &str = "ORCA_TERMINAL_HANDLE";
 
+/// The environ name [`crate::host::headless::Headless::start`] gives every process it starts in a headless pane:
+/// carries the pane handle into the census and distinguishes a headless-host main seat (whose stdin is `/dev/null`
+/// by design) from an accidental stdin-redirected one-shot process. Helpers carry [`HELPER_AGENT_ENV`] (and `-p`)
+/// and stay `child: true, headless: true`.
+pub const HEADLESS_HANDLE_ENV: &str = "FLEET_HEADLESS_HANDLE";
+
 const FAMILY_ENV: &str = "FLEET_MODEL_FAMILY";
 
 const ANCESTOR_HOPS: usize = 25;
@@ -174,6 +180,13 @@ pub struct Census {
     /// Seats, by current name, whose process set this pass could not prove: a process runs under a former name of the
     /// seat, and whether that name is still another seat's own did not read. Such a seat is never read gone.
     pub names_unproven: BTreeMap<String, String>,
+    /// Harness mains that serve another fleet home of this box, by the seat name they carry: that home's seat, never this
+    /// one's. Their rows stay (an account and a pane they use are in use), and `rows[].seat` says whose they are in words
+    /// that are no seat's name.
+    pub other_homes: BTreeMap<String, Vec<i32>>,
+    /// Harness mains whose fleet home would not read, by the seat name they carry, with the reason. Their rows name no seat
+    /// of this home either, so no verb freezes, stops or binds to one; the seat is never read gone beside one ([`Census::unproven`]).
+    pub homes_unproven: BTreeMap<String, Vec<(i32, String)>>,
 }
 
 impl Default for Census {
@@ -190,7 +203,7 @@ impl Default for Census {
             Source::HarnessSession,
         ]
             .into_iter().map(|s| (s, SourceState::Read)).collect();
-        Self { rows: Vec::new(), by_seat: BTreeMap::new(), waiters: BTreeMap::new(), waiters_unproven: BTreeMap::new(), waiter_lineage: BTreeMap::new(), sources, skipped: Vec::new(), unclassified: Vec::new(), names_unproven: BTreeMap::new() }
+        Self { rows: Vec::new(), by_seat: BTreeMap::new(), waiters: BTreeMap::new(), waiters_unproven: BTreeMap::new(), waiter_lineage: BTreeMap::new(), sources, skipped: Vec::new(), unclassified: Vec::new(), names_unproven: BTreeMap::new(), other_homes: BTreeMap::new(), homes_unproven: BTreeMap::new() }
     }
 }
 
@@ -211,15 +224,49 @@ impl Census {
         }
     }
 
+    /// Whether `pid` carries a seat's name and is not proven to serve this walk's fleet home: no process of a seat here.
+    pub(crate) fn stranger(&self, pid: i32) -> bool {
+        self.other_homes.values().any(|pids| pids.contains(&pid)) || self.homes_unproven.values().flatten().any(|(p, _)| *p == pid)
+    }
+
+    /// Every process no verb of this home may freeze: the strangers, and those whose identity did not read.
+    pub(crate) fn untouchable(&self) -> Vec<i32> {
+        self.rows.iter().map(|r| r.pid).filter(|pid| self.stranger(*pid)).chain(self.unclassified.iter().copied()).collect()
+    }
+
+    /// Why `seat`'s recorded pane is not its to close: a stranger runs in the pane `handle` names or `leader` leads (a
+    /// handle outlives what ran under it), and no process of the seat does.
+    pub(crate) fn held_by_stranger(&self, seat: &str, handle: &str, leader: Option<i64>) -> Option<String> {
+        let here: Vec<&Row> = self.rows.iter().filter(|r| !r.child && (r.pane.as_deref() == Some(handle) || (leader.is_some() && r.leader.map(i64::from) == leader))).collect();
+        if here.iter().any(|r| r.seat.as_deref() == Some(seat)) { return None; }
+        here.iter().find(|r| self.stranger(r.pid)).map(|r| format!("its pane {handle} now runs process {}, which is not proven this fleet home's", r.pid))
+    }
+
+    /// Why this walk cannot say which processes are `seat`'s, naming them: a process under its name whose fleet home did
+    /// not read, or one filed under a name that may be another seat's.
+    pub(crate) fn unproven(&self, seat: &str) -> Option<String> {
+        // A headless run is no window of a seat, so one leaves nothing to prove.
+        let window = |pid: i32| !self.rows.iter().any(|r| r.pid == pid && r.headless);
+        let homes = self.homes_unproven.get(seat).into_iter().flatten().filter(|(pid, _)| window(*pid)).map(|(pid, why)| format!("process {pid} carries its name and may be another fleet home's: {why}"));
+        let said: Vec<String> = homes.chain(self.names_unproven.get(seat).cloned()).collect();
+        (!said.is_empty()).then(|| said.join("; "))
+    }
+
+    /// Whether a seat this walk files no process under has none: Err with why it cannot say. Only a whole census proves an absence.
+    pub(crate) fn absence(&self, seat: &str) -> Result<(), String> {
+        if !self.complete() { return Err("the process census did not read complete".to_owned()); }
+        self.unproven(seat).map_or(Ok(()), Err)
+    }
+
     /// Files every process and every waiter under its seat's current name. A seat renamed while it runs keeps the name its
     /// start froze in its environ (crate::rename), and a waiter armed before the rename keeps it too, so the walk files both
     /// under the name it had; a reader asking by the new name alone would read the seat gone or deaf, and the former name a
     /// seat of its own. `current` answers a filed name's current name, or None to keep it (the name is current, or a seat
     /// record of its own still holds it), or the current name with why it could not be proven either way: everything filed
     /// under that name stays where it is and that seat is marked in [`Census::names_unproven`]. Each per-seat map
-    /// (`rows[].seat`, `by_seat`, `waiters`, `waiters_unproven`) moves, merged into what the current name already holds.
+    /// (`rows[].seat`, `by_seat`, `waiters`, `waiters_unproven`, `homes_unproven`) moves, merged into what the current name already holds.
     pub fn file_under_current_names(&mut self, current: impl Fn(&str) -> Option<Result<String, (String, String)>>) {
-        let filed: BTreeSet<&str> = self.by_seat.keys().chain(self.waiters.keys()).chain(self.waiters_unproven.keys()).map(String::as_str)
+        let filed: BTreeSet<&str> = self.by_seat.keys().chain(self.waiters.keys()).chain(self.waiters_unproven.keys()).chain(self.homes_unproven.keys()).map(String::as_str)
             .chain(self.rows.iter().filter_map(|r| r.seat.as_deref())).collect();
         let mut moves: Vec<(String, String)> = Vec::new();
         let mut unproven: Vec<(String, String)> = Vec::new();
@@ -243,11 +290,13 @@ impl Census {
                     mine.dedup();
                 }
             }
-            if let Some(moved) = self.waiters_unproven.remove(&old) {
-                let mine = self.waiters_unproven.entry(new).or_default();
-                mine.extend(moved);
-                mine.sort_by_key(|&(pid, _)| pid);
-                mine.dedup_by_key(|&mut (pid, _)| pid);
+            for unread in [&mut self.waiters_unproven, &mut self.homes_unproven] {
+                if let Some(moved) = unread.remove(&old) {
+                    let mine = unread.entry(new.clone()).or_default();
+                    mine.extend(moved);
+                    mine.sort_by_key(|&(pid, _)| pid);
+                    mine.dedup_by_key(|&mut (pid, _)| pid);
+                }
             }
         }
     }
@@ -829,9 +878,14 @@ struct WalkPidEnv {
     home: Option<String>,
     family_env: Option<String>,
     pane_env: Option<String>,
+    /// Pane handle stamped by [`crate::host::headless::Headless::start`] (`FLEET_HEADLESS_HANDLE`).
+    headless_pane: Option<String>,
     waiter_seat: Option<String>,
     /// Its start carried [`HELPER_AGENT_ENV`]: a headless helper of its seat.
     helper: bool,
+    /// The words that place the process in a fleet home ([`environ_home`]), as it carries them: whose home that is depends
+    /// on the look, so the answer is never held here.
+    fleet_words: BTreeMap<String, String>,
 }
 
 impl WalkPidEnv {
@@ -846,8 +900,11 @@ impl WalkPidEnv {
             home: env.get("HOME").cloned(),
             family_env: env.get(FAMILY_ENV).filter(|f| !f.is_empty()).cloned(),
             pane_env: env.get(PANE_ENV).filter(|p| !p.is_empty()).cloned(),
+            headless_pane: env.get(HEADLESS_HANDLE_ENV).filter(|p| !p.is_empty()).cloned(),
             waiter_seat,
             helper: env.get(HELPER_AGENT_ENV).is_some_and(|a| !a.trim().is_empty()),
+            fleet_words: env.iter().filter(|(key, _)| fleetd_infra::fabhome::HOME_ENV.contains(&key.as_str()) || matches!(key.as_str(), "FLEETD_SOCK" | "HOME"))
+                .map(|(key, value)| (key.clone(), value.clone())).collect(),
         }
     }
 
@@ -878,7 +935,8 @@ impl WalkPidEnv {
             .into_iter()
             .map(|opt| opt.as_ref().map_or(0, |s| s.capacity() as u64))
             .sum::<u64>()
-            + 168
+            + self.fleet_words.iter().map(|(key, value)| (key.capacity() + value.capacity()) as u64 + 48).sum::<u64>()
+            + 192
     }
 }
 
@@ -953,63 +1011,81 @@ fn own_fleet_home(global_dir: Option<&std::path::Path>) -> Option<&std::path::Pa
     global_dir?.ancestors().find(|dir| dir.ends_with("_global"))?.parent()
 }
 
-/// Whose waiter a process is, as [`waiter_home`] reads it.
-enum WaiterHome {
+/// The fleet home a process serves, against the one a look serves.
+enum Serves {
     Ours,
-    /// It waits on another fleet home of this box, or it has gone: no waiter of a seat here.
+    /// Another fleet home of this box, or the process has gone: no waiter and no process of a seat here.
     Other,
-    /// Its home would not read, with the reason: never a proven waiter, never an absence.
+    /// Its home would not read, with the reason: never proven this home's, never an absence.
     Unread(String),
 }
 
-/// Whether a waiter waits on the fleet home `own`. The walk sees every process of the box and one box runs several homes
-/// (the live one, a staging run, a test's front beside it), each free to hold a seat of the same name, so a name alone
-/// never makes a waiter this seat's. The home is the one the client dials by (go/client PROTOCOL.md): `--sock`, else the
-/// fleet home its environ names ([`fleetd_infra::fabhome::named`]), else `FLEETD_SOCK`, else `$HOME/.fleet`.
-fn waiter_home(proc: &dyn ProcFs, pid: i32, argv: &[String], own: &std::path::Path) -> WaiterHome {
-    use crate::wake::waiters::{self, Flag};
+/// Whose a socket is: a fleet home holds its own.
+fn socket_home(sock: &str, own: &std::path::Path) -> Serves {
     use std::path::Path;
-    let judged = |ours: bool| if ours { WaiterHome::Ours } else { WaiterHome::Other };
-    let by_socket = |sock: &str| {
-        let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        if Path::new(sock).is_absolute() { judged(real(Path::new(sock)).starts_with(real(own))) } else { WaiterHome::Unread(format!("its socket {sock} is no absolute path, so its fleet home is not told")) }
-    };
-    if let Some(Flag::Word(sock)) = waiters::words(argv).and_then(|words| waiters::parse(&words).0.remove("sock")).filter(|flag| *flag != Flag::Word(String::new())) {
-        return by_socket(&sock);
+    if !Path::new(sock).is_absolute() {
+        return Serves::Unread(format!("its socket {sock} is no absolute path, so its fleet home is not told"));
     }
-    let env = match proc.file(pid, "environ") {
-        Ok(raw) if !raw.is_empty() => waiters::env_of(&raw),
-        _ if !proc.exists(pid) => return WaiterHome::Other,
-        Ok(_) => return WaiterHome::Unread("its environ was empty, so its fleet home is not told".to_owned()),
-        Err(err) => return WaiterHome::Unread(format!("its environ would not read, so its fleet home is not told: {err}")),
-    };
+    let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if real(Path::new(sock)).starts_with(real(own)) { Serves::Ours } else { Serves::Other }
+}
+
+/// The fleet home an environ names, as the client resolves it (go/client PROTOCOL.md): [`fleetd_infra::fabhome::named`]'s,
+/// else `FLEETD_SOCK`'s, else `$HOME/.fleet`; and whether that last default named it.
+fn environ_home(env: &BTreeMap<String, String>, own: &std::path::Path) -> (Serves, bool) {
+    use std::path::Path;
     let set = |name: &str| env.get(name).filter(|value| !value.is_empty());
     let named = fleetd_infra::fabhome::named(&|name| env.get(name).cloned());
     if named.is_empty() && !fleetd_infra::fabhome::HOME_ENV.iter().any(|name| env.contains_key(*name)) {
-        if let Some(sock) = set("FLEETD_SOCK") { return by_socket(sock); }
+        if let Some(sock) = set("FLEETD_SOCK") { return (socket_home(sock, own), false); }
     }
     let user = set("HOME").map(Path::new);
     let home = match (named.as_str(), user) {
         ("", Some(user)) => user.join(fleetd_infra::fabhome::FLEET_ROOT),
-        ("", None) => return WaiterHome::Unread("its environ names no fleet home and no HOME".to_owned()),
+        ("", None) => return (Serves::Unread("its environ names no fleet home and no HOME".to_owned()), true),
         (named, user) => match (named.strip_prefix("~/"), user) {
             (Some(rest), Some(user)) => user.join(rest),
             _ => named.into(),
         },
     };
-    if !home.is_absolute() {
-        return WaiterHome::Unread(format!("its fleet home {} is no absolute path", home.display()));
+    let serves = if !home.is_absolute() {
+        Serves::Unread(format!("its fleet home {} is no absolute path", home.display()))
+    } else if crate::rehome::same_dir(&home, own) { Serves::Ours } else { Serves::Other };
+    (serves, named.is_empty())
+}
+
+/// The fleet home a harness that carries a seat's name serves. A start hands every seat its `FLEET_HOME`, and a CLI may be
+/// given a `HOME` of its own, so the default of another `HOME` alone proves no other fleet home.
+fn harness_home(env: &BTreeMap<String, String>, own: &std::path::Path) -> Serves {
+    match environ_home(env, own) {
+        (Serves::Other, true) => Serves::Unread("its environ names no fleet home, and its HOME's is not this one".to_owned()),
+        (serves, _) => serves,
     }
-    judged(crate::rehome::same_dir(&home, own))
+}
+
+/// Whether a waiter waits on the fleet home `own`. The walk sees every process of the box and one box runs several homes
+/// (the live one, a staging run, a test's front beside it), each free to hold a seat of the same name, so a name alone
+/// never makes a waiter this seat's. The home is the one the client dials by: `--sock`, else its environ's ([`environ_home`]).
+fn waiter_home(proc: &dyn ProcFs, pid: i32, argv: &[String], own: &std::path::Path) -> Serves {
+    use crate::wake::waiters::{self, Flag};
+    if let Some(Flag::Word(sock)) = waiters::words(argv).and_then(|words| waiters::parse(&words).0.remove("sock")).filter(|flag| *flag != Flag::Word(String::new())) {
+        return socket_home(&sock, own);
+    }
+    match proc.file(pid, "environ") {
+        Ok(raw) if !raw.is_empty() => environ_home(&waiters::env_of(&raw), own).0,
+        _ if !proc.exists(pid) => Serves::Other,
+        Ok(_) => Serves::Unread("its environ was empty, so its fleet home is not told".to_owned()),
+        Err(err) => Serves::Unread(format!("its environ would not read, so its fleet home is not told: {err}")),
+    }
 }
 
 /// A waiter whose sink wakes, or would not read, is its seat's only when it waits on the fleet home `global_dir` lies in.
 fn waiter_verdict(proc: &dyn ProcFs, pid: i32, argv: &[String], sink: Sink, global_dir: Option<&std::path::Path>) -> Sink {
     let Some(own) = own_fleet_home(global_dir).filter(|_| sink != Sink::Deaf) else { return sink };
     match waiter_home(proc, pid, argv, own) {
-        WaiterHome::Ours => sink,
-        WaiterHome::Other => Sink::Deaf,
-        WaiterHome::Unread(why) => Sink::Unknown(why),
+        Serves::Ours => sink,
+        Serves::Other => Sink::Deaf,
+        Serves::Unread(why) => Sink::Unknown(why),
     }
 }
 
@@ -1059,6 +1135,9 @@ fn walk_inner(proc: &dyn ProcFs, options: &WalkOptions, cache: Option<&mut WalkP
     let mut stats: BTreeMap<i32, (i32, u64)> = BTreeMap::new();
     let mut rows = Vec::new();
     let mut pending_waiters: Vec<PendingWaiter> = Vec::new();
+    let own_home = own_fleet_home(options.global_dir.as_deref());
+    // Each harness that carries a seat's name and is not proven this home's, with why it is not (None: another home's).
+    let mut strangers: BTreeMap<i32, Option<String>> = BTreeMap::new();
     // Processes whose cmdline was already read (harnesses, opaque runtimes, waiter comms) plus deferred
     // non-harness owned processes whose cmdline is only needed if they are direct children of a pending waiter
     // while `seats.waiter_wrappers` is non-empty (avoids reading multi-MB `/proc/<pid>/cmdline` of unrelated
@@ -1225,9 +1304,16 @@ fn walk_inner(proc: &dyn ProcFs, options: &WalkOptions, cache: Option<&mut WalkP
                 }
             }
         };
-        let (seat, home, attribution, family_env, pane_env, helper) = match env_entry {
+        let (seat, home, attribution, family_env, pane_env, headless_pane, helper) = match env_entry {
             Some(pe) => {
                 let provider = if kind == Kind::Codex { "codex" } else { "anthropic" };
+                if let (Some(own), true) = (own_home, pe.seat.as_deref().is_some_and(|s| !s.is_empty())) {
+                    match harness_home(&pe.fleet_words, own) {
+                        Serves::Ours => {}
+                        Serves::Other => { strangers.insert(pid, None); }
+                        Serves::Unread(why) => { strangers.insert(pid, Some(why)); }
+                    }
+                }
                 let (home, source) = if kind == Kind::Vendor {
                     (None, None)
                 } else {
@@ -1246,9 +1332,9 @@ fn walk_inner(proc: &dyn ProcFs, options: &WalkOptions, cache: Option<&mut WalkP
                         _ => "home-unproven",
                     }
                 };
-                (pe.seat, home, attribution, pe.family_env, pe.pane_env, pe.helper)
+                (pe.seat, home, attribution, pe.family_env, pe.pane_env, pe.headless_pane, pe.helper)
             }
-            None => (None, None, "environ-unreadable", None, None, false),
+            None => (None, None, "environ-unreadable", None, None, None, false),
         };
         if track_cache && next.len() < WALK_PID_CACHE_CAP {
             next.insert(pid, WalkPidEntry {
@@ -1333,10 +1419,11 @@ fn walk_inner(proc: &dyn ProcFs, options: &WalkOptions, cache: Option<&mut WalkP
             harness_pid: None,
             cwd,
             pane: pane_env
+                .or_else(|| headless_pane.clone())
                 .or_else(|| options.pane_of.as_ref().and_then(|pane_of| pane_of(pid, (stat.session > 0).then_some(stat.session)))),
             leader: (stat.session > 0).then_some(stat.session),
             parent_pid: None,
-            headless: headless(&cmdline_words, stdin.as_deref()),
+            headless: headless(&cmdline_words, if headless_pane.is_some() && !helper { None } else { stdin.as_deref() }),
             // A headless helper is its seat's child agent, as its hooks read it ([`HELPER_AGENT_ENV`]): fleetd starts it, so
             // no harness stands above it for [`ancestry`] to find, and every reader of a seat's main took it for one.
             child: helper,
@@ -1348,9 +1435,26 @@ fn walk_inner(proc: &dyn ProcFs, options: &WalkOptions, cache: Option<&mut WalkP
     ancestry(&mut rows, &stats, &mut failed);
     nested(&mut rows);
     shared(&mut rows);
-    let main_seat: BTreeMap<i32, String> = rows.iter().filter(|r| !r.child).filter_map(|r| Some((r.pid, r.seat.clone()?))).collect();
+    // A seat name is one fleet home's: a harness of another home, or of one that did not read, is no process of a seat here.
+    // Its row says so in the seat's place, so no reader takes it for this home's seat, nor for a process no seat names.
+    let mut foreign: BTreeSet<i32> = BTreeSet::new();
+    for row in rows.iter_mut().filter(|r| !r.child) {
+        let (Some(why), Some(seat)) = (strangers.remove(&row.pid), row.seat.clone()) else { continue };
+        foreign.insert(row.pid);
+        match why {
+            None => {
+                row.seat = Some(format!("{seat} (another fleet home's)"));
+                census.other_homes.entry(seat).or_default().push(row.pid);
+            }
+            Some(why) => {
+                row.seat = Some(format!("{seat} (fleet home unproven)"));
+                census.homes_unproven.entry(seat).or_default().push((row.pid, why));
+            }
+        }
+    }
+    let main_seat: BTreeMap<i32, String> = rows.iter().filter(|r| !r.child && !foreign.contains(&r.pid)).filter_map(|r| Some((r.pid, r.seat.clone()?))).collect();
     for row in &rows {
-        let seat = if row.child { main_seat.get(&row.ppid) } else { row.seat.as_ref() };
+        let seat = main_seat.get(if row.child { &row.ppid } else { &row.pid });
         if let Some(seat) = seat.filter(|s| !s.is_empty()) {
             if !row.headless { census.by_seat.entry(seat.clone()).or_default().push(row.pid); }
         }

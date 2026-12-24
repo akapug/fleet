@@ -38,7 +38,7 @@ pub struct AttemptSample {
 }
 
 const BOOK: &str = "disk_write_rates";
-const SAMPLE: &str = "write_sample";
+pub(crate) const SAMPLE: &str = "write_sample";
 pub(crate) const CLAIM: &str = "write_reserved_bps";
 const SPEED: &str = "disk_speed";
 const DEVICE: &str = "hot_io";
@@ -549,6 +549,7 @@ mod tests {
             repo: "r".into(),
             kind: "build".into(),
             family: None,
+            tests: None,
         };
         p.learn(
             &mut snap.extra,

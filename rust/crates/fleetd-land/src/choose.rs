@@ -2,10 +2,10 @@
 //!
 //! What counts is what is known for any project without a tool of its own: which tests went red before, and on changes of
 //! the same files; which files a test read (the standing runner sees that); and what of the touched files stands in the
-//! test's name. Nothing is left out by it: the standing runner goes on through every due test behind the chosen ones.
+//! test's name. A test that is not chosen stays due for the standing runner (behind.rs), which reaches it as its cores allow.
 
 use crate::kinds::{Answer, Check, Fault, Oid, Place, Proof, TestId, Touched};
-use crate::log::{Entry, Event, Log};
+use crate::log::{Event, Log};
 use crate::seams::{Choice, Choose, Past, Picked};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -95,67 +95,6 @@ fn parse<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, Fault> {
     // fail-open-allow: it does not; the error goes to the caller with the path
     let bytes = std::fs::read(path).map_err(|e| fault(e.to_string()))?;
     serde_json::from_slice(&bytes).map_err(|e| fault(e.to_string()))
-}
-
-/// The reds of a log, one a commit, each with the files that commit touched. A commit that answered both ways says the test
-/// is unsteady and not the change bad.
-pub fn reds_of(rows: &[Entry]) -> Vec<Before> {
-    let mut touched: FastMap<&Oid, &BTreeSet<String>> = FastMap::default();
-    let mut failed: FastMap<&Oid, Vec<&TestId>> = FastMap::default();
-    for e in rows {
-        match &e.event {
-            Event::Landed(l) => {
-                touched.insert(&l.place.commit, &l.touched.paths);
-            }
-            Event::Answered(p) => {
-                if matches!(p.answer, Answer::Failed) {
-                    if let Check::Test(t) = &p.check {
-                        let list = failed.entry(&p.place.commit).or_default();
-                        if !list.contains(&t) {
-                            list.push(t);
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    if !failed.is_empty() {
-        for e in rows {
-            match &e.event {
-                Event::Answered(p) => {
-                    if matches!(p.answer, Answer::Passed) {
-                        if let Some(list) = failed.get_mut(&p.place.commit) {
-                            if let Check::Test(t) = &p.check {
-                                if let Some(pos) = list.iter().position(|x| *x == t) {
-                                    list.swap_remove(pos);
-                                }
-                            }
-                        }
-                    }
-                }
-                Event::PassedBatch(b) => {
-                    if let Some(list) = failed.get_mut(&b.place.commit) {
-                        for item in &b.tests {
-                            if let Some(pos) = list.iter().position(|x| *x == &item.test) {
-                                list.swap_remove(pos);
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    let mut out: Vec<(&TestId, &Oid)> = Vec::new();
-    for (c, list) in failed {
-        for t in list {
-            out.push((t, c));
-        }
-    }
-    out.sort_unstable();
-    let paths = |c: &Oid| touched.get(c).map_or_else(BTreeSet::new, |p| (*p).clone());
-    out.into_iter().map(|(t, c)| Before { test: t.clone(), paths: paths(c) }).collect()
 }
 
 struct Row {

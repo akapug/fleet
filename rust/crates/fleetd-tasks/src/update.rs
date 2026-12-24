@@ -488,7 +488,11 @@ pub(crate) fn update(
             let Some((row, note)) = label_fields(&current, &add, &remove, by, now, &why) else {
                 return Ok(Done::Unchanged(said("fab task update", &format!("unchanged {id}"))));
             };
-            (row, note, format!("updated {id}"))
+            // A row that joins his page is headed there by its title: its writer is told now when he cannot act on it.
+            let joins = add.iter().any(|l| fleetd_infra::owner_wait::is_wait_marker(l) || l == "owner-ask");
+            let told = joins.then(|| fleetd_infra::owner_wait::card_line_note(s(&current, "title"))).flatten()
+                .map(|n| format!("\n{n}\nChange it with: fab goal revise {id} --title TEXT")).unwrap_or_default();
+            (row, note, format!("updated {id}{told}"))
         } else {
             let rank = flag(&got.opts, "priority").unwrap_or_default();
             let held = obj(&current, "priority_because").map(|h| s(h, "because")).unwrap_or("");

@@ -555,7 +555,7 @@ pub fn compute(ref_: &str, repo: &Path, subject: &str, cfg: &Value) -> Result<Va
     let checklist_ref = &checklist;
     std::thread::scope(|scope| {
         for _ in 0..workers.min(jobs.len().max(1)) {
-            scope.spawn(move || loop {
+            scope.spawn(move || fleetd_infra::dutyio::fold("preread-reader", || loop {
                 let i = next_ref.fetch_add(1, Ordering::Relaxed);
                 let Some(job) = jobs_ref.get(i) else { break };
                 let reader = &readers_ref[job.reader];
@@ -587,7 +587,7 @@ pub fn compute(ref_: &str, repo: &Path, subject: &str, cfg: &Value) -> Result<Va
                         "why": why,
                     }))),
                 }
-            });
+            }));
         }
     });
     let mut drafts = drafts.into_inner().unwrap_or_else(|e| e.into_inner());

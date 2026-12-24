@@ -18,6 +18,9 @@ pub(crate) type GoSlot = Arc<crate::goallowance::FoldSlot>;
 /// gone); Err names why a seat's did not read.
 pub type AccountReader = Arc<dyn Fn(&[String]) -> BTreeMap<String, Result<(String, String), String>> + Send + Sync>;
 pub type LiveReader = Arc<dyn Fn(&[String]) -> BTreeMap<String, Result<String, String>> + Send + Sync>;
+/// The name of the computer a seat runs on, read off its own gate file (duty 2 `guest_node`), or why it did not read:
+/// `Ok(None)` per seat when the seat is no guest or its gate stands or names none.
+pub type NodeReader = Arc<dyn Fn(&[String]) -> BTreeMap<String, Result<Option<String>, String>> + Send + Sync>;
 /// How many helpers fleet itself runs for one seat now (duty 2 `headless_helpers_of`), or why it did not read.
 pub type HelpersReader = Arc<dyn Fn(&str) -> Result<i64, String> + Send + Sync>;
 pub type TaskReader = Arc<dyn Fn(&fleetd_tasks::Select<'_>) -> Result<Vec<Value>, String> + Send + Sync>;
@@ -36,6 +39,9 @@ pub struct Sources {
     pub helpers: Option<HelpersReader>,
     /// Each seat's verdict word (the board's live column).
     pub live: Option<LiveReader>,
+    /// The name of the computer a seat whose state word says it runs on another computer runs on (duty 2's guest gate
+    /// file): the board's `live_why` for such a seat. None means not bound on this front.
+    pub live_node: Option<NodeReader>,
     pub tasks: Option<TaskReader>,
     pub dispatch: Option<DispatchReader>,
     /// Each seat's owed inbox row count from duty 9 (`fleetd-chat`): None means not bound on this front.
@@ -339,7 +345,7 @@ fn assistant_call(state_root: &std::path::Path) -> Vec<String> {
 fn hookless_claims(call: &Verb, now: f64) -> Result<BTreeMap<String, i64>, String> {
     let path = fleetd_infra::claimsbook::path(call.state_root)
         .map_err(|why| format!("its claims ledger did not read ({why})"))?;
-    let bytes = match fleetd_infra::fs::read_regular(&path) {
+    let bytes = match fleetd_infra::filecache::read_bounded(&path, 16 << 20) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
         Err(e) => return Err(format!("its claims ledger did not read ({e})")),
@@ -461,26 +467,6 @@ pub(crate) fn serve_held(
     }
 }
 
-pub(crate) fn doc(call: &Verb, inputs: &Inputs, s: &Settings, all: bool) -> Result<Value, String> {
-    board(call, inputs, None, s, (None, all), None, None, None, None)
-}
-
-/// `doc` with the held slots and a stage notifier for a bounded worker (longtail's own board reader).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn doc_staged(
-    call: &Verb,
-    inputs: &Inputs,
-    shared: Option<crate::capacity::SharedRoundReads>,
-    s: &Settings,
-    all: bool,
-    usage_slot: Option<&std::sync::Mutex<Option<(fleetd_infra::ledger_resume::LedgerCursor, crate::usagefold::MinutesFold)>>>,
-    pace: Option<&Value>,
-    go_slot: Option<&crate::goallowance::FoldSlot>,
-    stage: Option<Stage<'_>>,
-) -> Result<Value, String> {
-    board(call, inputs, shared, s, (None, all), usage_slot, pace, go_slot, stage)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn board(
     call: &Verb,
@@ -568,6 +554,14 @@ fn board(
         }
         _ => Vec::new(),
     };
+    let dated_words: Vec<Value> = match &exemptions {
+        Ok(r) => r.dated.iter().map(|t| {
+            let mut row = t.to_json();
+            row.as_object_mut().map(|o| o.insert("line".into(), json!(t.line())));
+            row
+        }).collect(),
+        Err(_) => Vec::new(),
+    };
     let (th, burst_th) = (thresholds(s), burst_thresholds(s));
     // Each seat's tool mix and mood clause (fleetd_seats::toolmix, mood::ask_reads): over the seat-tools window, read
     // once per board, the mood history in one read for every seat.
@@ -584,6 +578,16 @@ fn board(
     let (mut projects, mut hidden, mut visible) = (BTreeMap::<String, Vec<Value>>::new(), BTreeMap::<String, i64>::new(), Vec::new());
     for seat in seats {
         let (word, live_why) = match live.as_ref().map(|l| l.get(seat.name.as_str()).cloned()) {
+            Some(Some(Ok(w))) if w.eq_ignore_ascii_case(fleetd_seats::state::ELSEWHERE) => {
+                let node = call.sources.live_node.as_ref()
+                    .and_then(|read| read(std::slice::from_ref(&seat.name)).remove(seat.name.as_str()));
+                let why = match node {
+                    Some(Ok(Some(node))) => Some(format!("it runs on {node}")),
+                    Some(Ok(None)) | None => None,
+                    Some(Err(why)) => Some(format!("its gate file would not say which computer: {why}")),
+                };
+                (Some(w), why)
+            }
             Some(Some(Ok(w))) => (Some(w), None),
             Some(Some(Err(why))) => (None, Some(why)),
             Some(None) | None => (None, Some(NOT_BOUND.to_owned())),
@@ -665,7 +669,13 @@ fn board(
     let publication = room.pools.as_ref().err().or(publication_why.as_ref()).map_or(Ok(()), |why| Err(why.as_str()));
     // A local seat's ceiling follows its engine's per-lane speed (crate::localmeter) where its meter file names it. The
     // meter file lives under HOME; the previous ceiling steps from `<state root>/.state` (crate::localmeter read_prev).
-    let ceilings = crate::localmeter::apply(crate::ceilings::seat_caps(&ceiling_seats, publication, &modes, &budgets, s),
+    let ceilings = crate::ceilings::apply_minute_lanes(
+        crate::ceilings::seat_caps(&ceiling_seats, publication, &modes, &budgets, s),
+        &ceiling_seats,
+        pace,
+        s,
+    );
+    let ceilings = crate::localmeter::apply(ceilings,
                                             &ceiling_seats, call.state_root,
                                             &std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default(), now, s);
     let publish_facts = want.is_none() && !all;
@@ -732,13 +742,13 @@ fn board(
         let ceiling = ceilings.get(name).cloned()
             .unwrap_or_else(|| crate::ceilings::Ceiling { why: Some(no_ceiling(word.as_deref())), ..Default::default() });
         let parked = memo.and_then(|m| m.waiting);
-        let parked_x = crate::ceilings::parked_x(s);
+        let parked_x = crate::ceilings::parked_x(s, Some(name), family.as_deref());
         let available = crate::ceilings::free_of(ceiling.cap, running, parked, parked_x);
         let uncapped = ceiling.fallback && lanes.is_none() && cap_why.is_none();
         let stalled: Option<String> = match &rested {
             Some(_) => None,
             None => match beacons.as_ref().and_then(|b| b.get(name)) {
-                Some(Some((verdict, _))) if verdict.eq_ignore_ascii_case("deaf") => Some("its beacon is down".to_owned()),
+                Some(Some((verdict, _))) if fleetd_seats::wake::beacon::unreachable(verdict, true) => Some("its beacon is down".to_owned()),
                 _ => None,
             },
         };
@@ -985,6 +995,10 @@ break-even is {even} (the raw reading's verdict stays beside it)", m.family, cra
     // Present only when a RED or lapsed seat word names a seat the board does not show: a board with none answers as before.
     if !exemptions_elsewhere.is_empty() {
         doc["exemptions_elsewhere"] = json!(exemptions_elsewhere);
+    }
+    // Present only when a dated word naming no seat ends soon or lapsed lately: a board with none answers as before.
+    if !dated_words.is_empty() {
+        doc["dated_words"] = json!(dated_words);
     }
     if want.is_none() && !all {
         crate::usagefold::publish_seat_facts(call.state_root, &doc, now, s, &|name| seat_models.get(name).cloned(), call.sources.accounts.as_ref());
@@ -1684,6 +1698,8 @@ fn lines(got: &Value, s: &Settings) -> Vec<String> {
                          said.join(", ")));
     }
     out.extend(strs(&got["exemptions_elsewhere"]).into_iter().map(|w| format!("  seat word on no board seat: {w}")));
+    out.extend(got["dated_words"].as_array().into_iter().flatten().filter_map(|r| r["line"].as_str()).map(str::to_owned)
+        .map(|w| format!("  dated word: {w}")));
     out.extend(strs(&got["unread"]).into_iter().map(|w| format!("  unread: {w}")));
     out
 }
@@ -2023,5 +2039,39 @@ mod no_ceiling_tests {
         assert_eq!(step_anchor(12, Some((10, t0)), dwell, t0 + 300.0), (12, t0 + 300.0));
         // A budget-bounded drop (10 -> 2 under lanes=6) clamps persisted step_from to 2 + 2 = 4.
         assert_eq!(persist_step(Some(2), (10, t0), Some(2)), Some((4, t0)));
+    }
+
+    /// danger: stuck: uncached hookless_claims re-reads the claims ledger on every capacity-board run
+    #[test]
+    fn hookless_claims_caches_settled_claims_book() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("g5-claims-cache-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(root.join(".state")).unwrap();
+        let path = fleetd_infra::claimsbook::path(&root).unwrap();
+        if let Some(p) = path.parent() { std::fs::create_dir_all(p).unwrap(); }
+        let mut book = serde_json::Map::new();
+        for i in 0..300 {
+            book.insert(format!("row-{i}"), serde_json::json!({"holder": "seat-a", "exp_wall": 2_000_000_000.0, "note": "x".repeat(80)}));
+        }
+        std::fs::write(&path, serde_json::Value::Object(book).to_string()).unwrap();
+
+        let _clock = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(5));
+        let sources = super::Sources::default();
+        let call = crate::Verb {
+            state_root: &root,
+            caller: Default::default(),
+            stdin: None,
+            now: 1_900_000_000.0,
+            sources: &sources,
+            deadline: None,
+        };
+        assert_eq!(super::hookless_claims(&call, 1_900_000_000.0).unwrap().get("seat-a"), Some(&300));
+        let r0 = fleetd_infra::proc::thread_read_bytes().unwrap();
+        for _ in 0..20 {
+            assert_eq!(super::hookless_claims(&call, 1_900_000_000.0).unwrap().get("seat-a"), Some(&300));
+        }
+        let dr = fleetd_infra::proc::thread_read_bytes().unwrap().saturating_sub(r0);
+        assert!(dr < 4096, "20 warm hookless_claims calls on settled claims book must hit filecache (< 4 KiB), read {dr} B");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

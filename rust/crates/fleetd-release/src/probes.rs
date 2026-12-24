@@ -9,10 +9,8 @@
 //!   `servicetier`, `start-rehearsal`).
 
 use crate::door::{Channel, DoorSettings, PreFlipGateReport, ProcSnapshot};
-use crate::follow::{FollowSettings, HandoverPreconditions, HandoverProbe};
 use crate::{validate_sha, ReleaseError, ReleaseSettings};
 use fleetd_infra::fs::read_regular;
-use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
@@ -254,10 +252,6 @@ fn collect_shas_from_text(
 /// Trait abstracting systemd user-unit queries so live runs use bounded `systemctl --user`
 /// and tests inject hermetic unit state without touching host systemd.
 pub trait UnitInspector {
-    /// Return `MainPID` for a systemd user unit, or `None` if inactive / `0`.
-    fn unit_main_pid(&self, unit: &str) -> Result<Option<u32>, ReleaseError>;
-    /// Return whether `systemctl --user daemon-reload` succeeds.
-    fn daemon_reload_ok(&self) -> Result<bool, ReleaseError>;
     /// Return currently active `fleet-call-*.scope` unit names.
     fn list_active_call_scopes(&self) -> Result<Vec<String>, ReleaseError>;
 }
@@ -301,15 +295,6 @@ impl Default for LinuxUnitInspector {
 }
 
 impl UnitInspector for LinuxUnitInspector {
-    fn unit_main_pid(&self, unit: &str) -> Result<Option<u32>, ReleaseError> {
-        if unit.is_empty() || unit.starts_with('-') || unit.bytes().any(|b| b <= 0x20 || b == 0x7f) {
-            return Err(ReleaseError::Usage(format!("invalid unit name {unit:?}")));
-        }
-        let (ok, stdout) = self.run_bounded(&["--user", "show", "-p", "MainPID", "--value", "--", unit])?;
-        Ok(if ok { stdout.trim().parse::<u32>().ok().filter(|&pid| pid > 0) } else { None })
-    }
-
-    fn daemon_reload_ok(&self) -> Result<bool, ReleaseError> { Ok(self.run_bounded(&["--user", "daemon-reload"])?.0) }
 
     fn list_active_call_scopes(&self) -> Result<Vec<String>, ReleaseError> {
         let (ok, stdout) = self.run_bounded(&["--user", "list-units", "--type=scope", "--state=active", "--plain", "--no-legend", "--no-pager", "fleet-call-*.scope"])?;
@@ -321,41 +306,6 @@ impl UnitInspector for LinuxUnitInspector {
 // ---------------------------------------------------------------------------
 // Real handover, drain-calls, and pre-flip gate probes
 // ---------------------------------------------------------------------------
-
-/// Schema of `<estate_root>/run/ready.json` written by the serving front.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReadyRecord {
-    pub pid: Option<u32>,
-    pub sha: Option<String>,
-    #[serde(default)]
-    pub ready: bool,
-    #[serde(default)]
-    pub handover_supported: bool,
-}
-
-/// Read `<estate_root>/<ready_file_rel>` if present and valid JSON.
-pub fn read_ready_record(estate_root: &Path, settings: &FollowSettings) -> Option<ReadyRecord> {
-    let bytes = read_regular(&estate_root.join(&settings.ready_file_rel)).ok()?;
-    serde_json::from_slice(&bytes).ok()
-}
-
-/// Probe real handover preconditions from `<estate_root>/run/ready.json` and `UnitInspector`.
-pub fn probe_handover_preconditions(estate_root: &Path, unit_name: &str, settings: &FollowSettings, inspector: &dyn UnitInspector) -> Result<HandoverPreconditions, ReleaseError> {
-    let ready = read_ready_record(estate_root, settings);
-    Ok(HandoverPreconditions {
-        handover_supported: ready.as_ref().is_some_and(|r| r.handover_supported),
-        ready_pid: ready.and_then(|r| r.pid),
-        active_main_pid: inspector.unit_main_pid(unit_name)?,
-        daemon_reload_ok: inspector.daemon_reload_ok()?,
-    })
-}
-
-/// Take one live handover poll observation from `run/ready.json` and `/proc/<pid>/cwd`.
-pub fn probe_handover_once(estate_root: &Path, proc_root: &Path, pid: u32, elapsed_secs: u64, settings: &FollowSettings) -> HandoverProbe {
-    let ready = read_ready_record(estate_root, settings);
-    let proc_cwd = fs::read_link(proc_root.join(pid.to_string()).join("cwd")).ok().map(|p| p.display().to_string());
-    HandoverProbe { elapsed_secs, ready_sha: ready.as_ref().and_then(|r| r.sha.clone()), ready_flag: ready.as_ref().is_some_and(|r| r.ready), proc_cwd }
-}
 
 /// Count currently active `fleet-call-*.scope` units via `UnitInspector`.
 pub fn count_active_call_scopes(inspector: &dyn UnitInspector) -> Result<usize, ReleaseError> {

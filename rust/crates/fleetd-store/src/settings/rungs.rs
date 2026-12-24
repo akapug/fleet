@@ -16,6 +16,35 @@ fn shipped(cat: &Catalog) -> Vec<&str> {
 /// Whether the catalog's default list holds `member`.
 pub fn is_shipped(cat: &Catalog, member: &str) -> bool { shipped(cat).contains(&member) }
 
+/// Every rule id shipped in `rules/files.txt` (`<stem>.ts`, excluding `.d.ts`, `_` -> `-`).
+pub fn shipped_rule_ids() -> Vec<String> {
+    const FILES: &str = include_str!("../../../../../rules/files.txt");
+    FILES
+        .lines()
+        .map(str::trim)
+        .filter_map(|f| f.strip_suffix(".ts"))
+        .filter(|stem| !stem.ends_with(".d") && !stem.is_empty())
+        .map(|stem| stem.replace('_', "-"))
+        .collect()
+}
+
+/// Whether `id` names a shipped rule file in `rules/files.txt`.
+pub fn has_rule(id: &str) -> bool {
+    shipped_rule_ids().iter().any(|r| r == id)
+}
+
+/// Every rung name in `words` that has no rule file in `rules/files.txt` (deduplicated, in order).
+pub fn unknown_rungs<'a>(words: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
+    let known = shipped_rule_ids();
+    let mut missing = Vec::new();
+    for word in words {
+        if !known.iter().any(|r| r == word) && !missing.contains(&word) {
+            missing.push(word);
+        }
+    }
+    missing
+}
+
 pub fn rungs_after(cat: &Catalog, current: &Value, member: &str, on: bool) -> Result<Value, String> {
     let shipped = shipped(cat);
     let later = shipped.iter().position(|d| *d == member).map_or(&[][..], |at| &shipped[at + 1..]);

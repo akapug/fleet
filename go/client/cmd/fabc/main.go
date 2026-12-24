@@ -137,7 +137,6 @@ func init() {
 		"node":           {help: asked(nodeUsage), run: cmdNode},
 		"book":           {help: asked(helpText), run: cmdBook},
 		"gc":             {help: asked(helpText), run: cmdGc},
-		"disk":           {help: asked(helpText), run: cmdDisk},
 		"wake":           {help: asked(helpText), run: cmdWake},
 		"sleep":          {help: asked(helpText), run: func(a []string) int { return cmdPower("sleep", a) }},
 		"down":           {help: asked(helpText), run: func(a []string) int { return cmdPower("down", a) }},
@@ -551,6 +550,7 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 	if err != nil {
 		return die(err.Error())
 	}
+	requires = append(excludeHosts(os.Getenv("FAB_REQUIRE")), requires...) // a list as FAB_EXCLUDE_HOSTS is one
 	volumes, argv, err := takeAll(argv, "--volume")
 	if err != nil {
 		return die(err.Error())
@@ -629,6 +629,13 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 	servedRef := ref
 	if _, _, carries := carrierRef(ref); carries {
 		servedRef = "" // the tip stays the checkout's own
+	}
+	sendNamed, argv, err := takeAll(argv, "--send")
+	if err != nil {
+		return die(err.Error())
+	}
+	if len(sendNamed) > 0 && servedRef != "" {
+		return die("fab: --send names a file git does not track, and --ref sends a commit: drop one. Nothing was submitted")
 	}
 	serves, err := servesWords(servesNamed, repoDir, servedRef)
 	if err != nil {
@@ -866,7 +873,7 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 		}
 	} else {
 		// One git start reads HEAD, its tree, the git dir and the shallow flag (fabd.SnapshotSafe).
-		tip, tree, err = fabd.SnapshotSafe(repoDir, fabd.Held(binding, project, repoID))
+		tip, tree, err = fabd.SnapshotSafe(repoDir, fabd.Held(binding, project, repoID), fabd.Sending{Named: sendNamed, Quiet: quiet})
 		if err != nil {
 			return die(err.Error())
 		}
@@ -1441,6 +1448,7 @@ const jobHelp = `usage: fab job VERB JOB [--project P]
                                    wait after SECONDS with exit 124 and one line that the job still runs; the
                                    follow goes on from there: fab job wait JOB again
   fab job log JOB                  its log (fab log JOB -n N prints the last N lines)
+  fab job log JOB [--offset N] --follow   its log from byte N on as it grows, to the job's end; exits with its result
   fab job log JOB --offset N [--bytes M]   the log file on its node from byte N, to N+M or its end
                                    (the stored log keeps only its last log.tail_bytes); --size prints its bytes
   fab job list [--limit N] [--before ROW] [--running]   this project's jobs, newest first; --running only the live

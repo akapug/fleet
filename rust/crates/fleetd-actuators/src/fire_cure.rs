@@ -97,13 +97,16 @@ pub trait Fab: Send + Sync {
 pub struct FabCli;
 
 /// The no of a red that somebody cured first.
-pub const TOO_LATE: &str = "main's red was over before this cure came to an end, so it came too late";
+pub const TOO_LATE: &str = "this red was over before this cure came to an end, so it came too late";
 /// What a red's author is promised: from the first request, a patch or a no within this.
 pub const ANSWER_S: u64 = 420;
 /// What of it is kept for the proof: of the last five, the slowest but one took 132 s.
 const PROOF_S: u64 = 140;
-/// Another look begins only while this much is left before that.
-const LOOK_S: u64 = 90;
+/// The least a request is sent for.
+const LOOK_S: u64 = 30;
+const LAST_S: u64 = 90;
+/// The last ask.
+const NO_LOOK: &str = "\n\nNo look is left. From what you saw, answer now with the diff, or with NO: and the cause you found, naming the file and line.";
 /// How long a proof may run: past its answer's time nobody waits for it.
 const REDS_WALL_MIN: u64 = ANSWER_S / 60;
 
@@ -121,10 +124,15 @@ pub fn job_id_in(text: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// A job record's state and its last attempt's exit.
+fn is_terminal_job_state(state: &str) -> bool {
+    matches!(state, "SUCCEEDED" | "FAILED" | "CANCELLED")
+}
+
+/// A job record's state and its terminal test exit: None while the job is still live (even when an earlier requeued attempt
+/// carries an exit code), when it was cancelled, or when Fab classified its failure as infrastructure.
 pub fn job_exit(job: &Value) -> (String, Option<i32>) {
     let state = job.get("state").and_then(Value::as_str).unwrap_or_default().to_owned();
-    let exit = job
+    let raw = job
         .get("attempts")
         .and_then(Value::as_array)
         .and_then(|a| a.last())
@@ -132,12 +140,17 @@ pub fn job_exit(job: &Value) -> (String, Option<i32>) {
         .and_then(Value::as_i64)
         .or_else(|| job.get("exit_code").and_then(Value::as_i64))
         .map(|c| c as i32);
+    let exit = match state.as_str() {
+        "SUCCEEDED" => raw.filter(|&c| c == 0),
+        "FAILED" if job.get("failure_class").and_then(Value::as_str) != Some("infra") => raw.filter(|&c| c != 0),
+        _ => None,
+    };
     (state, exit)
 }
 
-impl Fab for FabCli {
-    fn job(&self, job: &str) -> Option<Value> {
-        let got = run_bounded(Command::new("fab").args(["job", "get", job]), None, Duration::from_secs(60), 4 << 20).ok()?;
+impl FabCli {
+    fn job_with(&self, fab: &std::ffi::OsStr, job: &str) -> Option<Value> {
+        let got = run_bounded(Command::new(fab).args(["job", "get", job]), None, Duration::from_secs(60), 4 << 20).ok()?;
         if !got.ok() {
             return None;
         }
@@ -145,6 +158,58 @@ impl Fab for FabCli {
         let text = got.out_text();
         let at = if text.starts_with('{') { 0 } else { text.find("\n{")? + 1 };
         serde_json::from_str(&text[at..]).ok()
+    }
+
+    /// Runs one proof through `fab` (the `fab` binary on PATH in production, or a stub in tests).
+    pub fn prove_with(&self, fab: &std::ffi::OsStr, ask: &ProofAsk<'_>) -> Proved {
+        if ask.wait.is_zero() {
+            return Proved { said: "its cure's time is over before the proof started".into(), ..Proved::default() };
+        }
+        let until = std::time::Instant::now() + ask.wait;
+        let wall_min = ask.wait.as_secs().div_ceil(60).clamp(1, REDS_WALL_MIN);
+        let mut cmd = Command::new(fab);
+        cmd.arg("test").arg("--repo").arg(ask.repo).args(["--ref", ask.tip, "--key", &ask.key, "--detach", "--compiler-use", "rust", "--wall-min", &wall_min.to_string()]);
+        cmd.args(asks_of(ask));
+        if let Some(patch) = ask.patch {
+            cmd.arg("--patch").arg(patch);
+        }
+        cmd.arg("--").args(ask.argv).current_dir(ask.repo);
+        let submit_left = until.saturating_duration_since(std::time::Instant::now()).max(Duration::from_secs(1));
+        let submitted = match run_bounded(&mut cmd, None, submit_left, 1 << 20) {
+            Ok(got) => got,
+            Err(e) => return Proved { said: format!("fab test did not start: {e}"), ..Proved::default() },
+        };
+        let text = format!("{}{}", submitted.out_text(), submitted.err_text());
+        let Some(job) = job_id_in(&text) else {
+            return Proved { said: format!("fab test answered no job: {}", last_line(&text)), ..Proved::default() };
+        };
+        // Followed to its end (`fab job wait`); the verdict is the record's own exit, not the client's.
+        let wait_left = until.saturating_duration_since(std::time::Instant::now());
+        if !wait_left.is_zero() {
+            let _ = run_bounded(Command::new(fab).args(["job", "wait", &job]), None, wait_left, 1 << 20);
+        }
+        let cancel = |job: &str| {
+            let _ = run_bounded(Command::new(fab).args(["job", "cancel", job, "--reason", "its cure's time is over"]), None, Duration::from_secs(20), 1 << 20);
+        };
+        match self.job_with(fab, &job) {
+            Some(rec) => {
+                let (state, exit) = job_exit(&rec);
+                if !is_terminal_job_state(&state) {
+                    cancel(&job);
+                }
+                Proved { job, exit, said: state }
+            }
+            None => {
+                cancel(&job);
+                Proved { job, exit: None, said: "its record did not read after the wait".into() }
+            }
+        }
+    }
+}
+
+impl Fab for FabCli {
+    fn job(&self, job: &str) -> Option<Value> {
+        self.job_with(std::ffi::OsStr::new("fab"), job)
     }
 
     fn log(&self, job: &str) -> Option<String> {
@@ -157,35 +222,7 @@ impl Fab for FabCli {
     }
 
     fn prove(&self, ask: &ProofAsk<'_>) -> Proved {
-        let until = std::time::Instant::now() + ask.wait;
-        let left = || until.saturating_duration_since(std::time::Instant::now()).max(Duration::from_secs(5));
-        let mut cmd = Command::new("fab");
-        cmd.arg("test").arg("--repo").arg(ask.repo).args(["--ref", ask.tip, "--key", &ask.key, "--detach", "--compiler-use", "rust", "--wall-min", &REDS_WALL_MIN.to_string()]);
-        cmd.args(asks_of(ask));
-        if let Some(patch) = ask.patch {
-            cmd.arg("--patch").arg(patch);
-        }
-        cmd.arg("--").args(ask.argv).current_dir(ask.repo);
-        let submitted = match run_bounded(&mut cmd, None, left(), 1 << 20) {
-            Ok(got) => got,
-            Err(e) => return Proved { said: format!("fab test did not start: {e}"), ..Proved::default() },
-        };
-        let text = format!("{}{}", submitted.out_text(), submitted.err_text());
-        let Some(job) = job_id_in(&text) else {
-            return Proved { said: format!("fab test answered no job: {}", last_line(&text)), ..Proved::default() };
-        };
-        // Followed to its end (`fab job wait`); the verdict is the record's own exit, not the client's.
-        let _ = run_bounded(Command::new("fab").args(["job", "wait", &job]), None, left(), 1 << 20);
-        match self.job(&job) {
-            Some(rec) => {
-                let (state, exit) = job_exit(&rec);
-                if exit.is_none() {
-                    let _ = run_bounded(Command::new("fab").args(["job", "cancel", &job, "--reason", "its cure's time is over"]), None, Duration::from_secs(20), 1 << 20);
-                }
-                Proved { job, exit, said: state }
-            }
-            None => Proved { job, exit: None, said: "its record did not read after the wait".into() },
-        }
+        self.prove_with(std::ffi::OsStr::new("fab"), ask)
     }
 }
 
@@ -613,7 +650,7 @@ pub fn build_context(red: &LandRed, repo: &Path, log: Option<&str>) -> Context {
             continue;
         }
         let pat = format!("(fn|func) {name}\\b");
-        let Ok(hits) = git(repo, &["grep", "-n", "-E", &pat, &red.tip, "--", "rust", "go"], &[]) else { continue };
+        let Ok(hits) = git(repo, &["grep", "-n", "-E", &pat, &red.tip, "--", "*.rs", "*.go"], &[]) else { continue };
         let Some(hit) = hits.lines().next() else { continue };
         // <tip>:<path>:<line>:<text>
         let mut f = hit.splitn(4, ':');
@@ -1235,7 +1272,7 @@ pub fn reds_alone(red: &LandRed) -> Option<Vec<String>> {
     let plain = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '-'));
     let mut tests: BTreeMap<(String, String), Vec<&str>> = BTreeMap::new();
     let mut parts: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
-    let mut workspace = false;
+    let (mut workspace, mut beside) = (false, false);
     // A Go test, of a module or of checks: its program is a package's path, which no cargo target can be named.
     let mut others: Vec<String> = Vec::new();
     for id in &red.ids {
@@ -1245,6 +1282,8 @@ pub fn reds_alone(red: &LandRed) -> Option<Vec<String>> {
             match rest.strip_prefix("rust/crates/").filter(|p| plain(p)) {
                 Some(part) => { parts.insert(part); }
                 None if matches!(rest, "rust" | ".") => workspace = true,
+                // A file outside every part that some part reads (a ledger, a rule): the engine compiles them all for it.
+                None if !rest.starts_with("rust/") => beside = true,
                 None => return None,
             }
             continue;
@@ -1267,7 +1306,10 @@ pub fn reds_alone(red: &LandRed) -> Option<Vec<String>> {
     }
     let mut steps: Vec<String> = tests.iter().map(|((part, of), names)| format!("red_tests {part} '{of}' {}", names.join(" "))).collect();
     steps.append(&mut others);
-    if workspace {
+    if beside && !workspace && parts.is_empty() {
+        return None;
+    }
+    if workspace || beside {
         steps.push("cd rust && cargo check --locked --all-targets --workspace".to_owned());
     } else if !parts.is_empty() {
         let flags: String = parts.iter().map(|p| format!(" -p {p}")).collect();
@@ -1412,15 +1454,25 @@ pub fn cure(red: &LandRed, id: &str, env: &CureEnv<'_>) -> Verdict {
                 return kept(why.clone(), &first).unwrap_or(refused);
             }
         };
-        let within = left(PROOF_S);
-        if within < 10 {
+        let within = left(if last || refused { PROOF_S } else { PROOF_S + LAST_S });
+        // With no more time than that it answers from what it thought before.
+        let effort_now = if last && left(PROOF_S) < LAST_S + LOOK_S { EFFORTS.len() - 1 } else { effort };
+        if left(PROOF_S) < 10 {
             let why = first.unwrap_or_else(|| "a restart cut it".into());
             return Verdict::No(format!("no patch in the time this cure has. Its last word: {why}"));
         }
-        let answered = match step(&bridge, &env.url, &env.arm, &prompt, (most, within), EFFORTS[effort], id) {
+        let answered = match step(&bridge, &env.url, &env.arm, &prompt, (most, within.max(10)), EFFORTS[effort_now], id) {
             Ok(a) => a,
             Err(why) => {
                 note(home, id, "step", json!({"failure": why}));
+                // A look's request ran into the time of the last ask: that one is made now.
+                if !(last || refused) && (LOOK_S..=LAST_S).contains(&left(PROOF_S)) {
+                    last = true;
+                    round += 1;
+                    prompt.push_str(NO_LOOK);
+                    first = first.or(Some("it had no answer yet".into()));
+                    continue;
+                }
                 if left(PROOF_S) < 10 {
                     return Verdict::No(format!("the model had no answer in the time this cure has. Its last word: {}", first.as_deref().unwrap_or("none")));
                 }
@@ -1434,10 +1486,10 @@ pub fn cure(red: &LandRed, id: &str, env: &CureEnv<'_>) -> Verdict {
         note(home, id, "step", json!({
             "model": answered.get("model"), "asked": env.arm, "prompt_tokens": answered.get("prompt_tokens"),
             "completion_tokens": answered.get("completion_tokens"), "ms": answered.get("ms"), "finish": answered.get("finish"),
-            "effort": EFFORTS[effort],
+            "effort": EFFORTS[effort_now],
         }));
         // The whole answer went to thinking (4 of the first 13 replays): it answers at the next effort, from where it had got to.
-        if effort + 1 < EFFORTS.len() && text.trim().is_empty() && answered.get("finish").and_then(Value::as_str) == Some("length") {
+        if effort_now + 1 < EFFORTS.len() && text.trim().is_empty() && answered.get("finish").and_then(Value::as_str) == Some("length") {
             let thought = answered.get("thought").and_then(Value::as_str).unwrap_or_default();
             prompt.push_str(&format!("\n\nYou ran out of room while thinking. The end of your thinking was:\n{thought}\nAnswer now in one of the three forms."));
             effort += 1;
@@ -1456,7 +1508,7 @@ pub fn cure(red: &LandRed, id: &str, env: &CureEnv<'_>) -> Verdict {
                     // Git's own words go back to the model once more, while there is time for an answer.
                     Err(why) => {
                         let why = format!("{why}. {reason}");
-                        if refused || left(PROOF_S) < LOOK_S {
+                        if refused || left(PROOF_S) < LAST_S {
                             return Verdict::No(why);
                         }
                         refused = true;
@@ -1468,14 +1520,14 @@ pub fn cure(red: &LandRed, id: &str, env: &CureEnv<'_>) -> Verdict {
             }
             Answer::No(why, need) => {
                 let fresh: Vec<&String> = need.iter().filter(|n| !seen.contains(n)).take(4).collect();
-                if last || fresh.is_empty() || left(PROOF_S) < LOOK_S {
+                if last || fresh.is_empty() || left(PROOF_S) < LAST_S + LOOK_S {
                     // Asking for a look is no answer to an author: with no look left it says what it has, once.
-                    if need.is_empty() || last || left(PROOF_S) < LOOK_S / 3 {
+                    if need.is_empty() || last || left(PROOF_S) < LOOK_S {
                         return Verdict::No(format!("the model says no: {why}"));
                     }
                     last = true;
                     round += 1;
-                    prompt.push_str("\n\nNo look is left. From what you saw, answer now with the diff, or with NO: and the cause you found, naming the file and line.");
+                    prompt.push_str(NO_LOOK);
                     first = Some(why);
                     continue;
                 }
@@ -1489,12 +1541,17 @@ pub fn cure(red: &LandRed, id: &str, env: &CureEnv<'_>) -> Verdict {
             }
             Answer::Neither(said) => {
                 let why = format!("the model answered neither a patch nor a no: {said}");
-                if refused || left(PROOF_S) < LOOK_S {
+                if refused || left(PROOF_S) < LAST_S {
                     return Verdict::No(why);
                 }
                 refused = true;
                 round += 1;
-                prompt.push_str(&format!("\n\nYour last answer was in none of the three forms:\n{said}\nAnswer in one of them."));
+                let how = if text.contains("@@ ") {
+                    "It names no file. Give the same diff in one fenced block, its first lines --- a/PATH and +++ b/PATH with the file's path from the repository's root, then the hunks."
+                } else {
+                    "Answer in one of them."
+                };
+                prompt.push_str(&format!("\n\nYour last answer was in none of the three forms:\n{}\n{how}", cap(&text, 4000)));
                 first = Some(why);
             }
         }
@@ -1504,7 +1561,11 @@ pub fn cure(red: &LandRed, id: &str, env: &CureEnv<'_>) -> Verdict {
     }
     let wait = || Duration::from_secs(left(5));
     let patch = match with_lock(patch, &files, |patch, key, argv| {
-        let ask = ProofAsk { repo: &repo, tip: &red.tip, patch: Some(patch), key: format!("fire-{id}-{key}"), argv, since: red.at, small: true, wait: wait() };
+        let lock_wait = wait();
+        if lock_wait.is_zero() {
+            return Err("its cure's time is over before cargo could update Cargo.lock".into());
+        }
+        let ask = ProofAsk { repo: &repo, tip: &red.tip, patch: Some(patch), key: format!("fire-{id}-{key}"), argv, since: red.at, small: true, wait: lock_wait };
         let ran = env.fab.prove(&ask);
         note(home, id, "lock", json!({"job": ran.job, "exit": ran.exit, "said": ran.said}));
         let log = env.fab.log(&ran.job).unwrap_or_default();
@@ -1528,18 +1589,24 @@ pub fn cure(red: &LandRed, id: &str, env: &CureEnv<'_>) -> Verdict {
     // A key names one payload for ever, so it holds what is run: a cure begun again by a newer release asks another thing.
     let asked = fleetd_infra::crypto::sha256_hex(format!("{}\n{}", red.tip, argv.join("\n")).as_bytes());
     let key = |what: &str| format!("fire-{id}-{what}-{}", &asked[..8]);
-    let alone = ProofAsk { repo: &repo, tip: &red.tip, patch: None, key: key("red"), argv: &argv, since: red.at, small, wait: wait() };
-    let cured = ProofAsk { repo: &repo, tip: &red.tip, patch: Some(&patch_file), key: key(&format!("cure-{}", &sha[..12])), argv: &argv, since: red.at, small, wait: wait() };
+    let proof_wait = wait();
+    let alone = ProofAsk { repo: &repo, tip: &red.tip, patch: None, key: key("red"), argv: &argv, since: red.at, small, wait: proof_wait };
+    let cured = ProofAsk { repo: &repo, tip: &red.tip, patch: Some(&patch_file), key: key(&format!("cure-{}", &sha[..12])), argv: &argv, since: red.at, small, wait: proof_wait };
     let sure = judged.is_some() && !red.ids.is_empty() && red.ids.iter().all(|i| i.starts_with("types:")) && log.as_deref().is_some_and(|l| l.lines().any(short_error));
-    let (red_run, cure_run) = std::thread::scope(|s| {
-        let a = s.spawn(|| match (red.there, sure) {
-            (true, _) => Proved { job: red.job.clone(), exit: Some(1), said: "the landing engine's own runs of this head".into() },
-            (_, true) => Proved { job: red.job.clone(), exit: Some(1), said: "the engine's own run of this tree".into() },
-            _ => env.fab.prove(&alone),
-        });
-        let b = s.spawn(|| env.fab.prove(&cured));
-        (a.join().unwrap_or_default(), b.join().unwrap_or_default())
-    });
+    let (red_run, cure_run) = if proof_wait.is_zero() {
+        let expired = || Proved { said: "its cure's time is over before the proof started".into(), ..Proved::default() };
+        (expired(), expired())
+    } else {
+        std::thread::scope(|s| {
+            let a = s.spawn(|| fleetd_infra::dutyio::fold("fire-cure-prove-alone", || match (red.there, sure) {
+                (true, _) => Proved { job: red.job.clone(), exit: Some(1), said: "the landing engine's own runs of this head".into() },
+                (_, true) => Proved { job: red.job.clone(), exit: Some(1), said: "the engine's own run of this tree".into() },
+                _ => env.fab.prove(&alone),
+            }));
+            let b = s.spawn(|| fleetd_infra::dutyio::fold("fire-cure-prove-cured", || env.fab.prove(&cured)));
+            (a.join().unwrap_or_default(), b.join().unwrap_or_default())
+        })
+    };
     note(home, id, "proof", json!({
         "tip_alone": {"job": red_run.job, "exit": red_run.exit, "said": red_run.said},
         "with_patch": {"job": cure_run.job, "exit": cure_run.exit, "said": cure_run.said},
@@ -1579,9 +1646,13 @@ fn for_red(red: &LandRed) -> String {
 
 /// The first word to a red's author, before the model is asked. It holds nobody: the author's own cure comes in as ever.
 pub(crate) fn begun_text(red: &LandRed, by: u64) -> String {
+    format!("[FYI] cure-a-red: a cure is being tried for {}. Its answer, a patch or a no, comes by {}. Do other work until then; if you see the cure yourself, make it now, nothing waits for this one.", for_red(red), clock_of(by))
+}
+
+/// A time as its reader's clock shows it.
+pub(crate) fn clock_of(by: u64) -> String {
     let by = i64::try_from(by).unwrap_or_default();
-    let clock = fleetd_infra::time::Zone::load(Path::new("/usr/share/zoneinfo"), "America/Los_Angeles").map_or_else(|_| format!("{} UTC", fleetd_infra::time::Zone::utc().clock_12h(by)), |z| format!("{} PT", z.clock_12h(by)));
-    format!("[FYI] cure-a-red: a cure is being tried for {}. Its answer, a patch or a no, comes by {clock}. Do other work until then; if you see the cure yourself, make it now, nothing waits for this one.", for_red(red))
+    fleetd_infra::time::Zone::load(Path::new("/usr/share/zoneinfo"), "America/Los_Angeles").map_or_else(|_| format!("{} UTC", fleetd_infra::time::Zone::utc().clock_12h(by)), |z| format!("{} PT", z.clock_12h(by)))
 }
 
 /// How a patch comes in. The engine brings a change that went out back whole when its own branch is entered again; a new lane
@@ -1598,13 +1669,15 @@ fn way_in(red: &LandRed, patch_path: &Path) -> String {
     }
 }
 
-/// The one row the author is told: the proven patch with both jobs, or the plain no. An unready
+/// The one row the author is told: the proven patch with both jobs, which rings, or the plain no, which does not. An unready
 /// box tells nobody.
 pub fn verdict_text(red: &LandRed, verdict: &Verdict, patch_path: &Path) -> Option<String> {
     let about = for_red(red);
     match verdict {
+        // [ACT], and the patch's place first: a service's [FYI] row rings no seat, and a ring shows the first words alone.
         Verdict::Patch { patch, job, red_job } => Some(format!(
-            "[FYI] cure-a-red for {about}: a patch proven by Fab job {job} (the reds' own rerun, or the failing job's own command: your reds are gone on the tip plus this patch; the tip alone was red in {red_job}). It lands nothing: {}\n{FENCE}diff\n{}{FENCE}",
+            "[ACT] @{} cure-a-red: git apply {} cures {about}: a patch proven by Fab job {job} (the reds' own rerun, or the failing job's own command: your reds are gone on the tip plus this patch; the tip alone was red in {red_job}). It lands nothing: {}\n{FENCE}diff\n{}{FENCE}",
+            red.seat, patch_path.display(),
             way_in(red, patch_path),
             cap(patch, 6000)
         )),

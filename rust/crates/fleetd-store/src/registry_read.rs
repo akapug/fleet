@@ -7,6 +7,7 @@
 //! source movement, edit, truncation, or dependency move immediately invalidates and
 //! falls through to the fresh witness-checked merge.
 
+use crate::store_jit::FileSig;
 use fleetd_infra::crypto::sha1_hex;
 use fleetd_infra::fs;
 use fleetd_infra::pyjson::{loads_strict, PyJson};
@@ -39,6 +40,186 @@ impl std::fmt::Display for RegistryUnknown {
 }
 
 impl std::error::Error for RegistryUnknown {}
+
+
+pub fn empty_registry() -> PyJson {
+    PyJson::obj([("version", PyJson::int(1)), ("projects", PyJson::Object(Vec::new()))])
+}
+
+/// Why one strict layer read failed: a missing file is never an error (it reads as
+/// [`empty_registry`]), everything else is. Each caller maps this into its own refusal type.
+#[derive(Debug)]
+pub struct LayerError(pub String);
+
+impl std::fmt::Display for LayerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LayerError {}
+
+/// `lay.projection_raw()` / `lay.authored_raw()`: `_checked_value(pk.read_json(path, EMPTY, strict=True))`.
+pub fn read_layer(path: &Path) -> Result<PyJson, LayerError> {
+    let io_err = |e: std::io::Error| LayerError(format!("{}: {e}", fleetd_infra::unit_census::io_class(&e)));
+    let bytes = match fs::read_regular(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(empty_registry()),
+        Err(e) => return Err(io_err(e)),
+    };
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|e| LayerError(format!("UnicodeDecodeError: {e}")))?;
+    let doc = loads_strict(text)
+        .ok_or_else(|| LayerError("ValueError: registry JSON is invalid or has duplicate keys".to_string()))?;
+    checked_value(&doc).map_err(|e| LayerError(format!("ValueError: {e}")))?;
+    Ok(doc)
+}
+
+
+/// The projection population as one stat-keyed snapshot: the document's `projects` object, or why
+/// the projection could not be read. A snapshot is only ever served when the file's signature is
+/// unchanged since it was read, so a rewrite is read fresh on the next call.
+#[derive(Clone)]
+pub struct Projection {
+    projects: Arc<PyJson>,
+}
+
+impl Projection {
+    /// The `projects` object of `<state_root>/registry.json`, as one stat-keyed snapshot. The path is
+    /// read through [`fleetd_infra::fs::shared_target`], so a front's state root that carries the
+    /// registry as a file link reads the file the link names. An absent, dangling, unreadable or
+    /// malformed projection is [`ProjectionError`], never an empty population.
+    pub fn read(state_root: &Path) -> Result<Projection, ProjectionError> {
+        let named = state_root.join("registry.json");
+        let reg = fs::shared_target(&named).map_err(|e| ProjectionError::absent(&e))?;
+        let dangling = reg != named && std::fs::symlink_metadata(&reg).is_err();
+        let meta = if dangling { std::fs::symlink_metadata(&named) } else { std::fs::symlink_metadata(&reg) };
+        let Ok(meta) = meta else {
+            // absent (or not a file): the consumer decides what an absent registry means.
+            return Err(ProjectionError { kind: ProjectionFailure::Absent, why: "registry absent or not a file".to_string() });
+        };
+        if dangling || meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(ProjectionError {
+                kind: ProjectionFailure::Unreadable,
+                why: "registry path exists but cannot be opened (a dangling symlink)".to_string(),
+            });
+        }
+        let sig = FileSig::of(reg.clone(), &meta);
+        if let Some(hit) = projection_cache().lock().ok().and_then(|c| {
+            c.get(&reg)
+                .filter(|(old, _)| *old == sig)
+                .map(|(_, doc)| Projection { projects: Arc::clone(doc) })
+        }) {
+            return Ok(hit);
+        }
+        let raw = fs::read_regular(&reg).map_err(|e| ProjectionError {
+            kind: ProjectionFailure::Unreadable,
+            why: format!("{}: {e}", fleetd_infra::unit_census::io_class(&e)),
+        })?;
+        let text = std::str::from_utf8(&raw).map_err(|e| ProjectionError {
+            kind: ProjectionFailure::Unreadable,
+            why: format!("UnicodeDecodeError: {e}"),
+        })?;
+        let doc = loads_strict(text).ok_or_else(|| ProjectionError {
+            kind: ProjectionFailure::Malformed,
+            why: "registry JSON is invalid or has duplicate keys".to_string(),
+        })?;
+        let Some(projects) = field_pairs(&doc, "projects") else {
+            return Err(ProjectionError {
+                kind: ProjectionFailure::Malformed,
+                why: "projects is not an object".to_string(),
+            });
+        };
+        for (name, rec) in projects {
+            if !matches!(rec, PyJson::Object(_)) {
+                return Err(ProjectionError {
+                    kind: ProjectionFailure::Malformed,
+                    why: format!("project {} is not an object", fleetd_infra::text::repr(name)),
+                });
+            }
+        }
+        let projects = PyJson::Object(projects.to_vec());
+        // One open file is one coherent document; memoise it only under the signature it was read at,
+        // so a concurrent rewrite is read next call. Bounded; over the bound the first key is evicted.
+        if let Ok(mut cache) = projection_cache().lock() {
+            cache.remove(&reg);
+            while cache.len() >= MAX_PROJECTION_CACHE_ENTRIES {
+                let Some(oldest) = cache.iter().next().map(|(k, _)| k.clone()) else { break };
+                cache.remove(&oldest);
+            }
+            cache.insert(reg, (sig, Arc::new(projects.clone())));
+        }
+        Ok(Projection { projects: Arc::new(projects) })
+    }
+
+    /// The registered project records, in registry order: `(name, record)` pairs. This is the single
+    /// place the projection population is read into typed pairs; callers map it into their own type.
+    pub fn records(&self) -> Vec<(String, PyJson)> {
+        match &*self.projects {
+            PyJson::Object(pairs) => pairs.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The registered project keys, sorted. `store_coverage::project_lenses` answers exactly this.
+    pub fn keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self
+            .records()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        keys.sort();
+        keys
+    }
+}
+
+/// How a projection failed to read: absent (the name is not there), unreadable (it is there but
+/// cannot be opened), or malformed (it opened but is not a valid population). The consumer decides
+/// what each means; the read never collapses one into an empty population.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectionFailure {
+    Absent,
+    Unreadable,
+    Malformed,
+}
+
+/// Why the projection could not be read: never an empty population, the consumer decides what it means.
+#[derive(Debug)]
+pub struct ProjectionError {
+    pub kind: ProjectionFailure,
+    pub why: String,
+}
+
+impl ProjectionError {
+    fn absent(e: &std::io::Error) -> ProjectionError {
+        ProjectionError {
+            kind: ProjectionFailure::Absent,
+            why: format!("{}: {e}", fleetd_infra::unit_census::io_class(e)),
+        }
+    }
+}
+
+impl std::fmt::Display for ProjectionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
+impl std::error::Error for ProjectionError {}
+
+/// The projection read cache's entry bound: one stat-keyed snapshot per registry path.
+const MAX_PROJECTION_CACHE_ENTRIES: usize = 16;
+
+/// Process-wide, stat-keyed: `(registry.json path) -> (FileSig, projects object)`. A `BTreeMap` keyed
+/// by path so `remove`/`insert` are O(log n). A handful of registry paths share one process, so the
+/// bound is never met in practice; over it the first key is evicted.
+type ProjectionMap = BTreeMap<PathBuf, (FileSig, Arc<PyJson>)>;
+
+static PROJECTION_CACHE: OnceLock<Mutex<ProjectionMap>> = OnceLock::new();
+
+fn projection_cache() -> &'static Mutex<ProjectionMap> {
+    PROJECTION_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
 
 
 type Pairs = Vec<(String, PyJson)>;

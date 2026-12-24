@@ -194,7 +194,7 @@
         "fab release nightly status"
       ],
       "written_by": [],
-      "doc": "fabd/releaseverb.py owns every nightly spelling, including implicit status and the old --repo/--public/--trunk/--gh-repo/--target/--hub-dir/--timer flags. Identity-bound append-only evidence, keeper, mint, census and timer gates remain. This transfers no activation, promotion, certification or publication authority; scripts/deploy.py and staging/watch.py retain those doors. Unsupported spellings refuse here, never fall back."
+      "doc": "The front serves every spelling (fleetd-release argv.rs): follow, export, door and daily; nightly is refused by name. Unknown ones are refused, never handed on."
     },
     "fab-release-run": {
       "prefix": "fab release nightly run",
@@ -203,7 +203,7 @@
       "written_by": [
         "fab release nightly run"
       ],
-      "doc": "fabd/releaserun.py, through fabd/releaseverb.py: one night of fleet 0.1's trunk, fetched fresh."
+      "doc": "The front refuses it and names fab release daily, which prepares the next public release once a day and never publishes."
     },
     "fab-release-timer": {
       "prefix": "fab release nightly --install-timer",
@@ -212,7 +212,7 @@
       "written_by": [
         "fab release nightly --install-timer"
       ],
-      "doc": "fabd/releasetimer.py owns the explicit installer and build-host selection, preserving the existing user-timer unit names. The rendered timer runs `fab release nightly run --timer`, fleet 0.1's run (the fab-release-run domain), in the checkout the run selects. No source activation or release publication occurs here."
+      "doc": "The front refuses it and names fab release daily, which prepares the next public release once a day and never publishes."
     },
     "fab-scratch": {
       "prefix": "fab scratch",
@@ -1017,17 +1017,6 @@
       "written_by": [
         "fab gc"
       ]
-    },
-    "fab-disk": {
-      "prefix": "fab disk",
-      "writer": "new",
-      "reads": [
-        "fab disk"
-      ],
-      "written_by": [
-        "fab disk"
-      ],
-      "doc": "fabc's disk verb asks this node's own fabd: the door-rendered disk policy (scripts/fabd_node.py disk), its auto_apply arm, the last turn and report; --apply starts one pass, which acts only while disk.auto_apply arms it. fleet/639."
     },
     "fab-maint": {
       "prefix": "fab maint",
@@ -2122,13 +2111,6 @@
       "success_exit": 3,
       "doc": ""
     },
-    "release_follow": {
-      "unit": "fab-release-follow",
-      "argv": "releasefollow.argv",
-      "every": "releasefollow.every",
-      "spread": "releasefollow.spread",
-      "timeout_s": "releasefollow.timeout_s"
-    },
     "console_follow": {
       "unit": "fab-console-follow",
       "argv": "consolefollow.argv",
@@ -2148,6 +2130,13 @@
       "argv": "exportfollow.argv",
       "every": "exportfollow.every",
       "timeout_s": "exportfollow.timeout_s"
+    },
+    "release_daily": {
+      "unit": "fleet-release-daily",
+      "argv": "releasedaily.argv",
+      "at": "releasedaily.at",
+      "timeout_s": "releasedaily.timeout_s",
+      "doc": "Once a day the newest commit that may go out is made the candidate of the next public release (scripts/public-release candidate), and the room is told what is new. It never publishes."
     },
     "registry_publish": {
       "unit": "fleet-registry-publish",
@@ -2416,7 +2405,6 @@
     "fab compose": "new",
     "fab config": "new",
     "fab derive": "new",
-    "fab disk": "new",
     "fab dispatch": "new",
     "fab review": "new",
     "fab gate": "new",
@@ -2898,6 +2886,12 @@
       "successor": "no known successor in this release; legacy behavior remains unavailable",
       "provenance": "journal/2026-11-15-pr7-removals-no-owner-verbs-93.json; job 25b router measurement job_ef2ee50cecc815b074414883"
     },
+    "fab disk": {
+      "owner": "",
+      "why": "It asked the server's own disk policy, which moved to each node: a healthy server read as \"policy ABSENT\", and --apply had nothing to clean.",
+      "successor": "use fab gc HOST [DAYS] (FAB_GC_DRY=1 fab gc HOST only says what it would remove)",
+      "provenance": ""
+    },
     "fab forge-records": {
       "owner": "",
       "why": "Old no-owner spelling removed by pull 7; explanation only, never execution.",
@@ -3069,8 +3063,8 @@
     "fleet attribute": {
       "owner": "",
       "why": "Old no-owner spelling removed by pull 7; explanation only, never execution.",
-      "successor": "`fleet capacity tokens` reads tokens/month per credential from the token-cost record; `fleet burn` reads each family's spend and pace; `fleet creds` reads lands per seat over a window",
-      "provenance": "journal/2026-11-15-pr7-removals-no-owner-verbs-93.json; job 25b router measurement job_ef2ee50cecc815b074414883; successor measured by invocation on this tip"
+      "successor": "`fleet q cost` prices each seat's transcript spend; `fleet burn` reads each family's spend and pace; `fleet creds` reads lands per seat over a window",
+      "provenance": ""
     },
     "fleet box-weight": {
       "owner": "",

@@ -1,8 +1,8 @@
-//! H. What is on main and nobody of another model family has read.
+//! What is on main and nobody of another model family has read.
 //!
 //! It is counted from main and never from the lander: a change that came by the engine, by a plain push or by hand is owed a
 //! reading all the same. So no change to the lander can end the asking; it shows as a growing number instead. Nothing waits
-//! for this part, and it reminds nobody: a reader asks for the next change, holds it for a while, and says what it saw.
+//! for it, and it reminds nobody: a reader asks for the next change, holds it for a while, and says what it saw.
 //!
 //! Who has a change in hand and what a reader saw stand in the log, written by the one process that holds it (hands.rs). What
 //! is counted from outside it, each commit's facts and the verdicts given elsewhere, is kept in a file beside the log
@@ -50,6 +50,10 @@ pub struct Settings {
     /// Commits asked of git in one go, and how long one call may go on filling the record.
     pub at_once: usize,
     pub fill_ms: u64,
+    /// Landings outside the first rank that one UTC day samples for a whole reading, picked by a hash of the
+    /// project, the day and the commit so every asker sees the same ones. 0, or absent: none.
+    #[serde(default)]
+    pub sample_a_day: usize,
 }
 
 impl Settings {
@@ -111,6 +115,9 @@ pub enum Row {
         /// The engine's changes read in time, and of them those read by bare lines alone. None: not counted then.
         #[serde(default)]
         read_bare: Option<(usize, usize)>,
+        /// The draws of today and yesterday: (members, of them unread by another family) for each. None: no sample then.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sample: Option<(usize, usize, usize, usize)>,
     },
 }
 
@@ -140,6 +147,15 @@ pub fn names_file(words: &str) -> bool {
     };
     let found = words.to_lowercase().split_once("nothing found in ").is_some_and(|(_, file)| !file.trim().is_empty());
     found || words.split(|c: char| c.is_whitespace() || "(),;[]{}<>\"'`=".contains(c)).any(path)
+}
+
+/// Whether a verdict's word says something other than clean. A word the list does not know counts as a finding:
+/// a NO nobody named still keeps the day's sample whole.
+fn finding(word: &str) -> bool {
+    !matches!(
+        word.to_ascii_lowercase().as_str(),
+        "agreed" | "agree" | "concur" | "approve" | "read after" | "read-after" | "clean" | "lgtm" | "ok" | "okay" | "ship"
+    )
 }
 
 /// So near before or after its bare line a row of the same seat still says what the reading found.
@@ -192,12 +208,38 @@ pub struct Change {
     pub held: Option<(String, u64)>,
 }
 
+/// One landing of main, read or not: what a day's sample is drawn from. Only the first rank is owed a reading;
+/// of the rest a sample of the day is read whole instead, so the whole of it is kept here, not only the unread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Landing {
+    /// The change's tip: its name in the draw and in a finding.
+    pub id: Oid,
+    /// When it came to main. Its UTC day is the day it is sampled on.
+    pub came_ms: u64,
+    pub seat: String,
+    pub subject: String,
+    /// The kinds of danger the whole change touches.
+    pub dangers: BTreeSet<String>,
+    /// 0 is the first rank. The sample takes only the rest.
+    pub rank: usize,
+    /// Every commit it holds that was not taken out.
+    pub commits: Vec<Oid>,
+    /// The seats of another family that read it, first word of each. Empty while it is unread by another family.
+    pub read_by: Vec<String>,
+    /// When a reader first said other than clean of it. None: nothing found.
+    pub found_ms: Option<u64>,
+    /// Every commit of it was read by another family.
+    pub read: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct Count {
     /// Every change since the start, read or not.
     pub all: usize,
     /// The engine's first; then the riskiest first, in each rank the oldest first.
     pub unread: Vec<Change>,
+    /// Every landing since the start, read or not: the days' samples are drawn from these.
+    pub landings: Vec<Landing>,
     /// The engine's changes: read in time, read late or not yet though it is time, and those that still have time.
     pub in_time: usize,
     pub late: usize,
@@ -247,12 +289,19 @@ pub fn count(rows: &[Row], log: &[Entry], s: &Settings, now_ms: u64) -> Count {
     let mut read: Vec<Option<u64>> = vec![None; commits.len()];
     // The same without the bare readings. Only the count tells them apart: a bare reading is a reading.
     let mut opened = read.clone();
+    // Who of another family read each commit, and when a reader first said other than clean of it.
+    let mut read_by: Vec<BTreeSet<String>> = vec![BTreeSet::new(); commits.len()];
+    let mut found: Vec<Option<u64>> = vec![None; commits.len()];
     let bare = bare_reads(rows);
-    let mut says = |i: usize, family: Option<&str>, when: u64, typed: bool| {
+    let mut says = |i: usize, family: Option<&str>, when: u64, typed: bool, who: &str, finding: bool| {
         if family.is_some_and(|f| s.family(&commits[i].seat) != Some(f)) {
             read[i] = Some(read[i].map_or(when, |r| r.min(when)));
             if !typed {
                 opened[i] = Some(opened[i].map_or(when, |r| r.min(when)));
+            }
+            read_by[i].insert(who.split(' ').next().unwrap_or(who).to_owned());
+            if finding {
+                found[i] = Some(found[i].map_or(when, |f| f.min(when)));
             }
         }
     };
@@ -261,15 +310,16 @@ pub fn count(rows: &[Row], log: &[Entry], s: &Settings, now_ms: u64) -> Count {
         match &e.event {
             Event::Reading { change, by, until_ms, .. } => drop(held.insert(change, (by, *until_ms))),
             Event::ReadingOver { change, .. } => drop(held.remove(change)),
-            Event::ReadAfter { change, commits, by, .. } => {
+            Event::ReadAfter { change, commits, by, fix, why, .. } => {
                 held.remove(change);
-                commits.iter().filter_map(|c| at.get(c)).for_each(|i| says(*i, s.family(by), e.at_ms, false));
+                let finding = fix.is_some() || !why.trim().is_empty();
+                commits.iter().filter_map(|c| at.get(c)).for_each(|i| says(*i, s.family(by), e.at_ms, false, by, finding));
             }
             // One table of families for builder and reader: a seat record names some models by their seat.
             Event::Read { tip, by, .. } => {
                 let of = at.get(tip).and_then(|i| group[*i]);
                 let typed = bare.contains(&(by.split(' ').next().unwrap_or(by), tip.as_str()));
-                of.iter().flat_map(|g| &groups[*g]).for_each(|i| says(*i, s.family(by), e.at_ms, typed));
+                of.iter().flat_map(|g| &groups[*g]).for_each(|i| says(*i, s.family(by), e.at_ms, typed, by, false));
             }
             _ => {}
         }
@@ -285,14 +335,14 @@ pub fn count(rows: &[Row], log: &[Entry], s: &Settings, now_ms: u64) -> Count {
                     let last = tip.and_then(|t| group[t]);
                     saw.retain(|i| last.is_some() && group[*i] == last);
                 }
-                saw.into_iter().for_each(|i| says(i, s.family(&v.by), v.at_ms, false));
+                saw.into_iter().for_each(|i| says(i, s.family(&v.by), v.at_ms, false, &v.by, finding(&v.word)));
             }
             Row::Commit(_) | Row::ReadTo { .. } | Row::Said(_) | Row::Counted { .. } => {}
         }
     }
     let mut gone = vec![false; commits.len()];
     for (i, c) in commits.iter().enumerate() {
-        c.names.iter().filter_map(|n| starting(n)).for_each(|named| says(named, s.family(&c.seat), c.came_ms, false));
+        c.names.iter().filter_map(|n| starting(n)).for_each(|named| says(named, s.family(&c.seat), c.came_ms, false, &c.seat, false));
         if let Some(out) = c.reverts.as_ref().and_then(|r| at.get(r)) {
             (gone[i], gone[*out]) = (true, true);
         }
@@ -331,10 +381,7 @@ pub fn count(rows: &[Row], log: &[Entry], s: &Settings, now_ms: u64) -> Count {
     }
 
     let hit = |path: &str, patterns: &[crate::danger::Pattern]| patterns.iter().any(|p| glob_matches(path, p.as_str()));
-    for g in &groups {
-        let left: Vec<&Commit> = g.iter().filter(|i| read[**i].is_none() && !gone[**i]).map(|i| commits[*i]).collect();
-        let (Some(last), false) = (g.last().map(|i| commits[*i]), left.is_empty()) else { continue };
-        let files: Vec<&(String, u64)> = left.iter().flat_map(|c| &c.files).filter(|(path, _)| !hit(path, &s.last)).collect();
+    let dangers_of = |files: &[&(String, u64)]| {
         let (mut dangers, mut rank) = (BTreeSet::new(), s.first.len() + usize::from(files.is_empty()));
         for (r, kinds) in s.first.iter().enumerate() {
             for (kind, _) in kinds.iter().filter(|(_, patterns)| files.iter().any(|(path, _)| hit(path, patterns))) {
@@ -342,6 +389,36 @@ pub fn count(rows: &[Row], log: &[Entry], s: &Settings, now_ms: u64) -> Count {
                 rank = rank.min(r);
             }
         }
+        (dangers, rank)
+    };
+    for g in &groups {
+        let alive: Vec<usize> = g.iter().copied().filter(|i| !gone[*i]).collect();
+        let Some(&tip) = g.last() else { continue };
+        if alive.is_empty() {
+            continue;
+        }
+        let last = commits[tip];
+        // The whole change, read or not: a day's sample is drawn from these, so its rank is of all of it.
+        let every: Vec<&(String, u64)> = alive.iter().flat_map(|i| &commits[*i].files).filter(|(path, _)| !hit(path, &s.last)).collect();
+        let (dangers, rank) = dangers_of(&every);
+        out.landings.push(Landing {
+            id: last.id.clone(),
+            came_ms: last.came_ms,
+            seat: last.seat.clone(),
+            subject: last.subject.clone(),
+            dangers,
+            rank,
+            commits: alive.iter().map(|i| commits[*i].id.clone()).collect(),
+            read_by: alive.iter().flat_map(|i| read_by[*i].iter().cloned()).collect::<BTreeSet<_>>().into_iter().collect(),
+            found_ms: alive.iter().filter_map(|i| found[*i]).min(),
+            read: alive.iter().all(|i| read[*i].is_some()),
+        });
+        let left: Vec<&Commit> = g.iter().filter(|i| read[**i].is_none() && !gone[**i]).map(|i| commits[*i]).collect();
+        if left.is_empty() {
+            continue;
+        }
+        let files: Vec<&(String, u64)> = left.iter().flat_map(|c| &c.files).filter(|(path, _)| !hit(path, &s.last)).collect();
+        let (dangers, rank) = dangers_of(&files);
         out.unread.push(Change {
             id: last.id.clone(),
             came_ms: last.came_ms,
@@ -359,14 +436,104 @@ pub fn count(rows: &[Row], log: &[Entry], s: &Settings, now_ms: u64) -> Count {
     out
 }
 
+/// One UTC day in milliseconds.
+const DAY_MS: u64 = 86_400_000;
+
+/// The UTC day a moment falls on.
+fn day(ms: u64) -> u64 {
+    ms / DAY_MS
+}
+
+/// Where a landing stands in its day's draw: a hash of the project, the day and the commit, the same in every
+/// process and for every seat that asks. FNV-1a, so nothing is kept and nothing is drawn at random.
+fn draw_key(project: &str, day: u64, commit: &Oid) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut feed = |bytes: &[u8]| {
+        for b in bytes {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    feed(project.as_bytes());
+    feed(&day.to_le_bytes());
+    feed(commit.as_str().as_bytes());
+    h
+}
+
+/// A day's draw: the landings of that UTC day outside the first rank, in draw order, the first `n`.
+fn drawn<'a>(project: &str, day: u64, of_day: &[&'a Landing], n: usize) -> Vec<&'a Landing> {
+    let mut all: Vec<(u64, &Landing)> = of_day.iter().filter(|l| l.rank != 0).map(|l| (draw_key(project, day, &l.id), *l)).collect();
+    all.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.id.as_str().cmp(b.1.id.as_str())));
+    all.into_iter().take(n).map(|(_, l)| l).collect()
+}
+
+/// How many a day draws after the shrink: half for every three days in a row whose sample was read whole with
+/// nothing found, never under five, and whole again at the first finding.
+fn draw_size(sample_a_day: usize, clean_days: usize) -> usize {
+    sample_a_day.checked_shr((clean_days / 3).min(usize::BITS as usize - 1) as u32).unwrap_or(0).max(5).min(sample_a_day)
+}
+
+/// What the sample says: the draws of today and yesterday, and the reads and findings of the last week's draws.
+#[derive(Debug, Default)]
+pub struct Sample<'a> {
+    /// Today's draw, in draw order.
+    pub today: Vec<&'a Landing>,
+    /// Yesterday's.
+    pub yesterday: Vec<&'a Landing>,
+    /// Of the draws of the last seven days: read whole by another family, and with a finding.
+    pub week_read: usize,
+    pub week_found: usize,
+}
+
+/// The sample for `project` as of `now_ms`: today and yesterday by the UTC day, the same draw for every asker.
+/// The size each day drew at is computed from the days before it, from the record, never kept.
+pub fn sample<'a>(count: &'a Count, s: &Settings, project: &str, now_ms: u64) -> Sample<'a> {
+    let mut out = Sample::default();
+    if s.sample_a_day == 0 {
+        return out;
+    }
+    let today = day(now_ms);
+    let mut of_day: BTreeMap<u64, Vec<&Landing>> = BTreeMap::new();
+    for l in &count.landings {
+        of_day.entry(day(l.came_ms)).or_default().push(l);
+    }
+    // Each day's draw size follows the clean days before it: three in a row read whole with nothing found halves
+    // it, and one finding anywhere in the run brings it back to whole.
+    let mut clean = 0usize;
+    let mut sizes: BTreeMap<u64, usize> = BTreeMap::new();
+    let empty: &[&Landing] = &[];
+    let members = |d: u64, n: usize| drawn(project, d, of_day.get(&d).map_or(empty, Vec::as_slice), n);
+    if let Some(&first) = of_day.keys().next() {
+        for d in first..=today {
+            let n = draw_size(s.sample_a_day, clean);
+            sizes.insert(d, n);
+            // A day is clean only when its draw was read whole with nothing found: a day that drew nothing was not
+            // read at all, so it breaks the run of three just as a finding does.
+            let drawn_today = members(d, n);
+            clean = if !drawn_today.is_empty() && drawn_today.iter().all(|l| l.read && l.found_ms.is_none()) { clean + 1 } else { 0 };
+        }
+    }
+    out.today = members(today, sizes.get(&today).copied().unwrap_or(s.sample_a_day));
+    let yesterday = today.saturating_sub(1);
+    out.yesterday = members(yesterday, sizes.get(&yesterday).copied().unwrap_or(s.sample_a_day));
+    for d in today.saturating_sub(6)..=today {
+        for l in members(d, sizes.get(&d).copied().unwrap_or(s.sample_a_day)) {
+            out.week_read += usize::from(l.read);
+            out.week_found += usize::from(l.found_ms.is_some());
+        }
+    }
+    out
+}
+
 /// What this reader may be given, in order: never a change of its own family.
 pub fn offers(count: &Count, s: &Settings, reader: &str) -> Result<Vec<Offer>, Fault> {
     let family = s.family(reader).ok_or_else(|| Fault(format!("the family of {reader:?} is not known. Next: name it in unread.families of the project's settings")))?;
     Ok(count.unread.iter().filter(|c| s.family(&c.seat) != Some(family)).map(|c| (c.id.clone(), c.commits.clone())).collect())
 }
 
-/// The one line for the board.
-pub fn line(count: &Count, s: &Settings, now_ms: u64) -> String {
+/// The one line for the board. Only the first rank is owed a reading and the rest is a sample of the day, so the
+/// line names those two numbers and never a total: "unread, 1,476 of 2,410" is no debt and is not shown as one.
+pub fn line(count: &Count, s: &Settings, project: &str, now_ms: u64) -> String {
     let hours = |c: &Change| now_ms.saturating_sub(c.came_ms) as f64 / 3_600_000.0;
     let dangers = s.first.len();
     let oldest = |it: &mut dyn Iterator<Item = &Change>| it.map(hours).fold(None, |a: Option<f64>, h| Some(a.map_or(h, |a| a.max(h)))).map_or(String::new(), |h| format!(", the oldest {h:.1} h"));
@@ -379,5 +546,22 @@ pub fn line(count: &Count, s: &Settings, now_ms: u64) -> String {
         .collect();
     let in_hand = count.unread.iter().filter(|c| c.held.is_some()).count();
     let engine = format!("landings in the log: {} read within {} min, of them bare {}, {} late, {} not due yet", count.in_time, s.due_ms / 60_000, count.bare, count.late, count.not_due);
-    format!("{engine}; unread by another family: {} of {} changes{}; {}; {in_hand} in hand", count.unread.len(), count.all, oldest(&mut count.unread.iter()), per_rank.join("; "))
+    let first = count.unread.iter().filter(|c| c.rank == 0).count();
+    let oldest_first = oldest(&mut count.unread.iter().filter(|c| c.rank == 0));
+    let sample = sample(count, s, project, now_ms);
+    let unread_of = |of: &[&Landing]| of.iter().filter(|l| !l.read).count();
+    let sampled = if s.sample_a_day == 0 {
+        String::new()
+    } else {
+        format!(
+            "; sample today {} of {} unread, yesterday {} of {}; last 7 days: read {}, found {}",
+            unread_of(&sample.today),
+            sample.today.len(),
+            unread_of(&sample.yesterday),
+            sample.yesterday.len(),
+            sample.week_read,
+            sample.week_found
+        )
+    };
+    format!("{engine}; first rank unread: {first}{oldest_first}; {}; {in_hand} in hand{sampled}", per_rank.join("; "))
 }

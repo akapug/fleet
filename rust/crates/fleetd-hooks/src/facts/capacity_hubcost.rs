@@ -18,7 +18,7 @@ use fleetd_infra::fs::read_regular;
 use fleetd_infra::time::UtcTimestamp;
 use serde_json::{json, Map, Value};
 
-use super::git::{find_git_dir, git_common_dir};
+use super::git::{find_checkout, git_common_dir};
 use super::{realpath, LiveFactContext, LiveReader};
 
 /// The hub-cost, capacity, stack, team, plan-pace, proxy, subagent-cap and family-lanes readers, by fact name
@@ -51,7 +51,7 @@ pub(crate) static READERS: &[(&str, LiveReader)] = &[
     ("planpace.tokens", |c, _| fresh_planpace(c).and_then(|d| d.get("tokens").cloned()).ok_or_else(|| UNWIRED_PACE.into())),
     ("planpace.error_pressure", |c, _| fresh_planpace(c).and_then(|d| d.get("error_pressure").cloned()).ok_or_else(|| UNWIRED_PACE.into())),
     // Duty 10's census (fleetd-planner census.rs) says whether a message wakes a finished helper; unwired, none is known to.
-    ("subagents.resumes", |_, _| Ok(Value::Bool(false))), ("subagents.live", |_, _| Ok(unwired_census())),
+    ("subagents.resumes", |_, _| Ok(Value::Bool(false))), ("subagents.live", |_, _| Ok(unwired_census())), ("subagents.full", |_, _| Ok(Value::Null)),
     ("subagent_cap.qualification", |c, a| Ok(cap_fact(c, a, "qualification"))),
     ("subagent_cap.limit", |c, a| Ok(cap_fact(c, a, "limit"))),
     ("familylanes.share", |c, a| Ok(cap_share(c, a))),
@@ -142,10 +142,9 @@ fn git_index_entry_count(index_path: &Path) -> u64 {
 fn read_hubcost_tree(_: &LiveFactContext, args: &Value) -> Result<Value, String> {
     let dir = args.as_str().unwrap_or("");
     if !dir.starts_with('/') { return Ok(json!({ "root": null, "files": 0, "repo": null })); }
-    let Some(gitdir) = find_git_dir(&realpath(dir).unwrap_or_else(|_| dir.to_string())) else {
+    let Some((root, gitdir)) = find_checkout(&realpath(dir).unwrap_or_else(|_| dir.to_string())) else {
         return Ok(json!({ "root": null, "files": 0, "repo": null }));
     };
-    let root = Path::new(&gitdir).parent().and_then(Path::to_str).map(str::to_string);
     let files = git_index_entry_count(&Path::new(&gitdir).join("index"));
     Ok(json!({ "root": root, "files": files, "repo": &sha256_hex(git_common_dir(&gitdir).as_bytes())[..16] }))
 }
@@ -568,7 +567,7 @@ const CAP_SNAPSHOT_VERSION: i64 = 1;
 const CAP_SNAPSHOT_SETTINGS_KEYS: &[&str] = &[
     "capacity.one_ceiling", "capacity.provider_families", "clock.zone", "seats.native_family",
     "subagent_cap.by_family", "subagent_cap.ceiling", "subagent_cap.declared_uncapped_width", "subagent_cap.default",
-    "subagent_cap.family_lanes", "subagent_cap.family_lanes_derive_s",
+    "subagent_cap.family_lanes",
 ];
 
 fn cap_settings_and_fp(settings: &BTreeMap<String, Value>) -> (Map<String, Value>, String) {
@@ -810,8 +809,6 @@ fn cap_share(ctx: &LiveFactContext, args: &Value) -> Value {
 }
 
 type EnabledEntry = (Option<FileStamp>, Option<bool>);
-type SeatNameMap = BTreeMap<PathBuf, (FileStamp, String)>;
-type SeatDirCache = BTreeMap<PathBuf, SeatNameMap>;
 
 fn publish_enabled(global_dir: &Path, settings: &BTreeMap<String, Value>) -> bool {
     static CACHE: OnceLock<Mutex<BTreeMap<PathBuf, EnabledEntry>>> = OnceLock::new();
@@ -847,62 +844,6 @@ fn publish_enabled(global_dir: &Path, settings: &BTreeMap<String, Value>) -> boo
     settings.get(SNAP_ENABLED_KEY).and_then(Value::as_bool).unwrap_or(true)
 }
 
-fn seat_names_cached(seats_dir: &Path) -> Vec<String> {
-    static CACHE: OnceLock<Mutex<SeatDirCache>> = OnceLock::new();
-    let Ok(rd) = fs::read_dir(seats_dir) else {
-        return Vec::new();
-    };
-    let mut live_paths = Vec::new();
-    for ent in rd.flatten() {
-        let p = ent.path();
-        if p.extension().and_then(|s| s.to_str()) != Some("json") {
-            continue;
-        }
-        live_paths.push(p);
-    }
-    let mut out = Vec::with_capacity(live_paths.len());
-    let mut live_set = BTreeSet::new();
-    let mut updates: Vec<(PathBuf, FileStamp, String)> = Vec::new();
-    for p in live_paths {
-        let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else { continue };
-        live_set.insert(p.clone());
-        let stat = fleetd_infra::filecache::settled_file(&p);
-        if let Some((stamp, true)) = stat {
-            let hit = {
-                let guard = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
-                guard
-                    .get(seats_dir)
-                    .and_then(|m| m.get(&p))
-                    .filter(|(s, _)| *s == stamp)
-                    .map(|(_, name)| name.clone())
-            };
-            if let Some(name) = hit {
-                out.push(name);
-                continue;
-            }
-        }
-        let name = read_snapshot_file(&p)
-            .and_then(|d| d.get("name").and_then(Value::as_str).map(str::to_string))
-            .unwrap_or_else(|| stem.to_string());
-        if let Some((stamp, true)) = stat {
-            updates.push((p, stamp, name.clone()));
-        }
-        out.push(name);
-    }
-    let mut guard = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
-    if guard.len() >= 16 && !guard.contains_key(seats_dir) {
-        if let Some(oldest) = guard.keys().next().cloned() {
-            guard.remove(&oldest);
-        }
-    }
-    let entry = guard.entry(seats_dir.to_path_buf()).or_default();
-    entry.retain(|p, _| live_set.contains(p));
-    for (p, stamp, name) in updates {
-        entry.insert(p, (stamp, name));
-    }
-    out
-}
-
 // writes: fleet's own
 fn publish_rulehost_snapshots(global_dir: &Path, settings: &BTreeMap<String, Value>, now: f64) {
     let dir = global_dir.join(".state/rulehost");
@@ -936,7 +877,8 @@ fn publish_rulehost_snapshots(global_dir: &Path, settings: &BTreeMap<String, Val
     if cap_pub_at.is_none_or(|t| now >= t) {
         let cap = settings.get("subagent_cap.default").and_then(Value::as_u64).unwrap_or(1);
         let mut updates = BTreeMap::new();
-        for name in seat_names_cached(&global_dir.join("seats")) {
+        let register = fleetd_seats::record::Register::new(global_dir.join("fleetd-front/seats"), global_dir.join("seats"));
+        for name in register.own_names().unwrap_or_default() {
             let mut entry = Map::new();
             entry.insert("qualification".into(), json!({ "cap": cap, "basis": "default", "why": "resident look clock", "source": "subagent_cap.default" }));
             entry.insert("limit".into(), json!({ "limit": cap, "source": "subagent_cap.default" }));
@@ -2081,43 +2023,25 @@ mod cap_snapshot_tests {
 
         let _ = fs::remove_dir_all(&global);
     }
+}
+
+#[cfg(test)]
+mod live_register_tests {
+    use super::*;
 
     #[test]
-    fn seat_names_cache_skips_settled_rereads_and_invalidates_on_change() {
-        let dir = std::env::temp_dir().join(format!("hubcost-seat-names-cache-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let seats = dir.join("seats");
-        fs::create_dir_all(&seats).unwrap();
-        let alpha = seats.join("alpha.json");
-        let pad = "p".repeat(64 * 1024);
-        fs::write(&alpha, json!({"name": "alpha-seat", "pad": pad}).to_string()).unwrap();
-
-        let _clock = fleetd_infra::time::advance_test_clock(Duration::from_secs(5));
-        let first = seat_names_cached(&seats);
-        assert_eq!(first, vec!["alpha-seat".to_string()]);
-
-        // Settled second read must hit the stat cache (zero file bytes read for the 64 KiB seat json).
-        let read_rchar = || -> u64 {
-            fs::read_to_string("/proc/thread-self/io")
-                .ok()
-                .and_then(|s| s.lines().find_map(|l| l.strip_prefix("rchar:")?.trim().parse().ok()))
-                .unwrap_or(0)
-        };
-        let r0 = read_rchar();
-        let second = seat_names_cached(&seats);
-        let r1 = read_rchar();
-        assert_eq!(second, vec!["alpha-seat".to_string()]);
-        assert!(
-            r1.saturating_sub(r0) < 16 * 1024,
-            "settled seat_names_cached re-read the 64 KiB seat file: delta={} B",
-            r1.saturating_sub(r0)
-        );
-
-        // Editing the seat file invalidates immediately.
-        fs::write(&alpha, json!({"name": "alpha-renamed"}).to_string()).unwrap();
-        let third = seat_names_cached(&seats);
-        assert_eq!(third, vec!["alpha-renamed".to_string()]);
-
-        let _ = fs::remove_dir_all(&dir);
+    fn the_cap_snapshot_lists_the_live_register_and_no_frozen_record() {
+        let global = std::env::temp_dir().join(format!("frozen-records-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&global);
+        let (live, old) = (global.join("fleetd-front/seats"), global.join("seats"));
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(live.join("livealone.json"), r#"{"seat":"livealone"}"#).unwrap();
+        std::fs::write(old.join("frozenalone.json"), r#"{"seat":"frozenalone","session":"other"}"#).unwrap();
+        publish_rulehost_snapshots(&global, &BTreeMap::new(), 1_000.0);
+        let doc = read_snapshot_file(&global.join(".state/rulehost/subagent-cap-snapshot.json")).expect("a snapshot");
+        let names: Vec<&String> = doc["seats"].as_object().expect("seats").keys().collect();
+        assert_eq!(names, ["livealone"]);
+        let _ = std::fs::remove_dir_all(&global);
     }
 }

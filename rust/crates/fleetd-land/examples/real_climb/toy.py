@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
 """The landing process itself at a speed no real project of ours has: toy.py FLEET_LAND_BINARY RUNGS_JSON
 
-RUNGS_JSON: a list of {"rate": an hour, "minutes": 15, "rooms": 8, "push_ms": 0, "compact_log": false, "door": {..}}. The clock, Git, the log on the disk, the orders,
+RUNGS_JSON: a list of {"rate": an hour, "minutes": 15, "rooms": 8, "push_ms": 0, "compact_log": false, "door": {..}, "follow": {"lowest", "highest", "cores"}}. The clock, Git, the log on the disk, the orders,
 the checks and the tests are real, the project is not: AREAS folders of one Python module and one test each. The type check
 compiles every module, which takes a second or two. Each change writes one line that no other writes, and no neighbour of
 one, so all of them join; CLASH of them write the very line of one before them, and only these may be refused for a clash. BAD
 are planted, half with a line that does not compile, half with one that only the area's test sees. push_ms is ACTED: how
 long main's address takes to answer a push, for one that is not on this box.
+
+With "layer_s" the length of a check is ACTED too, and it is like that of a project whose parts are built on one another: each
+area stands in one of LAYERS layers, a room builds again the lowest one that changed and all above it, layer_s seconds each,
+and the first layer with an error ends the check and hides what is wrong above it. "asked_at": the second at which each change
+comes, instead of rate. "areas", "bad", "clash" stand for AREAS, BAD and CLASH; "by_test": how many of the bad only a test sees.
 """
 import collections
 import gzip
@@ -42,6 +47,29 @@ for _ in range(7):
         break
 sys.exit(bad)
 """
+LAYERS = 8
+LAYERED = r"""
+import glob, hashlib, os, sys, time
+kept, below = os.path.join(os.environ["CARGO_TARGET_DIR"], "layers"), hashlib.sha256()
+os.makedirs(kept, exist_ok=True)
+for layer in range(LAYERS):
+    wrong = []
+    for path in sorted(p for p in glob.glob("a*/m.py") if int(p[1:].split("/")[0]) % LAYERS == layer):
+        text = open(path).read()
+        below.update(text.encode())
+        try:
+            compile(text, path, "exec")
+        except SyntaxError as e:
+            wrong.append(f"error: {path}:{e.lineno}: {e.msg}")
+    built = os.path.join(kept, str(layer))
+    if os.path.exists(built) and open(built).read() == below.hexdigest():
+        continue
+    time.sleep(LAYER_S)
+    if wrong:
+        print("\n".join(wrong), flush=True)
+        sys.exit(1)
+    open(built, "w").write(below.hexdigest())
+"""
 TESTS = r"""
 import json, os, runpy, sys
 run = sys.argv[1:2] == ["--run"]
@@ -66,22 +94,24 @@ def say(*words):
     print(time.strftime("%H:%M:%S"), *words, flush=True)
 
 
-def made(folder, count, seed):
+def made(folder, count, seed, r):
     """The project and all its changes, each written on the first main: (tip, kind) in order. kind "clash": another holds its line."""
     copy, dice = os.path.join(folder, "copy.git"), random.Random(seed)
+    AREAS_, BAD_, CLASH_, by_test = r.get("areas", AREAS), r.get("bad", BAD), r.get("clash", CLASH), r.get("by_test", 0.5)
+    check = f"LAYERS, LAYER_S = {LAYERS}, {r['layer_s']}\n" + LAYERED if "layer_s" in r else CHECK
     git(copy, "init", "-q", "--bare", copy)
-    lines = max(60, 3 * (count // AREAS + 1))  # Git joins two changes only where a line stands between them
-    free = [(area, line) for area in range(AREAS) for line in range(0, lines, 3)]
+    lines = max(60, 3 * (count // AREAS_ + 1))  # Git joins two changes only where a line stands between them
+    free = [(area, line) for area in range(AREAS_) for line in range(0, lines, 3)]
     dice.shuffle(free)
     text = lambda area: [f"K{area}_{n} = {n % 60}\n" for n in range(lines)]
     held = []
     stream, tips, who = [], [], "toy <toy@example.invalid> 1798000000 +0000"
     blob = lambda path, body: f"M 100644 inline {path}\ndata {len(body)}\n{body}\n"
-    files = {f"a{n}/m.py": "".join(text(n)) for n in range(AREAS)} | {"check.py": CHECK, "tests.py": TESTS}
+    files = {f"a{n}/m.py": "".join(text(n)) for n in range(AREAS_)} | {"check.py": check, "tests.py": TESTS}
     stream.append(f"commit refs/heads/main\nmark :1\ncommitter {who}\ndata 4\nseed\n" + "".join(blob(p, b) for p, b in files.items()))
     for n in range(count):
-        kind = ("types" if dice.random() < 0.5 else "test") if dice.random() < BAD else None
-        if kind is None and len(held) > 60 and dice.random() < CLASH:  # the other one is in by then, so this one is refused
+        kind = ("types" if dice.random() < 1 - by_test else "test") if dice.random() < BAD_ else None
+        if kind is None and len(held) > 60 and dice.random() < CLASH_:  # the other one is in by then, so this one is refused
             kind, (area, line) = "clash", held.pop(dice.randrange(len(held) - 60))
         else:
             area, line = free.pop()
@@ -122,11 +152,13 @@ def core_s():
 
 
 def rung(number, r):
-    rate, minutes, rooms = r["rate"], r.get("minutes", 15), r.get("rooms", 8)
+    rate, minutes, follow = r["rate"], r.get("minutes", 15), r.get("follow")
+    rooms = follow["highest"] if follow else r.get("rooms", 8)
+    came = r.get("asked_at") or [n * 3600 / rate for n in range(round(rate * minutes / 60))]
     folder = os.path.join(WORK, f"rung{number}")
     land = os.path.join(folder, "home/_global/land")
     os.makedirs(land)
-    copy, changes = made(folder, round(rate * minutes / 60), 1223 + number)
+    copy, changes = made(folder, len(came), r.get("seed", 1223 + number), r)
     seed = git(copy, "rev-parse", "refs/heads/main")
     if r.get("push_ms"):
         hook = os.path.join(copy, "hooks/pre-receive")
@@ -143,7 +175,7 @@ def rung(number, r):
     start = ["bash", "-c", 'cd "$0" && exec "$@"', os.path.join(folder, "rooms-from"), os.path.join(SRC, "scripts/land-room"), "{port}", "{word}", str(rooms), "1", "first"]
     log = os.path.join(land, "toy.jsonl")
     json.dump({"project": project, "log": log, "fab": os.path.join(HERE, "fab_here.py"), "door": {**engine["door"], "checks_at_once": rooms, **r.get("door", {})}, "engine": engine["engine"], "compact_log": r.get("compact_log", False), "list_wall_ms": 60000, "tests_a_job": 400, "tests_jobs": [],
-               "rooms": {"start": start, "dir": os.path.join(folder, "said"), "runner": "rooms", "again_ms": 5000, "free_ms": 600000, "silent_ms": 600000}}, open(os.path.join(land, "toy.json"), "w"), indent=1)
+               "rooms": {"start": start, "dir": os.path.join(folder, "said"), "runner": "rooms", "follow": follow, "again_ms": 5000, "free_ms": 600000, "silent_ms": 600000}}, open(os.path.join(land, "toy.json"), "w"), indent=1)
     orders = os.path.join(land, "toy.orders")
     os.makedirs(orders)
     said_to, wrote = open(os.path.join(folder, "engine.txt"), "w"), None
@@ -168,7 +200,7 @@ def rung(number, r):
     zero, n, next_mark = time.time() + 20, 0, 60  # the rooms come up
     after, begun = minutes * 60 + r.get("after_s", 300), core_s() or 0
     while (now := time.time() - zero) < after + 600 and stands.poll() is None and (len(ends) < len(changes) or now < after):
-        while n < len(changes) and now >= n * 3600 / rate:
+        while n < len(changes) and now >= came[n]:
             hand_in(f"c{n}", changes[n][0])
             n += 1
         look()
@@ -214,7 +246,7 @@ def rung(number, r):
     minutes_out = sorted((out[c] - at[c]) / 60000 for c in seen if c in at)
     share = lambda all_, p: round(all_[min(int(len(all_) * p), len(all_) - 1)], 1) if all_ else None
     in_time = sum(e[0] - zero <= minutes * 60 for e in good.values())
-    print("TABLE", json.dumps({"asked_an_hour": rate, "minutes": minutes, "push_ms_acted": r.get("push_ms", 0), "asked": n, "in": len(good), "in_an_hour_while_asked": round(in_time * 60 / minutes), "half_s": share(waits, 0.5), "p95_s": share(waits, 0.95), "worst_s": share(waits, 1),
+    print("TABLE", json.dumps({"asked_an_hour": rate, "minutes": minutes, "push_ms_acted": r.get("push_ms", 0), "asked": n, "in": len(good), "in_an_hour_while_asked": round(in_time * 60 / minutes), "half_s": share(waits, 0.5), "p90_s": share(waits, 0.9), "p95_s": share(waits, 0.95), "last_in_s": round(max(e[0] for e in good.values()) - zero) if good else None, "worst_s": share(waits, 1),
           "line_by_minute": line, "no_answer": n - len(ends), "good_refused": len(unplanned), "why": [f"{name}: {words[:300]}" for name, words in list(unplanned.items())[:5]], "clashes": sum(k == "clash" for k in kind.values()), "clashes_refused": sum(kind[name] == "clash" for name in refused), "clash_words": next((words[:200] for name, words in refused.items() if kind[name] == "clash"), None),
           "bad_by_types": sum(k == "types" for k in kind.values()), "of_those_in": sum(kind[c] == "types" for c in good), "bad_by_test_in": sum(kind[c] == "test" for c in good), "bad_out": len(seen), "out_min_half": share(minutes_out, 0.5), "out_min_worst": share(minutes_out, 1), "bad_still_in": sorted(c for c in good if c in bad and c not in out)[:9], "innocent_out": len([c for c in out if c not in bad]), "innocent_names": [c for c in out if c not in bad][:9],
           "waited_s_a_landing": {k: round(v / 1000 / max(1, len(good)), 2) for k, v in on.most_common()}, "types_checks": len(checks), "check_s_half": share(sorted((c["ended_ms"] - c["started_ms"]) / 1000 for c in checks), 0.5), "engine_mb_by_minute": size, "core_s_by_minute": spent, "written": wrote, "log_mb": round(os.path.getsize(log) / 1e6, 1), "log_rows": dict(kinds.most_common(6)),

@@ -30,7 +30,7 @@ use crate::{Call, EvaluationError, Event, Object};
 pub struct Observed {
     pub seat: String,
     pub event: String,
-    pub payload: Object,
+    pub payload: crate::payload::Payload,
     pub hook_pid: Option<i32>,
     pub refused: Option<String>,
 }
@@ -49,6 +49,9 @@ pub type SliceTurn = std::sync::Arc<
 pub type FrictionWake = std::sync::Arc<
     dyn Fn(&Path, &BTreeMap<String, Value>, f64) -> Result<(), (&'static str, String)> + Send + Sync,
 >;
+
+/// The `agent_type` a call of a headless helper gets here: a session of its own, unlike a Claude subagent.
+pub(crate) const HEADLESS_HELPER: &str = "headless-helper";
 
 /// The agent id a headless helper's start carries in its env (fleetd-seats launch_headless_helper); None for a seat's own call.
 fn helper_agent(request: &Object) -> Option<&str> {
@@ -981,7 +984,7 @@ impl HooksDuty {
             })
     }
 
-    fn observe(&self, observer: &Observer, call: &DutyCall<'_>, event: Event, payload: &Object, seat: Option<&str>,
+    fn observe(&self, observer: &Observer, call: &DutyCall<'_>, event: Event, payload: &crate::payload::Payload, seat: Option<&str>,
                refused: Option<String>) {
         let Some(seat) = seat.filter(|s| !s.is_empty()).map(str::to_owned) else { return };
         let hook_pid = call.request.get("pid").and_then(Value::as_i64).and_then(|p| i32::try_from(p).ok());
@@ -1734,17 +1737,22 @@ impl HooksDuty {
         &self.host
     }
 
+    /// The seat a Devin call is of: the one its key proves, else the chat name its program was started with.
+    fn devin_seat(&self, call: &DutyCall<'_>) -> Option<String> {
+        let env: BTreeMap<String, String> = call.request.get("env").and_then(Value::as_object)?
+            .iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect();
+        let cfg = self.host.config();
+        call.seat().map(str::to_string).or_else(|| crate::facts::seat::chat_name(&env, &cfg.global_dir, cfg.front_state_root()))
+    }
+
     /// The Devin subagent this tool call is, as the seat's own session store places it. None for the main agent's call and
     /// where nothing can place it (no seat, no record, a store that does not read): it is judged as the seat's, as before.
     fn devin_subagent(&self, call: &DutyCall<'_>, payload: &Object) -> Option<String> {
         let text = |key: &str| payload.get(key).and_then(Value::as_str).filter(|s| !s.is_empty());
         // A call that names no id is an unplaced one, not the main agent's.
         let (session, id) = (text("session_id")?, text("tool_use_id").unwrap_or_default());
-        let env: BTreeMap<String, String> = call.request.get("env").and_then(Value::as_object)?
-            .iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect();
         let cfg = self.host.config();
-        let seat = call.seat().map(str::to_string)
-            .or_else(|| crate::facts::seat::chat_name(&env, &cfg.global_dir, cfg.front_state_root()))?;
+        let seat = self.devin_seat(call)?;
         let register = fleetd_seats::record::Register::new(cfg.front_state_root().join("seats"), cfg.global_dir.join("seats"))
             .with_global_dir(&cfg.global_dir);
         let record = register.peek_map(&seat).ok().flatten()?;
@@ -1789,9 +1797,10 @@ impl HooksDuty {
             self.record_unavailable(None);
             Refusal::with("hook_unavailable", "None is not served")
         })?;
-        let raw_payload: Object = match call.request.get("payload") {
-            None | Some(Value::Null) => Map::new(),
-            Some(Value::Object(map)) => map.clone(),
+        let none = Map::new();
+        let raw_payload: &Object = match call.request.get("payload") {
+            None | Some(Value::Null) => &none,
+            Some(Value::Object(map)) => map,
             Some(_) => {
                 self.record_unavailable(None);
                 return Err(Refusal::with(
@@ -1802,11 +1811,11 @@ impl HooksDuty {
         };
 
         // Vendor adapter normalization & dynamic `agy:PreInvocation` routing.
-        let adapter = adapter_for(spoken, &raw_payload);
+        let adapter = adapter_for(spoken, raw_payload);
         let mut routed = false;
         let (canonical_event, mut norm_payload) = if let Some(kind) = adapter {
             if kind.is_answered_here(spoken) {
-                if let Some((ev, mapped)) = self.adapters.route(kind, spoken, &raw_payload) {
+                if let Some((ev, mapped)) = self.adapters.route(kind, spoken, raw_payload) {
                     routed = true;
                     (ev, mapped)
                 } else {
@@ -1814,7 +1823,7 @@ impl HooksDuty {
                     let carry = self.agy_wake_checkpoint_carry(
                         kind,
                         spoken,
-                        &raw_payload,
+                        raw_payload,
                         call,
                         &mut cached_checkpoint,
                     );
@@ -1824,7 +1833,7 @@ impl HooksDuty {
                     let wake = self.agy_wake_pinned(
                         kind,
                         spoken,
-                        &raw_payload,
+                        raw_payload,
                         max_alongside,
                         &mut cached_checkpoint,
                     );
@@ -1835,9 +1844,9 @@ impl HooksDuty {
                         (None, false) => wake,
                     };
                     let action = if combined.is_empty() {
-                        self.adapters.answer_here(kind, spoken, &raw_payload)
+                        self.adapters.answer_here(kind, spoken, raw_payload)
                     } else {
-                        self.adapters.answer_here_with_wake(kind, spoken, &raw_payload, combined)
+                        self.adapters.answer_here_with_wake(kind, spoken, raw_payload, combined)
                     };
                     let mut st = self.stats.lock().unwrap_or_else(|e| e.into_inner());
                     *st.adapter_here.entry(kind.name().to_string()).or_insert(0) += 1;
@@ -1845,7 +1854,7 @@ impl HooksDuty {
                     return Ok(json!({ "action": action }));
                 }
             } else {
-                match self.adapters.normalize_request(kind, spoken, &raw_payload) {
+                match self.adapters.normalize_request(kind, spoken, raw_payload) {
                     Ok(pair) => pair,
                     Err(why) => {
                         self.record_unavailable(None);
@@ -1869,7 +1878,7 @@ impl HooksDuty {
                 self.stats.lock().unwrap_or_else(|e| e.into_inner()).devin_claude_copy += 1;
                 return Ok(json!({ "action": "" }));
             }
-            (ev, raw_payload)
+            (ev, raw_payload.clone())
         };
 
         if !self.config.served_events.contains(canonical_event.as_str()) {
@@ -1942,7 +1951,7 @@ impl HooksDuty {
             if let Some(agent) = helper_agent(call.request) {
                 norm_payload.insert("agent_id".into(), Value::String(agent.to_owned()));
                 if !norm_payload.get("agent_type").is_some_and(json::truthy) {
-                    norm_payload.insert("agent_type".into(), Value::String("headless-helper".into()));
+                    norm_payload.insert("agent_type".into(), Value::String(HEADLESS_HELPER.into()));
                 }
             }
         }
@@ -1962,11 +1971,23 @@ impl HooksDuty {
         // no adapter: it is placed the same way.
         let imported = call.request.get("env").and_then(Value::as_object).and_then(|e| e.get("FLEET_AGENT_HARNESS")).and_then(Value::as_str)
             .and_then(AdapterKind::importing_claude_hooks);
+        let spawns = canonical_event == Event::PreToolUse
+            && norm_payload.get("tool_name").and_then(Value::as_str) == Some(fleetd_seats::seathooks::DEVIN_SPAWN);
         if adapter.or(imported) == Some(AdapterKind::Devin)
-            && matches!(canonical_event, Event::PostToolUse | Event::PostToolUseFailure)
+            && (spawns || matches!(canonical_event, Event::PostToolUse | Event::PostToolUseFailure))
             && !norm_payload.get("agent_id").is_some_and(json::truthy)
         {
-            if let Some(agent) = self.devin_subagent(call, &norm_payload) {
+            // The count of its running helpers is read by the seat's record, so the call names the seat
+            // (and any raw caller-supplied "seat" is cleared when devin_seat resolves none).
+            if spawns {
+                match self.devin_seat(call) {
+                    Some(seat) => { norm_payload.insert("seat".into(), Value::String(seat)); }
+                    None => { norm_payload.remove("seat"); }
+                }
+            }
+            // A spawn its store cannot place yet stays the seat's, under the seat's cap: a guess must not refuse the main agent.
+            let placed = self.devin_subagent(call, &norm_payload);
+            if let Some(agent) = placed.filter(|agent| !spawns || agent != fleetd_seats::devinstore::UNNAMED) {
                 norm_payload.insert("agent_id".into(), Value::String(agent));
             }
         }
@@ -1980,11 +2001,8 @@ impl HooksDuty {
                 norm_payload.insert("agent_id".into(), Value::String(id.clone()));
             }
         }
-        let payload_bytes = json::encode(&Value::Object(norm_payload.clone())).map_err(|e| {
-            self.record_failed();
-            Refusal::with("hook_failed", format!("encode payload: {e}"))
-        })?;
-        let hook_call = Call::decode(canonical_event, &payload_bytes).map_err(|e| {
+        let mut norm_payload = crate::payload::Payload::from(norm_payload);
+        let hook_call = Call::new(canonical_event, norm_payload.clone()).map_err(|e| {
             self.record_unavailable(None);
             Refusal::with("hook_unavailable", format!("decode call: {e:?}"))
         })?;
@@ -2141,6 +2159,17 @@ impl HooksDuty {
                 render_cfg.json_deny_pretool = true;
             }
         }
+        if canonical_event == Event::PreToolUse && hook_call.helper().is_none() {
+            if let Some(session) = norm_payload.get("session_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                let config = self.host.config();
+                let settings = self.host.live_settings();
+                let seat = || self.resolve_seat(call, &norm_payload, proved);
+                let now = UtcTimestamp::now().map(UtcTimestamp::as_unix_f64).unwrap_or(0.0);
+                if let Some(line) = crate::watchrenew::note(&config.global_dir, config.front_state_root(), session, &settings, now, &seat) {
+                    evaluated.judgment.notes.push(line);
+                }
+            }
+        }
         // Every lane has spoken: the answer is held to what its harness hands the model (crate::answer_limit).
         let harness = adapter.map_or(crate::answer_limit::CLAUDE, |kind| kind.name());
         if let Some(limit) = crate::answer_limit::limit(&self.host.live_settings(), harness) {
@@ -2173,7 +2202,7 @@ impl HooksDuty {
                 kind,
                 canonical_event,
                 &rendered,
-                Some(&norm_payload),
+                Some(&*norm_payload),
             );
             if routed {
                 self.adapters.settle(kind, spoken, &norm_payload);
@@ -2312,7 +2341,7 @@ impl HooksDuty {
         &self,
         call: &DutyCall<'_>,
         canonical_event: Event,
-        norm_payload: Object,
+        norm_payload: crate::payload::Payload,
         proved: Option<&str>,
         call_id: String,
         action: &str,
@@ -2672,7 +2701,7 @@ impl HooksDuty {
         };
         let action = answer.get("action").and_then(Value::as_str).unwrap_or("").to_string();
         let exit = answer.get("exit").and_then(Value::as_i64).unwrap_or(0);
-        let mut payload = payload.clone();
+        let mut payload = crate::payload::Payload::from(payload.clone());
         payload.entry("hook_event_name").or_insert_with(|| Value::String(event.as_str().to_string()));
         let settlement = Settlement {
             call_id: call_id.to_string(),
@@ -2992,11 +3021,6 @@ impl HooksDuty {
                 st.note_not_moved(d);
             }
         }
-    }
-
-    fn record_failed(&self) {
-        let mut st = self.stats.lock().unwrap_or_else(|e| e.into_inner());
-        st.failed += 1;
     }
 }
 
@@ -3333,7 +3357,7 @@ mod tests {
         let token = duty.commit_policy(
             &expired,
             Event::PreToolUse,
-            Object::new(),
+            Object::new().into(),
             Some("seat-a"),
             "call-expired".into(),
             "",
@@ -3363,7 +3387,7 @@ mod tests {
         let token = duty.commit_policy(
             &live,
             Event::PreToolUse,
-            Object::new(),
+            Object::new().into(),
             Some("seat-a"),
             "call-live".into(),
             "",
@@ -4151,7 +4175,7 @@ export function judge(_facts: any, _host: any) {
         let ext_settlement = Settlement {
             call_id: "PostToolUse:sess-tooth3:ext".into(),
             event: Event::PostToolUse,
-            payload: Map::new(),
+            payload: Map::new().into(),
             action: String::new(),
             stderr: String::new(),
             exit: 0,
@@ -4519,7 +4543,8 @@ export function judge(_facts: any, _host: any) {
             })
             .as_object()
             .cloned()
-            .unwrap(),
+            .unwrap()
+            .into(),
             action: String::new(),
             stderr: String::new(),
             exit: 0,

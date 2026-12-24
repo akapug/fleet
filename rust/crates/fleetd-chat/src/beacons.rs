@@ -299,7 +299,7 @@ pub fn entries(where_: &Path, seat: &str, now: f64, proc: &Path, settings: &Sett
 }
 
 pub fn row_body(where_: &Path, row: &RegistryRow) -> Option<serde_json::Value> {
-    let bytes = match fleetd_infra::fs::read_regular(&where_.join(&row.name)) {
+    let bytes = match fleetd_infra::filecache::read_bounded(&where_.join(&row.name), 4 << 20) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         Err(_) => return Some(serde_json::json!({"pid": row.pid, "unreadable": true})),
@@ -544,7 +544,7 @@ pub fn clear_stopped(global_dir: &Path, seat: &str) {
 }
 
 fn read_stopped(global_dir: &Path, seat: &str, now: f64) -> Result<Option<serde_json::Value>> {
-    let bytes = match fleetd_infra::fs::read_regular(&stopped_path(global_dir, seat)) {
+    let bytes = match fleetd_infra::filecache::read_bounded(&stopped_path(global_dir, seat), 1 << 20) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(ChatError::Io(e)),
@@ -869,27 +869,13 @@ pub(crate) fn observed_wake_path(seat: &str, readings: &Readings, now: f64, proc
     // 3. The registry rows.
     let where_ = registry_dir(global_dir);
     let (rows, blind) = entries(&where_, seat, now, proc, settings);
-    wake_path_from_rows(&where_, &rows, blind, readings, now, proc, settings)
-}
-
-/// Evaluate the registry-row stage of [`observed_wake_path`] using pre-fetched registry rows so batch callers
-/// (such as the capacity board) list `.state/beacons` once per board instead of once per seat.
-pub(crate) fn wake_path_from_rows(
-    where_: &Path,
-    rows: &[RegistryRow],
-    blind: bool,
-    readings: &Readings,
-    now: f64,
-    proc: &Path,
-    settings: &Settings,
-) -> Option<(String, String)> {
     if blind {
         return None;
     }
     let mut waking: Vec<serde_json::Value> = Vec::new();
     let mut terminal: Vec<serde_json::Value> = Vec::new();
-    for row in rows {
-        let Some(body) = row_body(where_, row) else { continue };
+    for row in &rows {
+        let Some(body) = row_body(&where_, row) else { continue };
         if phase_not_waiting(&body) {
             continue;
         }
@@ -925,51 +911,6 @@ pub(crate) fn wake_path_from_rows(
         let why = terminal_reason(&terminal);
         let detail = if why.is_empty() { String::new() } else { format!(": {why}") };
         return Some((DEAF.to_string(), format!("no live beacon{detail}")));
-    }
-    let row = waking
-        .iter()
-        .min_by(|a, b| {
-            let av = a.get("rearm_age").and_then(serde_json::Value::as_f64).unwrap_or(f64::MAX);
-            let bv = b.get("rearm_age").and_then(serde_json::Value::as_f64).unwrap_or(f64::MAX);
-            av.partial_cmp(&bv).unwrap_or(std::cmp::Ordering::Equal)
-        })
-        .expect("waking is non-empty");
-    let past = row.get("rearm_age").and_then(serde_json::Value::as_f64).unwrap_or(0.0);
-    let why_word = row.get("why").and_then(serde_json::Value::as_str).unwrap_or("");
-    let grace = settings.number("beacons.rearm_grace_s");
-    Some((
-        WAKING.to_string(),
-        format!("{why_word} {} ago; re-arm expected within {}", ago(past), ago(grace - past)),
-    ))
-}
-
-/// Inspect pre-fetched registry rows for a seat (when the registry was readable): returns `Some((verdict, why))`
-/// immediately when the registry alone decides COVERED or WAKING (so batch callers skip `down_verdict` and
-/// `busy_hook`), or `None` when the seat falls through to the down/busy/DEAF decision.
-pub(crate) fn registry_fast_verdict(
-    where_: &Path,
-    rows: &[RegistryRow],
-    now: f64,
-    proc: &Path,
-    settings: &Settings,
-) -> Option<(String, String)> {
-    let mut waking: Vec<serde_json::Value> = Vec::new();
-    for row in rows {
-        let Some(body) = row_body(where_, row) else { continue };
-        if phase_not_waiting(&body) {
-            continue;
-        }
-        let ended_null = body.get("ended").map(serde_json::Value::is_null).unwrap_or(true);
-        if ended_null && alive(&body, proc) {
-            return Some((COVERED.to_string(), format!("pid {} waits for it", row.pid)));
-        }
-        let item = terminal_state(&body, now, settings);
-        if item.get("rearm_age").is_some_and(|v| !v.is_null()) {
-            waking.push(item);
-        }
-    }
-    if waking.is_empty() {
-        return None;
     }
     let row = waking
         .iter()
@@ -1331,5 +1272,35 @@ mod tests {
         assert_eq!(proc_life_sid(4242, &fake), Some((1_700_000_123_456_789, 88)));
         assert_eq!(starttime(4242, &fake), Some(1_700_000_123_456_789));
         let _ = fs::remove_dir_all(&fake);
+    }
+
+    /// danger: stuck: uncached row_body re-reads every beacon registry file on every beacon pass
+    #[test]
+    fn row_body_caches_settled_beacon_rows() {
+        let global = tmpdir("row-body-cache");
+        let dir = registry_dir(&global);
+        fs::create_dir_all(&dir).unwrap();
+        let pad = "b".repeat(8000);
+        let mut rows = Vec::new();
+        for i in 0..16 {
+            let stem = format!("seat-{i}");
+            let name = format!("{stem}.{}.json", 1000 + i);
+            let doc = serde_json::json!({"seat": stem, "pid": 1000 + i, "pad": pad});
+            fs::write(dir.join(&name), doc.to_string()).unwrap();
+            rows.push(RegistryRow { name, stem, pid: 1000 + i, mtime: 100.0 });
+        }
+        let _clock = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(5));
+        for r in &rows {
+            assert_eq!(row_body(&dir, r).unwrap()["pid"], r.pid);
+        }
+        let mark = fleetd_infra::proc::thread_read_mark();
+        for _ in 0..10 {
+            for r in &rows {
+                assert_eq!(row_body(&dir, r).unwrap()["pid"], r.pid);
+            }
+        }
+        let delta = fleetd_infra::proc::thread_read_delta(mark).expect("/proc/thread-self/io rchar");
+        assert!(delta < 4096, "10 warm row_body sweeps over 16 settled 8 KiB rows must hit filecache (< 4 KiB), read {delta} B");
+        let _ = fs::remove_dir_all(&global);
     }
 }

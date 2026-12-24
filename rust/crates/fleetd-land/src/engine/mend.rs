@@ -178,7 +178,7 @@ impl Engine<'_> {
         let only_named = if boxes.len() < 2 {
             Some(format!("only one known box says so {boxes:?}"))
         } else {
-            guilty.iter().find(|l| l.touched.for_good()).map(|l| format!("{} deletes or migrates one way, and that needs somebody's word", l.change.0))
+            guilty.iter().find_map(|l| Some(format!("{} {}, and that needs somebody's word", l.change.0, l.touched.needs_a_word()?)))
         };
         if let Some(not) = only_named {
             (self.say)(&format!("!!!! {} BROKE MAIN AND STAYS, ONLY NAMED: {not}. {why}", names.join(" and ")));

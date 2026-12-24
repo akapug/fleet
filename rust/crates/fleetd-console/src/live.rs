@@ -306,8 +306,28 @@ pub fn work(sources: &LiveSources, settings: &ConsoleSettings, query: &Map<Strin
         "lineage_on": lineage_on, "q": q_raw, "label": wanted, "lineage_n": lineage.len(),
         "exceptions": exceptions.iter().take(cap).collect::<Vec<_>>(), "exception_n": exceptions.len(),
         "stages": stages, "rows": &rows, "notes": notes, "read_at": now_s(),
+        "dead_parts": dead_parts_facts(op),
     }));
     ok("task ledger", "fab task list --json --all-projects", facts)
+}
+
+/// The dead parts the reach check names: the count and its largest five (checks/deadparts.go). Read through the same
+/// duty 8 op the task ledger rides; an unbound or refused answer reads UNKNOWN, never a zero.
+fn dead_parts_facts(op: &LocalOp) -> Value {
+    let words = ["q", "dead-parts", "--json"];
+    let got = match op(fleetd_infra::duty::WORDS_OP, json_map(json!({"words": words}))) {
+        Ok(got) => got,
+        Err(why) => return json!({"state": "unknown", "why": why}),
+    };
+    let rc = got.get("rc").and_then(Value::as_i64).unwrap_or(0);
+    if rc != 0 {
+        return json!({"state": "unknown", "why": "the dead parts answer refused"});
+    }
+    let text = got.get("lines").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n")).unwrap_or_default();
+    let doc = match serde_json::from_str::<Value>(&text) { Ok(doc) => doc, Err(_) => return json!({"state": "unknown", "why": "the dead parts answer is no JSON"}) };
+    let count = doc.get("count").and_then(Value::as_u64).unwrap_or(0);
+    let largest = doc.get("largest").and_then(Value::as_array).cloned().unwrap_or_default();
+    json!({"state": "ok", "count": count, "largest": largest.iter().take(5).collect::<Vec<_>>()})
 }
 
 /// The fire log's rows with each check line (`kind: check`, fleetd-hooks settle/firelog.rs) folded onto the one

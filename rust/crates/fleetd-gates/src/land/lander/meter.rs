@@ -1,12 +1,15 @@
-//! Duty 4's land meter: `fleet land meter [--json] [--days N] [--repo DIR]` and the pass the land service runs after each applied land settles.
+//! The land pass: `pass:landmeter`, every `land.meter.every_s`, and `fleet land meter [--json] [--repo DIR]`. It
+//! counts no landing: `fleet q lands` reads those from the landing engine's log. Its jobs: a commit that names a
+//! task is said on the task's row (`trunk_cites`), rows of gone seats go to their lead (`dead_seat_sweep`), the
+//! release lag against its own band files its row (`band_step`), and the published report's time is what `fleet
+//! landproj --status` reads.
 
 use super::super::git::{self, is_oid};
 use super::super::ports::Filing;
-use super::readycost;
-use super::{checkout_root, common_gitdir, now, over, project_root, round, train_root, trunk_of, Lander, LEDGER};
+use super::{checkout_root, now, over, project_root, trunk_of, Lander};
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
-use fleetd_infra::tail::{StatKey, Tail};
+use std::collections::BTreeMap;
+use fleetd_infra::tail::StatKey;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -202,31 +205,18 @@ impl Lander {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct LateFlight {
-    pub lane: String,
-    pub age_s: f64,
-    pub expected_s: f64,
-}
-
 pub(crate) const STATE_NAME: &str = "land-meter.json";
 pub const REPORT_NAME: &str = "land-meter-report.json";
 const STATE_VERSION: i64 = 1;
 const DAY: f64 = 86400.0;
-pub(crate) const USAGE: &str = "usage: fleet land meter [--json] [--days N] [--repo DIR]\n  The land outcomes from the records that already exist: moves of main and landed lanes, push-tests rung minutes and rung CPU-seconds per landed lane, over 24 h and --days (default land.meter.retain_days), and each stage against its own band (land.meter.history_*). An outcome its records cannot give reads UNKNOWN with why.";
-const RUNG_MIN: &str = "rung_min_per_land";
-const RUNG_CPU: &str = "rung_cpu_s";
+pub(crate) const USAGE: &str = "usage: fleet land meter [--json] [--repo DIR]\n  Landings are counted by `fleet q lands`. This runs the land pass: task rows named by new commits on main, rows of gone seats, and the release lag against its own band (land.meter.history_*). What its records cannot give reads UNKNOWN with why.";
 const RELEASE_LAG: &str = "release_lag_min";
 const LAG_KEY: &str = "release_lag";
 /// The follower's state file in its estate (fleetd-release release_follower.rs `follow-state.json`).
 const FOLLOW_STATE: &str = "follow-state.json";
 const FOLLOW_ROOT_KEY: &str = "release.follow.estate_root";
 const FOLLOW_REPO_KEY: &str = "release.follow.repo";
-const STAGES: [(&str, &str, &str); 3] = [
-    // The land service's record (landfast/land_runs.jsonl): push and requalify seconds over landed lanes.
-    (RUNG_MIN, "push-tests rung minutes per landed lane", "min"),
-    // The land service's record (landfast/land_runs.jsonl): each landed row's rung_cpu_s, shared by its lanes.
-    (RUNG_CPU, "rung CPU-seconds per landed lane", "s"),
+const STAGES: [(&str, &str, &str); 1] = [
     // The release follower's reading (<estate>/follow-state.json lag.age_s), sampled into the meter's state.
     (RELEASE_LAG, "release lag behind main", "min"),
 ];
@@ -247,9 +237,6 @@ pub(crate) struct MeterSettings {
     pub band_rows_kept: usize,
     pub git_probe_s: u64,
     pub git_read_s: u64,
-    pub slack_x: f64,
-    pub target_p50_min: i64,
-    pub red_min_per_day: i64,
 }
 
 impl Default for MeterSettings {
@@ -269,9 +256,6 @@ impl Default for MeterSettings {
             band_rows_kept: 8,
             git_probe_s: 10,
             git_read_s: 30,
-            slack_x: 1.5,
-            target_p50_min: 5,
-            red_min_per_day: 30,
         }
     }
 }
@@ -333,94 +317,12 @@ impl MeterSettings {
         if let Some(n) = int("land.meter.git_read_s", 1, 3600) {
             s.git_read_s = n as u64;
         }
-        if let Some(x) = pick("land.target.slack_x").and_then(Value::as_f64).filter(|x| (1.0..=100.0).contains(x)) {
-            s.slack_x = x;
-        }
-        if let Some(n) = int("land.target.p50_min", 1, 10080) {
-            s.target_p50_min = n;
-        }
-        if let Some(n) = int("land.red_minutes_cap_per_day", 0, 1440) {
-            s.red_min_per_day = n;
-        }
         s
     }
 }
 
-/// One move of main: when it reached main, the lanes it landed and its gate's CPU-seconds.
-#[derive(Clone, Debug)]
-struct Move {
-    at: f64,
-    lanes: usize,
-    rung_cpu_s: Option<f64>,
-}
-
-/// One push the gate judged: when, and the gate's seconds (its push and any requalifying pushes).
-#[derive(Clone, Debug)]
-struct Push {
-    at: f64,
-    rung_s: f64,
-}
-
-#[derive(Clone, Debug)]
-struct TrainSeen {
-    driver: String,
-    width: usize,
-    outcome: String,
-}
-
-/// One applied `land` row of the land record, as the fold reads it (`meter_records`): its train, its time, its rung log,
-/// its gate seconds when it pushed, and its move when it landed one.
-#[derive(Clone, Debug)]
-struct LandRow {
-    train: Option<TrainSeen>,
-    at: Option<f64>,
-    rung_log: Option<String>,
-    push: Option<f64>,
-    landed: Option<Landed>,
-}
-
-/// A landed row's move: its pushed head, its lanes, its gate's CPU-seconds and the trunk it was pushed over.
-#[derive(Clone, Debug)]
-struct Landed {
-    pushed: String,
-    lanes: usize,
-    cpu: Option<f64>,
-    base: Option<String>,
-}
-
-/// One followed record: its cursor, the parsed rows read so far, and the file's stat key when last read.
-type Followed<T> = (Tail, T, StatKey);
-
-/// Each land record's applied land rows, read once and followed by offset (`fleetd_infra::tail::Tail`): a pass reads only the rows appended since the one before; a record replaced, cut short, or rewritten in place at the same length is read afresh.
-static FOLLOWED: Mutex<BTreeMap<PathBuf, Followed<Vec<LandRow>>>> = Mutex::new(BTreeMap::new());
 /// Records followed at once; past it the oldest-named is dropped and read afresh when next asked.
 const FOLLOWED_MAX: usize = 64;
-/// Bytes one read of a record takes at a time, so a long record is never one allocation.
-const FOLLOW_CHUNK: u64 = 16 << 20;
-
-/// Immutable first-parent commit metadata (`oid -> (committer_time, first_parent)`), shared across `unnamed_moves` passes
-/// so walking the trunk's recent history costs 0 `git cat-file` calls on commits already seen.
-static COMMIT_META: Mutex<BTreeMap<String, (i64, Option<String>)>> = Mutex::new(BTreeMap::new());
-const COMMIT_META_MAX: usize = 16_384;
-
-/// Compact parsed row of `<common_gitdir>/fleet-push-reuse.jsonl`, followed by offset so `reuse_summary` reads O(change)
-/// bytes per pass instead of re-reading the whole multi-MB reuse ledger every 2 minutes.
-#[derive(Clone, Debug)]
-struct ReuseRow {
-    at: f64,
-    has_job: bool,
-    rung_s: f64,
-    main_debt: u64,
-    clean: bool,
-    outcome: String,
-    rerun: Option<u64>,
-    rerun_by: Option<BTreeMap<String, u64>>,
-    pair_off: bool,
-    selected: Option<u64>,
-    head: Value,
-}
-
-static FOLLOWED_REUSE: Mutex<BTreeMap<PathBuf, Followed<Vec<ReuseRow>>>> = Mutex::new(BTreeMap::new());
 
 /// Parsed meter state (`land-meter.json`) cached by `(path, StatKey)` so unchanged passes read 0 bytes from disk.
 type StateCacheEntry = (StatKey, Map<String, Value>);
@@ -432,23 +334,6 @@ static FOLLOW_STATE_CACHE: Mutex<BTreeMap<PathBuf, FollowLagCacheEntry>> = Mutex
 pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
     use fleetd_infra::heap::{peek, Reading};
     let mut out = Vec::new();
-    let r = Reading::new("gates.meter.followed", "land/lander/meter.rs:FOLLOWED", "FOLLOWED_MAX").bound(FOLLOWED_MAX);
-    out.push(match peek(&FOLLOWED) {
-        Ok(m) => r.entries(m.len()),
-        Err(why) => r.skipped(why),
-    });
-    let r = Reading::new("gates.meter.commit_meta", "land/lander/meter.rs:COMMIT_META", "COMMIT_META_MAX")
-        .bound(COMMIT_META_MAX);
-    out.push(match peek(&COMMIT_META) {
-        Ok(m) => r.entries(m.len()),
-        Err(why) => r.skipped(why),
-    });
-    let r = Reading::new("gates.meter.followed_reuse", "land/lander/meter.rs:FOLLOWED_REUSE", "FOLLOWED_MAX")
-        .bound(FOLLOWED_MAX);
-    out.push(match peek(&FOLLOWED_REUSE) {
-        Ok(m) => r.entries(m.len()),
-        Err(why) => r.skipped(why),
-    });
     let r = Reading::new("gates.meter.state_cache", "land/lander/meter.rs:STATE_CACHE", "FOLLOWED_MAX")
         .bound(FOLLOWED_MAX);
     out.push(match peek(&STATE_CACHE) {
@@ -464,102 +349,8 @@ pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
     out
 }
 
-/// Drop a followed record when it shrank or was rewritten in place (same inode, did not grow past the cursor, yet the
-/// stat key moved), so the pass reads it afresh. A genuine append grows past the cursor and keeps the O(change) delta
-/// read; inode replacement resets inside `Tail::read`.
-fn reset_if_rewritten_in_place<T>(followed: &mut BTreeMap<PathBuf, Followed<T>>, path: &Path, now: StatKey) {
-    if followed
-        .get(path)
-        .is_some_and(|(tail, _, key)| tail.at() > now.size || (key != &now && key.ino == now.ino && tail.at() >= now.size))
-    {
-        followed.remove(path);
-    }
-}
-
-/// A land record's applied land rows, the bytes appended since the last pass alone read.
-fn land_rows<'a>(followed: &'a mut BTreeMap<PathBuf, Followed<Vec<LandRow>>>, ledger: &Path) -> std::io::Result<&'a [LandRow]> {
-    let Some(now) = fleetd_infra::tail::stat_key(ledger)? else {
-        followed.remove(ledger);
-        return Ok(&[]);
-    };
-    if followed.get(ledger).is_some_and(|(tail, _, key)| *key == now && tail.at() == now.size) {
-        return Ok(followed.get(ledger).map_or(&[], |(_, rows, _)| rows.as_slice()));
-    }
-    if !followed.contains_key(ledger) {
-        while followed.len() >= FOLLOWED_MAX {
-            let Some(first) = followed.keys().next().cloned() else { break };
-            followed.remove(&first);
-        }
-    }
-    reset_if_rewritten_in_place(followed, ledger, now);
-    let (tail, rows, key) = followed
-        .entry(ledger.to_path_buf())
-        .or_insert_with(|| (Tail::new(ledger), Vec::new(), now));
-    *key = now;
-    loop {
-        let delta = match tail.read(FOLLOW_CHUNK) {
-            Ok(d) => d,
-            Err(e) => {
-                followed.remove(ledger);
-                return Err(e);
-            }
-        };
-        if delta.reset {
-            rows.clear();
-        }
-        if delta.bytes.is_empty() {
-            break;
-        }
-        for line in String::from_utf8_lossy(&delta.bytes).lines() {
-            if let Some(row) = land_row(line) {
-                rows.push(row);
-            }
-        }
-    }
-    Ok(followed.get(ledger).map_or(&[], |(_, rows, _)| rows.as_slice()))
-}
-
-/// One record line as the fold reads it: None for a row that is no applied land.
-fn land_row(line: &str) -> Option<LandRow> {
-    let Ok(Value::Object(row)) = serde_json::from_str::<Value>(line) else { return None };
-    if row.get("kind").and_then(Value::as_str) != Some("land") || row.get("apply").and_then(Value::as_bool) != Some(true) {
-        return None;
-    }
-    let train = row.get("train").and_then(Value::as_object).filter(|t| t.get("role").and_then(Value::as_str) == Some("train")).map(|t| {
-        let width = t.get("lanes").and_then(Value::as_array).map_or(0, Vec::len);
-        let outcome = if row.get("budget_ended") == Some(&json!(true)) {
-            super::width::BUDGET.to_owned()
-        } else {
-            row.get("outcome").and_then(Value::as_str).unwrap_or("").to_owned()
-        };
-        TrainSeen { driver: t.get("driver").and_then(Value::as_str).unwrap_or("?").to_owned(), width, outcome }
-    });
-    let phases = row.get("phases").and_then(Value::as_object);
-    let push = phases.filter(|p| p.contains_key("push")).map(|p| ["push", "requalify"].iter().filter_map(|k| p.get(*k)).filter_map(Value::as_f64).sum::<f64>());
-    let pushed = row.get("pushed").and_then(Value::as_str).filter(|p| is_oid(p));
-    let landed = pushed.filter(|_| row.get("outcome").and_then(Value::as_str) == Some("landed")).map(|pushed| Landed {
-        pushed: pushed.to_owned(),
-        lanes: row_lanes(&row).len(),
-        cpu: row.get("rung_cpu_s").and_then(Value::as_f64),
-        base: row.get("base").and_then(Value::as_str).filter(|b| is_oid(b)).map(str::to_owned),
-    });
-    Some(LandRow {
-        train,
-        at: row_at(&row),
-        rung_log: row.get("rung_log").and_then(Value::as_str).filter(|l| !l.is_empty()).map(str::to_owned),
-        push,
-        landed,
-    })
-}
-
 #[derive(Default)]
 struct Records {
-    moves: Vec<Move>,
-    pushes: Vec<Push>,
-    rung_logs: Vec<(f64, String)>,
-    trains: Vec<TrainSeen>,
-    trunk_fault: Option<String>,
-    record_fault: Option<String>,
     /// RELEASE_LAG's samples: (the follower's reading time, minutes), as the meter's state keeps them.
     lag: Vec<(f64, f64)>,
     /// Why this pass took no release-lag sample.
@@ -576,17 +367,6 @@ fn median(xs: &[f64]) -> Option<f64> {
     xs.sort_by(|a, b| a.total_cmp(b));
     let mid = xs.len() / 2;
     Some(if xs.len() % 2 == 1 { xs[mid] } else { (xs[mid - 1] + xs[mid]) / 2.0 })
-}
-
-fn pct(xs: &[f64], q: f64) -> Option<f64> {
-    let mut xs: Vec<f64> = xs.iter().copied().filter(|x| x.is_finite()).collect();
-    if xs.is_empty() {
-        return None;
-    }
-    xs.sort_by(|a, b| a.total_cmp(b));
-    let rank = q * (xs.len() - 1) as f64;
-    let i = if q == 0.5 { rank.round_ties_even() } else { rank.round() };
-    Some(xs[(i as usize).min(xs.len() - 1)])
 }
 
 fn day_of(at: f64) -> i64 {
@@ -621,43 +401,19 @@ fn band_words(got: &Map<String, Value>) -> String {
     )
 }
 
-fn row_lanes(row: &Map<String, Value>) -> Vec<String> {
-    let train = row.get("train").and_then(Value::as_object);
-    if train.and_then(|t| t.get("role")).and_then(Value::as_str) == Some("train") {
-        let lanes: Vec<String> =
-            train.and_then(|t| t.get("lanes")).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default();
-        if !lanes.is_empty() {
-            return lanes;
-        }
-    }
-    vec![row.get("lane").and_then(Value::as_str).unwrap_or("").to_owned()]
-}
-
-/// A row's moment: when it pushed (ignoring `pushed_ts` on `settled_unknown_push` reconciliation rows, which stamped
-/// confirmation rather than the push), else its start plus its wall, else its start.
-fn row_at(row: &Map<String, Value>) -> Option<f64> {
-    let num = |k: &str| row.get(k).and_then(Value::as_f64);
-    let pushed = if fleetd_infra::json::truthy_opt(row.get("settled_unknown_push")) { None } else { num("pushed_ts") };
-    pushed.or_else(|| Some(num("ts")? + num("wall_s").unwrap_or(0.0)))
-}
-
 /// Parsed `fleet land meter` arguments before any repository or filesystem effects.
 pub(crate) enum MeterArgs {
     Help,
-    Run { where_: PathBuf, days: Option<i64>, json_out: bool },
+    Run { where_: PathBuf, json_out: bool },
 }
 
 pub(crate) fn parse_args(args: &[String], cwd: &Path, spelling: &str) -> Result<MeterArgs, super::Answer> {
-    let (mut json_out, mut days, mut repo) = (false, None::<i64>, None::<String>);
+    let (mut json_out, mut repo) = (false, None::<String>);
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
         match (a, args.get(i + 1)) {
             ("--json", _) => json_out = true,
-            ("--days", Some(n)) if n.parse::<i64>().is_ok_and(|n| n >= 1) => {
-                days = n.parse().ok();
-                i += 1;
-            }
             ("--repo", Some(r)) => {
                 repo = Some(r.clone());
                 i += 1;
@@ -678,7 +434,7 @@ pub(crate) fn parse_args(args: &[String], cwd: &Path, spelling: &str) -> Result<
         Some(r) => cwd.join(r),
         None => cwd.to_owned(),
     };
-    Ok(MeterArgs::Run { where_, days, json_out })
+    Ok(MeterArgs::Run { where_, json_out })
 }
 
 impl Lander {
@@ -687,10 +443,10 @@ impl Lander {
         match parse_args(args, cwd, spelling) {
             Err(out) => out,
             Ok(MeterArgs::Help) => super::Answer { lines: vec![USAGE.into()], ..super::Answer::default() },
-            Ok(MeterArgs::Run { where_, days, json_out }) => {
+            Ok(MeterArgs::Run { where_, json_out }) => {
                 let mut out = super::Answer::default();
                 let at = now();
-                let report = self.meter_pass(&where_, at, days);
+                let report = self.meter_pass(&where_, at);
                 if json_out {
                     out.lines.push(fleetd_infra::pyjson::dumps_value(&Value::Object(report), None, true));
                 } else {
@@ -704,7 +460,7 @@ impl Lander {
     /// `fleet land meter` for a served caller with no land binding (duty.rs): the clock's last published pass over the
     /// measured checkout (`pass:landmeter`, `published`), read and never run again, since a pass keeps the meter's state and
     /// steps band rows through duty 8. The answer names its source: the report file and how old its pass is.
-    pub fn meter_kept(&self, measured: &Path, days: Option<i64>, json_out: bool) -> super::Answer {
+    pub fn meter_kept(&self, measured: &Path, json_out: bool) -> super::Answer {
         let dir = self.state_dir(&project_root(measured));
         let path = dir.join(REPORT_NAME);
         let mut out = super::Answer::default();
@@ -724,14 +480,6 @@ impl Lander {
             }
         };
         let mut report = doc.get("report").and_then(Value::as_object).cloned().unwrap_or_default();
-        let kept_days = report.get("days").and_then(Value::as_i64);
-        if let Some(d) = days.filter(|d| Some(*d) != kept_days) {
-            unknown(format!(
-                "the kept report covers {} days; a pass over --days {d} keeps the meter's state, which needs this caller's land binding",
-                kept_days.map_or_else(|| "UNKNOWN".to_owned(), |k| k.to_string())
-            ));
-            return out;
-        }
         let at = doc.get("at").and_then(Value::as_f64);
         let age = at.map_or_else(|| "UNKNOWN".to_owned(), |at| format!("{:.0} s", (now() - at).max(0.0)));
         if json_out {
@@ -755,29 +503,27 @@ impl Lander {
         (dir.join(REPORT_NAME), published(&dir))
     }
 
-    pub(crate) fn meter_pass(&self, where_: &Path, at: f64, days: Option<i64>) -> Map<String, Value> {
-        self.meter_pass_inner(where_, at, days, false)
+    pub(crate) fn meter_pass(&self, where_: &Path, at: f64) -> Map<String, Value> {
+        self.meter_pass_inner(where_, at, false)
     }
 
     /// Resident clock pass (`timer:pass:landmeter`): identical to `meter_pass`, except the daily dead-seat sweep runs
     /// on its bounded `DEAD_SEAT_SWEEP_CLOCK_INTERVAL_S` cadence instead of walking `/proc` every 2 minutes.
     pub(crate) fn meter_pass_clock(&self, where_: &Path, at: f64) -> Map<String, Value> {
-        self.meter_pass_inner(where_, at, None, true)
+        self.meter_pass_inner(where_, at, true)
     }
 
-    fn meter_pass_inner(&self, where_: &Path, at: f64, days: Option<i64>, clock_pass: bool) -> Map<String, Value> {
+    fn meter_pass_inner(&self, where_: &Path, at: f64, clock_pass: bool) -> Map<String, Value> {
         let _one = self.meter_turn.lock().unwrap_or_else(|p| p.into_inner());
         let root = project_root(where_);
         let conf = MeterSettings::read(&self.fleet_home, &self.fab_home, at);
-        let days = days.unwrap_or(conf.retain_days);
         let today = day_of(at);
-        let oldest = (today - conf.history_days).min(day_of(at - days as f64 * DAY)) as f64 * DAY;
         let dir = self.state_dir(&root);
         let state_path = dir.join(STATE_NAME);
         let (mut state, state_fault) = load_state(&state_path);
         let before = state.clone();
         // Resolve trunk declaration and head OID ONCE via the persistent Repo helper (zero redundant .git/config or
-        // `git rev-parse` subprocess spawns across unnamed_moves, follower_records, commit_to_main, and trunk_cites).
+        // `git rev-parse` subprocess spawns across a pass).
         let trunk_resolved: Option<(String, String, String)> = trunk_of(where_).ok().and_then(|(remote, branch)| {
             let repo_dir = checkout_root(where_).unwrap_or_else(|| where_.to_owned());
             let reference = format!("refs/remotes/{remote}/{branch}");
@@ -785,7 +531,7 @@ impl Lander {
             is_oid(&head).then_some((remote, branch, head))
         });
         let resolved_ref = trunk_resolved.as_ref().map(|(r, b, h)| (r.as_str(), b.as_str(), h.as_str()));
-        let mut records = self.meter_records(where_, &dir.join(LEDGER), oldest);
+        let mut records = Records::default();
         let lag_keep = (today - conf.history_days).min(day_of(at - conf.retain_days as f64 * DAY)) as f64 * DAY;
         self.release_records(&mut records, &mut state, where_, &dir, lag_keep);
         let band = band(&records, &conf, at);
@@ -815,12 +561,6 @@ impl Lander {
             state.insert("trunk_obs_daily".into(), Value::Object(obs_daily.clone()));
         }
         let mut errors = Map::new();
-        if let Some(fault) = &records.trunk_fault {
-            errors.insert("lands".into(), json!(fault));
-        }
-        if let Some(fault) = &records.record_fault {
-            errors.insert("record".into(), json!(fault));
-        }
         if let Some(Value::String(fault)) = sweep.get("why") {
             errors.insert("dead_seat_sweep".into(), json!(fault.clone()));
         }
@@ -846,100 +586,21 @@ impl Lander {
                 }
             }
         }
-        let mut windows = Map::new();
-        for (name, start) in [("24h".to_owned(), at - DAY), (format!("{days}d"), at - days as f64 * DAY)] {
-            let counts = window(&records, start, at);
-            windows.insert(name, Value::Object(counts));
-        }
-        let landed = windows["24h"]["landed_lanes"].as_u64().filter(|&n| n > 0 && records.trunk_fault.is_none());
-        let (reuse, reuse_fault) = reuse_summary(where_, &self.fleet_home, at - DAY, at, landed);
-        if let Some(fault) = reuse_fault {
-            errors.insert("reuse".into(), json!(fault));
-        }
-        let top = top_modules(&records.rung_logs, at - DAY, at);
         let mut out = Map::new();
         out.insert("now".into(), json!(at));
         out.insert("repo".into(), json!(root.to_string_lossy()));
-        out.insert("days".into(), json!(days));
-        out.insert("targets".into(), json!({"p50_min": conf.target_p50_min, "red_min_per_day": conf.red_min_per_day}));
-        let (show_ready, stale_s, extra_specs) = readycost::read_config(&self.fleet_home, &self.fab_home, at);
-        if show_ready {
-            let (rows, truncated) = if records.record_fault.is_some() {
-                (None, false)
-            } else {
-                readycost::read_tail_rows(&dir.join(LEDGER), 4 * 1024 * 1024)
-            };
-            let mut extra = Vec::new();
-            for spec in &extra_specs {
-                extra.extend(readycost::extra_refs(
-                    |p, a| {
-                        let r = git::run(Path::new(p), a, Duration::from_secs(conf.git_read_s), &[]);
-                        if r.ok() { Ok(r.out) } else { Err(r.err) }
-                    },
-                    spec,
-                ));
-            }
-            let mut trunk_head: Option<Option<String>> = None;
-            let mut on_main = |tip: &str| -> bool {
-                let head = trunk_head.get_or_insert_with(|| {
-                    let (remote, branch) = trunk_of(where_).unwrap_or_else(|_| ("origin".into(), "main".into()));
-                    let r = git::run(where_, &["rev-parse", "--verify", "-q", &format!("refs/remotes/{remote}/{branch}")], Duration::from_secs(conf.git_probe_s), &[]);
-                    let sha = git::py_strip(&r.out);
-                    (r.ok() && !sha.is_empty()).then(|| sha.to_owned())
-                });
-                let Some(head) = head.as_deref() else { return false };
-                git::run(where_, &["merge-base", "--is-ancestor", tip, head], Duration::from_secs(conf.git_probe_s), &[]).ok()
-            };
-            let cost = readycost::ready_cost(rows.as_deref(), at, &[], &[], &extra, stale_s, truncated, Some(&mut on_main));
-            let mut cost_val = cost.to_value();
-            if let Some(m) = cost_val.as_object_mut() {
-                m.insert("headline".into(), json!(readycost::headline(&cost)));
-            }
-            out.insert("ready_cost".into(), cost_val);
-        }
         out.insert("errors".into(), Value::Object(errors));
-        out.insert("windows".into(), Value::Object(windows));
         out.insert("band".into(), Value::Object(band.into_iter().map(|(k, v)| (k, Value::Object(v))).collect()));
         out.insert("band_steps".into(), json!(steps));
         out.insert("trunk_cites".into(), Value::Object(cites));
         out.insert("dead_seat_sweep".into(), Value::Object(sweep));
         out.insert("trunk_obs_daily".into(), Value::Object(obs_daily));
-        out.insert("reuse".into(), Value::Object(reuse));
-        out.insert("cpu_per_land".into(), json!({"top": top}));
-        let s = self.settings();
-        out.insert(
-            "train_width".into(),
-            Value::Object(train_widths(&records, s.train_budget_width_floor, s.train_budget_regrow)),
-        );
-        if days == conf.retain_days {
-            if let Err(why) = publish(&dir, &out, at) {
-                if let Some(errors) = out.get_mut("errors").and_then(Value::as_object_mut) {
-                    errors.insert("published".into(), json!(why));
-                }
+        if let Err(why) = publish(&dir, &out, at) {
+            if let Some(errors) = out.get_mut("errors").and_then(Value::as_object_mut) {
+                errors.insert("published".into(), json!(why));
             }
         }
         out
-    }
-
-    pub fn meter_late(&self, _where_: &Path, at: f64, flying: &[LateFlight]) -> Vec<String> {
-        let (show_ready, _, _) = readycost::read_config(&self.fleet_home, &self.fab_home, at);
-        if show_ready {
-            return Vec::new();
-        }
-        let conf = MeterSettings::read(&self.fleet_home, &self.fab_home, at);
-        flying
-            .iter()
-            .filter(|f| f.expected_s > 0.0 && f.age_s > conf.slack_x * f.expected_s)
-            .map(|f| {
-                format!(
-                    "land late: {} has run {:.0}s (expected {:.0}s, limit {:.0}s)",
-                    f.lane,
-                    f.age_s,
-                    f.expected_s,
-                    conf.slack_x * f.expected_s
-                )
-            })
-            .collect()
     }
 
     /// The follower's state file and the repository it follows, as the fleet catalog's `release.follow.*` keys name them.
@@ -968,9 +629,6 @@ impl Lander {
     /// What each read stage reads, and the release follower's reading for RELEASE_LAG, where the fleet catalog's `release.follow.*` keys put it and only for the project the follower follows: it names no repository, so another project's meter reads none of it.
     fn release_records(&self, records: &mut Records, state: &mut Map<String, Value>, where_: &Path, dir: &Path, lag_keep: f64) {
         let (follow, followed) = self.current_follow_paths();
-        let ledger = dir.join(LEDGER);
-        records.reads.insert(RUNG_MIN, format!("the land service's record {} (each applied land's push and requalify seconds) over landed lanes, an unnamed move of the trunk one lane", ledger.display()));
-        records.reads.insert(RUNG_CPU, format!("the land service's record {} (each landed row's rung_cpu_s)", ledger.display()));
         records.reads.insert(
             RELEASE_LAG,
             format!("the release follower's reading {} (lag.age_s at lag.at), one sample per reading kept in {}", follow.display(), dir.join(STATE_NAME).display()),
@@ -982,114 +640,6 @@ impl Lander {
         }
         records.lag_fault = sample_release_lag(state, &follow, lag_keep);
         records.lag = lag_ring(state);
-    }
-
-    /// The moves of main and the gate's pushes since `oldest`, from the land record and the trunk's first-parent history.
-    fn meter_records(&self, where_: &Path, ledger: &Path, oldest: f64) -> Records {
-        let mut moves: Vec<Move> = Vec::new();
-        let mut pushes = Vec::new();
-        let mut rung_logs = Vec::new();
-        let mut trains: Vec<TrainSeen> = Vec::new();
-        // pushed head -> (its move's index, the trunk it was pushed over)
-        let mut named: HashMap<String, (usize, Option<String>)> = HashMap::new();
-        let mut followed = FOLLOWED.lock().unwrap_or_else(|p| p.into_inner());
-        // An absent record is no land yet; one that does not read is UNKNOWN, never no lands (readers never collapse).
-        let rows = match land_rows(&mut followed, ledger) {
-            Ok(rows) => rows,
-            Err(e) => {
-                return Records { record_fault: Some(format!("{}: {e}", ledger.display())), ..Records::default() };
-            }
-        };
-        for row in rows {
-            if let Some(t) = &row.train {
-                trains.push(t.clone());
-            }
-            let Some(at) = row.at.filter(|at| *at >= oldest) else { continue };
-            if let Some(log) = &row.rung_log {
-                rung_logs.push((at, log.clone()));
-            }
-            if let Some(gate) = row.push {
-                pushes.push(Push { at, rung_s: gate });
-            }
-            let Some(landed) = &row.landed else { continue };
-            match named.get(&landed.pushed) {
-                // Two landed rows naming one move (a member and its train) are one move of their lanes together.
-                Some((i, _)) => {
-                    let m = &mut moves[*i];
-                    m.lanes += landed.lanes;
-                    m.rung_cpu_s = m.rung_cpu_s.or(landed.cpu);
-                }
-                None => {
-                    named.insert(landed.pushed.clone(), (moves.len(), landed.base.clone()));
-                    moves.push(Move { at, lanes: landed.lanes.max(1), rung_cpu_s: landed.cpu });
-                }
-            }
-        }
-        drop(followed);
-        let trunk_fault = match self.unnamed_moves(where_, &named, oldest) {
-            Ok(more) => {
-                moves.extend(more);
-                None
-            }
-            Err(why) => Some(why),
-        };
-        Records { moves, pushes, rung_logs, trains, trunk_fault, ..Records::default() }
-    }
-
-    /// The trunk's moves since `oldest` no landed row names (a plain push, a revert): each first-parent commit that is no
-    /// landed row's `pushed` and lies in no landed row's `base`..`pushed` range is one move landing one lane, at its
-    /// committer time. Read through the repository's long-lived git helpers, from the trunk's remote-tracking ref.
-    fn unnamed_moves(&self, where_: &Path, named: &HashMap<String, (usize, Option<String>)>, oldest: f64) -> Result<Vec<Move>, String> {
-        let s = self.settings();
-        let (remote, branch) = trunk_of(where_)?;
-        let repo = self.repo(&checkout_root(where_).unwrap_or_else(|| where_.to_owned()));
-        let reference = format!("refs/remotes/{remote}/{branch}");
-        let mut at = repo.resolve_commit(&reference)?.ok_or_else(|| format!("{reference} names no commit here"))?;
-        let floor = oldest - s.clock_skew as f64;
-        let (mut out, mut walked, mut claim_until) = (Vec::new(), 0usize, None::<String>);
-        let mut seen = HashSet::new();
-        loop {
-            if walked >= s.walk_max {
-                return Err(format!("the trunk's first-parent walk passed land.git_walk_max ({} commits)", s.walk_max));
-            }
-            walked += 1;
-            if !seen.insert(at.clone()) {
-                break;
-            }
-            let (time_i, first_parent) = {
-                let hit = COMMIT_META.lock().unwrap_or_else(|p| p.into_inner()).get(&at).cloned();
-                match hit {
-                    Some(v) => v,
-                    None => {
-                        let commit = repo.commit(&at)?;
-                        let v = (commit.time, commit.parents.into_iter().next());
-                        let mut cache = COMMIT_META.lock().unwrap_or_else(|p| p.into_inner());
-                        if cache.len() >= COMMIT_META_MAX && !cache.contains_key(&at) {
-                            cache.clear();
-                        }
-                        cache.insert(at.clone(), v.clone());
-                        v
-                    }
-                }
-            };
-            let time = time_i as f64;
-            if time < floor {
-                break;
-            }
-            if claim_until.as_deref() == Some(at.as_str()) {
-                claim_until = None;
-            }
-            if let Some((_, base)) = named.get(&at) {
-                claim_until = base.clone();
-            } else if claim_until.is_none() && time >= oldest {
-                out.push(Move { at: time, lanes: 1, rung_cpu_s: None });
-            }
-            match first_parent {
-                Some(parent) => at = parent,
-                None => break,
-            }
-        }
-        Ok(out)
     }
 
     fn band_step(&self, state: &mut Map<String, Value>, stage: &str, got: &Map<String, Value>, conf: &MeterSettings, at: f64) -> Option<String> {
@@ -1406,14 +956,6 @@ pub fn published(dir: &Path) -> Result<Option<Map<String, Value>>, String> {
     }
 }
 
-fn lane_shares(moves: &[&Move]) -> Vec<f64> {
-    moves
-        .iter()
-        .filter_map(|m| m.rung_cpu_s.map(|c| (c, m.lanes.max(1))))
-        .flat_map(|(c, n)| std::iter::repeat_n(c / n as f64, n))
-        .collect()
-}
-
 fn expand(raw: &str, global: &Path) -> PathBuf {
     let fleet = global.parent().unwrap_or(global);
     let text = raw.replace("{global}", &global.to_string_lossy()).replace("{fleet}", &fleet.to_string_lossy());
@@ -1522,58 +1064,7 @@ fn stage_reading(records: &Records, stage: &str, start: f64, end: f64, min: usiz
         let xs = within(&records.lag);
         return (if !xs.is_empty() && xs.len() >= min { Some(xs.iter().sum::<f64>() / xs.len() as f64) } else { None }, xs.len());
     }
-    if records.record_fault.is_some() {
-        return (None, 0); // an unread land record is no reading of any stage
-    }
-    let moves: Vec<&Move> = records.moves.iter().filter(|m| start <= m.at && m.at < end).collect();
-    match stage {
-        RUNG_CPU => {
-            let xs = lane_shares(&moves);
-            (if xs.len() >= min { median(&xs) } else { None }, xs.len())
-        }
-        RUNG_MIN => {
-            if records.trunk_fault.is_some() {
-                return (None, 0); // an unread trunk is no count of lands, so the per-land figure is UNKNOWN
-            }
-            let landed: usize = moves.iter().map(|m| m.lanes.max(1)).sum();
-            let rung_s: f64 = records.pushes.iter().filter(|p| start <= p.at && p.at < end).map(|p| p.rung_s).sum();
-            let per = (landed > 0).then(|| rung_s / 60.0 / landed as f64);
-            (per.filter(|_| landed >= min), landed)
-        }
-        _ => (None, 0),
-    }
-}
-
-/// One window's figures over [start, end).
-fn window(records: &Records, start: f64, end: f64) -> Map<String, Value> {
-    let moves: Vec<&Move> = records.moves.iter().filter(|m| start <= m.at && m.at < end).collect();
-    let landed: usize = moves.iter().map(|m| m.lanes.max(1)).sum();
-    let rung_s: f64 = records.pushes.iter().filter(|p| start <= p.at && p.at < end).map(|p| p.rung_s).sum();
-    let shares = lane_shares(&moves);
-    let mut w = Map::new();
-    // An unread record counts nothing: its counts read UNKNOWN (null), never 0.
-    let read = records.record_fault.is_none();
-    w.insert("lands".into(), json!(read.then_some(moves.len())));
-    w.insert("landed_lanes".into(), json!(read.then_some(landed)));
-    w.insert("pushes".into(), json!(read.then(|| records.pushes.iter().filter(|p| start <= p.at && p.at < end).count())));
-    w.insert("rung_min".into(), json!(read.then(|| round(rung_s / 60.0, 3))));
-    let (per, _) = stage_reading(records, RUNG_MIN, start, end, 1);
-    w.insert("rung_min_per_land".into(), json!(per));
-    w.insert("rung_cpu_s".into(), json!({"p50": median(&shares), "p90": pct(&shares, 0.9), "known": shares.len()}));
-    let mut why = Map::new();
-    if let Some(fault) = &records.record_fault {
-        why.insert("record".into(), json!(fault));
-    }
-    if let Some(fault) = &records.trunk_fault {
-        why.insert("lands".into(), json!(fault));
-    } else if per.is_none() {
-        why.insert("rung".into(), json!("no move of main in the window"));
-    }
-    if shares.is_empty() {
-        why.insert("rung_cpu".into(), json!("no landed run in the window carries its gate's rung_cpu_s"));
-    }
-    w.insert("why".into(), Value::Object(why));
-    w
+    (None, 0)
 }
 
 fn band(records: &Records, conf: &MeterSettings, at: f64) -> BTreeMap<String, Map<String, Value>> {
@@ -1600,11 +1091,7 @@ fn band(records: &Records, conf: &MeterSettings, at: f64) -> BTreeMap<String, Ma
         // Why the stage has no current reading, when its record did not read (each stage's own record).
         let fault = match stage {
             RELEASE_LAG => records.lag_fault.as_ref().map(|f| format!("this pass took no release-lag sample: {f}")),
-            _ => match (&records.record_fault, &records.trunk_fault) {
-                (Some(f), _) => Some(format!("the land record did not read: {f}")),
-                (None, Some(f)) if stage == RUNG_MIN => Some(format!("the trunk did not read: {f}")),
-                _ => None,
-            },
+            _ => None,
         };
         let why = if let Some(fault) = fault.filter(|_| current.is_none()) {
             Some(fault)
@@ -1633,116 +1120,12 @@ fn band(records: &Records, conf: &MeterSettings, at: f64) -> BTreeMap<String, Ma
     out
 }
 
-fn train_widths(records: &Records, floor: u64, regrow: u64) -> Map<String, Value> {
-    if let Some(fault) = &records.record_fault {
-        let mut out = Map::new();
-        out.insert("unknown".into(), json!(true));
-        out.insert("why".into(), json!(fault));
-        return out;
-    }
-    let start = records.trains.len().saturating_sub(super::width::TRAIN_LOOKBACK);
-    let seen = &records.trains[start..];
-    let rides: Vec<(usize, &str)> = seen.iter().map(|t| (t.width, t.outcome.as_str())).collect();
-    let (caps, cap) = super::width::budget_caps(&rides, floor, regrow);
-    let trains: Vec<Value> = seen
-        .iter()
-        .zip(caps.iter())
-        .rev()
-        .take(6)
-        .rev()
-        .map(|(t, before)| {
-            json!({
-                "driver": t.driver,
-                "width": t.width,
-                "outcome": t.outcome,
-                "cap": before,
-                "breach": before.is_some_and(|c| t.width as u64 > c),
-            })
-        })
-        .collect();
-    let mut out = Map::new();
-    out.insert("trains".into(), json!(trains));
-    out.insert("cap".into(), json!(cap));
-    out
-}
-
-fn train_width_line(tw: &Map<String, Value>) -> String {
-    if tw.get("unknown").and_then(Value::as_bool) == Some(true) {
-        return format!("train width: UNKNOWN ({})", tw.get("why").and_then(Value::as_str).unwrap_or(""));
-    }
-    let cap_said = |c: &Value| match c.as_u64() {
-        Some(n) => n.to_string(),
-        None => "none".to_owned(),
-    };
-    let trains = tw.get("trains").and_then(Value::as_array).cloned().unwrap_or_default();
-    let said = trains
-        .iter()
-        .filter_map(Value::as_object)
-        .map(|t| {
-            format!(
-                "{} {} {} (cap {})",
-                t.get("driver").and_then(Value::as_str).unwrap_or("?"),
-                t.get("width").and_then(Value::as_u64).unwrap_or(0),
-                t.get("outcome").and_then(Value::as_str).unwrap_or("none"),
-                t.get("cap").map(cap_said).unwrap_or_else(|| "none".to_owned())
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("; ");
-    let over: Vec<&Map<String, Value>> = trains.iter().filter_map(Value::as_object).filter(|t| t.get("breach").and_then(Value::as_bool) == Some(true)).collect();
-    let breached = if over.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "  BREACHED: {} train(s) composed wider than the cap a refused:budget train set ({})",
-            over.len(),
-            over.iter()
-                .map(|t| format!(
-                    "{} {} over {}",
-                    t.get("driver").and_then(Value::as_str).unwrap_or("?"),
-                    t.get("width").and_then(Value::as_u64).unwrap_or(0),
-                    t.get("cap").map(cap_said).unwrap_or_else(|| "none".to_owned())
-                ))
-                .collect::<Vec<_>>()
-                .join(", ")
-        )
-    };
-    format!(
-        "train width: {}; cap now {}{}",
-        if said.is_empty() { "no train in the ledger".to_owned() } else { said },
-        tw.get("cap").map(cap_said).unwrap_or_else(|| "none".to_owned()),
-        breached
-    )
-}
-
 pub fn lines(report: &Value) -> Vec<String> {
     report.as_object().map(report_lines).unwrap_or_default()
 }
 
 fn report_lines(rep: &Map<String, Value>) -> Vec<String> {
-    let mut out = Vec::new();
-    if let Some(hl) = rep
-        .get("ready_cost")
-        .and_then(|c| c.get("headline"))
-        .and_then(Value::as_str)
-    {
-        let repo = rep.get("repo").and_then(Value::as_str).unwrap_or("");
-        out.push(format!("land meter: {repo}; {hl}"));
-    }
-    let windows = rep.get("windows").and_then(Value::as_object).cloned().unwrap_or_default();
-    for (name, w) in &windows {
-        let num = |k: &str| w.get(k).and_then(Value::as_f64);
-        out.push(format!(
-            "{name}: {} move(s) of main, {} landed lane(s); push-tests rung {} per landed lane; rung CPU p50 {} per landed lane",
-            w.get("lands").and_then(Value::as_u64).unwrap_or(0),
-            w.get("landed_lanes").and_then(Value::as_u64).unwrap_or(0),
-            value_said(num("rung_min_per_land"), "min"),
-            value_said(w.get("rung_cpu_s").and_then(|c| c.get("p50")).and_then(Value::as_f64), "s"),
-        ));
-        if let Some(why) = w.get("why").and_then(Value::as_object).filter(|m| !m.is_empty()) {
-            out.push(format!("  UNKNOWN: {}", why.iter().map(|(k, v)| format!("{k}: {}", v.as_str().unwrap_or(""))).collect::<Vec<_>>().join("; ")));
-        }
-    }
+    let mut out = vec!["landings: `fleet q lands` counts them, from the landing engine's log".to_owned()];
     if let Some(band) = rep.get("band").and_then(Value::as_object) {
         for (stage, got) in band {
             let Some(got) = got.as_object() else { continue };
@@ -1763,144 +1146,12 @@ fn report_lines(rep: &Map<String, Value>) -> Vec<String> {
     for said in rep.get("band_steps").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
         out.push(format!("band step: {said}"));
     }
-    if let Some(reuse) = rep.get("reuse").and_then(Value::as_object).filter(|_| rep.get("errors").and_then(|e| e.get("reuse")).is_none()) {
-        let count = |key: &str| reuse.get(key).and_then(Value::as_u64).unwrap_or(0);
-        let rounded = |key: &str, unit: &str| {
-            reuse.get(key).and_then(Value::as_f64).map_or_else(|| "?".to_owned(), |n| format!("{n:.0}{unit}"))
-        };
-        let mut line = format!("reuse: {} pushes", count("pushes"));
-        if count("main_debt") > 0 {
-            line.push_str(&format!("; main's untested debt paid {} on {} pushes", count("main_debt"), count("main_debt_pushes")));
-        }
-        line.push_str(&format!(
-            "; reused by cone {} of {} selected on {} re-pushes ({}/land), rung p50 {}",
-            count("cone_reused"), count("cone_selected"), count("cone_pushes"), rounded("cone_reused_per_land", ""), rounded("rung_s_p50", "s")
-        ));
-        out.push(line);
-    }
-    if let Some(top) = rep.get("cpu_per_land").and_then(|c| c.get("top")).and_then(Value::as_array) {
-        if !top.is_empty() {
-            let items: Vec<String> = top.iter().map(render_top_module).collect();
-            out.push(format!(
-                "top modules by wall summed over the day's rung runs (not CPU, not per land): {}",
-                items.join(", ")
-            ));
-        }
-    }
-    if let Some(tw) = rep.get("train_width").and_then(Value::as_object) {
-        out.push(train_width_line(tw));
-    }
     if let Some(errors) = rep.get("errors").and_then(Value::as_object).filter(|e| !e.is_empty()) {
         for (k, v) in errors {
             out.push(format!("UNKNOWN {k}: {}", v.as_str().unwrap_or("")));
         }
     }
     out
-}
-
-fn render_top_module(it: &Value) -> String {
-    let mut said = Vec::new();
-    if let Some(runs) = it.get("runs").and_then(Value::as_u64) {
-        let runs_all = it.get("runs_all").and_then(Value::as_bool).unwrap_or(false);
-        let per_run = it.get("per_run_s").and_then(Value::as_f64).unwrap_or(0.0);
-        said.push(format!(
-            "{}{} run{}, {:.0}s a run",
-            if runs_all { "" } else { "at least " },
-            runs,
-            if runs == 1 { "" } else { "s" },
-            per_run
-        ));
-    }
-    let build = it.get("build_s").and_then(Value::as_f64).unwrap_or(0.0);
-    if build > 0.0 {
-        said.push(format!("{build:.0}s of it cargo builds ahead of its runs"));
-    }
-    let commit = it.get("commit").and_then(Value::as_str).filter(|s| !s.is_empty());
-    said.push(match commit {
-        Some(c) => c.chars().take(10).collect(),
-        None => "no commit found".into(),
-    });
-    let seconds = it.get("seconds").and_then(Value::as_f64).unwrap_or(0.0);
-    let total = seconds + build;
-    format!("{} {:.0}m ({})", it.get("module").and_then(Value::as_str).unwrap_or("?"), total / 60.0, said.join("; "))
-}
-
-fn build_seconds(text: &str) -> Option<BTreeMap<String, f64>> {
-    let mut found_loop = false;
-    let mut out = BTreeMap::new();
-    for line in text.lines() {
-        if line.starts_with("PUSH-LOOP ") {
-            found_loop = true;
-            break;
-        }
-        let Some(rest) = line.strip_prefix("rustbuild: ") else { continue };
-        let Some((module, after_mod)) = rest.split_once(' ') else { continue };
-        let Some((_, after_bracket)) = after_mod.split_once("] lease ") else { continue };
-        let Some((_, after_cargo)) = after_bracket.split_once(" s, cargo ") else { continue };
-        let Some((secs_str, _)) = after_cargo.split_once(" s") else { continue };
-        if let Ok(secs) = secs_str.parse::<f64>() {
-            if secs.is_finite() {
-                *out.entry(module.to_owned()).or_insert(0.0) += secs;
-            }
-        }
-    }
-    (found_loop && !out.is_empty()).then_some(out)
-}
-
-fn module_seconds(text: &str) -> BTreeMap<String, (f64, u64)> {
-    let mut out = BTreeMap::new();
-    for line in text.lines() {
-        let Some(rest) = line.strip_prefix("PUSH-END ") else { continue };
-        let parts: Vec<&str> = rest.split_whitespace().collect();
-        if parts.len() >= 3 {
-            if let Ok(secs) = parts[1].parse::<f64>() {
-                if secs.is_finite() {
-                    let entry = out.entry(parts[2].to_owned()).or_insert((0.0, 0));
-                    entry.0 += secs;
-                    entry.1 += 1;
-                }
-            }
-        }
-    }
-    out
-}
-
-fn top_modules(logs: &[(f64, String)], start: f64, end: f64) -> Vec<Value> {
-    let mut mods: BTreeMap<String, (f64, f64, u64)> = BTreeMap::new();
-    for (at, log) in logs {
-        if *at < start || *at >= end {
-            continue;
-        }
-        for (m, (secs, runs)) in module_seconds(log) {
-            let e = mods.entry(m).or_insert((0.0, 0.0, 0));
-            e.0 += secs;
-            e.2 += runs;
-        }
-        if let Some(builds) = build_seconds(log) {
-            for (m, secs) in builds {
-                let e = mods.entry(m).or_insert((0.0, 0.0, 0));
-                e.1 += secs;
-            }
-        }
-    }
-    let mut ranked: Vec<(String, f64, f64, u64)> = mods.into_iter().map(|(m, (s, b, r))| (m, s, b, r)).collect();
-    ranked.sort_by(|a, b| (b.1 + b.2).total_cmp(&(a.1 + a.2)).then_with(|| a.0.cmp(&b.0)));
-    ranked
-        .into_iter()
-        .take(5)
-        .map(|(m, secs, build_s, runs)| {
-            let per_run = if runs > 0 { Some(round(secs / runs as f64, 1)) } else { None };
-            json!({
-                "module": m,
-                "seconds": round(secs, 1),
-                "build_s": round(build_s, 1),
-                "runs": if runs > 0 { json!(runs) } else { Value::Null },
-                "per_run_s": per_run,
-                "runs_all": runs > 0,
-                "commit": Value::Null,
-            })
-        })
-        .collect()
 }
 
 const REUSE_COUNTER: &str = "fleet-push-reuse.jsonl";
@@ -1910,180 +1161,6 @@ pub(crate) fn record_rung(common: &Path, row: &Value, wait: Duration) -> Result<
     let path = common.join(REUSE_COUNTER);
     let _guard = super::conflict::latch_lock(&path, wait)?;
     super::conflict::append_locked(&path, row)
-}
-
-fn parse_reuse_row(line: &str) -> Option<ReuseRow> {
-    let Value::Object(row) = serde_json::from_str::<Value>(line).ok()? else { return None };
-    let at = row.get("at").and_then(Value::as_f64)?;
-    let has_job = fleetd_infra::json::truthy_opt(row.get("job"));
-    let rung_s = row.get("rung_s").and_then(Value::as_f64).unwrap_or(0.0);
-    let main_debt = row.get("main_debt").and_then(Value::as_u64).unwrap_or(0);
-    let clean = row
-        .get("clean_merge")
-        .or_else(|| row.get("clean"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let outcome = row.get("outcome").and_then(Value::as_str).unwrap_or("").to_owned();
-    let rerun = row.get("rerun").and_then(Value::as_u64);
-    let rerun_by = row.get("rerun_by").and_then(Value::as_object).map(|by| {
-        by.iter().filter_map(|(k, v)| v.as_u64().map(|n| (k.clone(), n))).collect()
-    });
-    let pair_off = row.get("pair_scope").and_then(Value::as_str) == Some("off");
-    let selected = row.get("selected").and_then(Value::as_u64);
-    let head = row.get("head").cloned().unwrap_or(Value::Null);
-    Some(ReuseRow { at, has_job, rung_s, main_debt, clean, outcome, rerun, rerun_by, pair_off, selected, head })
-}
-
-fn reuse_rows<'a>(followed: &'a mut BTreeMap<PathBuf, Followed<Vec<ReuseRow>>>, path: &Path) -> std::io::Result<&'a [ReuseRow]> {
-    let Some(now) = fleetd_infra::tail::stat_key(path)? else {
-        followed.remove(path);
-        return Ok(&[]);
-    };
-    if followed.get(path).is_some_and(|(tail, _, key)| *key == now && tail.at() == now.size) {
-        return Ok(followed.get(path).map_or(&[], |(_, rows, _)| rows.as_slice()));
-    }
-    if !followed.contains_key(path) {
-        while followed.len() >= FOLLOWED_MAX {
-            let Some(first) = followed.keys().next().cloned() else { break };
-            followed.remove(&first);
-        }
-    }
-    reset_if_rewritten_in_place(followed, path, now);
-    let (tail, rows, key) = followed
-        .entry(path.to_path_buf())
-        .or_insert_with(|| (Tail::new(path), Vec::new(), now));
-    *key = now;
-    loop {
-        let delta = match tail.read(FOLLOW_CHUNK) {
-            Ok(d) => d,
-            Err(e) => {
-                followed.remove(path);
-                return Err(e);
-            }
-        };
-        if delta.reset {
-            rows.clear();
-        }
-        if delta.bytes.is_empty() {
-            break;
-        }
-        for line in String::from_utf8_lossy(&delta.bytes).lines().filter(|l| !l.trim().is_empty()) {
-            if let Some(row) = parse_reuse_row(line) {
-                rows.push(row);
-            }
-        }
-    }
-    Ok(followed.get(path).map_or(&[], |(_, rows, _)| rows.as_slice()))
-}
-
-fn reuse_summary(where_: &Path, fleet_home: &Path, start: f64, end: f64, landed: Option<u64>) -> (Map<String, Value>, Option<String>) {
-    let mut out = Map::new();
-    out.insert("pushes".into(), json!(0));
-    out.insert("cone_reused".into(), json!(0));
-    out.insert("cone_selected".into(), json!(0));
-    out.insert("cone_pushes".into(), json!(0));
-    out.insert("cone_reused_per_land".into(), json!(landed.map(|_| 0.0f64)));
-    out.insert("rung_s_p50".into(), Value::Null);
-    out.insert("main_debt".into(), json!(0));
-    out.insert("main_debt_pushes".into(), json!(0));
-    out.insert("rerun_faults".into(), json!([]));
-    let owner = train_root(where_, fleet_home);
-    let Some(common) = common_gitdir(&owner) else {
-        return (out, None);
-    };
-    let path = common.join(REUSE_COUNTER);
-    reuse_summary_path(&path, start, end, landed)
-}
-
-fn reuse_summary_path(path: &Path, start: f64, end: f64, landed: Option<u64>) -> (Map<String, Value>, Option<String>) {
-    let mut out = Map::new();
-    out.insert("pushes".into(), json!(0));
-    out.insert("cone_reused".into(), json!(0));
-    out.insert("cone_selected".into(), json!(0));
-    out.insert("cone_pushes".into(), json!(0));
-    out.insert("cone_reused_per_land".into(), Value::Null);
-    out.insert("rung_s_p50".into(), Value::Null);
-    out.insert("main_debt".into(), json!(0));
-    out.insert("main_debt_pushes".into(), json!(0));
-    out.insert("rerun_faults".into(), json!([]));
-    let mut followed = FOLLOWED_REUSE.lock().unwrap_or_else(|p| p.into_inner());
-    let (rows, fault): (Vec<&ReuseRow>, Option<String>) = match reuse_rows(&mut followed, path) {
-        Ok(all) => {
-            let mut filtered: Vec<&ReuseRow> = all.iter().filter(|r| r.at >= start && r.at < end).collect();
-            filtered.sort_by(|a, b| a.at.total_cmp(&b.at));
-            (filtered, None)
-        }
-        Err(e) => return (out, Some(format!("{}: {e}", path.display()))),
-    };
-    let mut total_debt = 0u64;
-    let mut debt_pushes = 0u64;
-    let (mut cone_reused, mut cone_selected, mut cone_pushes) = (0u64, 0u64, 0u64);
-    let mut rung_seconds = Vec::new();
-    let mut faults = Vec::new();
-    for row in &rows {
-        // All jobs contribute wall time, including fresh runs. A no-job reuse still saves modules.
-        if row.has_job {
-            rung_seconds.push(row.rung_s);
-        }
-        let debt = row.main_debt;
-        if debt > 0 {
-            total_debt += debt;
-            debt_pushes += 1;
-        }
-        if !matches!(row.outcome.as_str(), "reused" | "partial") {
-            continue;
-        }
-        let Some(rerun) = row.rerun else { continue };
-        if let Some(selected) = row.selected {
-            cone_pushes += 1;
-            cone_selected = cone_selected.saturating_add(selected);
-            cone_reused = cone_reused.saturating_add(selected.saturating_sub(rerun));
-        }
-        if row.clean && rerun > 0 {
-            if let Some(by) = &row.rerun_by {
-                let mut extra: BTreeMap<String, u64> = BTreeMap::new();
-                for (k, &n) in by {
-                    let ok = matches!(k.as_str(), "kept red" | "selector moved") || (!row.pair_off && k == "pair");
-                    if !ok && n > 0 {
-                        extra.insert(k.clone(), n);
-                    }
-                }
-                if let Some(u) = extra.get_mut("untested") {
-                    *u = u.saturating_sub(debt);
-                    if *u == 0 {
-                        extra.remove("untested");
-                    }
-                }
-                if !extra.is_empty() {
-                    let parts: Vec<String> = extra.iter().map(|(k, n)| format!("{n} {k}")).collect();
-                    faults.push(json!({
-                        "head": row.head.clone(),
-                        "at": row.at,
-                        "kind": "clean merge",
-                        "said": format!("reran {} on a clean merge", parts.join(", ")),
-                    }));
-                }
-            } else if row.selected.is_some_and(|sel| sel > 0 && rerun >= sel) {
-                faults.push(json!({
-                    "head": row.head.clone(),
-                    "at": row.at,
-                    "kind": "clean merge",
-                    "said": format!("reran its whole selection ({}) on a clean merge", rerun),
-                }));
-            }
-        }
-    }
-    let mut out = Map::new();
-    out.insert("pushes".into(), json!(rows.len()));
-    out.insert("cone_reused".into(), json!(cone_reused));
-    out.insert("cone_selected".into(), json!(cone_selected));
-    out.insert("cone_pushes".into(), json!(cone_pushes));
-    out.insert("cone_reused_per_land".into(), json!(landed.filter(|_| fault.is_none()).map(|n| cone_reused as f64 / n as f64)));
-    out.insert("rung_s_p50".into(), json!(pct(&rung_seconds, 0.5)));
-    out.insert("main_debt".into(), json!(total_debt));
-    out.insert("main_debt_pushes".into(), json!(debt_pushes));
-    out.insert("rerun_faults".into(), json!(faults));
-    (out, fault)
 }
 
 #[cfg(test)]
@@ -2166,13 +1243,6 @@ mod tests {
     }
 
     #[test]
-    fn build_seconds_crlf_utf8_prelude_does_not_panic() {
-        let log = "a\r\nrustbuild: foo [1] lease 0 s, cargo 1.5 s\r\naé\nPUSH-LOOP 1\n";
-        let got = build_seconds(log).expect("prelude before PUSH-LOOP");
-        assert_eq!(got.get("foo").copied(), Some(1.5));
-    }
-
-    #[test]
     fn timed_revert_that_missed_carries_cure_and_frame_while_revert_that_held_carries_none() {
         use super::super::super::ports::TaskDoor;
         use std::sync::{Arc, Mutex};
@@ -2209,16 +1279,16 @@ mod tests {
         let mut state = Map::new();
         let mut latches = Map::new();
         latches.insert(
-            RUNG_MIN.into(),
+            RELEASE_LAG.into(),
             json!({
                 "since": 1_765_000_000.0,
                 "band": {"base": 2.0, "limit": 3.0, "current": 5.0, "days": 7},
-                "dose": {"store": "fleet", "key": "land.train.width", "to": 2}
+                "dose": {"store": "fleet", "key": "release.follow.quiet_s", "to": 2}
             }),
         );
         state.insert("latches".into(), Value::Object(latches));
         let mut got_missed = Map::new();
-        got_missed.insert("label".into(), json!("push-tests rung minutes per landed lane"));
+        got_missed.insert("label".into(), json!("release lag behind main"));
         got_missed.insert("unit".into(), json!("min"));
         got_missed.insert("base".into(), json!(2.0));
         got_missed.insert("limit".into(), json!(3.0));
@@ -2226,12 +1296,12 @@ mod tests {
         got_missed.insert("days".into(), json!(7));
         got_missed.insert("regressed".into(), json!(true));
 
-        let step_missed = lander.band_step(&mut state, RUNG_MIN, &got_missed, &conf, 1_765_000_900.0);
+        let step_missed = lander.band_step(&mut state, RELEASE_LAG, &got_missed, &conf, 1_765_000_900.0);
         assert!(step_missed.is_some());
         let filings = door.filings.lock().unwrap();
         assert_eq!(filings.len(), 1);
         assert!(
-            filings[0].note.contains("CURE: the timed revert of fleet land.train.width -> 2 moved the push-tests rung minutes per landed lane from 5.0 min to 4.6 min (band limit 3.0 min): this cure moved the number less than its band: before a second cure, question the frame"),
+            filings[0].note.contains("CURE: the timed revert of fleet release.follow.quiet_s -> 2 moved the release lag behind main from 5.0 min to 4.6 min (band limit 3.0 min): this cure moved the number less than its band: before a second cure, question the frame"),
             "missed revert note missing CURE line:\n{}",
             filings[0].note
         );
@@ -2246,22 +1316,22 @@ mod tests {
         let mut state_ok = Map::new();
         let mut latches_ok = Map::new();
         latches_ok.insert(
-            RUNG_MIN.into(),
+            RELEASE_LAG.into(),
             json!({
                 "since": 1_765_000_000.0,
                 "band": {"base": 2.0, "limit": 3.0, "current": 5.0, "days": 7},
-                "dose": {"store": "fleet", "key": "land.train.width", "to": 2}
+                "dose": {"store": "fleet", "key": "release.follow.quiet_s", "to": 2}
             }),
         );
         state_ok.insert("latches".into(), Value::Object(latches_ok));
         let mut got_held = got_missed.clone();
         got_held.insert("current".into(), json!(2.2));
         got_held.insert("regressed".into(), json!(false));
-        let step_held = lander.band_step(&mut state_ok, RUNG_MIN, &got_held, &conf, 1_765_000_900.0);
+        let step_held = lander.band_step(&mut state_ok, RELEASE_LAG, &got_held, &conf, 1_765_000_900.0);
         assert!(step_held.as_deref().is_some_and(|s| s.contains("back inside its band")));
         assert_eq!(door.filings.lock().unwrap().len(), 1, "revert that held must file no framecard row");
         assert!(
-            state_ok["latches"].get(RUNG_MIN).is_none(),
+            state_ok["latches"].get(RELEASE_LAG).is_none(),
             "revert that held must clear latch without frame"
         );
         let _ = std::fs::remove_dir_all(&dir);

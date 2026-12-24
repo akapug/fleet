@@ -93,6 +93,17 @@ fn run_row(record: &Path, release: &str, since: u64) -> Option<Value> {
         .find(|r| r["release"] == release && r["end"] != "passed_over" && r["end"] != "paged" && r["at"].as_u64().is_some_and(|at| at >= since))
 }
 
+/// The checks leg's own last lines (checks/runners.go): whose change each file it names is, so the page says who cures it.
+fn whose(log: &Path) -> String {
+    let body = fleetd_infra::fs::read_regular(log).unwrap_or_default(); // fail-open-allow: the page names the log itself
+    let text = String::from_utf8_lossy(&body);
+    let mut said: Vec<&str> = text.lines().filter_map(|l| l.trim().strip_prefix("WHOSE ")).collect();
+    let more = said.len().saturating_sub(5);
+    said.truncate(5);
+    if said.is_empty() { return String::new(); }
+    format!("; whose: {}{}", said.join("; "), if more > 0 { format!("; and {more} more") } else { String::new() })
+}
+
 /// A proof's page reached a seat: the row the board reads that from. -> why it could not be written.
 pub fn record_paged(state_dir: &Path, release: &str) -> Result<(), String> {
     append(&state_dir.join(RECORD), &serde_json::json!({"release": release, "end": "paged"}))
@@ -134,7 +145,7 @@ fn step(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &mut ReleasePro
             let log = record.with_extension("log");
             if end == "red" {
                 state.settled = true;
-                *page = Some((of.clone(), format!("the staging proof of release {} went red (fab job {job}): {}", short(&of), log.display())));
+                *page = Some((of.clone(), format!("the staging proof of release {} went red (fab job {job}): {}{}", short(&of), log.display(), whose(&log))));
                 return Ok(format!("{} is red", short(&of)));
             }
             if row.is_none() && running {

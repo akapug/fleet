@@ -24,7 +24,7 @@ mod tests;
 use proxylog::{answer, cred as cred_of, credentials_or_oauth, expand, key_hold, limit_kind, minute, model_of, read_range, second,
                stamp, window_offset, Kind, Run, Units, KEY_FILE, OVERLOAD as OVERLOAD_KIND};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use transcript::{Asked, Ending, Folds, Minutes4, Nodes, Request, SeatAnswer, HUB};
@@ -1182,27 +1182,6 @@ pub(crate) fn read_memo(root: &Path) -> Result<Map<String, Value>, String> {
             Err(_) => Err(format!("{} did not read (ValueError)", path.display())),
         },
     }
-}
-
-#[allow(dead_code)]
-pub(crate) fn seat_ending(memo: &Map<String, Value>, seat: &str, now: f64, max_age_s: f64) -> (Option<Value>, Option<String>) {
-    let held = memo.get("endings").and_then(|e| e.get(seat)).cloned().unwrap_or(Value::Null);
-    let Some(clean_at) = held["clean_at"].as_f64() else {
-        return (None, Some(format!("no key429 pass has read {seat}'s transcripts cleanly")));
-    };
-    let age = now - clean_at;
-    if age > max_age_s {
-        return (None, Some(format!("{seat}'s transcripts were last read cleanly {}s ago, past {}s", age as i64, max_age_s as i64)));
-    }
-    let ending = &held["ending"];
-    let Some(at) = ending["at"].as_f64() else { return (None, None) };
-    (Some(json!({"uuid": format!("{seat}@{}", py_num(at)), "at": at, "status": ending["status"], "text": ending["text"].as_str().unwrap_or("")})), None)
-}
-
-/// A float as Python's `str` spells it (`1795480000.0`).
-#[allow(dead_code)]
-fn py_num(x: f64) -> String {
-    if x.fract() == 0.0 && x.abs() < 1e16 { format!("{x:.1}") } else { format!("{x}") }
 }
 
 pub(crate) fn pct(x: Option<f64>) -> String {

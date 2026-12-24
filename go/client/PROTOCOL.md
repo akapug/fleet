@@ -62,7 +62,7 @@ and `owner.run` (`fab dispatch list`, `fab owed`: their `lines` stream).
 
 - The request carries `"pages": true`: this client follows pages. Any route takes the member, as it takes `auth`; only a
   paged route's answer is cut. Without it a route answers whole, refused `response_too_large` past the frame, as before.
-- An answer that fits one page (setting `fleetd.page_bytes`, half the frame) goes out as it is.
+- An answer that fits one page (setting `fleetd.page_bytes`, 1 MiB unless you change it) goes out as it is.
 - A bigger one goes out as `{"page": TEXT, "next_cursor": C}`. The client writes TEXT out at once and asks
   `{"op": "page.next", "cursor": C}` on a new connection with the same key. The last page has `"next_cursor": null` and
   `"rest"`: the answer with its streamed member emptied (`stdout: ""`, `lines: []`), read as a whole answer is read.

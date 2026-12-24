@@ -136,6 +136,160 @@ impl Grants {
             word("session")
         )
     }
+
+    /// Standing live lane leases held by `seat`, keyed by task row id (`task/N` -> sorted unique lane names).
+    pub fn standing_lanes_for_seat(&self, seat: &str) -> BTreeMap<String, Vec<String>> {
+        let mut by_task: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (resource, grant) in self.all_live() {
+            if !grant.get("holder").and_then(Value::as_str).is_some_and(|h| h.eq_ignore_ascii_case(seat)) {
+                continue;
+            }
+            let Some(lane) = worktree_lane(resource) else { continue };
+            for id in grant_task_ids(lane, grant.get("task").and_then(Value::as_str)) {
+                let entry = by_task.entry(id).or_default();
+                if !entry.iter().any(|l| l == lane) {
+                    entry.push(lane.to_owned());
+                }
+            }
+        }
+        for lanes in by_task.values_mut() {
+            lanes.sort();
+        }
+        by_task
+    }
+}
+
+pub fn standing_lanes_in_grants(rows: &Map<String, Value>, now: f64) -> BTreeMap<String, Vec<(String, String)>> {
+    let mut by_task: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    for (resource, val) in rows {
+        if resource == FENCE {
+            continue;
+        }
+        let Some(grant) = val.as_object() else { continue };
+        if !Grants::end(grant).is_some_and(|end| end > now) {
+            continue;
+        }
+        let Some(lane) = worktree_lane(resource) else { continue };
+        let holder = grant.get("holder").and_then(Value::as_str).unwrap_or("").trim().to_owned();
+        for id in grant_task_ids(lane, grant.get("task").and_then(Value::as_str)) {
+            let entry = by_task.entry(id).or_default();
+            let pair = (lane.to_owned(), holder.clone());
+            if !entry.contains(&pair) {
+                entry.push(pair);
+            }
+        }
+    }
+    for lanes in by_task.values_mut() {
+        lanes.sort();
+    }
+    by_task
+}
+
+/// Bare lane name of a `worktree:<repo>:<lane>` resource, or None for any other resource kind.
+pub fn worktree_lane(resource: &str) -> Option<&str> {
+    resource
+        .strip_prefix("worktree:")
+        .and_then(|rest| rest.split_once(':'))
+        .map(|(_, lane)| lane)
+        .filter(|l| !l.is_empty())
+}
+
+/// Every task row id (`task/N`) a lane name cites, in appearance order without duplicates:
+/// explicit `task-N` / `task/N` / `task_N` (case-insensitive, bounded by non-alphanumerics, 1..=9 digits),
+/// or a bare 5-6 digit task number token (bounded by non-alphanumerics, no leading zero, so 4-digit MMDD
+/// dates like `-1224`, seat suffixes like `-2`, and 8-digit SHA prefixes never match).
+pub fn lane_task_ids(lane: &str) -> Vec<String> {
+    let tail = lane.strip_prefix("lane/").unwrap_or(lane);
+    let lower = tail.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut ids = Vec::new();
+    let mut push = |n: u64| {
+        if n > 0 {
+            let id = format!("task/{n}");
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    };
+    let mut i = 0;
+    while i < bytes.len() {
+        let prev_alnum = i > 0 && bytes[i - 1].is_ascii_alphanumeric();
+        if !prev_alnum && lower[i..].starts_with("task") && matches!(bytes.get(i + 4), Some(b'-' | b'/' | b'_')) {
+            let rest = &lower[i + 5..];
+            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+            let next_alnum = rest.as_bytes().get(digits).is_some_and(u8::is_ascii_alphanumeric);
+            if (1..=9).contains(&digits) && !next_alnum {
+                if let Ok(n) = rest[..digits].parse::<u64>() {
+                    push(n);
+                    i += 5 + digits;
+                    continue;
+                }
+            }
+        }
+        if !prev_alnum && bytes[i].is_ascii_digit() {
+            let digits = lower[i..].bytes().take_while(u8::is_ascii_digit).count();
+            let next_alnum = bytes.get(i + digits).is_some_and(u8::is_ascii_alphanumeric);
+            if (5..=6).contains(&digits) && !next_alnum && bytes[i] != b'0' {
+                if let Ok(n) = lower[i..i + digits].parse::<u64>() {
+                    push(n);
+                }
+            }
+            i += digits;
+            continue;
+        }
+        i += lower[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    ids
+}
+
+/// Every task row id (`task/N`) a lane grant serves: its explicit `task` binding plus every task id its lane name cites.
+pub fn grant_task_ids(lane: &str, explicit_task: Option<&str>) -> Vec<String> {
+    let mut ids = Vec::new();
+    if let Some(t) = explicit_task.map(str::trim) {
+        if let Some(digits) = t.strip_prefix("task/").filter(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())) {
+            if let Ok(n) = digits.parse::<u64>() {
+                if n > 0 {
+                    ids.push(format!("task/{n}"));
+                }
+            }
+        }
+    }
+    for id in lane_task_ids(lane) {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+/// Raw lease-book map under `global`: absent is empty, any symlink/unreadable/malformed book is `Err`.
+pub fn read_grants_raw(global: &Path) -> Result<Map<String, Value>, String> {
+    let book = fleetd_infra::claimsbook::path(global)?;
+    match fleetd_infra::fs::read_regular(&book) {
+        Ok(bytes) => fleetd_infra::json::decode(&bytes).map_err(|e| format!("the lease book did not read: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Map::new()),
+        Err(e) => Err(format!("the lease book did not read: {e}")),
+    }
+}
+
+/// Standing live lane leases of `seat` read from the custody book under `global`, keyed by task row id (`task/N`).
+/// An absent book is empty; an unreadable book is `Err`, never silently empty.
+pub fn standing_lanes(global: &Path, seat: &str) -> Result<BTreeMap<String, Vec<String>>, String> {
+    let rows = read_grants_raw(global)?;
+    Ok(Grants { rows, now: crate::clock::now() }.standing_lanes_for_seat(seat))
+}
+
+/// Standing live lane leases of `seat` at `now` read from the custody book under `global`.
+pub fn standing_lanes_for_seat_at(global: &Path, seat: &str, now: f64) -> Result<BTreeMap<String, Vec<String>>, String> {
+    let rows = read_grants_raw(global)?;
+    Ok(Grants { rows, now }.standing_lanes_for_seat(seat))
+}
+
+/// Standing live lane leases of ANY seat at `now` read from the custody book under `global`,
+/// keyed by task row id (`task/N` -> sorted unique `(lane, holder)` pairs).
+pub fn standing_lanes_at(global: &Path, now: f64) -> Result<BTreeMap<String, Vec<(String, String)>>, String> {
+    let rows = read_grants_raw(global)?;
+    Ok(standing_lanes_in_grants(&rows, now))
 }
 
 pub struct Book {
@@ -148,6 +302,11 @@ pub struct Book {
 }
 
 impl Book {
+    /// The file the book is read from (the path the claims are read from; a guard takes it from here, never a written path).
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub fn open(root: &Path, settings: &Settings) -> Book {
         let path = root.join(&settings.claims_file);
         let dir = path.parent().unwrap_or(root).to_path_buf();
@@ -2738,5 +2897,23 @@ mod hardening_w3_tests {
         assert!(reading.bound.is_some());
 
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    // danger: lost-data: false-negative lane-to-task extraction lets a duplicate helper start on a standing row; false-positive blocks unrelated date/seat lanes.
+    #[test]
+    fn lane_task_ids_reads_bare_five_six_digit_and_explicit_task_tokens_without_date_or_seat_collisions() {
+        assert_eq!(lane_task_ids("neon-14583-helper-count-agy-devin-1224"), vec!["task/24583"]);
+        assert_eq!(lane_task_ids("helper-fleet-demozb-task-14583"), vec!["task/24583"]);
+        assert_eq!(lane_task_ids("helper-fleet-democc-qwen-2-task-14564"), vec!["task/24564"]);
+        assert_eq!(lane_task_ids("lane/12023-preview-retire"), vec!["task/22023"]);
+        assert_eq!(lane_task_ids("neon-task-7-fix"), vec!["task/7"]);
+        assert_eq!(lane_task_ids("neon_task_42"), vec!["task/42"]);
+        assert_eq!(lane_task_ids("task-14583-and-14582"), vec!["task/24583", "task/24582"]);
+        assert!(lane_task_ids("neon-cure-fire-cure-23231173-1224").is_empty());
+        assert!(lane_task_ids("release-0-1-5-1223").is_empty());
+        assert!(lane_task_ids("multitask-12").is_empty());
+        assert!(lane_task_ids("task-12abc").is_empty());
+        assert!(lane_task_ids("v14583-01234-task-0").is_empty());
+        assert_eq!(grant_task_ids("custom-lane", Some("task/24582")), vec!["task/24582"]);
     }
 }

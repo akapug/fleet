@@ -1,5 +1,5 @@
 
-use super::{checkout_root, current_branch, dead_destination, declared, git, no_test_rung, on_trunk_branch, short, trunk_of, Lander, Stop, RC_OK, RC_REFUSED};
+use super::{checkout_root, current_branch, dead_destination, declared, git, on_trunk_branch, short, trunk_of, Lander, Stop, RC_OK, RC_REFUSED};
 use super::check_guards::{self, LeaseOutcome, PreflightOutcome};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
@@ -282,7 +282,7 @@ impl Lander {
                     format!("this project's proof is its trusted land.gate_cmd (project {}), which the land runs before its push, so no pre-push hook rung is owed", pol.project),
                 ),
                 _ => match super::runs_tests(where_) {
-                    Some(missing) => report.refuse(hook_guard, no_test_rung(&missing, &super::project_root(where_))),
+                    Some(missing) => report.refuse(hook_guard, self.untested(&missing, &top, &super::project_root(where_))),
                     None => report.passed.push(hook_guard.into()),
                 },
             }

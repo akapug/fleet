@@ -265,6 +265,10 @@ fn hello_ms(settings: &Map<String, Value>) -> u64 {
 /// environment is there before the runtime. The client starts no program on a hook call that could inherit it.
 const CLIENT_ENV: &str = "GOMAXPROCS=1";
 
+/// Claude Code's own switch (code.claude.com/docs/en/deep-links): without it an agent's first message makes its home's
+/// `claude` the program that opens `claude-cli://` links for the whole account, an app in ~/Applications on a Mac.
+const DEEP_LINKS: &str = "disableDeepLinkRegistration";
+
 /// Seed the whole key, never individual fields: even a partial operator value is authoritative.
 /// The catalog stores JSON objects as text; accept an already decoded object in a settings map too.
 pub(crate) fn seed_claude_attribution(doc: &mut Map<String, Value>, settings: &Map<String, Value>) -> Result<bool, String> {
@@ -311,9 +315,13 @@ fn ensure_hook_file(seat: &str, program: &Family, hook_home: &str, path: &Path, 
         // Grok, Cursor and Pi also load Claude hooks, but do not run the Claude harness.
         // A bad seats.claude_attribution skips the seed, never the hook install: a seat that cannot start is an
         // arrest, a missing attribution only a visible trailer the land rung refuses.
-        let seeded = shape.is_some() && matches!(program.harness, crate::recipe::CLAUDE_NATIVE | crate::recipe::CLAUDE_PROXY)
-            && seed_claude_attribution(doc, settings).unwrap_or(false);
-        Ok(!hooks_current || seeded)
+        let claude = shape.is_some() && matches!(program.harness, crate::recipe::CLAUDE_NATIVE | crate::recipe::CLAUDE_PROXY);
+        let seeded = claude && seed_claude_attribution(doc, settings).unwrap_or(false);
+        let unlinked = claude && !doc.contains_key(DEEP_LINKS);
+        if unlinked {
+            doc.insert(DEEP_LINKS.to_owned(), json!("disable"));
+        }
+        Ok(!hooks_current || seeded || unlinked)
     }).map_err(|e| fail(e.to_string()))?;
     // The file is the seat's alone, and so is the copy kept beside it: either may hold a token.
     if wrote && apply { narrow(path).map_err(|e| fail(e.to_string()))?; }
@@ -331,6 +339,9 @@ pub const DEVIN_TOOLS: &[(&str, &str)] = &[
     ("write", "Write"), ("edit", "Edit"), ("apply_patch", "Edit"), ("notebook_edit", "NotebookEdit"), ("read", "Read"),
     ("write_to_process", "Bash"),
 ];
+/// Devin's tool that starts a helper (`resume` wakes a finished one). What counts helpers reads this name: the cap,
+/// the nested-spawn rule and the restart door.
+pub const DEVIN_SPAWN: &str = "run_subagent";
 /// Cursor's tools that write a file or run a line, as its hooks name them (2026.12.10-bbb5732, 9816.index.js): its model's
 /// `StrReplace` and `Write` both come as `Write`. Cursor runs Claude's own settings file and puts its names for Claude's in the
 /// matcher itself (`Bash` -> `Shell`, `Edit` -> `Write`), but Claude has no `Delete`: [`GROK_TOOLS`] holds these names too, and
@@ -654,6 +665,58 @@ pub(crate) fn converge_opencode(seats_root: &Path, settings: &Map<String, Value>
     format!("{current} current, {written} written{left}")
 }
 
+/// A Devin seat's `--config` file, under its folder in the seats dir.
+const DEVIN_CONFIG: &str = "devin-cli/config/config.json";
+
+/// The release's pass over the Devin seats' configs at each green flip: fleet's rows in a file that already holds
+/// one are rendered again, and a file with none is left to its seat's start (as [`converge_agy`]). -> counts for
+/// the flip's report, and each seat whose config was left as it is. WHY: a start was the only writer of these rows,
+/// so a seat up since before a matcher change kept the old matcher until its next start.
+pub(crate) fn converge_devin(seats_root: &Path, settings: &Map<String, Value>) -> String {
+    let (mut current, mut written, mut left) = (0, 0, Vec::new());
+    let root = fs::canonicalize(seats_root).unwrap_or_else(|_| seats_root.to_path_buf());
+    for seat in fs::read_dir(&root).into_iter().flatten().flatten() {
+        match render_devin(&seat.path().join(DEVIN_CONFIG), settings) {
+            Ok(None) => {}
+            Ok(Some(true)) => written += 1,
+            Ok(Some(false)) => current += 1,
+            Err(why) => left.push(format!("{}: {why}", seat.file_name().to_string_lossy())),
+        }
+    }
+    left.sort();
+    let left = if left.is_empty() { String::new() } else { format!(" ({})", left.join("; ")) };
+    format!("{current} current, {written} written{left}")
+}
+
+/// Render fleet's rows again in one Devin config, through the config writer (read and changed under its lock, the displaced
+/// bytes backed up; the CLI writes this file too). -> None when there is no file or it holds no row of fleet's, else
+/// whether it wrote.
+// writes: fleet's own
+fn render_devin(path: &Path, settings: &Map<String, Value>) -> Result<Option<bool>, String> {
+    let Some(doc) = read_json_object(path)? else { return Ok(None) };
+    if fleets("devin-config", &doc).is_empty() {
+        return Ok(None);
+    }
+    let dir = path.parent().unwrap_or(path);
+    if fs::canonicalize(dir).map_err(|e| e.to_string())? != dir {
+        return Err("its config folder leads out of the seat's own folder".to_owned());
+    }
+    let render = |got: &configwrite::Read| {
+        let had: Value = serde_json::from_str(&got.content).map_err(|e| format!("invalid JSON: {e}"))?;
+        let mut doc = had.clone();
+        let hooks = doc.get_mut("hooks").and_then(Value::as_object_mut).ok_or("hooks field is not an object")?;
+        fleet_rows(hooks, settings, Shape::Devin)?;
+        if doc == had {
+            return Ok(None);
+        }
+        serde_json::to_string_pretty(&doc).map(Some).map_err(|e| format!("encode JSON: {e}"))
+    };
+    configwrite::update(path, "json", backups_dir(settings)?, render).map(|wrote| Some(wrote.is_some())).map_err(|why| match why {
+        Unsaved::Change(why) => why,
+        Unsaved::Read(e) | Unsaved::Write(e) => e.message,
+    })
+}
+
 fn is_fleet(hook: &Value) -> bool {
     hook.get("command").and_then(Value::as_str).is_some_and(|command| is_fleet_command(command) || is_retired_fleet_command(command))
 }
@@ -687,8 +750,8 @@ fn wanted_rows(settings: &Map<String, Value>, shape: Shape) -> Result<Map<String
         }
         let mut row = Map::new();
         if let Some(matcher) = matcher {
-            let tools = match shape { Shape::Claude => GROK_TOOLS, Shape::Devin => DEVIN_TOOLS };
-            row.insert("matcher".to_owned(), json!(with_vendor_names(&matcher, tools)?));
+            let tools = match shape { Shape::Claude => GROK_TOOLS.to_vec(), Shape::Devin => [DEVIN_TOOLS, &[(DEVIN_SPAWN, "Agent")]].concat() };
+            row.insert("matcher".to_owned(), json!(with_vendor_names(&matcher, &tools)?));
         }
         let named = (shape == Shape::Devin).then(|| format!("{DEVIN_PREFIX}{event}"));
         let mut hook = json!({"type": "command", "command": line.claude(patience_ms, named.as_deref()), "timeout": timeout_s});

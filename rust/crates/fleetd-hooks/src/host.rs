@@ -507,11 +507,9 @@ pub trait Engine: Send + Sync {
     fn run_chain(&self, rules: &[&Compiled], call: &Call, facts: &mut Box<dyn FactHost>, _hold: Hold, sink: &mut dyn FnMut(ScriptOutcome, std::time::Duration, u64) -> bool) {
         for rule in rules {
             let began = std::time::Instant::now();
-            let bytes_before = fleetd_infra::proc::thread_read_bytes();
+            let mark = fleetd_infra::proc::thread_read_mark();
             let outcome = self.run(rule, call, facts.as_mut());
-            let read_bytes = bytes_before
-                .and_then(|before| fleetd_infra::proc::thread_read_bytes().map(|after| after.saturating_sub(before)))
-                .unwrap_or(0);
+            let read_bytes = fleetd_infra::proc::thread_read_delta(mark).unwrap_or(0);
             if !sink(outcome, began.elapsed(), read_bytes) {
                 return;
             }

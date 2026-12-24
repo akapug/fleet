@@ -8,6 +8,7 @@ use crate::store::{dm_room, slug, ChatStore, DM_PREFIX};
 use crate::wait::WakePlane;
 use fleetd_infra::wait::{Signal, Waiter, Waker};
 use serde_json::{json, Map, Value};
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Read, Seek};
@@ -437,15 +438,16 @@ pub fn absent() -> Map<String, Value> {
 // the line a seat is woken with (wake.delivery_line)
 // ---------------------------------------------------------------------------
 
-pub fn speaker_header(row: &crate::render::Row, settings: &Settings) -> &'static str {
+pub fn speaker_header(row: &crate::render::Row, settings: &Settings) -> Cow<'static, str> {
+    use crate::names::{OWNER_HEADER, PEER_HEADER, SERVICE_HEADER};
     if crate::needs_act::owner_message(row, settings) {
-        return "";
+        if let Some(id) = crate::ownerproof::typed_record(settings, row) {
+            return format!("{OWNER_HEADER}{id}) ").into();
+        }
+        let text = row.get("text").and_then(Value::as_str).unwrap_or("");
+        return if crate::render::launder(text).trim_start().starts_with(OWNER_HEADER) { PEER_HEADER } else { "" }.into();
     }
-    if crate::needs_act::sender_is_machine(row) {
-        crate::names::SERVICE_HEADER
-    } else {
-        crate::names::PEER_HEADER
-    }
+    if crate::needs_act::sender_is_machine(row) { SERVICE_HEADER } else { PEER_HEADER }.into()
 }
 
 pub const ROW_BYTES_FLOOR: usize = 120;
@@ -468,6 +470,10 @@ pub fn act_row_bytes(settings: &Settings) -> usize {
     crate::names::MAX_BYTES.max(settings.usize("chat.act_row_chars"))
 }
 
+pub fn owner_row_bytes(settings: &Settings) -> usize {
+    crate::names::MAX_BYTES.max(settings.usize("chat.owner_row_bytes"))
+}
+
 pub fn delivery_line(
     row: &crate::render::Row,
     where_: &str,
@@ -486,13 +492,19 @@ pub(crate) fn render_delivery(
     names: &[String],
     settings: &Settings,
 ) -> (String, bool) {
-    let cap = match row_bytes(settings, seat) {
-        Some(own) => own,
-        None if crate::pending::is_ask(row, names) => act_row_bytes(settings),
-        None => crate::names::MAX_BYTES,
-    };
     let header = speaker_header(row, settings);
-    let cap = cap.saturating_sub(header.len()).max(1); // the header spends the clip, never adds to it
+    let proven_owner = header.starts_with(crate::names::OWNER_HEADER);
+    let cap = if proven_owner {
+        owner_row_bytes(settings)
+    } else {
+        match row_bytes(settings, seat) {
+            Some(own) => own,
+            None if crate::pending::is_ask(row, names) => act_row_bytes(settings),
+            None => crate::names::MAX_BYTES,
+        }
+    };
+    // The header spends the clip, never adds to it; his own stands beside the clip, so it cuts none of his words.
+    let cap = if proven_owner { cap } else { cap.saturating_sub(header.len()).max(1) };
     let text = row.get("text").and_then(Value::as_str).unwrap_or("");
     let body = crate::needs_act::lead_mention(text, names, cap);
     let rid = row.get("id").and_then(Value::as_str);

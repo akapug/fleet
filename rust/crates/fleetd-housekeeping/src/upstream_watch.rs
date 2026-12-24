@@ -311,8 +311,8 @@ pub fn curl_http_get(url: &str, timeout_s: i64, max_bytes: usize) -> Result<Stri
         return Err(format!("{url} did not read (ValueError: URL must use http or https)"));
     }
     let timeout_arg = timeout_s.max(1).to_string();
-    let mut child = Command::new("curl")
-        .args([
+    let mut cmd = Command::new("curl");
+    cmd.args([
             "-q",
             "--silent",
             "--show-error",
@@ -334,7 +334,9 @@ pub fn curl_http_get(url: &str, timeout_s: i64, max_bytes: usize) -> Result<Stri
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    fleetd_infra::nofile::restore_in_child(&mut cmd);
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("{url} did not read (OSError: {e})"))?;
 

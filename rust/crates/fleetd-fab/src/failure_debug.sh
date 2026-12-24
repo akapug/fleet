@@ -2,8 +2,13 @@
 # capture only the first test selector and the test command's status, not its log.
 set +e
 bin=$1 cap=$2 deadline=$3
-shift 3
+# From reds_first.rs, each empty for none: the command of the tests that were red in the lane's last run and that job's id,
+# the names of the one cargo test asked for, and whether its log will hold cargo's whole count of them.
+reds=$4 from=$5 asked=$6 counted=$7
+shift 7
 for tool in tee awk timeout head; do type -P "$tool" >/dev/null || exec "$@"; done
+# Runs a command and says what its log showed.
+watch() {
 exec 3>&1
 summary=$(
     "$@" 3>&- 2>&1 | tee -p >(LC_ALL=C awk '
@@ -34,6 +39,7 @@ summary=$(
         name == "" && refused == "" && /^error: no test target named `[A-Za-z0-9_-]+`( in `[A-Za-z0-9_-]+` package)?/ {
             split($0, part, "`"); refused=part[2] " " part[4]
         }
+        /^error: could not compile / { unbuilt=1 }
         name == "" && refused == "" && /^error: could not find `Cargo\.toml` in / { refused="Cargo.toml" }
         # Go names the package after all its failures. Keep the first test
         # through the standalone FAIL; EOF before the summary leaves it bare.
@@ -94,6 +100,7 @@ summary=$(
         END {
             if (name == "" && red && !method) name=panicker
             if (name == "" && refused != "") print "refused:" refused
+            if (unbuilt) print "unbuilt:1"
             if (told) print "ran:" (started > ended ? started : ended)
             if (passed && length(again) <= 65536) printf "%s", again
             if (length(name) <= 512 && name !~ /\.\.\// && (name == title && name !~ /[[:cntrl:]]/ && name ~ /^[A-Za-z0-9_]/ || name ~ /^[a-zA-Z0-9_][a-zA-Z0-9_:.\/-]*(\[[a-zA-Z0-9_:. =,\/-]+\])?$/ && name !~ /\.\./)) {
@@ -107,10 +114,47 @@ summary=$(
 )
 exec 3>&-
 # The parser and the command may finish in either order. Never evaluate log text.
-id='' exe='' red='' refused='' ran='' targets=()
+id='' exe='' red='' refused='' ran='' unbuilt='' targets=()
 while IFS= read -r item; do
-    case $item in rc:*) rc=${item#rc:};; id:*) id=${item#id:};; exe:*) exe=${item#exe:};; red:*) red=1;; ran:*) ran=${item#ran:};; refused:*) refused=${item#refused:};; target:*) targets+=("${item#target:}");; esac
+    case $item in rc:*) rc=${item#rc:};; id:*) id=${item#id:};; exe:*) exe=${item#exe:};; red:*) red=1;; ran:*) ran=${item#ran:};; unbuilt:*) unbuilt=1;; refused:*) refused=${item#refused:};; target:*) targets+=("${item#target:}");; esac
 done <<< "$summary"
+}
+# The test names that stand nowhere in this tree's Rust sources, neither in a file's text nor in its path: cargo would build and
+# run none. A name can also be put together by a macro; then, and when a look fails, nothing is said.
+unknown_names() {
+    local name part gone='' look=(--include='*.rs' --exclude-dir=target --exclude-dir=.git)
+    for name in $asked; do
+        for part in ${name//::/ }; do
+            timeout 10 grep -rqF "${look[@]}" -- "$part" . 2>/dev/null
+            case $? in 0) continue;; 1) ;; *) return;; esac
+            [[ -z $(timeout 10 find . \( -name target -o -name .git \) -prune -o -path "*${part//_/[_-]}*" -print -quit 2>&1) ]] || continue
+            gone+=" $name"
+            break
+        done
+    done
+    [[ -n $gone ]] || return
+    timeout 10 grep -rqE "${look[@]}" --exclude-dir=vendor --include=Cargo.toml -- '\b(paste!|rstest\b|test_case\b|concat_idents!|seq!)' . 2>/dev/null
+    [[ $? == 1 ]] && printf '%s' "${gone# }"
+}
+if [[ -n $asked ]]; then
+    gone=$(unknown_names)
+    if [[ -n $gone && $gone == "$asked" ]]; then
+        printf '[fab.test.command] not built, FAILED: no Rust source here has a test named %s. Look for its name now: git grep "fn "\n' "${gone// /, }"
+        exit 101
+    elif [[ -n $gone ]]; then
+        printf '[fab.test.command] no Rust source here has a test named %s; the other names run\n' "${gone// /, }"
+    fi
+fi
+ended=''
+if [[ -n $reds ]]; then
+    printf '[fab.test.reds_first] first the tests that were red in this lane before (%s); once they are green, all that was asked\n' "$from"
+    watch bash -c "$reds"
+    # A command cargo refused (a target renamed since) says nothing of the tests.
+    if [[ $rc != 0 && -n $id ]]; then ended='still red'
+    elif [[ $rc != 0 && -n $unbuilt ]]; then ended='not built'
+    fi
+fi
+if [[ -n $ended ]]; then set -- bash -c "$reds"; else watch "$@"; fi
 # The one command that runs only the red tests again. A command that runs none of them would look green, so every name is
 # the runner's own, whole and with --exact, and what decides whether a test exists or is ignored comes along from the job's
 # command; where that is not certain there is no line.
@@ -222,6 +266,8 @@ if [[ -n $id && ( $rc != 0 || -n $red ) ]]; then
         printf 'pa debug: not run: %s unavailable on this worker\n' "$bin"
     fi
     [[ -z $bin ]] || red_again "$@"
+elif [[ $rc == 0 && $ran == 0 && -n $asked && -n $counted ]]; then
+    printf '\n[fab.test.command] green, but NO test ran: none of what was asked has %s in its name\n' "${asked// / or }"
 elif [[ $rc == 0 && -n $bin ]]; then
     exact_names_ran "$@"
 elif [[ $rc != 0 && $refused == Cargo.toml ]]; then
@@ -251,4 +297,6 @@ elif [[ $rc != 0 && -n $refused ]]; then
         break
     done
 fi
+[[ -z $ended ]] ||
+    printf '\n[fab.test.reds_first] ended here, FAILED: the tests that were red before are %s, so the rest of what was asked did not run. To run all of it anyway, ask the same again with nothing changed\n' "$ended"
 exit "$rc"

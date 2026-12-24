@@ -2305,6 +2305,7 @@ impl QuickJsEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::call::Decode as _;
 
     struct EmptyFacts;
     impl FactHost for EmptyFacts {

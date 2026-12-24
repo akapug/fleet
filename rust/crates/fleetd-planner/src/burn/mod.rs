@@ -150,10 +150,10 @@ fn dumps_sorted(v: &Py) -> String {
 // `pk.parse_ts_epoch`: a date, `YYYY-MM-DDTHH:MM[:SS]`, optional `Z`, ISO `T24:00`; anything else None.
 use fleetd_infra::time::parse_ts_epoch as parse_pk_ts_epoch;
 
-/// A record's text, read no-follow under the record bound; an absent file is `NotFound`.
+/// A record's text, read no-follow under the record bound (stat-cached when settled); an absent file is `NotFound`.
 fn read_text(path: impl AsRef<Path>) -> std::io::Result<String> {
-    let (bytes, _) = fleetd_infra::fs::read_no_follow(path.as_ref(), RECORD_MAX_BYTES.load(Ordering::Relaxed), false)?;
-    String::from_utf8(bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    let bytes = fleetd_infra::filecache::read_bounded(path.as_ref(), RECORD_MAX_BYTES.load(Ordering::Relaxed))?;
+    String::from_utf8(bytes.to_vec()).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
 fn read_state_json(state_dir: &Path, name: &str) -> Option<Py> {

@@ -8,6 +8,13 @@ use std::sync::LazyLock;
 /// `job.get` carries it as the job's reason and `job.wait` prints it on one line.
 const MAX_CHARS: usize = 200;
 
+/// Whether a failed job ended as on a box that lacks a tool: the shell's own exits for a command it cannot find or run, or a
+/// line that says so of a program, a toolchain or a target.
+pub(super) fn no_tool(exit: i32, tail: &[u8]) -> bool {
+    static LOST: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)command not found|(?:is|may) not (?:be )?installed|no such (?:command|subcommand)").unwrap());
+    matches!(exit, 126 | 127) || LOST.is_match(&String::from_utf8_lossy(tail))
+}
+
 /// What to do, when `tail` holds a line of a docker client that found no docker. For a failed job that ran without the
 /// node's socket (`fab.docker_requires_ask`): one that had it failed on something else.
 pub(super) fn no_docker(tail: &[u8]) -> Option<String> {

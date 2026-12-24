@@ -537,7 +537,7 @@ fn native_target(duty: &crate::duty::SeatsDuty, seat: &str, sender: Option<&str>
     let pane_handle = pane.as_ref().map(|p| p.handle.clone()).filter(|h| !h.is_empty());
     let handle = pane_handle.clone().map(Value::String).or_else(|| record.as_ref().and_then(|r| r.get("handle").cloned()));
     let rows: Vec<&Row> = census.by_seat.get(seat).map(|pids| pids.iter().filter_map(|pid| census.rows.iter().find(|r| r.pid == *pid)).collect()).unwrap_or_default();
-    let alive = if pane_live || !rows.is_empty() { json!(true) } else if pane_error.is_some() || !census.complete() { Value::Null } else { json!(false) };
+    let alive = if pane_live || !rows.is_empty() { json!(true) } else if pane_error.is_some() || census.absence(seat).is_err() { Value::Null } else { json!(false) };
     let base = json!({"seat": seat, "state": "UNKNOWN", "name": null, "status": null, "pid": null, "home": null,
                       "sender_home": sender, "alive": alive, "handle": handle, "why": null});
     let with = |pairs: Vec<(&str, Value)>| {
@@ -556,6 +556,7 @@ fn native_target(duty: &crate::duty::SeatsDuty, seat: &str, sender: Option<&str>
         if !census.complete() {
             return with(vec![("why", json!("the process census did not complete, so no live process of this seat is unproven"))]);
         }
+        if let Some(why) = census.unproven(seat) { return with(vec![("why", json!(why))]); }
         return with(vec![("state", json!("not-live")), ("why", json!("no live process of this seat"))]);
     };
     let pid = row.pid;

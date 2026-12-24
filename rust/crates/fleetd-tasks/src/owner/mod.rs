@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 
 pub use fleetd_chat::owner_cards::{Book, Chat, NoChat, CITATIONS_NOT_BUILT, GRANTS_NOT_BUILT, NO_CHAT};
 pub(crate) use fleetd_chat::owner_cards::{new_id, now_ts, py, pyrepr, s, sk, truthy};
-pub const NO_PUSH: &str = "no push channel configured (FLEET_NTFY_TOPIC unset) — the owner will not learn about this card until he opens the web queue";
+pub const NO_PUSH: &str = "phone messages are not set up (FLEET_NTFY_TOPIC unset), so this card waits in the web queue. To get it on your phone, set FLEET_NTFY_TOPIC to an ntfy topic where fleetd starts, or allow notifications from the web console on the phone";
 
 pub trait OwnerNotifier: Send + Sync {
     fn unreachable_note(&self) -> Option<String>;

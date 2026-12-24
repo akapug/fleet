@@ -114,7 +114,7 @@ fn held(tasks_root: &Path, book: &Book, settings: &Settings, only: Option<&str>)
 }
 
 /// (lane, seat) of every branch of the checkout `root` that records who last held its lease, or why the config did not read.
-fn recorded(settings: &Settings, root: &Path) -> Recorded {
+pub(super) fn recorded(settings: &Settings, root: &Path) -> Recorded {
     let git = Git { timeout: settings.git_timeout };
     let got = git.run(root, &["config", "--get-regexp", r"^branch\.lane/.*\.fableaseholder$"]);
     let lanes: Vec<(String, String)> = got.out.lines().filter_map(|l| {
@@ -131,7 +131,7 @@ fn recorded(settings: &Settings, root: &Path) -> Recorded {
 }
 
 /// The `ended` lanes whose holder filed their tip as superseded (`fab work release BRANCH --superseded`): finished with.
-fn superseded(state: &Path, settings: &Settings, root: &Path, ended: &[(String, String)], tips: &BTreeMap<String, String>, now: f64) -> BTreeSet<String> {
+pub(super) fn superseded(state: &Path, settings: &Settings, root: &Path, ended: &[(String, String)], tips: &BTreeMap<String, String>, now: f64) -> BTreeSet<String> {
     let Ok((_, common)) = super::trunk_here(settings, &Git { timeout: settings.git_timeout }, root) else { return BTreeSet::new() };
     let mut by_seat: BTreeMap<&str, Vec<(String, &str)>> = BTreeMap::new();
     for (lane, seat) in ended {

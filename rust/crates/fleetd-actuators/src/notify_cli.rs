@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{mpsc, Mutex, OnceLock, PoisonError};
+use std::sync::{mpsc, Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -59,6 +59,7 @@ const VAULT_TIMEOUT_KEY: &str = "notify.vault_timeout_s";
 const VAULT_TIMEOUT_DEFAULT: f64 = 2.0;
 const BODY_MAX_KEY: &str = "notify.ntfy_body_max_bytes";
 const BODY_MAX_DEFAULT: u64 = 4095;
+const REVIEW_WINDOW_KEY: &str = "notify.review_window_h";
 
 struct Settings {
     values: BTreeMap<String, Value>,
@@ -72,6 +73,7 @@ impl Settings {
             BODY_MAX_KEY,
             "notify.opt_out_word",
             "alive.notifications",
+            REVIEW_WINDOW_KEY,
         ];
         let duty = fleetd_store::SettingsDuty::new(global);
         let mut values = BTreeMap::new();
@@ -101,6 +103,11 @@ impl Settings {
             Some(Value::Number(n)) => n.as_f64().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(VAULT_TIMEOUT_DEFAULT),
             _ => VAULT_TIMEOUT_DEFAULT,
         }
+    }
+
+    /// The hours `fleet q pushes` looks back over.
+    fn review_window_h(&self) -> f64 {
+        self.values.get(REVIEW_WINDOW_KEY).and_then(Value::as_f64).unwrap_or(168.0)
     }
 
     fn body_max(&self) -> usize {
@@ -309,6 +316,10 @@ pub const TOPIC_ENVS: [&str; 2] = ["FLEET_NTFY_TOPIC", "MELD_NTFY_TOPIC"];
 const TRIMMED: &str = "… (trimmed)";
 const LEDGER: &str = "owner-pushes.jsonl";
 const UNNAMED: &str = "unnamed";
+/// The source of a decision card's push: the one push whose web leg opens a card.
+const CARD_SOURCE: &str = "decision-cards";
+const NO_WAY_PHASE: &str = "no-way";
+const NO_WAY: &str = "no way to reach a person is set up";
 const DIGEST: &str = "digest";
 /// ledgerfile.py `MAX_EVENT_BYTES` and `DEFAULT_LOCK_WAIT_S`.
 const MAX_EVENT_BYTES: usize = 64 * 1024;
@@ -381,11 +392,23 @@ fn record(global: &Path, row: &PushRow) -> bool {
     }
 }
 
-pub trait WebLeg {
+pub trait WebLeg: Send + Sync {
     /// Whether a device would be sent to now.
     fn ready(&self) -> bool;
-    /// Send the card(s) `reference` names; Ok when a push service took it.
-    fn send(&self, reference: &str) -> Result<(), String>;
+    /// Send the card(s) `card` names, or with no card the alarm `title`; Ok when a push service took it.
+    fn send(&self, card: Option<&str>, title: &str) -> Result<(), String>;
+}
+
+/// The bound Web Push leg of each fleet global: one for the resident's, so no caller of a push carries it.
+static WEB_LEGS: Mutex<BTreeMap<PathBuf, Arc<dyn WebLeg>>> = Mutex::new(BTreeMap::new());
+
+/// Every later push over `global` takes `leg` beside ntfy.
+pub fn bind_web_leg(global: &Path, leg: Arc<dyn WebLeg>) {
+    WEB_LEGS.lock().unwrap_or_else(PoisonError::into_inner).insert(global.to_path_buf(), leg);
+}
+
+fn bound_web_leg(global: &Path) -> Option<Arc<dyn WebLeg>> {
+    WEB_LEGS.lock().unwrap_or_else(PoisonError::into_inner).get(global).cloned()
 }
 
 struct Notifier<'a> {
@@ -429,6 +452,11 @@ impl Notifier<'_> {
         self.web.filter(|web| !self.opted_out() && web.ready())
     }
 
+    /// No topic and no web device to send to: no way to reach a person is set up, which is off and not a fault.
+    fn not_set_up(&self) -> bool {
+        self.settings.switched_on() && self.topic().is_empty() && self.web_leg().is_none()
+    }
+
     fn unreachable_note(&self) -> Option<String> {
         if self.configured() {
             return None;
@@ -442,8 +470,9 @@ impl Notifier<'_> {
              queue because he asked for the quiet"
                 .to_string()
         } else {
-            "no push channel configured (FLEET_NTFY_TOPIC unset) — the owner will not learn about this card until he \
-             opens the web queue"
+            "phone messages are not set up (FLEET_NTFY_TOPIC unset), so this card waits in the web queue. To get it on \
+             your phone, set FLEET_NTFY_TOPIC to an ntfy topic where fleetd starts, or allow notifications from the web \
+             console on the phone"
                 .to_string()
         })
     }
@@ -475,6 +504,9 @@ impl Notifier<'_> {
         let mut legs = Vec::new();
         if self.endpoint().is_some() {
             legs.push("ntfy");
+        }
+        if self.settings.switched_on() && self.web_leg().is_some() {
+            legs.push("webpush");
         }
         legs
     }
@@ -510,8 +542,14 @@ impl Notifier<'_> {
             record(self.global, &PushRow { phase: "suppressed", accepted: Some(true), legs: Some(legs.clone()), ..row });
             return legs;
         }
+        // Nothing to send to and nothing failed: no page and no fault, but the alarm leaves its trace.
+        if self.not_set_up() {
+            self.record_no_way(row);
+            return Vec::new();
+        }
         record(self.global, &row);
-        let out = self.send_legs(body, title, priority, reference);
+        let card = (source == CARD_SOURCE).then(|| reference.unwrap_or(""));
+        let out = self.send_legs(body, title, priority, card);
         let accepted = out.iter().any(|(_, ok, _)| *ok);
         record(
             self.global,
@@ -520,7 +558,28 @@ impl Notifier<'_> {
         out
     }
 
-    fn send_legs(&self, body: &str, title: &str, priority: Option<&str>, reference: Option<&str>) -> Vec<(String, bool, String)> {
+    /// One row for one alarm, however often its sender tries: again only once the last has left `fleet q pushes`.
+    fn record_no_way(&self, row: PushRow) {
+        let since = row.at - self.settings.review_window_h() * 3600.0;
+        let same = |line: &str| {
+            serde_json::from_str::<Value>(line).is_ok_and(|old| {
+                old["phase"] == NO_WAY_PHASE
+                    && old["at"].as_f64().is_some_and(|at| at >= since)
+                    && old["kind"] == row.kind.as_str()
+                    && old["source"] == row.source.as_str()
+                    && old["title"] == row.title.as_str()
+                    && old["ref"].as_str() == row.reference.as_deref()
+            })
+        };
+        let said = fleetd_infra::fs::read_regular(&ledger_path(self.global))
+            .is_ok_and(|bytes| String::from_utf8_lossy(&bytes).lines().any(same));
+        if !said {
+            let why = Some(NO_WAY.to_string());
+            record(self.global, &PushRow { why, phase: NO_WAY_PHASE, accepted: Some(false), legs: Some(Vec::new()), ..row });
+        }
+    }
+
+    fn send_legs(&self, body: &str, title: &str, priority: Option<&str>, card: Option<&str>) -> Vec<(String, bool, String)> {
         if !self.settings.switched_on() {
             return vec![("switch".to_string(), false, "alive.notifications is off".to_string())];
         }
@@ -539,7 +598,7 @@ impl Notifier<'_> {
             }
         }
         if let Some(web) = self.web_leg() {
-            let sent = web.send(reference.unwrap_or(""));
+            let sent = web.send(card, title);
             out.push(("webpush".to_string(), sent.is_ok(), sent.err().map(|e| chars_prefix(&e, 200)).unwrap_or_default()));
         }
         out
@@ -563,12 +622,12 @@ fn resident_host_for(global: &Path) -> Host {
 }
 
 pub fn owner_push(global: &Path, body: &str, title: &str, kind: &str, source: &str, reference: Option<&str>) -> bool {
-    push_through(global, &resident_host_for(global), None, body, title, kind, source, reference)
+    push_through(global, &resident_host_for(global), bound_web_leg(global).as_deref(), body, title, kind, source, reference)
 }
 
-/// [`owner_push`] of a decision card, with the Web Push leg beside ntfy when the front binds one.
-pub fn owner_push_card(global: &Path, web: Option<&dyn WebLeg>, body: &str, title: &str, reference: &str) -> bool {
-    push_through(global, &resident_host_for(global), web, body, title, "decision", "decision-cards", Some(reference))
+/// [`owner_push`] of a decision card: its web leg opens the card.
+pub fn owner_push_card(global: &Path, body: &str, title: &str, reference: &str) -> bool {
+    owner_push(global, body, title, "decision", CARD_SOURCE, Some(reference))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -578,8 +637,8 @@ fn push_through(global: &Path, host: &Host, web: Option<&dyn WebLeg>, body: &str
     notifier.deliver(body, title, None, kind, source, reference).iter().any(|(_, ok, _)| *ok)
 }
 
-pub fn owner_unreachable_note(global: &Path, web: Option<&dyn WebLeg>) -> Option<String> {
-    unreachable_through(global, &resident_host_for(global), web)
+pub fn owner_unreachable_note(global: &Path) -> Option<String> {
+    unreachable_through(global, &resident_host_for(global), bound_web_leg(global).as_deref())
 }
 
 /// [`owner_unreachable_note`] over an explicit host environment.
@@ -784,6 +843,9 @@ fn transport_env(
 fn where_from<'a>(legs: &[&'a str], source: &BTreeMap<&'a str, &'a str>) -> String {
     legs.iter()
         .map(|leg| {
+            if *leg == "webpush" {
+                return leg.to_string();
+            }
             let said = match source.get(leg).copied() {
                 Some("caller") => "the caller's environment",
                 Some("resident") => "the resident's environment",
@@ -845,11 +907,17 @@ fn notify_verb_outcome(args: &[&str], ctx: &Duty14Context, host: &Host, outcome:
     } else if !vault_why.is_empty() {
         vault_said = format!("the vault's {REFERENCE} {vault_why}");
     }
-    let notifier = Notifier { settings: &settings, env, host, global: &ctx.global, now: ctx.now_override, web: None };
+    let web = bound_web_leg(&ctx.global);
+    let notifier = Notifier { settings: &settings, env, host, global: &ctx.global, now: ctx.now_override, web: web.as_deref() };
     let kind = opts.kind.as_deref().map_or(UNNAMED.to_string(), |k| k.trim().to_lowercase());
     let (reaches, rule) = notifier.phone_rule(&kind);
     let legs = notifier.legs();
+    let source_name = caller_name(ctx).unwrap_or_else(|| "fleet notify push".to_string());
     if legs.is_empty() {
+        // An alarm nobody can be reached with still leaves its row.
+        if let Some(title) = opts.title.as_deref().filter(|_| !opts.dry_run && reaches && notifier.not_set_up()) {
+            notifier.deliver("", title.trim(), None, &kind, &source_name, None);
+        }
         let why = notifier.unreachable_note().unwrap_or_else(|| "no transport configured".to_string());
         let mut line = format!("fleet notify push: NOT SENT: {why}");
         if !vault_said.is_empty() {
@@ -874,7 +942,6 @@ fn notify_verb_outcome(args: &[&str], ctx: &Duty14Context, host: &Host, outcome:
     }
     let priority = opts.priority.as_deref().map(|p| p.trim().to_lowercase());
     let title = opts.title.as_deref().unwrap_or("").trim().to_string();
-    let source_name = caller_name(ctx).unwrap_or_else(|| "fleet notify push".to_string());
     let said = notifier.deliver(body, &title, priority.as_deref(), &kind, &source_name, None);
     if !reaches {
         *outcome = PhoneOutcome::Held;
@@ -907,12 +974,11 @@ mod tests {
     /// Web Push alone reaches the owner, its answer is the push's answer and is recorded, and his mute stops it.
     #[test]
     fn the_web_leg_answers_for_itself_and_obeys_the_switch() {
-        struct Web(Result<(), String>, std::cell::Cell<usize>);
+        struct Web(Result<(), String>, Mutex<Vec<(Option<String>, String)>>);
         impl WebLeg for Web {
             fn ready(&self) -> bool { true }
-            fn send(&self, reference: &str) -> Result<(), String> {
-                assert_eq!(reference, "card-1");
-                self.1.set(self.1.get() + 1);
+            fn send(&self, card: Option<&str>, title: &str) -> Result<(), String> {
+                self.1.lock().unwrap().push((card.map(str::to_string), title.to_string()));
                 self.0.clone()
             }
         }
@@ -928,7 +994,36 @@ mod tests {
         assert!(std::fs::read_to_string(ledger_path(&global)).unwrap().contains(r#"["webpush",false,"answered 403"]"#));
         std::fs::write(global.join("settings.json"), r#"{"alive.notifications": false}"#).unwrap();
         assert!(!push(&good) && unreachable_through(&global, &host, Some(&good)).is_some());
-        assert_eq!((good.1.get(), bad.1.get()), (1, 1), "a muted push sends nothing");
+        let card = (Some("card-1".to_string()), "t".to_string());
+        assert_eq!((good.1.lock().unwrap().clone(), bad.1.lock().unwrap().len()), (vec![card], 1), "a muted push sends nothing");
+        // A resident alarm takes the leg bound for its global, as an alarm and not as a card.
+        std::fs::remove_file(global.join("settings.json")).unwrap();
+        let bound = Arc::new(Web(Ok(()), Default::default()));
+        bind_web_leg(&global, bound.clone());
+        // Never a real push: a topic this process's environment names would be sent to.
+        if TOPIC_ENVS.iter().all(|name| std::env::var_os(name).is_none()) {
+            assert!(owner_push(&global, "b", "stalled", "storm", "land-still", None));
+            assert_eq!(*bound.1.lock().unwrap(), [(None, "stalled".to_string())]);
+        }
+        let _ = std::fs::remove_dir_all(&global);
+    }
+
+    // danger: false-green: a set topic that fails reads as not set up, and nobody learns the phone missed the page
+    #[test]
+    fn a_push_with_no_way_to_reach_a_person_leaves_one_row_saying_so() {
+        let global = std::env::temp_dir().join(format!("phone-unset-{}", std::process::id()));
+        std::fs::create_dir_all(&global).unwrap();
+        let mut host = Host::resident();
+        host.env.clear();
+        let push = |host: &Host| push_through(&global, host, None, "b", "t", "decision", "decision-cards", None);
+        assert!(!push(&host));
+        assert!(!push(&host));
+        let rows = std::fs::read_to_string(ledger_path(&global)).unwrap_or_default();
+        assert_eq!(rows.lines().count(), 1, "one row for the alarm, not one a try: {rows}");
+        assert!(rows.contains(r#""why":"no way to reach a person is set up""#), "{rows}");
+        host.env.insert("FLEET_NTFY_TOPIC".into(), "http://127.0.0.1:9/dead".into());
+        assert!(!push(&host));
+        assert!(std::fs::read_to_string(ledger_path(&global)).unwrap().contains(r#"["ntfy",false,"#));
         let _ = std::fs::remove_dir_all(&global);
     }
 

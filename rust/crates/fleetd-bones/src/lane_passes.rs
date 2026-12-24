@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 use fleetd_infra::filecache::FileStamp;
-use crate::seat_passes::{clock_day_hm, locked_write_json, parse_ts_epoch};
+use crate::seat_passes::{clock_day_hm, locked_write_json};
 use fleetd_infra::crypto::sha256_hex;
 use fleetd_infra::json;
 use serde::{Deserialize, Serialize};
@@ -11,109 +11,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
-
-// ============================================================================
-// 1. Family Lanes (`familylanes.py`)
-// ============================================================================
-
-pub const FAMILY_REST_RECORD: &str = "family-rest.json";
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TopHolder {
-    pub seat: Option<String>,
-    pub row: Option<String>,
-    pub title: Option<String>,
-    pub priority: Option<String>,
-    pub why: Option<String>,
-}
-
-fn priority_rank(p: Option<&str>) -> u8 {
-    match p.map(str::trim).unwrap_or("").to_ascii_lowercase().as_str() {
-        "p0" | "critical" => 0,
-        "p1" | "high" => 1,
-        "p2" | "medium" => 2,
-        "p3" | "low" => 3,
-        _ => 4,
-    }
-}
-
-struct RankedRow {
-    rank: u8,
-    created: f64,
-    rid: String,
-    seat: String,
-    title: Option<String>,
-    priority: Option<String>,
-}
-
-/// Find the split seat holding the top-ranked open row (`claimed:<seat>` ref).
-pub fn top_holder(records: &BTreeMap<String, Value>, seats: &[String]) -> TopHolder {
-    let want: BTreeSet<String> = seats.iter().map(|s| s.to_lowercase()).collect();
-    let mut best: Option<RankedRow> = None;
-    for (rid, rec) in records {
-        let st = rec.get("state").and_then(Value::as_str).unwrap_or("");
-        if matches!(st, "done" | "abandoned") {
-            continue;
-        }
-        let holder = rec
-            .get("refs")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .find_map(|r| {
-                let low = r.to_lowercase();
-                low.strip_prefix("claimed:").map(|s| s.trim().to_string())
-            })
-            .filter(|h| want.contains(h));
-        let Some(seat_lower) = holder else { continue };
-        let seat_name = seats
-            .iter()
-            .find(|s| s.to_lowercase() == seat_lower)
-            .cloned()
-            .unwrap_or(seat_lower);
-        let priority = rec.get("priority").and_then(Value::as_str).map(String::from);
-        let rank = priority_rank(priority.as_deref());
-        // A routed row carries no `created`; its `ts` is when it was filed.
-        let created = rec.get("created").or_else(|| rec.get("ts")).and_then(parse_ts_epoch).unwrap_or(f64::INFINITY);
-        let title = rec.get("title").and_then(Value::as_str).map(String::from);
-        let cand = RankedRow { rank, created, rid: rid.clone(), seat: seat_name, title, priority };
-        let replace = match &best {
-            None => true,
-            Some(cur) => (cand.rank, cand.created, &cand.rid) < (cur.rank, cur.created, &cur.rid),
-        };
-        if replace {
-            best = Some(cand);
-        }
-    }
-    match best {
-        None => TopHolder {
-            seat: None,
-            row: None,
-            title: None,
-            priority: None,
-            why: Some("no split seat holds an open row".into()),
-        },
-        Some(r) => TopHolder {
-            seat: Some(r.seat),
-            row: Some(r.rid),
-            title: r.title,
-            priority: r.priority,
-            why: None,
-        },
-    }
-}
-
-/// Persist the family-rest record atomically under its lock.
-pub fn save_family_rest(
-    state_dir: &Path,
-    rested: &BTreeMap<String, Value>,
-    lock_wait: Duration,
-) -> Result<(), String> {
-    let path = state_dir.join(FAMILY_REST_RECORD);
-    let doc = json!({"v": 1, "seats": rested});
-    locked_write_json(&path, &doc, lock_wait)
-}
 
 // ============================================================================
 // 2. Width, Width Reader & Width Resource (`width.py`, `widthread.py`, `widthresource.py`)

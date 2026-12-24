@@ -282,6 +282,7 @@ pub struct Made {
     pub window: Option<crate::foldnotice::SourceWindow>,
     pub withheld: Option<crate::fold::WithholdReport>,
     pub withdrawn: std::collections::BTreeMap<String, String>,
+    pub audit: crate::foldaudit::Audit,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -312,6 +313,7 @@ pub fn fold_source(
     if recs.is_empty() {
         return Err(Refused::Why("the session is empty".to_owned()));
     }
+    let audit = crate::foldaudit::audit_records(&recs);
     let withheld = crate::fold::withhold_refused_turn(&mut recs);
     let carried = match withheld.as_ref().filter(|w| !w.lines.is_empty()) {
         None => carried,
@@ -561,6 +563,7 @@ pub fn fold_source(
         window,
         withheld,
         withdrawn: tombstoned.map,
+        audit,
     })
 }
 

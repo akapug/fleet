@@ -40,6 +40,8 @@ pub const MODEL_ROUTES: [&str; 3] = ["/v1/messages", "/v1/chat/completions", "/v
 const NOT_HELD: [&[u8]; 2] = [b"dial tcp", b"lookup "];
 const RATE: [&[u8]; 3] = [b"rate limit", b"cooling down", b"rate_limit"];
 pub const KEEP_EPISODES: usize = 20;
+/// How often a follower that looks by time asks for a turn.
+const LOOK_S: f64 = 0.25;
 
 fn contains(hay: &[u8], needle: &[u8]) -> bool {
     needle.is_empty() || hay.windows(needle.len()).any(|w| w == needle)
@@ -297,7 +299,12 @@ impl Answers {
     }
 
     pub fn raw_fd(&self) -> Option<RawFd> {
-        self.waiter.as_ref().map(AsRawFd::as_raw_fd)
+        self.waiter.as_ref().map(AsRawFd::as_raw_fd).filter(|fd| *fd >= 0)
+    }
+
+    /// True when the watch budget is spent and the waiter looks by time: no descriptor ever wakes the owner's poll.
+    fn by_time(&self) -> bool {
+        self.waiter.is_some() && self.raw_fd().is_none()
     }
 
     /// The descriptor joins the poll set only once the batch interval has passed: a busy log wakes once per batch.
@@ -312,6 +319,9 @@ impl Answers {
             due.push(self.next_read);
         }
         let reprobe = num(&self.setting, "proxyanswers.reprobe_s");
+        if self.by_time() {
+            due.push(now + LOOK_S);
+        }
         due.extend(self.judges.values().filter_map(|j| j.restarted_at.map(|at| at + reprobe)));
         due.into_iter().reduce(f64::min)
     }
@@ -356,6 +366,9 @@ impl Answers {
 
     /// One turn: read the dirty seats' new lines once the batch interval allows, and run any due re-probe.
     pub fn tick(&mut self, now: f64, host: &mut dyn Host) {
+        if self.by_time() {
+            self.readable();
+        }
         if !self.dirty.is_empty() && now >= self.next_read {
             let seats = std::mem::take(&mut self.dirty);
             self.next_read = now + num(&self.setting, "proxyanswers.batch_s");
@@ -611,6 +624,46 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    // danger: stuck: with the watch budget spent no descriptor wakes the poll, and a dead upstream is never restarted.
+    #[test]
+    fn a_follower_that_looks_by_time_still_reads_its_logs() {
+        let tmp = TempDir::new("by-time");
+        let seat_dir = tmp.0.join("lead-seat");
+        std::fs::create_dir_all(&seat_dir).unwrap();
+        let log = seat_dir.join("proxy.log");
+        std::fs::write(&log, b"").unwrap();
+        let setting = crate::proxyaddr::defaults(&[("proxyanswers.batch_s", json!(0.0))]);
+        let mut answers = Answers::new(setting, &tmp.0, None, Box::new(|_| (false, None)), Box::new(|| 1_762_899_720.0));
+        {
+            // Spend the process's watch budget only while the follower opens its waiter.
+            let mut held = Vec::new();
+            while held.len() < 4096 {
+                let w = Waiter::new(64).unwrap();
+                let by_time = w.as_raw_fd() < 0;
+                held.push(w);
+                if by_time {
+                    break;
+                }
+            }
+            assert!(answers.start());
+        }
+        assert_eq!(answers.raw_fd(), None, "a waiter that looks by time has no descriptor to poll");
+        assert!(answers.deadline(0.0).is_some_and(|due| due <= 1.0), "it must ask for its own turn");
+        std::fs::write(&log, b"[2026-11-11 14:00:00] [masked00] [info ] [gin_logger.go:177] 200 |   5.1s |   127.0.0.1 | POST    \"/v1/messages?beta=true\"\n").unwrap();
+        let mut host = RecHost { restarts: Vec::new() };
+        for i in 0..40 {
+            // The owner's turn: poll until the follower's own deadline, then tick.
+            let now = 10.0 + f64::from(i);
+            let due = answers.deadline(now).expect("a follower that looks by time has a deadline");
+            fleetd_infra::wait::readable(&[], Some(Duration::from_secs_f64((due - now).max(0.0)))).unwrap();
+            answers.tick(now, &mut host);
+            if answers.judges.contains_key("lead-seat") {
+                break;
+            }
+        }
+        assert_eq!(answers.judges.get("lead-seat").map_or(0, |j| j.answers.len()), 1, "the new line was never read");
     }
 
     #[test]

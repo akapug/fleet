@@ -214,6 +214,17 @@ fn argv(proc_root: &Path, pid: u32) -> Option<Vec<String>> {
     Some(raw.split(|b| *b == 0).filter(|w| !w.is_empty()).map(|w| String::from_utf8_lossy(w).into_owned()).collect())
 }
 
+/// Whether `words`, a daemon's or terminal host's argv, belong to an Orca of ANOTHER home than the one whose runtime file
+/// this look reads: a trial or rehearsal Orca of the same user. Its token file says so: Orca keeps that under its own
+/// profile also when the socket had to move to /tmp. A process that names no token file, and a look with no runtime file, tell
+/// nothing: it counts, as before.
+fn other_home(look: &OrcaLook, words: &[String]) -> bool {
+    let Some(home) = look.runtime_file.and_then(Path::parent) else { return false };
+    let Some(token) = flag(words, "--token").or_else(|| flag(words, "--token-file")).map(PathBuf::from) else { return false };
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    !token.starts_with(home) && !token.parent().is_some_and(|dir| real(dir).starts_with(real(home)))
+}
+
 fn flag(words: &[String], name: &str) -> Option<String> {
     let at = words.iter().position(|w| w == name)?;
     words.get(at + 1).cloned()
@@ -259,7 +270,7 @@ fn daemons(look: &OrcaLook, btime: Option<f64>) -> Result<Vec<Value>, String> {
             continue;
         }
         let Some(words) = argv(look.proc_root, pid) else { continue };
-        if !words.iter().any(|w| w.contains(DAEMON_ENTRY)) {
+        if !words.iter().any(|w| w.contains(DAEMON_ENTRY)) || other_home(look, &words) {
             continue;
         }
         let socket = flag(&words, "--socket").unwrap_or_else(|| format!("pid {pid}"));
@@ -360,7 +371,7 @@ fn terminal_hosts(look: &OrcaLook) -> Vec<TerminalHostProc> {
             continue;
         }
         let comm = small(&look.proc_root.join(pid.to_string()).join("comm"), STAT_MAX).unwrap_or_default();
-        if !comm.trim().to_ascii_lowercase().starts_with("orca-terminal-h") {
+        if !comm.trim().to_ascii_lowercase().starts_with("orca-terminal-h") || argv(look.proc_root, pid).is_some_and(|words| other_home(look, &words)) {
             continue;
         }
         let exe = std::fs::read_link(look.proc_root.join(pid.to_string()).join("exe")).ok().map(|p| p.to_string_lossy().into_owned());
@@ -385,6 +396,27 @@ fn cmp_daemon_newest(a: &Value, b: &Value) -> std::cmp::Ordering {
 /// Detect seats still running on an older Orca daemon or older `orca-terminal-host` binary path,
 /// naming each seat, its old daemon/host, `since` timestamp, age, and whether it is overdue past `overdue_days`.
 pub fn read_old_daemon_seats(look: &OrcaLook, seats: &[(String, u32)], now: f64, overdue_days: u64) -> Value {
+    if let Some(file) = look.runtime_file.filter(|p| !p.exists()) {
+        let line = format!("Orca's runtime file {} is missing: no agent is judged", file.display());
+        let unproven: Vec<Value> = seats.iter()
+            .filter(|(_, pid)| *pid != 0)
+            .map(|(seat, pid)| json!({"seat": seat, "pid": pid, "why": &line}))
+            .collect();
+        return json!({
+            "status": "unread",
+            "count": 0,
+            "overdue_count": 0,
+            "overdue_days": overdue_days,
+            "drifted_count": 0,
+            "current_version": Value::Null,
+            "current_exe": Value::Null,
+            "line": line,
+            "seats": [],
+            "current_seats": [],
+            "unproven": unproven,
+            "drifted_daemons": [],
+        });
+    }
     let orca = read_orca(look);
     let parts = orca.get("parts").and_then(Value::as_array).cloned().unwrap_or_default();
     let daemon_list: Vec<Value> = parts.iter().filter(|p| p.get("role").and_then(Value::as_str) == Some("daemon")).cloned().collect();

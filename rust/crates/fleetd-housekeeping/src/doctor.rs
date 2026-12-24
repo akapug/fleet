@@ -881,7 +881,7 @@ pub fn run_cv(cv_bin: &str, args: &[&str], timeout: Duration) -> CvRun {
     }
 }
 
-pub const CV_CLAUSE: &str = "cv is not installed — it installs from github.com/emberian/cv";
+pub use fleetd_infra::cv::CV_CLAUSE;
 
 use crate::py_g;
 use fleetd_infra::json::truthy_opt as value_truthy;
@@ -920,6 +920,20 @@ fn resolve_session<R: Fn(&[&str]) -> CvRun>(sid: &str, timeout_s: f64, cv: &R) -
         1 => Ok(hits[0].clone()),
         0 => Err(format!("unknown session {sid} (not in catalog)")),
         n => Err(format!("ambiguous prefix {sid} matches {n} sessions")),
+    }
+}
+
+/// The cv program `session doctor` asks, from `sessions.cv_exe`; else its whole answer: off where there is no cv, a fault
+/// for a set path that does not run.
+pub fn session_doctor_cv(args: &[&str], exe: &str) -> Result<String, CommandOutput> {
+    // A wrong word count is answered with the usage, which needs no cv.
+    if args.len() != 1 {
+        return Ok(String::new());
+    }
+    match fleetd_infra::cv::cv_here(exe) {
+        Ok(Ok(program)) => Ok(program),
+        Ok(Err(why)) => Err(CommandOutput::err(1, format!("fleet session doctor: {why}"), json!({ "error": why }))),
+        Err(_) => Err(CommandOutput::ok(format!("fleet session doctor: off ({})", fleetd_infra::cv::NO_CV_HERE), json!({ "state": "off" }))),
     }
 }
 

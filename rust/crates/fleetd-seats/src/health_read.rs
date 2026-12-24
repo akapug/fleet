@@ -1,6 +1,6 @@
 
 use fleetd_infra::filecache::FileStamp;
-use crate::health::{ledger_reading, turn_reading, ApiReading, ApiRow, ApiState, FoldReceipt, LedgerInput};
+use crate::health::{ledger_reading, turn_reading, ApiReading, ApiRow, ApiSettings, ApiState, FoldReceipt, LedgerInput, MainBinding};
 use crate::record::{archive_live, archive_phrase};
 use std::collections::{BTreeMap, BTreeSet};
 use fleetd_infra::fs::open_no_follow;
@@ -272,6 +272,31 @@ pub fn seat_api_reading(
     )
 }
 
+/// One seat's api reading for a caller outside the Tick (`fleet seat doctor`): the Tick's fold, window, settings and hold,
+/// read as the settings file stands and writing nothing. `held` is why the Tick reads none of this seat's sensors firing
+/// ([`seat_hold`]); `Err` when the settings file does not read, so no default stands in for the site's own bars.
+pub fn standing_api_reading(global: &Path, state_root: &Path, seat: &str, record: &Map<String, Value>, now: f64) -> Result<(ApiReading, Option<String>), String> {
+    use crate::host::Settings as _;
+    let host = crate::duty::DutyHostSettings { global, state_root };
+    let window_s = host.get("bones.seathealth.api_window_s")?.as_f64().unwrap_or(1800.0);
+    let settings = ApiSettings::read(|key| host.get(key).ok());
+    let freeze_dir = host.get("proxy.freeze_record_dir")?;
+    let held = seat_hold(global, seat, record, freeze_dir.as_str().unwrap_or("freeze"), now).unwrap_or(None);
+    let session = record.get("session").and_then(Value::as_str).filter(|s| !s.is_empty());
+    let ended = session.and_then(|s| recorded_failure(global, s, now));
+    let mut fold = ApiFold::new(global, window_s, 0.0);
+    fold.look(now);
+    let ledger = LedgerInput {
+        state: fold.state(),
+        why: fold.why.clone(),
+        main: session.map_or(MainBinding::Unnamed, |s| MainBinding::Named(s.to_owned())),
+        settings: &settings,
+        provider_from_record: record.get("provider").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(str::to_owned),
+        posted_epoch: None,
+    };
+    Ok((seat_api_reading(global, seat, now, ledger, ended.as_ref(), None, None, None), held))
+}
+
 pub const LEDGER: &str = "proxy-usage.jsonl";
 /// The seat-health fold's checkpoint name under `.state/capacity-board/` (ledger_resume's one checkpoint folder).
 pub const CHECKPOINT: &str = "seat-health-api-fold";
@@ -375,9 +400,20 @@ impl ApiFold {
         self.slot.as_ref().map_or(&self.empty, |(_, s)| s)
     }
 
-    /// Fold what the ledger gained since the last read (or since the checkpoint, on the first read after a start), drop
-    /// rows past the window, and save the checkpoint when it is due. An absent ledger is no fault and holds what was read.
+    /// [`ApiFold::look`], then save the checkpoint when it is due.
     pub fn read(&mut self, now: f64) {
+        self.look(now);
+        let Some((cursor, state)) = self.slot.as_ref().filter(|_| self.why.is_none()) else { return };
+        let due = self.saved.is_none_or(|(at, c)| c != *cursor && now - at >= self.save_every_s);
+        if due && ledger_resume::has_ledger(&self.path) {
+            ledger_resume::save(&self.ckpt, cursor, state);
+            self.saved = Some((now, *cursor));
+        }
+    }
+
+    /// Fold what the ledger gained since the last read (or since the checkpoint, on the first read after a start) and drop
+    /// rows past the window, writing nothing. An absent ledger is no fault and holds what was read.
+    pub fn look(&mut self, now: f64) {
         let floor = now - self.window_s;
         if !self.loaded {
             self.loaded = true;
@@ -401,12 +437,8 @@ impl ApiFold {
                 return;
             }
         }
-        let Some((cursor, state)) = self.slot.as_mut() else { return };
-        state.prune(floor);
-        let due = self.saved.is_none_or(|(at, c)| c != *cursor && now - at >= self.save_every_s);
-        if due {
-            ledger_resume::save(&self.ckpt, cursor, &*state);
-            self.saved = Some((now, *cursor));
+        if let Some((_, state)) = self.slot.as_mut() {
+            state.prune(floor);
         }
     }
 }

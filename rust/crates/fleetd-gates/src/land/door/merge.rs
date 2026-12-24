@@ -1,23 +1,18 @@
 //! Pure per-file structured merge policy for the land door (C3 + Tweak 4).
 //!
 //! The C3 append-only/keyed-JSONL rules and the Tweak 4 `prior_commit` pin validator live here.
-//! Companion modules handle `checks/budgets.json` with its budget admissions (checks/admissions/budget), the shipped
-//! settings catalogs (shipped_fleet.json and shipped_fab.json), and `*/src/lib.rs` module-declaration union.
+//! Companion modules handle the shipped settings catalogs (shipped_fleet.json and shipped_fab.json), and `*/src/lib.rs` module-declaration union.
 
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
-mod budgets;
 mod keyed_json;
 mod mod_decls;
 
-pub use budgets::{merge_duty_budgets, parse_budget_admissions, BudgetClause};
 use keyed_json::{merge_keyed_json, SHIPPED_CATALOGS};
 pub use mod_decls::{merge_mod_decls, mod_decl_ident};
 
 pub(super) const DEFAULT_MANIFEST_PIN_FIELD: &str = "prior_commit";
-/// The budget admissions' directory: the companion record of checks/budgets.json (checks/settings.json admissions_dir).
-pub const DEFAULT_BUDGET_ADMISSIONS: &str = "checks/admissions/budget";
 
 /// The three sides of one file in a 3-way merge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,9 +33,6 @@ pub enum MergeRule {
     KeyedJson { entries_field: Option<String> },
     /// Manifest JSON holding a pinned 40-hex lowercase `prior_commit` SHA.
     ManifestCommitPin { pin_field: String },
-    /// `checks/budgets.json`: backed duty-budget raises compose against the companion budget admissions, whose three
-    /// sides are read under `admissions_path` (each a JSONL rendering of the side's admission files).
-    DutyBudgets { admissions_path: String },
     /// `*/src/lib.rs`: sides that only add one-line module declarations compose.
     ModDeclUnion,
 }
@@ -124,12 +116,6 @@ impl MergePolicy {
                     },
                 },
                 PolicyRule {
-                    pattern: "checks/budgets.json".to_string(),
-                    rule: MergeRule::DutyBudgets {
-                        admissions_path: DEFAULT_BUDGET_ADMISSIONS.to_string(),
-                    },
-                },
-                PolicyRule {
                     pattern: SHIPPED_CATALOGS.to_string(),
                     rule: MergeRule::KeyedJson {
                         entries_field: Some("keys".to_string()),
@@ -180,9 +166,6 @@ impl MergePolicy {
                 "manifest_prior_pin" => MergeRule::ManifestCommitPin {
                     pin_field: require_non_empty_string(map, "pin_field", idx)?,
                 },
-                "duty_budgets_json" => MergeRule::DutyBudgets {
-                    admissions_path: require_non_empty_string(map, "admissions_path", idx)?,
-                },
                 "mod_decl_union" => MergeRule::ModDeclUnion,
                 other => {
                     return Err(format!(
@@ -206,25 +189,10 @@ impl MergePolicy {
             .map(|entry| &entry.rule)
     }
 
-    /// Run the configured structured merge rule for one file whose three sides are given alone. A rule that reads
-    /// a companion file (budgets) refuses here; the door calls [`Self::merge_in_tree`].
+    /// Run the configured structured merge rule for one file, failing closed when the path is unconfigured.
     pub fn merge(&self, path: &str, base: &str, ours: &str, theirs: &str) -> MergeOutcome {
-        let sides = Sides { base, ours, theirs };
-        self.merge_in_tree(path, |p| (p == path).then_some(sides))
-    }
-
-    /// Run the configured structured merge rule for `path`, reading any file's three sides through `sides`,
-    /// failing closed when the path is unconfigured or a side it needs is not supplied.
-    pub fn merge_in_tree<'a>(
-        &self,
-        path: &str,
-        sides: impl Fn(&str) -> Option<Sides<'a>>,
-    ) -> MergeOutcome {
         let Some(rule) = self.rule_for(path) else {
             return MergeOutcome::Refused(format!("no_merge_rule: {path}"));
-        };
-        let Some(Sides { base, ours, theirs }) = sides(path) else {
-            return MergeOutcome::Refused(format!("no_sides: {path}"));
         };
         match rule {
             MergeRule::AppendOnly => merge_append_only(base, ours, theirs),
@@ -235,12 +203,6 @@ impl MergePolicy {
             MergeRule::ManifestCommitPin { pin_field } => {
                 merge_manifest_pin_field(base, ours, theirs, pin_field)
             }
-            MergeRule::DutyBudgets { admissions_path } => match sides(admissions_path) {
-                Some(admissions) => merge_duty_budgets(Sides { base, ours, theirs }, admissions),
-                None => MergeOutcome::Refused(format!(
-                    "duty_budgets: {admissions_path} sides not supplied (merge_in_tree reads them)"
-                )),
-            },
             MergeRule::ModDeclUnion => merge_mod_decls(base, ours, theirs),
         }
     }

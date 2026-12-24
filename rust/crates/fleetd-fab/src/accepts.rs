@@ -92,6 +92,7 @@ pub const CONFIG: &[Read] = &[
     r("ci.compile_cache", "compiler_use.rs", r#"ci.get("compile_cache")"#), r("ci.rustc_ram_temps", "project_config.rs", r#"ci.get("rustc_ram_temps")"#),
     r("fab.docker_requires_ask", "node_runner.rs", r#"fab.get("docker_requires_ask")"#), r("fab.test.failure_debug", "node_runner.rs", r#"test.get("failure_debug")"#),
     r("fab.test.failure_debug_cap_s", "node_runner.rs", r#"test.get("failure_debug_cap_s")"#), r("fab.test.failure_debug_bin", "node_runner.rs", r#"test.get("failure_debug_bin")"#),
+    r("fab.test.reds_first_max_age_min", "reds_first.rs", r#"test.get("reds_first_max_age_min")"#), r("fab.test.unknown_name", "reds_first.rs", r#"test.get("unknown_name")"#),
     r("fab.p0_seats", "project_config.rs", r#"fab.get("p0_seats")"#),
 ];
 

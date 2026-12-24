@@ -524,6 +524,12 @@ impl Kept {
         Some(generation)
     }
 
+    /// Current content-addressed ground name for `common` (same guard `run_fixed` uses), None when uncached/unreadable.
+    pub(crate) fn ground_name(&mut self, common: &Path) -> Option<String> {
+        self.ground(common)?;
+        self.fixed.get(common).map(|f| f.ground.name())
+    }
+
     fn drop_fixed(&mut self, common: &Path) {
         if let Some(gone) = self.fixed.remove(common) {
             self.fixed_bytes -= gone.held.values().map(|s| s.size).sum::<usize>();

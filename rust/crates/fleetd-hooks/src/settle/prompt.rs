@@ -2341,7 +2341,7 @@ mod hardening_w4_tests {
         let settlement = Settlement {
             call_id: "c1".into(),
             event: crate::Event::UserPromptSubmit,
-            payload,
+            payload: payload.into(),
             action: String::new(),
             stderr: String::new(),
             exit: 0,

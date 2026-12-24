@@ -597,60 +597,40 @@ fn render(report: &ClauseReport) -> String {
 // store direction: does each STORE rule reach a seat?
 // ---------------------------------------------------------------------------
 
-/// `registryread.read_projects`'s `why` arm, as coverage._project_lenses words it.
-fn unreadable_registry(why: &str) -> Refusal {
-    Refusal::new(format!(
-        "the project registry could not be read ({why}), so the project lenses are unknown and the global lens alone must not be read as the whole store"
-    ))
-}
-
-/// `_project_lenses`: the registered project keys, or a Refusal.
+/// `_project_lenses`: the registered project keys, or a Refusal. The projection read is the one
+/// `registry_read::Projection::read` serves (the same stat-keyed snapshot `map_index::projects` reads);
+/// coverage keeps its own refusals — an absent registry checks for orphaned project stores on disk, a
+/// dangling or unreadable one refuses, and a malformed one names why.
 fn project_lenses(state_root: &Path) -> Result<Vec<String>, Refusal> {
-    let named = state_root.join("registry.json");
-    let reg = fleetd_infra::fs::shared_target(&named).map_err(|e| unreadable_registry(&e.to_string()))?;
-    let dangling = reg != named && std::fs::symlink_metadata(&reg).is_err();
-    let meta = if dangling { std::fs::symlink_metadata(&named) } else { std::fs::symlink_metadata(&reg) };
-    let Ok(meta) = meta else {
-        let orphans = project_stores_on_disk(state_root)?;
-        if orphans.is_empty() {
-            return Ok(Vec::new());
-        }
-        return Err(Refusal::new(format!(
-            "the project registry is absent but {} project store(s) remain on disk ({}): their lenses are unnamed, so the global lens alone must not be read as the whole store",
-            orphans.len(),
-            orphans.join(", ")
-        )));
+    let projection = match crate::registry_read::Projection::read(state_root) {
+        Ok(projection) => projection,
+        Err(e) => match e.kind {
+            crate::registry_read::ProjectionFailure::Absent => {
+                let orphans = project_stores_on_disk(state_root)?;
+                if orphans.is_empty() {
+                    return Ok(Vec::new());
+                }
+                return Err(Refusal::new(format!(
+                    "the project registry is absent but {} project store(s) remain on disk ({}): their lenses are unnamed, so the global lens alone must not be read as the whole store",
+                    orphans.len(),
+                    orphans.join(", ")
+                )));
+            }
+            crate::registry_read::ProjectionFailure::Unreadable => {
+                return Err(Refusal::new(format!(
+                    "the project registry could not be read ({}), so the project lenses are unknown and the global lens alone must not be read as the whole store",
+                    e.why
+                )));
+            }
+            crate::registry_read::ProjectionFailure::Malformed => {
+                return Err(Refusal::new(format!(
+                    "the project registry is malformed ({}), so the project lenses cannot be named and the global lens alone must not be read as the whole store",
+                    e.why
+                )));
+            }
+        },
     };
-    if dangling || meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(Refusal::new(
-            "the project registry path exists but cannot be opened (a dangling symlink): it is present and unreadable, so the project lenses are unknown and the global lens alone must not be read as the whole store",
-        ));
-    }
-    let raw = fleetd_infra::fs::read_regular(&reg)
-        .map_err(|e| unreadable_registry(&e.to_string()))?;
-    let doc: Value = serde_json::from_slice(&raw)
-        .map_err(|e| unreadable_registry(&e.to_string()))?;
-    let malformed = |why: String| {
-        Refusal::new(format!(
-            "the project registry is malformed ({why}), so the project lenses cannot be named and the global lens alone must not be read as the whole store"
-        ))
-    };
-    let projects = doc
-        .get("projects")
-        .and_then(Value::as_object)
-        .ok_or_else(|| malformed("projects is not an object".to_string()))?;
-    let mut keys = Vec::new();
-    for (k, v) in projects {
-        if !v.is_object() {
-            return Err(malformed(format!(
-                "project {} is not an object",
-                store_obs::py_repr_str(k)
-            )));
-        }
-        keys.push(k.clone());
-    }
-    keys.sort();
-    Ok(keys)
+    Ok(projection.keys())
 }
 
 /// `_project_stores_on_disk`: project dirs under the fleet home still holding a store subdir.

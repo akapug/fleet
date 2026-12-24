@@ -19,6 +19,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_SOCKET_REL: &str = "run/fabd.sock";
+/// Setting key controlling `fabd`'s own soft `RLIMIT_NOFILE` raise at start (0 disables; children restore inherited).
+pub const NOFILE_KEY: &str = "fabd.nofile";
 pub const DEFAULT_BRIDGE_REL: &str = "run/bridge.sock";
 /// Readiness poll step for the accept thread binding `fabd.sock`, and the cap it waits (`DEFAULT_STARTUP_WAIT_MS`
 /// in the crate root, a named default rather than the 5 s literal that a loaded node outran).
@@ -480,11 +482,6 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
                     cfg.input_store_min_free_gb = n;
                 }
             }
-            "scratch_max_bytes" => {
-                if let Some(n) = value_u64(v).filter(|n| *n > 0) {
-                    cfg.scratch_max_bytes = n;
-                }
-            }
             "land_reserve_cores" => {
                 if let Some(n) = value_u32(v) {
                     cfg.land_reserve_cores = n;
@@ -769,7 +766,11 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
                 .ok_or_else(|| format!("policy.{k} must be a percent from 0 to 100 (0: the host's I/O stall never counts under scope fab)"))?; }
             "node.watch_calls" | "node_watch_calls" => if let Some(b) = v.as_bool() { cfg.node_watch_calls = b; }
             "node.exit_watch" | "node_exit_watch" => if let Some(b) = v.as_bool() { cfg.node_exit_watch = b; }
-            crate::engine::LEARNED_CLAIMS | crate::engine::LEARNED_CLAIMS_LAND | crate::engine::LEARNED_CLAIM_MARGIN_CORES
+            crate::run_history::RUN_HISTORY_MAX_BYTES => {
+                crate::run_history::validate(k, v)?;
+                cfg.extra.insert(k.to_owned(), v.clone());
+            }
+            crate::engine::LEARNED_CLAIMS | crate::engine::LEARNED_CLAIMS_LAND | crate::engine::LEARN_BY_TESTS | crate::engine::LEARNED_CLAIM_MARGIN_CORES
             | crate::engine::LEARNED_CLAIM_PRIOR_RUNS | crate::engine::LEARNED_CLAIM_PRIOR_FRESH_S => {
                 crate::engine::validate_learned_claim_setting(k, v)?;
                 cfg.extra.insert(k.to_owned(), v.clone());
@@ -777,6 +778,7 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
             "placement.admit_by_measured_idle" | "placement.measured_idle_hosts" | "placement.busy_from_proc_stat"
             | "placement.stretch_exact_asks" | "placement.overcommit_kinds" | "placement.grant_lent_load" | "placement.grant_within_load"
             | "placement.learned_claim_max_factor" => {}
+            "placement_health.idle_fast_speed_ratio" | "placement_health.idle_fast_duration_s" => {}
             "placement.charge_model" | "placement.charge_shadow_examples" => {}
             // Retired (crate::reserves): the gate floor, the p0 hold and its
             // preempt. Reserves lend and land work takes the land reserve first; none of these lands in `extra`.
@@ -933,13 +935,14 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
                 crate::requirements::capability_probes_sh(Some(v))?;
                 cfg.extra.insert(k.to_owned(), v.clone());
             }
+            crate::probe::TOOLS_EVERY_S => { v.as_u64().ok_or_else(|| format!("policy.{k} must be a whole number of seconds >= 0 (0: at every probe)"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
             "node.browsers_dir" => {
                 v.as_str()
                     .filter(|s| crate::node_runner::valid_browsers_dir(s))
                     .ok_or_else(|| format!("policy.{k} must be a plain path (A-Z a-z 0-9 . _ / + : @ -, no '..')"))?;
                 cfg.extra.insert(k.to_owned(), v.clone());
             }
-            crate::node_gc::GC_OUT_FETCHED_H | crate::node_gc::GC_OUT_CAP_GB => {
+            crate::node_gc::GC_OUT_FETCHED_H => {
                 v.as_u64().filter(|n| *n <= crate::node_gc::GC_OUT_MAX)
                     .ok_or_else(|| format!("policy.{k} must be a whole number from 0 to {}", crate::node_gc::GC_OUT_MAX))?;
                 cfg.extra.insert(k.to_owned(), v.clone());
@@ -960,12 +963,25 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
             // DEFAULT_SHIP_LINK_TRIES, DEFAULT_SHIP_LINK_WAIT_MS).
             "node.adopt_probe_retries" => { v.as_u64().filter(|n| *n <= 10).ok_or_else(|| format!("policy.{k} must be a whole number from 0 to 10"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
             crate::node_runner::SHIPS_AT_ONCE | crate::node_runner::DOCKER_LEAST_CPUS | "node.ship_link_wait_ms" => { v.as_u64().ok_or_else(|| format!("policy.{k} must be a whole number >= 0"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
+            NOFILE_KEY => {
+                v.as_u64()
+                    .filter(|n| *n <= fleetd_infra::nofile::MAX_TARGET)
+                    .ok_or_else(|| format!("policy.{k} must be a whole number from 0 to {}", fleetd_infra::nofile::MAX_TARGET))?;
+                cfg.extra.insert(k.to_owned(), v.clone());
+            }
             "node.adopt_ssh_per_node" | "node.ship_tries" | "node.ship_link_tries" => { v.as_u64().filter(|n| *n >= 1).ok_or_else(|| format!("policy.{k} must be a positive integer"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
             // engine reads it from cfg.extra (DEFAULT_ATTEMPT_HISTORY_MAX); 0 keeps none.
             // node_runner reads it from cfg.extra (DEFAULT_MAX_ARGV_BYTES): the most bytes a remote job's command may hold.
             "job.max_argv_bytes" | "job.wall_extend_max_min" => { v.as_u64().filter(|n| *n >= 1).ok_or_else(|| format!("policy.{k} must be a positive integer"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
             // sqlite_store ReceiptBounds reads them from cfg.extra at open.
             crate::sqlite_store::RECEIPTS_KEEP_DAYS | crate::sqlite_store::RECEIPTS_MAX => {
+                v.as_u64().ok_or_else(|| format!("policy.{k} must be a whole number >= 0 (0: no bound)"))?;
+                cfg.extra.insert(k.to_owned(), v.clone());
+            }
+            // sqlite_store SnapshotBounds reads them from cfg.extra at open.
+            crate::sqlite_store::WITNESS_HISTORY_KEEP_DAYS | crate::sqlite_store::WITNESS_HISTORY_MAX
+            | crate::sqlite_store::ROOM_OPS_KEEP_DAYS | crate::sqlite_store::ROOM_OPS_MAX
+            | crate::sqlite_store::ROOM_DELIVERIES_KEEP_DAYS | crate::sqlite_store::ROOM_DELIVERIES_MAX => {
                 v.as_u64().ok_or_else(|| format!("policy.{k} must be a whole number >= 0 (0: no bound)"))?;
                 cfg.extra.insert(k.to_owned(), v.clone());
             }
@@ -1809,6 +1825,14 @@ fn cmd_serve(
     cfg.fleet_settings = fleetd_infra::fabhome::fleet_home_in(&|k| std::env::var(k).ok()).map(|h| h.join("_global/settings.json"));
     cfg.site_settings = fab_home.map(|h| h.join(crate::site_settings::FILE_REL));
     for line in crate::site_settings::at_start(&mut cfg) { eprintln!("fabd: fab settings: {line}"); }
+    let nofile_target = cfg
+        .extra
+        .get(NOFILE_KEY)
+        .and_then(Value::as_u64)
+        .unwrap_or(fleetd_infra::nofile::DEFAULT_TARGET);
+    if let Err(e) = fleetd_infra::nofile::raise_soft_limit(nofile_target) {
+        eprintln!("fabd: nofile ({NOFILE_KEY}={nofile_target}): {e}");
+    }
     cfg.node_ssh_config = node_ssh_config.or_else(|| extract_ssh_config_from_executors(&cfg));
     if cfg.local_executor_host.is_none() {
         let only_local = cfg

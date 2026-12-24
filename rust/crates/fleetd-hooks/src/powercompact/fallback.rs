@@ -399,6 +399,29 @@ pub fn after_prompt(state_root: &Path, global_dir: &Path, settings: &BTreeMap<St
     publish(state_root, global_dir, settings, text("session_id"), text("transcript_path"), seat, power, Some(scan_bytes(settings)), None)
 }
 
+/// The person's own words for a compaction whose answer injects nothing else (`inject.enabled` off, the public
+/// default): newest first inside `cap` bytes, with the file that holds all of them named for the rest. The carry
+/// plugin cannot be counted on to say them: it needs a Claude Code that loads it and a copy that passes its check,
+/// and a public install had neither message nor file name when it did not run. "" for a seat that carries nothing.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn words_alone(state_root: &Path, global_dir: &Path, settings: &BTreeMap<String, Value>, environ: &BTreeMap<String, String>, session: &str, transcript: &str, seat: Option<&str>, cap: usize) -> String {
+    if !Knobs::new(global_dir, settings).with_state_root(state_root).enabled(environ, seat) {
+        return String::new();
+    }
+    let published = publish(state_root, global_dir, settings, session, transcript, seat, true, Some(scan_bytes(settings)), None);
+    let read = published.whole.then(|| fs::metadata(transcript).ok()).flatten().map(|meta| {
+        owners::capture(global_dir, transcript, Some((meta.len(), meta.ino(), meta.dev())), session, &OwnerReader::new(global_dir)).words
+    });
+    let words = read.unwrap_or_else(|| owners::cached(global_dir, session));
+    let withdrawn = super::condense::active_withdrawals_bounded(global_dir, settings, session, Some(transcript), FALLBACK_TAIL_SCAN_BYTES);
+    let words = super::condense::substitute_withdrawn_owner_words(&words, &withdrawn);
+    // A transcript too long to read here leaves the file behind it: the transcript itself still has every word.
+    let whole = carry_path(global_dir, session);
+    let file = if published.whole && whole.is_file() { whole } else { PathBuf::from(transcript) };
+    let now = fleetd_infra::time::unix_now_ns().map_or(0.0, |ns| ns as f64 / 1e9);
+    super::render::words_alone(&words, cap, &file, super::attach::inline_carry(global_dir, session, now).as_ref())
+}
+
 /// One file's identity and size (`dev, ino, len, mtime_ns`).
 type FileMark = (u64, u64, u64, i64);
 

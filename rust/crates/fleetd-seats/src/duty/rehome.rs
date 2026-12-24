@@ -123,7 +123,11 @@ pub(super) fn seat_rehome(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) ->
     }
     // A live seat other than the caller keeps its old home until it restarts, so the record would say otherwise.
     let caller = call.caller_text("name").unwrap_or("").to_owned();
-    let live = duty.walk_census().by_seat.get(seat).cloned().unwrap_or_default();
+    let census = duty.walk_census();
+    let live = census.by_seat.get(seat).cloned().unwrap_or_default();
+    if let (true, Some(why)) = (live.is_empty() && caller != seat, census.unproven(seat)) {
+        return CliAnswer::refuse(1, format!("fleet seat rehome: whether {seat} is live is UNKNOWN: {why}; nothing was written"));
+    }
     let live_pids: Vec<String> = live.iter().map(i32::to_string).collect();
     if !live_pids.is_empty() && caller != seat {
         return CliAnswer::refuse(1, format!(

@@ -709,14 +709,9 @@ pub const RAIL_RUNGS: [(&str, &[&str]); 5] = [
     ("pre-push", &["shared-history", "push-land", "lease-fence", "push-tests", "hostpath"]),
     ("post-commit", &[]),
 ];
-pub const RAIL_NATIVE: [&str; 21] = ["trailer", "commit-message", "lane-discipline", "identity", "in-flight-gate", "retired-word", "extraction-carry", "conflict-marker",
-    "private-name", "secret", "seam-declare", "runner-manifest", "change-note", "help-companion", "hardcode", "never-track", "shared-history",
-    "push-land", "lease-fence", "push-tests", "hostpath"];
+/// The refusing rungs a native rail door runs and the checks rungs beside them (shared with `fleet friction` in `fleetd_infra::guardhooks`).
+pub use fleetd_infra::guardhooks::{CHECKS_RUNGS, RAIL_NATIVE};
 const RETIRED_RUNGS: [&str; 3] = ["trunk-door", "seam-ratchet", "seam-land"];
-/// Rungs that run the checks binary and no `fleetd commit-guard` rung, over a commit's or a push's files: a rail conversion of
-/// a leak chain recognises them and never refuses as missing. The rail's own pre-push runs push-checks too (hooks.rs
-/// PUSH_CHECKS); edit-checks goes with the leak body it replaces.
-pub const CHECKS_RUNGS: [&str; 2] = ["edit-checks", "push-checks"];
 const PREIMAGE: &str = "prior-preimage";
 /// A restored leak chain's native door, kept beside its rail successor.
 const LEAK_PREIMAGE: &str = "leak-preimage";

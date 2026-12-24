@@ -40,7 +40,7 @@ pub(crate) fn rank_word(rec: &Row) -> &'static str {
 
 pub(crate) const CLAIM_REF: &str = "claimed:";
 pub(crate) const REFS_MAX: usize = 12;
-pub(crate) const CRITERIA_MAX: usize = 7;
+const CRITERIA_MAX: usize = 7;
 const NEXT_CELL_CHARS: usize = 36;
 const LIST_TITLE_CHARS: usize = 70;
 const UNCHANGED_TAIL: &str = "nothing was written and nobody was told";
@@ -954,10 +954,14 @@ pub(crate) fn guard_text_over_bound(settings: &Settings, fields: &Map<String, Va
             Some(items) => items.iter().filter_map(Value::as_str).collect(),
             None => vec![raw.as_str().unwrap_or("")],
         };
+        let flag = match key { "title" => "--title", "next" => "--act", "criteria" => "--criterion", "refs" => "--ref", "go_live_down" => "--go-live-down", _ => key };
+        let most = match key { "criteria" => CRITERIA_MAX, "refs" => REFS_MAX, _ => usize::MAX };
+        if words.len() > most {
+            return Err(format!("{flag} names {} entries, the most a record holds is {most}", words.len()));
+        }
         for word in words {
             let n = crate::text::collapse(word).chars().count();
             if n > max {
-                let flag = match key { "title" => "--title", "next" => "--act", "criteria" => "--criterion", "refs" => "--ref", "go_live_down" => "--go-live-down", _ => key };
                 return Err(format!(
                     "{flag} carries {n} characters, over the {max}-character bound (tasks.field_max) — the record cuts silently no more; put the long part in --criterion and keep this field under {max}"
                 ));
@@ -1017,13 +1021,13 @@ fn admit_with_authority(
             Some(true) => {}
         }
     }
-    let list = |key: &str, max: usize| -> Value {
+    let list = |key: &str| -> Value {
         Value::Array(fields.get(key).and_then(Value::as_array).into_iter().flatten()
-            .filter_map(Value::as_str).map(|w| Value::from(field(w))).take(max).collect())
+            .filter_map(Value::as_str).map(|w| Value::from(field(w))).collect())
     };
     let mut row = json!({
         "kind": kind, "title": title, "owner": owner, "next": next, "due": due, "recheck_s": recheck, "check": check,
-        "criteria": list("criteria", CRITERIA_MAX), "refs": list("refs", REFS_MAX), "state": "open", "rev": 1, "created": now,
+        "criteria": list("criteria"), "refs": list("refs"), "state": "open", "rev": 1, "created": now,
         "touched": now, "round": null, "rounds": 0, "slowed": null, "told": null, "paged": null, "closed": null,
         "priority": fields.get("priority").cloned().unwrap_or(Value::Null),
     });
@@ -1211,18 +1215,33 @@ fn fenced(t: &Tasks, mut say: Say, verb: &str, args: &[String], caller: &Caller,
     };
     // The row's own criteria, quoted in the note, are neither a citation nor evidence (`close::own_words`).
     let own = if verb == "close" || verb == "observed" { close::own_words(row, &note) } else { String::new() };
+    // The door's refusal of a citation this call is only FILING, kept for the proposal's first line (below).
+    let mut proof_missing: Option<String> = None;
     let proof = if text::commit_cited(&own) {
         use crate::commitproof::{commit_proof, Purpose};
         let git = crate::git::Git { timeout: st.git_timeout };
+        // A close PROPOSAL is proved on the fit the lead's close would get, never the looser LeadReview: a lead's own
+        // confirmation on a row that names no path proves nothing but trunk ancestry, and must not be the standard the
+        // filing is held to. A row already holding a proposal, or a lead's own confirmation, still reads LeadReview:
+        // it is answering one, not filing.
         let purpose = match &decision {
             None => Purpose::Observation,
-            Some(d) if !open || d.proposal.is_some() || d.lead_word.is_some() || row.contains_key("close_proposal") => Purpose::LeadReview,
+            Some(d) if !open || d.lead_word.is_some() || row.contains_key("close_proposal") => Purpose::LeadReview,
+            Some(d) if d.proposal.is_some() => Purpose::Close,
             Some(_) => Purpose::Close,
         };
+        // This call is FILING a proposal: `decide()` already said the row parks for the lead, so nothing here closes
+        // anything and the proof is owed by the lead's own repeat, not by this call.
+        let filing = decision.as_ref().is_some_and(|d| d.proposal.is_some() && open && d.lead_word.is_none())
+            && !row.contains_key("close_proposal");
         match commit_proof(t, row, &own, cwd, flag(&got.opts, "repo"), &st, &git, purpose) {
             Ok(Some(proof)) => Some(proof),
             // Every cited token was a posted chat row: a close the zero-commit door already passed owes no commit.
             Ok(None) if decision.as_ref().is_some_and(|d| d.zero_commit) => None,
+            Err(why) if filing => {
+                proof_missing = Some(why);
+                None
+            }
             Ok(None) => return Ok(say.fail(2, &format!("fab task {verb}: no verified commit. {}", close::other_ends(&id)))),
             Err(why) => return Ok(say.fail(2, &format!("fab task {verb}: {why}"))),
         }
@@ -1269,7 +1288,11 @@ fn fenced(t: &Tasks, mut say: Say, verb: &str, args: &[String], caller: &Caller,
     }
     if let Some(d) = decision.as_ref().filter(|d| done.is_ok() && d.proposal.is_some()) {
         say.code = 2;
-        say.out(&format!("{id} NOT closed: proposal recorded; the project lead must repeat the close with the same evidence; {}", d.way_out));
+        let missing = proof_missing
+            .as_ref()
+            .map(|why| format!("the proof is missing: {why}; "))
+            .unwrap_or_default();
+        say.out(&format!("{id} is a proposal, not a close; {missing}the project lead must repeat the close with the same evidence; {}", d.way_out));
         return Ok(say);
     }
     match done {
@@ -1788,7 +1811,17 @@ fn amend(
                         row.insert("open_children_at_close".into(), json!(children));
                     }
                 }
-                message = format!("{}{id}", match (closing, verb) {
+                // A close on the project lead's word over a row that names no path of its own: a machine proof of an unpathed row
+                // does not exist, so the answer says what that is worth and the row keeps the one line beside the close it just
+                // made. No new refusal, and a scoped row proves and says nothing.
+                let on_word = closing
+                    && decision.is_some_and(|d| d.lead_word.is_some())
+                    && !crate::commitproof::has_close_scope(&current);
+                if on_word {
+                    row.insert("closed_on_word".into(), json!(crate::commitproof::ON_YOUR_WORD));
+                }
+                let said = if on_word { format!(" ({})", crate::commitproof::ON_YOUR_WORD) } else { String::new() };
+                message = format!("{}{id}{said}", match (closing, verb) {
                     (true, "observed") => "observed and closed ",
                     (true, _) => "closed ",
                     _ => "observed ",

@@ -263,8 +263,8 @@ pub fn own_pid(pid: u32, config: &SessionConfig) -> OwnPidLookup {
     })
 }
 
-fn read_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, SessionLookup> {
-    let (bytes, _) = match fleetd_infra::fs::read_no_follow(path, max_bytes, false) {
+fn read_bounded(path: &Path, max_bytes: u64) -> Result<std::sync::Arc<[u8]>, SessionLookup> {
+    let bytes = match fleetd_infra::filecache::read_bounded(path, max_bytes) {
         Ok(got) => got,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Err(SessionLookup::Absent),
         Err(err) => {
@@ -529,7 +529,8 @@ pub fn cv_list(cv_exe: &str, limit: usize, all_view: bool, tmpdir: Option<&str>)
     cv_run(cv_exe, &cv_list_argv(limit, all_view), tmpdir, Some(CV_DEFAULT_TIMEOUT), None)
 }
 
-pub const CV_CLAUSE: &str = "cv is not installed — it installs from https://github.com/emberian/cv";
+/// The one reading of `sessions.cv_exe`, shared with the crates below this one.
+pub use fleetd_infra::cv::{cv_here, with_cv, CvOff, CV_CLAUSE, NO_CV_HERE};
 
 /// The exit the hub's cv wrapper refuses with when another cv read holds its lock past `CV_LOCK_WAIT_S` (HUB_CV_BUSY).
 pub const CV_BUSY_EXIT: i32 = 75;
@@ -1240,5 +1241,25 @@ echo "[{\"wait\": \"$CV_LOCK_WAIT_S\"}]"
         assert_eq!(rows, vec![serde_json::json!({"wait": "2"})]);
         let refused = cv_run("/bin/sh", &["-c".into(), "exit 75".into()], None, limit, Some(0.0));
         assert_eq!(refused, Err(CV_BUSY.to_owned()));
+    }
+
+    /// danger: stuck: uncached hook_session re-reads harness-sessions/<pid>.json on every verdict look
+    #[test]
+    fn hook_session_caches_settled_session_file() {
+        let dir = TempDir::new("hook-sess-cache");
+        let folder = dir.path.join("harness-sessions");
+        fs::create_dir_all(&folder).unwrap();
+        let pad = "s".repeat(16_000);
+        let doc = serde_json::json!({"pid": 4242, "start": "99999", "session": "11111111-2222-3333-4444-555555555555", "seat": "s1", "pad": pad});
+        fs::write(folder.join("4242.json"), doc.to_string()).unwrap();
+        let _clock = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(5));
+        let cfg = SessionConfig::default();
+        assert!(matches!(hook_session(&dir.path, 4242, "99999", &cfg), SessionLookup::Found(_)));
+        let mark = fleetd_infra::proc::thread_read_mark();
+        for _ in 0..20 {
+            assert!(matches!(hook_session(&dir.path, 4242, "99999", &cfg), SessionLookup::Found(_)));
+        }
+        let delta = fleetd_infra::proc::thread_read_delta(mark).expect("/proc/thread-self/io rchar");
+        assert!(delta < 4096, "20 warm hook_session calls on settled 16 KiB file must hit filecache (< 4 KiB), read {delta} B");
     }
 }

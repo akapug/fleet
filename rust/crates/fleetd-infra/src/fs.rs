@@ -141,6 +141,7 @@ impl InheritedLock {
         // child. fcntl is async-signal-safe; reporting errno needs no allocation.
         unsafe {
             cmd.pre_exec(move || {
+                crate::nofile::restore_current_process_after_fork();
                 if libc::fcntl(inherited.as_raw_fd(), libc::F_SETFD, 0) < 0 {
                     return Err(io::Error::last_os_error());
                 }
@@ -228,6 +229,19 @@ pub fn open_no_follow(
 ) -> io::Result<File> {
     let flags = libc::O_NOFOLLOW | if nonblocking { libc::O_NONBLOCK } else { 0 };
     options.custom_flags(flags).open(path)
+}
+
+/// A regular file open for reading, no link followed, with what it was when opened; None where there is none. The caller
+/// owns its ancestors.
+pub fn open_regular(path: &Path) -> io::Result<Option<(File, fs::Metadata)>> {
+    let file = match open_no_follow(path, OpenOptions::new().read(true), true) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file")); }
+    Ok(Some((file, meta)))
 }
 
 /// Whether `err` is `ELOOP` (e.g., `O_NOFOLLOW` refusing a symlink without needing unstable `ErrorKind::FilesystemLoop`).

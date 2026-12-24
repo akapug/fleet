@@ -1,6 +1,6 @@
 
 use crate::backing::PageData;
-use crate::home_work::{ledger_of, task_stage, STAGES};
+use crate::home_work::{being_worked_on, ledger_of, task_stage, STAGES};
 use crate::look::{sheet, tab_on};
 use crate::look_supply::{facts, folded, Fact};
 use crate::pages_b2::{arr_field, bopt, fopt, now_epoch, qenc, qv, row_window, same_cli, sopt, sv, val_str};
@@ -43,7 +43,33 @@ pub(crate) fn draw(data: &PageData, door: Option<&str>, query: &Map<String, Valu
         r#"<p class="sub">{} open tasks in every project; {gate}; {age}. Closed tasks are not in this list; lanes are on <a href="/lanes">Lanes</a>, lands on <a href="/landed">Landed</a>.</p>"#,
         rows.len(),
     ) };
-    format!(r#"<section class="panel" data-view="work">{head}{}{notes}{foot}{}</section>"#, sheet(on, &body), same_cli(&["fab task list --all-projects", "fab task show ID"]))
+    // The reach check's count is for whoever builds fleet: folded at the foot.
+    let dead_parts = match dead_parts_line(&data.facts) { line if line.is_empty() => line, line => folded("Dead code", &line) };
+    format!(r#"<section class="panel" data-view="work">{head}{}{notes}{foot}{dead_parts}{}</section>"#, sheet(on, &body), same_cli(&["fab task list --all-projects", "fab task show ID"]))
+}
+
+fn dead_parts_line(facts: &Map<String, Value>) -> String {
+    let dp = match facts.get("dead_parts") { Some(v) => v, None => return String::new() };
+    match dp.get("state").and_then(Value::as_str) {
+        Some("ok") => {
+            let count = dp.get("count").and_then(Value::as_u64).unwrap_or(0);
+            let largest = dp.get("largest").and_then(Value::as_array).map_or_else(Vec::new, |a| a.clone());
+            let names: Vec<String> = largest.iter().filter_map(|p| {
+                let name = p.get("file").and_then(Value::as_str).or_else(|| p.get("name").and_then(Value::as_str))?;
+                let lines = p.get("lines").and_then(Value::as_u64).unwrap_or(0);
+                Some(format!("{name} ({lines})"))
+            }).collect();
+            if names.is_empty() {
+                format!(r#"<p class="sub">dead parts: {count} parts nothing that runs calls (the reach check's iceberg; `fleet q dead-parts` reads it).</p>"#)
+            } else {
+                format!(r#"<p class="sub">dead parts: {count} parts, {lines} lines nothing that runs calls; largest: {}. The reach check names every part; retire each or wire it.</p>"#, esc(&names.join(", ")), lines = largest.iter().filter_map(|p| p.get("lines").and_then(Value::as_u64)).sum::<u64>())
+            }
+        }
+        _ => {
+            let why = dp.get("why").and_then(Value::as_str).unwrap_or("the count did not read");
+            format!(r#"<p class="notice warn">dead parts: {why}.</p>"#)
+        }
+    }
 }
 
 fn moved(r: &Value) -> Option<f64> { fopt(r, "updated_at") }
@@ -69,7 +95,7 @@ fn now_tab(rows: &[Value], door: Option<&str>, work_default: &str) -> String {
     let unread = count(&|r| task_stage(r) == "unread");
     let fact = |label, n, note: String, find: &str, warn| Fact { label, value: Some(n), note, href: format!("/work?tab=all&{find}"), warn };
     let numbers = facts(&[
-        fact("being worked on", count(&building), if unread > 0 { format!("{unread} more whose state did not read") } else { format!("of {} open", rows.len()) }, "state=building", false),
+        fact("being worked on", being_worked_on(rows) as u64, if unread > 0 { format!("{unread} more whose state did not read") } else { format!("of {} open", rows.len()) }, "state=building", false),
         fact("quiet over 7 days", count(&|r| quiet(r, now)), if undated > 0 { format!("of those; {undated} more of unknown age") } else { "of those".into() }, "quiet=1", true),
         fact("abandoned", count(&|r| task_stage(r) == "abandoned"), "nobody has spoken for them lately".into(), "state=abandoned", true),
         fact("nobody owns", count(&|r| owner(r).is_empty()), "free to take".into(), "owner=none", false),

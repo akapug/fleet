@@ -74,10 +74,10 @@ pub fn exit_dialog_answer(prompt: &crate::cliprompt::Prompt, answer: crate::clip
     crate::cliprompt::Prompt { text: prompt.text.clone(), answer: Some(answer), spelled }
 }
 
-/// `--now`'s confirm: when `handle`'s screen shows the exit dialog, its option is chosen through [`PaneHost::answer`]
-/// (every other send is refused at a `seats.blocking_prompts` question). A pane shrunk too narrow to read after the
-/// exit was typed is fitted first ([`PaneHost::tail_readable`]). True once Enter went on it.
-fn confirm_exit_dialog(host: &dyn PaneHost, handle: &str, bounds: &Bounds, step_s: f64, clock: &mut BoxClock<'_>) -> bool {
+/// `--now`'s and `fleet fleet drain`'s confirm: when `handle`'s screen shows the exit dialog, its option is chosen
+/// through [`PaneHost::answer`] (every other send is refused at a `seats.blocking_prompts` question). A pane shrunk
+/// too narrow to read after the exit was typed is fitted first ([`PaneHost::tail_readable`]). True once Enter went on it.
+pub(crate) fn confirm_exit_dialog(host: &dyn PaneHost, handle: &str, bounds: &Bounds, step_s: f64, clock: &mut BoxClock<'_>) -> bool {
     let Ok(shown) = host.tail_readable(handle, bounds.tail_lines) else { return false };
     let Some((prompt, true)) = exit_dialog(&shown.screen, &bounds.questions, &bounds.dialog).map(|(p, is)| (p.clone(), is)) else { return false };
     let read = || host.tail(handle, bounds.tail_lines).map_err(|e| e.to_string());
@@ -124,7 +124,7 @@ fn old_processes(seat: &str, record: &Map<String, Value>, census: &Census, proc_
     }
     let not_main = |pid: &i32| census.rows.iter().any(|r| r.pid == *pid && (r.child || r.headless));
     let unrowed = census.by_seat.get(seat).into_iter().flatten().copied().filter(|p| !not_main(p));
-    let holders = crate::wake::relaunch::session_holders(record, proc_root).unwrap_or_default();
+    let holders = crate::wake::relaunch::session_holders(record, proc_root).unwrap_or_default().into_iter().filter(|pid| !census.stranger(*pid));
     for pid in unrowed.chain(holders) {
         old.pids.entry(pid).or_insert_with(|| crate::wake::relaunch::stat_info(proc_root, pid).ok().map(|(_, born)| born));
     }
@@ -189,10 +189,10 @@ pub fn custody_pane(host: &dyn PaneHost, seat: &str, record: &Map<String, Value>
     custody_target(host, seat, record, census, proc_root, verb).map(|(pane, pids)| (pane.handle, pids))
 }
 
-fn custody_target(host: &dyn PaneHost, seat: &str, record: &Map<String, Value>, census: &Census, proc_root: &Path, verb: &str) -> Result<(crate::host::Pane, BTreeMap<i32, Option<u64>>), String> {
+pub(crate) fn custody_target(host: &dyn PaneHost, seat: &str, record: &Map<String, Value>, census: &Census, proc_root: &Path, verb: &str) -> Result<(crate::host::Pane, BTreeMap<i32, Option<u64>>), String> {
     let old = old_processes(seat, record, census, proc_root);
     if old.pids.is_empty() {
-        return Err(format!("{verb}: {seat}'s process is live by its family's proof, but no pid names it, so nothing can be typed into its pane or waited on; nothing was typed, stopped or started"));
+        return Err(format!("{verb}: {seat}'s process is live by its family's proof, but no pid{} names it, so nothing can be typed into its pane or waited on; nothing was typed, stopped or started", census.unproven(seat).map(|why| format!(" of this fleet home ({why})")).unwrap_or_default()));
     }
     let runs = pid_list(&old.pids);
     let panes = host.list(None).map_err(|e| format!("{verb}: {seat} runs ({runs}) but its pane host did not answer ({e}), so nothing was typed into it, nothing was stopped and nothing was started"))?;
@@ -216,6 +216,53 @@ fn custody_target(host: &dyn PaneHost, seat: &str, record: &Map<String, Value>, 
     }
     let why = refusal.unwrap_or_else(|| "no live pane is its".to_owned());
     Err(format!("{verb}: {seat} runs ({runs}) but {why}, so nothing was typed into it, nothing was stopped and nothing was started"))
+}
+
+/// The proof a close by handle needs when no live process of the seat's own names its pane: a handle may have passed to
+/// somebody else (a tmux name is free again once its program is gone). `pane` is `seat`'s only when a process of the seat's
+/// runs in it, its leader is the process the record names (pid and birth), it is the very pane the record names for good
+/// ([`crate::record::PANE_KEY`]), its leader carries the mark a start in this pane leaves ([`crate::freezer::PANE_ENV`]), or
+/// the host's own record of the process proves it. A herdr pane without the seat's process has none of these: no record keeps
+/// its `terminal_id`, and a label passes on. -> its leader with its birth, for a wait or a signal; `Err` says what stands there.
+pub(crate) fn proven_pane(host: &dyn PaneHost, seat: &str, record: &Map<String, Value>, census: &Census, proc_root: &Path, pane: &crate::host::Pane) -> Result<Option<(i32, u64)>, String> {
+    use crate::census::{ProcFs, RealProc};
+    let proc = RealProc { root: proc_root.to_owned() };
+    // A host whose list names no leader is asked for this one pane's, as a stop's custody asks it ([`custody_target`]).
+    let asked = || {
+        let old = old_processes(seat, record, census, proc_root);
+        if old.pids.is_empty() { return None; }
+        host.custody_leader(pane, &|pid, session| owns_process(&old.pids, proc_root, pid, session)).ok().flatten().filter(|l| old.leaders.contains(l))
+    };
+    let leader = pane.leader.or_else(asked).and_then(|p| i32::try_from(p).ok()).filter(|&p| p > 0);
+    let birth = |pid| match crate::wake::relaunch::stat_info(proc_root, pid) {
+        Ok((state, _)) if matches!(state.as_str(), "Z" | "X" | "x") => Ok(None),
+        Ok((_, born)) => Ok(Some((pid, born))),
+        Err(std::io::ErrorKind::NotFound) => Ok(None),
+        Err(kind) => Err(format!("its pane {} leader pid {pid} did not read ({kind:?}), so whether it ended cannot be proven", pane.handle)),
+    };
+    let led = leader.map_or(Ok(None), birth)?;
+    let here = |r: &&crate::census::Row| !r.child && !r.headless && if leader.is_some() { r.leader == leader } else { r.pane.as_deref() == Some(pane.handle.as_str()) };
+    let mains: Vec<_> = census.rows.iter().filter(here).filter_map(|r| r.seat.as_deref()).collect();
+    let text = |key: &str| record.get(key).and_then(Value::as_str).filter(|s| !s.is_empty());
+    let recorded = || led.is_some_and(|(pid, born)| record.get("session_pid").and_then(Value::as_i64) == Some(i64::from(pid)) && text("session_pid_identity") == Some(format!("proc:{born}").as_str()));
+    let keyed = || pane.pane_key.is_some() && pane.pane_key.as_deref() == text(crate::record::PANE_KEY);
+    // The mark is in the leader's environ, or, where the shell tmux started stays the leader, at the head of the one line it
+    // was given: `<shell> -c LINE`, nothing after it.
+    let marked = |pid: i32| {
+        let word = format!("{}={}", crate::freezer::PANE_ENV, pane.handle);
+        let given = format!("export {word}; ");
+        let words = |name: &str| proc.file(pid, name).unwrap_or_default().split(|b| *b == 0).filter(|w| !w.is_empty()).map(<[u8]>::to_vec).collect::<Vec<_>>();
+        words("environ").iter().any(|kv| kv == word.as_bytes()) || matches!(words("cmdline").as_slice(), [_, flag, line] if flag == b"-c" && line.starts_with(given.as_bytes()))
+    };
+    let proven = mains.contains(&seat) || mains.is_empty() && (recorded() || keyed() || led.is_some_and(|(pid, _)| marked(pid)) || host.vouches(pane));
+    // The leader read last is the one the proof was read from.
+    if proven && leader.map_or(Ok(None), birth)? == led { return Ok(led); }
+    let what = match (mains.first(), leader) {
+        (Some(other), _) => format!("seat {other} runs in it"),
+        (None, Some(pid)) => format!("process {pid} ({}) leads it", proc.file(pid, "comm").map_or("name unread".into(), |c| String::from_utf8_lossy(&c).trim().to_owned())),
+        (None, None) => "its host names no process in it".to_owned(),
+    };
+    Err(format!("nothing proves its pane {} on {} is still its own ({what}); look at it, and close it yourself if you do not need it", pane.handle, host.name()))
 }
 
 /// The seat's original process, still in the session that the host reports for this pane.
@@ -269,6 +316,114 @@ fn signals(pid: i32, born: Option<u64>, sig: i32) -> bool {
     use fleetd_infra::proc::VerifiedSignalOutcome::{SignaledGroup, SignaledPid};
     let (Some(start), Ok(pid)) = (born, u32::try_from(pid)) else { return false };
     matches!(fleetd_infra::proc::signal_verified(pid, start, sig), Ok(SignaledGroup | SignaledPid))
+}
+
+fn still_running_err(verb: &str, seat: &str, how: &Stop<'_>, bounds: &Bounds, live: &BTreeMap<i32, Option<u64>>, typed: &[String]) -> String {
+    if matches!(how, Stop::End) {
+        let raw_pids = live.keys().map(i32::to_string).collect::<Vec<_>>().join(" ");
+        let first = live.keys().next().copied().unwrap_or(0);
+        return format!(
+            "{verb}: {seat} is still running after {}s, seats.relaunch_now_exit_s ({}); it was sent {} and did not exit, so it is NOT stopped. End it by hand with `kill -9 {raw_pids}` (or `kill -9 -- -{first}` if it leads its process group)",
+            bounds.exit_s,
+            pid_list(live),
+            typed.join(", ")
+        );
+    }
+    format!(
+        "{verb}: {seat} is still running after {}s, seats.relaunch_now_exit_s ({}); it was sent {} and nothing was started, so the seat never runs twice. Once it has ended, `fleet seat relaunch {seat}` starts it; `fleet seat stop {seat}` ends it by its pane",
+        bounds.exit_s,
+        pid_list(live),
+        typed.join(", ")
+    )
+}
+
+/// Wait for one pane leader `leader` (born at `born`) to exit after `host.stop(handle)` in the no-census-row
+/// fallback path of `fleet seat stop`/`close`, escalating `SIGTERM` -> `SIGKILL` within `bounds.exit_s`.
+/// Returns `Ok(())` only once the process is proven gone; else `Err` naming the surviving PID and `kill -9`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn wait_pane_leader_ended(
+    seat: &str,
+    handle: &str,
+    leader: i32,
+    born: u64,
+    proc_root: &Path,
+    bounds: &Bounds,
+    verb: &str,
+    clock: &mut BoxClock<'_>,
+) -> Result<(), String> {
+    let exit_s = if bounds.exit_s.is_finite() { bounds.exit_s.max(0.0) } else { 0.0 };
+    let look_s = if bounds.look_s.is_finite() { bounds.look_s.max(0.01) } else { 0.01 };
+    let wait_start = (clock.now)();
+    let deadline = wait_start + exit_s;
+    let remaining = (deadline - wait_start).max(0.0);
+    let post_close_grace = POST_CLOSE_GRACE_S.min(remaining * 0.25);
+    let after_term = (remaining - post_close_grace).max(0.0);
+    let term_grace = SIGTERM_GRACE_S.min(after_term * 0.7);
+    let term_at = wait_start + post_close_grace;
+    let kill_at = term_at + term_grace;
+    let can_escalate = proc_root == Path::new("/proc") && exit_s > 0.0;
+    let mut live = BTreeMap::from([(leader, Some(born))]);
+    let mut typed = vec![format!("its pane {handle} closed")];
+    let mut sent_term = false;
+    let mut sent_kill = false;
+    let mut kill_deadline: Option<f64> = None;
+    loop {
+        live.retain(|pid, b| !ended(proc_root, *pid, *b));
+        if live.is_empty() {
+            return Ok(());
+        }
+        let now = (clock.now)();
+        let left = deadline - now;
+        if can_escalate && !sent_term && now >= term_at {
+            sent_term = true;
+            if escalate_live(&live, fleetd_infra::proc::SIGTERM) {
+                typed.push("SIGTERM".to_owned());
+            }
+            live.retain(|pid, b| !ended(proc_root, *pid, *b));
+            if live.is_empty() {
+                return Ok(());
+            }
+        }
+        if can_escalate && sent_term && !sent_kill && now >= kill_at {
+            sent_kill = true;
+            let shells: BTreeMap<i32, Option<u64>> = live
+                .iter()
+                .filter(|&(&pid, &b)| signals(pid, b, 0))
+                .flat_map(|(pid, _)| crate::working::tool_trees(proc_root, i64::from(*pid)))
+                .map(|(pid, b)| (pid, Some(b)))
+                .collect();
+            if escalate_live(&shells, fleetd_infra::proc::SIGKILL) {
+                typed.push(format!("SIGKILL to {} process(es) of its running commands", shells.len()));
+            }
+            if escalate_live(&live, fleetd_infra::proc::SIGKILL) {
+                typed.push("SIGKILL".to_owned());
+                kill_deadline = Some((now + SIGKILL_REAP_S).min(deadline));
+            }
+            live.retain(|pid, b| !ended(proc_root, *pid, *b));
+            if live.is_empty() {
+                return Ok(());
+            }
+        }
+        let eff_deadline = kill_deadline.unwrap_or(deadline);
+        let eff_left = eff_deadline - now;
+        if !eff_left.is_finite() || eff_left <= 0.0 || !left.is_finite() || left <= 0.0 {
+            return Err(still_running_err(verb, seat, &Stop::End, bounds, &live, &typed));
+        }
+        let next_step = if can_escalate {
+            let next_stage = if !sent_term {
+                (term_at - now).max(1e-6)
+            } else if !sent_kill {
+                (kill_at - now).max(1e-6)
+            } else {
+                eff_left
+            };
+            let poll_cap = if sent_term { look_s.min(0.25) } else { look_s };
+            eff_left.min(poll_cap).min(next_stage)
+        } else {
+            left.min(look_s)
+        };
+        (clock.sleep)(next_step);
+    }
 }
 
 /// End `seat`'s live process `how` and wait for it: `Ok(typed)` (what went into its pane) once every one of its processes
@@ -329,7 +484,7 @@ pub fn stop_first(host: &dyn PaneHost, seat: &str, record: &Map<String, Value>, 
                     format!("the process in its pane {handle} ended, its tab kept")
                 }
                 Stopped::NotYet if ends && still_in_pane(host, &target, &pids, census, proc_root, deadline - (clock.now)()) => {
-                    host.stop(&handle).map_err(refused)?;
+                    host.close_proven(&target).map_err(refused)?;
                     escalate = true;
                     format!("its pane {handle} closed (its process had not ended)")
                 }
@@ -402,8 +557,7 @@ pub fn stop_first(host: &dyn PaneHost, seat: &str, record: &Map<String, Value>, 
         let eff_deadline = kill_deadline.unwrap_or(deadline);
         let eff_left = eff_deadline - now;
         if !eff_left.is_finite() || eff_left <= 0.0 || !left.is_finite() || left <= 0.0 {
-            return Err(format!("{verb}: {seat} is still running after {}s, seats.relaunch_now_exit_s ({}); it was sent {} and nothing was started, so the seat never runs twice. Once it has ended, `fleet seat relaunch {seat}` starts it; `fleet seat stop {seat}` ends it by its pane",
-                bounds.exit_s, pid_list(&live), typed.join(", ")));
+            return Err(still_running_err(verb, seat, how, bounds, &live, &typed));
         }
         let next_step = if can_escalate {
             let next_stage = if !sent_term {

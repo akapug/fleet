@@ -505,8 +505,7 @@ impl From<WatchEnd> for StoredEnd {
     }
 }
 
-/// Ended watches the record keeps: the newest of them is all the export reads, and older ones only cover a newest
-/// release that was later marked tried.
+/// Ended watches the record keeps: what may go out is one of these releases (`source`), the newest that lacks nothing.
 pub const WATCH_ENDS_KEPT: usize = 32;
 
 /// Append how `w` ended to `ends`, keeping the newest [`WATCH_ENDS_KEPT`].
@@ -523,13 +522,6 @@ pub fn fold_legacy_pass(ends: &mut Vec<WatchEnd>, legacy: Option<(String, u64)>,
     if ends.iter().any(|e| e.sha == sha && e.armed_at == armed_at) { return; }
     let ended_at = armed_at.max(last_flip_at.unwrap_or(0));
     ends.push(WatchEnd { sha, armed_at, ended_at, outcome: WatchOutcome::Passed });
-}
-
-/// The releases whose latest ended watch passed, newest first: a release whose later watch breached, was cut or judged
-/// nothing is not among them.
-pub fn passed_newest_first(ends: &[WatchEnd]) -> impl Iterator<Item = &WatchEnd> + '_ {
-    let mut seen = std::collections::BTreeSet::new();
-    ends.iter().rev().filter(move |e| seen.insert(e.sha.as_str()) && e.outcome == WatchOutcome::Passed)
 }
 
 /// One reading of a release unit: its cgroup CPU seconds since it last started and how long ago that start was (seconds).

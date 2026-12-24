@@ -239,6 +239,13 @@ fn base(p: &Value, now: f64, reader: Option<&ReaderSays>) -> Map<String, Value> 
             }
         }
         out.insert("fold".into(), fold.clone());
+        // The accounts somebody's word holds, and what that loses at their resets (publisher/holds.rs).
+        if let Some(walk) = p.get("order_walk") {
+            if let Some(words) = walk["says"].as_str().filter(|w| !w.is_empty()) {
+                says = format!("{says}; {words}");
+            }
+            out.insert("order_walk".into(), walk.clone());
+        }
         out.insert("says".into(), json!(says));
         out.insert("burn_pct_h".into(), json!(rate));
         let room = &fold["room"];

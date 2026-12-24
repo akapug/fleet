@@ -1,7 +1,6 @@
 
 pub mod export;
 pub mod reach;
-pub mod selection;
 
 use serde_json::Value;
 use std::path::Path;

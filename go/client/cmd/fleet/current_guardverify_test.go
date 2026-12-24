@@ -177,6 +177,72 @@ func TestGuardChainFollowsCoreHooksPathAndTheLandDoorChain(t *testing.T) {
 	wantGuard(t, verifyGuardChain(f.repo), guardNotArmed, "not the fleet's native leak guard for pre-commit")
 }
 
+func TestGuardChainFollowsTheTrackedHooksChain(t *testing.T) {
+	f := newGuardFixture(t)
+	tracked := filepath.Join(f.repo, ".githooks")
+	venue := filepath.Join(f.repo, ".git", guardChainedVenue)
+	chain := func(door string) string {
+		return "#!/bin/sh\ncommon=\"$(git rev-parse --path-format=absolute --git-common-dir)\"\nfab_chain=\"$common/" + guardChainedVenue + "/" + door + "\"\nif [ -x \"$fab_chain\" ]; then \"$fab_chain\" \"$@\" || exit $?; fi\nexit 0\n"
+	}
+	for _, door := range guardDoors {
+		f.put(filepath.Join(tracked, door), chain(door), 0o755)
+	}
+	cmd := exec.Command("git", "-C", f.repo, "config", "core.hooksPath", tracked)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	// Every door's chain names the venue, and the venue holds nothing: no guard runs.
+	wantGuard(t, verifyGuardChain(f.repo), guardNotArmed, "its chain reaches no runnable guard file")
+	f.arm(venue, f.guard)
+	got := verifyGuardChain(f.repo)
+	wantGuard(t, got, guardArmed, "")
+	if got.Hooks[0].Chained != filepath.Join(venue, "pre-commit") || got.Hooks[0].Release != f.guard {
+		t.Fatalf("chain %+v", got.Hooks[0])
+	}
+	// A chained file that is not the sealed guard is not armed, and the reason names the file the chain reached.
+	f.put(filepath.Join(venue, "pre-commit"), "#!/bin/sh\nexit 0\n", 0o755)
+	wantGuard(t, verifyGuardChain(f.repo), guardNotArmed, "pre-commit (chained to "+guardChainedVenue+"/pre-commit): not the fleet's native leak guard")
+	// A chain whose first venue file cannot run falls back to the next one the hook names, as `[ -x ] ||` does.
+	legacy := "#!/bin/sh\ncommon=\"$(git rev-parse --path-format=absolute --git-common-dir)\"\nhook=\"$common/hooks/pre-commit\"\n[ -x \"$hook\" ] || hook=\"$common/" + guardChainedVenue + "/pre-commit\"\nif [ -x \"$hook\" ]; then \"$hook\" \"$@\" || exit $?; fi\nexit 0\n"
+	f.put(filepath.Join(tracked, "pre-commit"), legacy, 0o755)
+	f.arm(f.own(), f.guard)
+	got = verifyGuardChain(f.repo)
+	wantGuard(t, got, guardArmed, "")
+	// The legacy venue first: the mirrored guard there is the one the chain runs.
+	if got.Hooks[0].Chained != filepath.Join(f.own(), "pre-commit") {
+		t.Fatalf("chain %+v", got.Hooks[0])
+	}
+	// A chain that names only a missing venue reaches no guard.
+	f.put(filepath.Join(tracked, "pre-commit"), chain("pre-commit"), 0o755)
+	if err := os.Remove(filepath.Join(venue, "pre-commit")); err != nil {
+		t.Fatal(err)
+	}
+	wantGuard(t, verifyGuardChain(f.repo), guardNotArmed, "pre-commit: its chain reaches no runnable guard file")
+}
+
+// The chain script a tracked hooks directory links its doors to (scripts/githooks/chain) names the venue with the
+// hook's own name — `name=$(basename "$0")`, `hook="$common/fab-hooks/$name"` — so the read-back resolves the door the
+// same way: the file git runs is the chain, and the guard is the venue file named for it.
+func TestGuardChainFollowsANameResolvingChainScript(t *testing.T) {
+	f := newGuardFixture(t)
+	tracked := filepath.Join(f.repo, ".githooks")
+	venue := filepath.Join(f.repo, ".git", guardChainedVenue)
+	dispatcher := "#!/bin/sh\nname=$(basename \"$0\")\ncommon=$(git rev-parse --path-format=absolute --git-common-dir) || exit 1\nhook=\"$common/" + guardChainedVenue + "/$name\"\n[ -x \"$hook\" ] || hook=\"$common/hooks/$name\"\nif [ ! -x \"$hook\" ]; then exit 0; fi\nexec \"$hook\" \"$@\"\n"
+	f.put(filepath.Join(tracked, "chain"), dispatcher, 0o755)
+	for _, door := range guardDoors {
+		if err := os.Symlink("chain", filepath.Join(tracked, door)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cmd := exec.Command("git", "-C", f.repo, "config", "core.hooksPath", tracked)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	wantGuard(t, verifyGuardChain(f.repo), guardNotArmed, "its chain reaches no runnable guard file")
+	f.arm(venue, f.guard)
+	wantGuard(t, verifyGuardChain(f.repo), guardArmed, "")
+}
+
 func TestGuardChainUnknownIsNeverArmed(t *testing.T) {
 	f := newGuardFixture(t)
 	f.arm(f.own(), f.guard)

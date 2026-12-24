@@ -13,10 +13,10 @@ const WHERE_USAGE: &str = "usage: fleet seat where <seat> [--json]";
 pub(super) const ROSTER_QUIET_DEFAULT_S: f64 = 900.0;
 
 pub(super) fn seat_sessions(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
-    let (mut cv_exe, mut limit, mut all_view, mut poll, mut json_out, mut i) = ("cv", None::<usize>, false, false, false, 0);
+    let (mut cv_named, mut limit, mut all_view, mut poll, mut json_out, mut i) = (None::<&str>, None::<usize>, false, false, false, 0);
     while i < rest.len() {
         match rest[i].as_str() {
-            "--cv-exe" => { cv_exe = rest.get(i + 1).map(String::as_str).unwrap_or("cv"); i += 2; }
+            "--cv-exe" => { cv_named = rest.get(i + 1).map(String::as_str); i += 2; }
             "--limit" => { limit = rest.get(i + 1).and_then(|s| s.parse().ok()); i += 2; }
             "--all" => { all_view = true; i += 1; }
             "--poll" => { poll = true; i += 1; }
@@ -35,6 +35,17 @@ pub(super) fn seat_sessions(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
         sessions_limit.unwrap_or(25)
     } as usize);
     let tmpdir = settings.get("sessions.cv_tmpdir").and_then(Value::as_str);
+    let set = cv_named.or_else(|| settings.get("sessions.cv_exe").and_then(Value::as_str)).unwrap_or_default();
+    let cv_exe = match &crate::sessions::cv_here(set) {
+        Ok(Ok(program)) => program.clone(),
+        Ok(Err(why)) => return CliAnswer::refuse(1, format!("fleet sessions: {why}")),
+        Err(_) => {
+            let off = crate::sessions::NO_CV_HERE;
+            let doc = if poll { json!({"edges": [], "off": off}) } else { json!({"rows": [], "all": all_view, "off": off}) };
+            return CliAnswer::out(0, vec![if json_out { doc.to_string() } else { format!("fleet sessions: {off}") }]);
+        }
+    };
+    let cv_exe = cv_exe.as_str();
     let result = if poll {
         crate::sessions::cv_poll(&duty.state_root.join("cv-sessions-seen.json"), cv_exe, n, tmpdir).map(|edges| json!({"edges": edges}))
     } else {
@@ -378,7 +389,8 @@ pub(super) fn seat_board(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
 ///
 /// A retired record is not a seat to act on: the states [`LIST_HIDDEN_KEY`] names are left out of both forms unless
 /// `--all` is given, and what was left out is counted (the plain form's last line, the JSON's `hidden`), so nothing
-/// leaves the view unsaid. A settings file that does not read hides nothing and says so.
+/// leaves the view unsaid. A seat nobody has started yet is no retired record ([`never_started`]): it is listed with the
+/// command that starts it. A settings file that does not read hides nothing and says so.
 pub(super) fn seat_list(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
     let (words, flags) = match parse(rest, &["--json", "--all"]) {
         Scan::Help => return CliAnswer::refuse(2, LIST_USAGE.into()),
@@ -396,7 +408,7 @@ pub(super) fn seat_list(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
         match list_hidden_states(duty) { Ok(states) => (states, None), Err(why) => (Vec::new(), Some(why)) }
     };
     let total = views.len();
-    let views: Vec<SeatView> = views.into_iter().filter(|v| !hide.iter().any(|s| s.trim().eq_ignore_ascii_case(v.state))).collect();
+    let views: Vec<SeatView> = views.into_iter().filter(|v| never_started(v) || !hide.iter().any(|s| s.trim().eq_ignore_ascii_case(v.state))).collect();
     let hidden = total - views.len();
     if flags.contains("--json") {
         let rows: Vec<Value> = views.iter().map(|v| {
@@ -407,6 +419,7 @@ pub(super) fn seat_list(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
             row.insert("state".into(), json!(v.state));
             row.insert("reason".into(), json!(v.reason));
             row.insert("family_unset".into(), json!(family_unset(v)));
+            row.insert("never_started".into(), json!(never_started(v)));
             row.insert("home".into(), crate::seathome::home_of(Some(&duty.global_dir), &v.seat, &v.record).json());
             Value::Object(row)
         }).collect();
@@ -420,6 +433,7 @@ pub(super) fn seat_list(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
     let mut lines = vec![head];
     for v in &views {
         let w = crate::seatwords::five_words(&v.seat, &v.record);
+        let new = never_started(v);
         let flag = if family_unset(v) { format!("  FAMILY UNSET: `fleet seat set {} --family WORD` records it", v.seat) } else { String::new() };
         lines.push(format!("{:<wide$}  {:<13} {:<13} {:<12} {:<18} {:<10} {}; {}{flag}",
             v.seat,
@@ -427,9 +441,9 @@ pub(super) fn seat_list(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
             w["model"].as_str().unwrap_or("-"),
             w["program"].as_str().unwrap_or("-"),
             w["window"].as_str().unwrap_or("-"),
-            v.state,
+            if new { "Not started" } else { v.state },
             crate::seathome::home_of(Some(&duty.global_dir), &v.seat, &v.record).words(),
-            v.reason,
+            if new { format!("`fleet seat spawn {}` starts it", v.seat) } else { v.reason.clone() },
             wide = wide));
     }
     if hidden > 0 {
@@ -438,11 +452,6 @@ pub(super) fn seat_list(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
     }
     if let Some(why) = unread {
         lines.push(format!("which states are hidden is UNKNOWN ({why}), so every seat is shown; setting {LIST_HIDDEN_KEY}"));
-    }
-    let passed = record::leftovers_passed_by(&duty.global_dir, &duty.state_root);
-    if passed > 0 {
-        let old = duty.global_dir.join("seats");
-        lines.push(format!("{passed} leftover seat record(s) in {} passed by: each of those seats has its record in {}", old.display(), duty.state_root.join("seats").display()));
     }
     CliAnswer::out(0, lines)
 }
@@ -453,6 +462,14 @@ fn list_hidden_states(duty: &SeatsDuty) -> Result<Vec<String>, String> {
     let value = super::settings::fleet_setting(&file, LIST_HIDDEN_KEY, &duty.state_root)?;
     let words = value.as_array().ok_or_else(|| format!("{LIST_HIDDEN_KEY} is {}, not a list of words", shape_of(&value)))?;
     Ok(words.iter().filter_map(Value::as_str).filter(|w| !w.trim().is_empty()).map(str::to_owned).collect())
+}
+
+/// A seat `fleet seat add` recorded (it stamps `ts`) that nobody has started: Gone, yet a seat to act on, so it is listed.
+/// Whatever a start leaves in the record ([`crate::record::never_started`]), its pane or pid, and a mark that keeps the seat
+/// down, says otherwise.
+fn never_started(v: &SeatView) -> bool {
+    v.state == crate::state::GONE && v.record.contains_key("ts") && crate::record::never_started(&v.record)
+        && ["handle", "pid", "desired_down"].iter().all(|k| v.record.get(*k).is_none_or(Value::is_null))
 }
 
 /// A seat in play whose readable record names no family (`registered_family` reads none). A record that did not read
@@ -584,14 +601,21 @@ pub(super) fn seat_where(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
         doc.insert("state".into(), Value::from(state));
         doc.insert("state_reason".into(), Value::from(reason));
         let settings_map = read_settings_map(&duty.global_dir).unwrap_or_default();
-        let tail = settings_map.get("seats.transcript_tail_bytes").and_then(Value::as_u64).filter(|&n| n > 0).unwrap_or(262_144);
+        let tail = settings_map.get("seats.transcript_tail_bytes").and_then(Value::as_u64).filter(|&n| n > 0).unwrap_or_else(|| super::settings::shipped_num("seats.transcript_tail_bytes") as u64);
         doc.insert("helpers".into(), crate::helperdoor::read(&duty.state_root.join("seats"), &bound).and_then(|d| serde_json::to_value(d).ok()).unwrap_or(Value::Null));
         doc.insert("session_model".into(), crate::facts::session_model(&record, tail).map(Value::String).unwrap_or(Value::Null));
         doc.insert("does".into(), does(duty, &bound, &record).into_iter().map(|(name, said)| (name.to_owned(), json!({"value": said.value, "why": said.why}))).collect::<Map<_, _>>().into());
         return CliAnswer::out(0, vec![Value::Object(doc).to_string()]);
     }
     let role = record.get("role").and_then(Value::as_str).unwrap_or("UNKNOWN");
-    let live = match alive { Some(true) => "LIVE", Some(false) => "not running", None if away => "on another computer", None => "liveness UNKNOWN" };
+    // A seat on another computer says which one, and what wakes it there: the verdict's own reason (guestdoor reads the
+    // guest's gate file for the name), which no other state carries.
+    let live = match alive {
+        Some(true) => "LIVE".to_owned(),
+        Some(false) => "not running".to_owned(),
+        None if away => reason.clone(),
+        None => "liveness UNKNOWN".to_owned(),
+    };
     let head = match record.get("handle").and_then(Value::as_str) {
         Some(h) => format!("orca handle {h}"), None => "no pane handle on its record".into(),
     };

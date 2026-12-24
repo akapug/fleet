@@ -419,6 +419,22 @@ impl FactHost for Asking {
     }
 }
 
+fn is_pure_memory_fact(name: &str, args: &Json) -> bool {
+    match name {
+        "payload"
+        | "setting"
+        | "shell.parse"
+        | "shell.read"
+        | "shell.python"
+        | "friction.bypass_prefix" => true,
+        "env" => args.as_str().is_some_and(|key| {
+            crate::peerenv::HANDED.contains(&key)
+                || crate::peerenv::HELD_BACK.iter().any(|(held, _)| *held == key)
+        }),
+        _ => false,
+    }
+}
+
 /// The lent fact host on the worker ([`Facts::Owned`]): each read noted on [`Progress`], so its time is not the rule's.
 struct Metered<'a> {
     inner: &'a mut dyn FactHost,
@@ -426,6 +442,8 @@ struct Metered<'a> {
     clock: &'a dyn CpuClock,
     cancel: &'a AtomicBool,
     cap: Option<Instant>,
+    io_mark: &'a mut Option<(u64, u64)>,
+    may_read_io: &'a mut bool,
 }
 
 impl FactHost for Metered<'_> {
@@ -434,7 +452,12 @@ impl FactHost for Metered<'_> {
             return Err(format!("{LATE} before reading fact {name}"));
         }
         let (began, cpu) = (self.clock.wall_now(), self.clock.own());
-        let bytes_before = fleetd_infra::proc::thread_read_bytes();
+        if !is_pure_memory_fact(name, args) {
+            if self.io_mark.is_none() {
+                *self.io_mark = fleetd_infra::proc::thread_read_mark();
+            }
+            *self.may_read_io = true;
+        }
         lock(self.progress).reading = Some(name.to_string());
         let answer = self.inner.read(name, args);
         let ran = cpu.zip(self.clock.own()).map(|(a, b)| b.saturating_sub(a)).unwrap_or_default();
@@ -442,11 +465,6 @@ impl FactHost for Metered<'_> {
         progress.reading = None;
         progress.read_wall += self.clock.wall_now().saturating_duration_since(began);
         progress.read_cpu += ran;
-        if let Some(after) = fleetd_infra::proc::thread_read_bytes() {
-            let pulled = bytes_before.map_or(0, |before| after.saturating_sub(before));
-            progress.read_bytes += pulled;
-            progress.read_bytes_total += pulled;
-        }
         answer
     }
 }
@@ -489,6 +507,7 @@ fn run_on_worker(
 ) -> bool {
     let Job { rules, call, mut facts, hold } = job;
     let mut asking = Asking { up: out.clone() };
+    let mut io_mark: Option<(u64, u64)> = None;
     for (at, rule) in rules.iter().enumerate() {
         if cancel.load(Ordering::Acquire) {
             break;
@@ -505,14 +524,36 @@ fn run_on_worker(
             progress.read_bytes_total = 0;
         }
         let cap = call_cap(&call);
+        let mut may_read_io = false;
         let mut outcome = if cap.is_some_and(|cap| clock.wall_now() >= cap) {
             cannot_decide(Fault::Wall, unrun())
         } else {
             match facts.as_mut() {
-                Some(owned) => engine.run(rule, &call, &mut Metered { inner: owned.as_mut(), progress, clock, cancel, cap }),
+                Some(owned) => engine.run(
+                    rule,
+                    &call,
+                    &mut Metered {
+                        inner: owned.as_mut(),
+                        progress,
+                        clock,
+                        cancel,
+                        cap,
+                        io_mark: &mut io_mark,
+                        may_read_io: &mut may_read_io,
+                    },
+                ),
                 None => engine.run(rule, &call, &mut asking),
             }
         };
+        if may_read_io {
+            if let (Some(before), Some(after)) = (io_mark, fleetd_infra::proc::thread_read_mark()) {
+                let pulled = after.0.saturating_sub(before.0.saturating_add(before.1));
+                io_mark = Some(after);
+                let mut progress = lock(progress);
+                progress.read_bytes += pulled;
+                progress.read_bytes_total += pulled;
+            }
+        }
         // A rule the engine itself stopped on its CPU wall names the parts it spent, as the caller's own wall
         // stop does below: the answer a `hub-cost (wall)` row carries says whether the rule or its fact reads
         // spent the budget. Only the CPU wall — a call's deadline stop (`LATE`) and every other verdict stand.

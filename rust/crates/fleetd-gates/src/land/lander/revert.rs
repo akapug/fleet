@@ -324,7 +324,6 @@ fn revert_commit(
         bound,
         &[],
     );
-    // An admission file never changes once landed (revert_books.rs), so one never conflicts here: a conflict is real.
     if merged.code == 1 {
         let files: String = merged.out.split_whitespace().skip(1).collect::<Vec<_>>().join(" ").chars().take(300).collect();
         return Err(Stop::new("revert", format!("the revert conflicts with main {}: {files}", short(onto))));
@@ -333,23 +332,9 @@ fn revert_commit(
     if !merged.ok() {
         return Err(Stop::new("infra", format!("git merge-tree: {}", cut(&merged.err))));
     }
-    let tree = merged.out.split_whitespace().next().unwrap_or("").to_owned();
-    let books = super::revert_books::audit(where_, onto, bound)
-        .and_then(|audit| super::revert_books::book(where_, onto, &tree, culprit, audit.as_ref(), bound))
-        .map_err(|why| Stop::new("infra", format!("the revert's bookkeeping: {why}")))?;
-    let mut message = message.to_owned();
-    if books.kept > 0 || !books.admitted.is_empty() {
-        message.push_str(&format!(
-            "\nBookkeeping for the tree audit: {}{} test-presence admission(s) admit the test(s) it removes{}{}.\n",
-            if books.kept > 0 { format!("{} admission file(s) the land added stay as history; ", books.kept) } else { String::new() },
-            books.admitted.len(),
-            if books.admitted.is_empty() { "" } else { ": " },
-            books.admitted.join(", ")
-        ));
-    }
-    let tree = books.tree;
+    let tree = merged.out.split_whitespace().next().unwrap_or("");
     let env: Vec<(&str, &str)> = identity.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    let made = git::run_input(where_, &["commit-tree", &tree, "-p", onto, "-F", "-"], bound, &env, Some(message.as_bytes()));
+    let made = git::run_input(where_, &["commit-tree", tree, "-p", onto, "-F", "-"], bound, &env, Some(message.as_bytes()));
     let sha = git::py_strip(&made.out);
     if !made.ok() || !git::is_oid(sha) {
         return Err(Stop::new("infra", format!("git commit-tree: {}", cut(&made.err))));
@@ -476,81 +461,6 @@ mod tests {
         assert!(ans.notes.iter().any(|n| n == &want_ff), "missing {want_ff:?} in {:#?}", ans.notes);
         assert_eq!(git(&work, &["rev-parse", "HEAD"]), revert_sha);
         assert!(!work.join("bad.txt").exists(), "bad.txt should be gone after ff to revert");
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn a_revert_keeps_its_lands_admissions_and_admits_each_test_it_removes() {
-        let root = std::env::temp_dir().join(format!("revert-books-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let adm = root.join("work/checks/admissions");
-        fs::create_dir_all(adm.join("budget")).unwrap();
-        let work = root.join("work");
-        git(&root, &["init", "-q", "-b", "main", "work"]);
-        let settings = r#"{"admissions_dir": "checks/admissions", "test_presence": {"scan_prefixes": ["rust/crates"], "rust_exts": [".rs"], "python_exts": [".py"], "go_exts": [".go"], "why_min_words": 3}}"#;
-        fs::write(work.join("checks/settings.json"), settings).unwrap();
-        fs::write(adm.join("budget/base-raise.json"), "{\"id\": \"base-raise\"}\n").unwrap();
-        let tests = work.join("rust/crates/x/tests");
-        fs::create_dir_all(&tests).unwrap();
-        fs::write(tests.join("t.rs"), "#[test]\nfn kept() {}\n").unwrap();
-        git(&work, &["add", "-A"]);
-        git(&work, &["commit", "-qm", "base"]);
-        let parent = git(&work, &["rev-parse", "HEAD"]);
-        fs::write(tests.join("t.rs"), "#[test]\nfn kept() {}\n\n#[test]\nfn added() {}\n").unwrap();
-        fs::write(tests.join("new.rs"), "#[tokio::test]\nasync fn fresh() {}\nfn helper() {}\n").unwrap();
-        let culprit_admission = "{\"id\": \"culprit-raise\"}\n";
-        fs::write(adm.join("budget/culprit-raise.json"), culprit_admission).unwrap();
-        git(&work, &["add", "-A"]);
-        git(&work, &["commit", "-qm", "culprit"]);
-        let culprit = git(&work, &["rev-parse", "HEAD"]);
-        // A test-presence admission already holding the first name the revert would take: the next one is chosen.
-        let tag = &culprit[..12];
-        fs::create_dir_all(adm.join("test-presence")).unwrap();
-        fs::write(adm.join(format!("test-presence/revert-{tag}-1.json")), "{}\n").unwrap();
-        git(&work, &["add", "-A"]);
-        git(&work, &["commit", "-qm", "later"]);
-        let onto = git(&work, &["rev-parse", "HEAD"]);
-
-        let bound = Duration::from_secs(30);
-        let by = |seat| super::super::commit_identity(&work, seat, bound);
-        let sha = revert_commit(&work, &parent, &culprit, &onto, "revert: culprit\n", &by(Some("seat-a")), bound).expect("the revert was not made");
-        assert_eq!(
-            git(&work, &["show", &format!("{sha}:checks/admissions/budget/culprit-raise.json")]),
-            culprit_admission.trim_end(),
-            "the land's admission is history the revert keeps"
-        );
-        let listed = git(&work, &["diff-tree", "-r", "--name-status", &onto, &sha, "--", "checks/admissions"]);
-        let added: Vec<&str> = listed.lines().filter_map(|l| l.strip_prefix("A\t")).collect();
-        assert_eq!(added.len(), 2, "one admission per removed test, nothing else under the dir changes: {listed}");
-        assert!(!listed.lines().any(|l| !l.starts_with("A\t")), "{listed}");
-        let mut admitted = Vec::new();
-        for path in &added {
-            let id = path.strip_prefix("checks/admissions/test-presence/").and_then(|n| n.strip_suffix(".json")).unwrap_or_else(|| panic!("{path}"));
-            assert_ne!(id, format!("revert-{tag}-1"), "a taken id is never reused");
-            let a: serde_json::Value = serde_json::from_str(&git(&work, &["show", &format!("{sha}:{path}")])).unwrap();
-            // admissions.go: the id is the file name, a dated MM-DD, at least 3 why words, exactly these fields.
-            assert_eq!(a["id"], id);
-            let date = a["date"].as_str().unwrap().as_bytes();
-            assert!(date.len() == 5 && date[2] == b'-' && date[..2].iter().chain(&date[3..]).all(u8::is_ascii_digit), "{a}");
-            assert!(a["why"].as_str().unwrap().split_whitespace().count() >= 3, "{a}");
-            assert_eq!(a.as_object().unwrap().len(), 4, "{a}");
-            admitted.push(a["test"].as_str().unwrap().to_owned());
-        }
-        admitted.sort();
-        assert_eq!(admitted, ["rust/crates/x/tests/new.rs::fresh", "rust/crates/x/tests/t.rs::added"]);
-        assert_eq!(git(&work, &["show", &format!("{sha}:rust/crates/x/tests/t.rs")]), "#[test]\nfn kept() {}");
-        let body = git(&work, &["log", "-1", "--format=%B", &sha]);
-        assert!(body.contains("1 admission file(s) the land added stay as history; 2 test-presence admission(s)"), "{body}");
-
-        // A revert that removes no test and takes back no admission carries nothing: the plain tree, the plain message.
-        let plain_parent = onto.clone();
-        fs::write(work.join("note.txt"), "x\n").unwrap();
-        git(&work, &["add", "note.txt"]);
-        git(&work, &["commit", "-qm", "note"]);
-        let note = git(&work, &["rev-parse", "HEAD"]);
-        let plain = revert_commit(&work, &plain_parent, &note, &note, "revert: note\n", &by(None), bound).expect("the plain revert was not made");
-        assert_eq!(git(&work, &["rev-parse", &format!("{plain}^{{tree}}")]), git(&work, &["rev-parse", &format!("{onto}^{{tree}}")]));
-        assert_eq!(git(&work, &["log", "-1", "--format=%B", &plain]), "revert: note");
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -638,6 +638,8 @@ pub(crate) fn register_front(census: &HeapCensus, c: FrontCaches<'_>) {
             "proxyusage.seen_cache_max",
         )
     });
+
+    census.register(crate::autoswitch_pass_census_reading);
 }
 
 /// Register the console's bounded `RoomRows::held` cache using a `Weak` handle so `HeapCensus` owns no reference cycle.

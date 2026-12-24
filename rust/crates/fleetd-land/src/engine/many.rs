@@ -12,7 +12,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// From this many new reds in a round behind main, one summary row goes out at once.
-const MANY_REDS: usize = 5;
+pub const MANY_REDS: usize = 5;
 /// At most this many matching changes since the last green head are named in the row.
 const MOST_NAMED: usize = 6;
 
@@ -121,19 +121,30 @@ impl Engine<'_> {
     }
 
     fn read_logs(&self, failing: &[&Proof]) -> Vec<(usize, String)> {
-        let mut by_job: BTreeMap<&str, (usize, &Proof)> = BTreeMap::new();
+        let mut by_job: BTreeMap<&str, Vec<&Proof>> = BTreeMap::new();
         let mut unnamed: Vec<&Proof> = Vec::new();
         for &p in failing {
             if p.job.is_empty() {
                 unnamed.push(p);
             } else {
-                by_job.entry(p.job.as_str()).and_modify(|e| e.0 += 1).or_insert((1, p));
+                by_job.entry(p.job.as_str()).or_default().push(p);
             }
         }
         let mut logs: Vec<(usize, String)> = Vec::new();
-        for (tests, p) in by_job.into_values().chain(unnamed.into_iter().map(|p| (1, p))) {
-            if let Some(words) = self.shop.words(p) {
-                logs.push((tests, words));
+        for proofs in by_job.into_values().chain(unnamed.into_iter().map(|p| vec![p])) {
+            let Some(words) = proofs.first().and_then(|p| self.shop.words(p)) else { continue };
+            // The commonest count is over the reds' own lines, not the job's other chatter: where the job's words can be
+            // read per test, each red says the one line its notice would. Where they cannot, its lines are counted as they are.
+            if crate::said::scoped(&words) {
+                let own: Vec<String> = proofs.iter().filter_map(|p| match &p.check {
+                    Check::Test(t) => crate::heads::red_says(&words, t),
+                    _ => None,
+                }).collect();
+                if !own.is_empty() {
+                    logs.push((proofs.len(), own.join("\n")));
+                }
+            } else {
+                logs.push((proofs.len(), words));
             }
         }
         logs

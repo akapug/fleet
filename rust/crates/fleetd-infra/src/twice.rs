@@ -4,7 +4,7 @@
 //! they come back, the names it calls count as they are: a copy whose variables were renamed is still a copy. Lines that
 //! start with `//` or `#` are left out.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
@@ -173,6 +173,8 @@ const GIT_WAIT: Duration = Duration::from_secs(10);
 const SHOWN: usize = 5;
 /// A shorter name stands in too many files to tell one from another.
 const TELLING: usize = 7;
+/// So many names of one stretch are looked for together.
+const TOGETHER: usize = 4;
 const USAGE: &str = "usage: fleetd twice WORDS FILE\nwhat the lines changed in FILE (against HEAD) hold that stands elsewhere in its checkout, WORDS words and signs or more";
 
 fn git(root: &Path, args: &[&str]) -> Result<String, String> {
@@ -195,13 +197,34 @@ fn changed(diff: &str) -> Vec<Lines> {
     diff.lines().filter_map(hunk).collect()
 }
 
-/// Names the new lines call, at least one for every stretch of them that calls any: a copy of it calls the same, so only
-/// files that hold one of them need to be read. The longest name of a stretch is taken, for it stands in the fewest files.
-fn telling<'a>(text: &'a str, new: &[Lines], window: usize) -> BTreeSet<&'a str> {
+/// Names that each stretch of the new lines calls, the longest first and at most TOGETHER of them: the longest stand in the
+/// fewest files. A copy of a stretch calls the same.
+fn telling<'a>(text: &'a str, new: &[Lines], window: usize) -> Vec<Vec<&'a str>> {
     let all = words(text);
     let on_new = |i: &usize| new.iter().any(|(from, to)| (from..=to).contains(&&all[*i].1));
     let new: Vec<usize> = (0..all.len()).filter(on_new).collect();
-    new.chunks((window / 2).max(1)).filter_map(|part| part.iter().filter(|i| called(&all, **i)).map(|i| all[*i].0).max_by_key(|w| w.len())).filter(|w| w.len() >= TELLING).collect()
+    let names = |at: usize, end: usize| {
+        let called = new[at..end].iter().filter(|i| called(&all, **i)).map(|i| all[*i].0).filter(|w| w.len() >= TELLING);
+        let mut names: Vec<&str> = called.collect::<BTreeSet<_>>().into_iter().collect();
+        names.sort_by_key(|w| std::cmp::Reverse(w.len()));
+        names.truncate(TOGETHER);
+        names
+    };
+    // A run of `window` words holds three whole quarters of it, wherever it begins.
+    let quarter = (window / 4).max(1);
+    let begins = (0..new.len()).step_by(quarter).take_while(|at| *at == 0 || at + 3 * quarter <= new.len());
+    begins.map(|at| names(at, new.len().min(at + 3 * quarter))).filter(|n| !n.is_empty()).collect()
+}
+
+/// The files that hold all but one of the names of some stretch (a copy may have changed one), out of what `git grep -o -z`
+/// says: a path, a zero, a name.
+fn holders<'a>(said: &'a str, stretches: &[Vec<&str>]) -> Vec<&'a str> {
+    let mut held: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for (path, name) in said.lines().filter_map(|l| l.split_once('\0')) {
+        held.entry(path).or_default().insert(name);
+    }
+    let holds = |names: &Vec<&str>, has: &BTreeSet<&str>| names.iter().filter(|n| has.contains(**n)).count() >= names.len().max(2) - 1;
+    held.into_iter().filter(|(_, has)| stretches.iter().any(|names| holds(names, has))).map(|(path, _)| path).collect()
 }
 
 /// The runs of `file` that stand elsewhere and were for the most part written now, once for each place in it.
@@ -215,24 +238,25 @@ fn written(file: &Path, words: usize) -> Result<Vec<Twice>, String> {
     } else {
         changed(&git(root, &["diff", "--no-ext-diff", "--no-color", "-U0", "HEAD", "--", name])?)
     };
-    let names = telling(&text, &new, words);
+    let stretches = telling(&text, &new, words);
+    let names: BTreeSet<&str> = stretches.iter().flatten().copied().collect();
     if names.is_empty() {
         return Ok(Vec::new());
     }
     // Same ending, and nobody's copy from elsewhere: a project marks those as linguist-vendored in its .gitattributes.
-    let mut ask = vec!["grep", "-l", "-z", "-F"];
+    let mut ask = vec!["grep", "-o", "-z", "-F"];
     ask.extend(names.iter().flat_map(|n| ["-e", n]));
     let same_language = format!(":(top,glob)**/*.{end}");
     ask.extend(["--", &same_language, ":(top,exclude,attr:linguist-vendored)"]);
-    let holds = git(root, &ask)?;
+    let said = git(root, &ask)?;
     let is_new = |span: &Span| {
         let lines = (span.from..=span.to).filter(|l| new.iter().any(|(from, to)| (from..=to).contains(&l))).count();
         2 * lines > span.to - span.from
     };
     // A file that is no text holds no copy.
-    let rest = holds.split('\0').filter(|p| !p.is_empty() && *p != name).filter_map(|p| Some((p.to_owned(), std::fs::read_to_string(root.join(p)).ok()?)));
+    let rest = holders(&said, &stretches).into_iter().filter(|p| *p != name).filter_map(|p| Some((p.to_owned(), std::fs::read_to_string(root.join(p)).ok()?)));
     let mut told: Vec<Twice> = Vec::new();
-    for t in twice(&[(name.to_owned(), text)], rest, words) {
+    for t in twice(&[(name.to_owned(), text.clone())], rest, words) {
         // Inside one file either end can be the new one.
         let t = if t.there.path == name && !is_new(&t.here) { Twice { here: t.there, there: t.here, words: t.words } } else { t };
         if is_new(&t.here) && !told.iter().any(|o| o.here.from <= t.here.to && t.here.from <= o.here.to) {

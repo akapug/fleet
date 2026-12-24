@@ -144,7 +144,7 @@ pub fn tally(rows: &[ApiRow], floor: f64) -> Tally {
             .unwrap_or("unknown-status");
         let status = raw.split(' ').next().unwrap_or(raw);
         *out.classes.entry(status.to_owned()).or_insert(0) += 1;
-        if is_upstream_overload(row.sign.as_deref()) {
+        if row.sign.as_deref().is_some_and(is_upstream_overload) {
             out.rate += 1;
             if is_provider_hold(row.sign.as_deref()) {
                 out.holds += 1;

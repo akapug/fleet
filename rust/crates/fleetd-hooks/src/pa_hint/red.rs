@@ -357,9 +357,10 @@ fn vitest_body(rest: &[&str]) -> (Option<String>, Vec<String>) {
     (place.map(|p| p.trim_matches(|c| c == '(' || c == ')').to_owned()), told.map(|l| short(l)).collect())
 }
 
-// fab's own answer under its selector line. A stop at the first body line says the test passed alone: no failing place.
+// fab's own answer under its selector line: stopped in a debugger, or failed, read from the binary alone. A stop at the first body line says the test passed alone: no failing place.
 fn block(id: &str, rest: &[&str]) -> Option<Red> {
-    let place = rest.first()?.strip_prefix("pa debug: stopped at ")?.split_once(" (").filter(|(_, why)| !why.contains("first body line"))?.0;
+    let said = rest.first()?.strip_prefix("pa debug: ")?;
+    let place = said.strip_prefix("stopped at ").or_else(|| said.strip_prefix("failed at "))?.split_once(" (").filter(|(_, why)| !why.contains("first body line"))?.0;
     let body = || rest[1..].iter().take_while(|l| l.starts_with("  ")).map(|l| l.trim());
     let failed: Vec<String> = body().filter_map(|l| l.strip_prefix("failed: ")).flat_map(|l| l.split("; ")).map(short).take(MAX_MESSAGE_LINES).collect();
     let operands = || body().take(1).filter(|l| !["locals:", "ran:", "more:", "why:", "from ", "called from "].iter().any(|p| l.starts_with(p))).map(short).collect();

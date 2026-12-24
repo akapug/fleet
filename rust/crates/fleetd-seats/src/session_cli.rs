@@ -23,14 +23,12 @@ const SESSION_USAGE: &str = "usage: fleet session ls | doctor-panes | doctor <si
 
 const SESSION_HELP_USAGE: &str = "usage: fleet session ls | doctor <sid-prefix> | experts | ask <domain> <question...>";
 
-const CV_CLAUSE: &str = "cv is not installed — it installs from github.com/emberian/cv";
-
 /// Bounded head read for transcript peek (200 lines up to 512 KiB, never reading a whole large transcript).
 const PEEK_HEAD_BYTES: u64 = 512 * 1024;
 const PEEK_MAX_LINES: usize = 200;
 
 fn absent_line(feature: &str) -> String {
-    format!("{feature}: {CV_CLAUSE}")
+    format!("{feature}: {}", crate::sessions::CV_CLAUSE)
 }
 
 fn session_usage_for(verb: Option<&str>) -> Option<&'static str> {
@@ -102,7 +100,7 @@ fn setting_num(settings: &DutyHostSettings<'_>, key: &str) -> Result<f64, String
 
 enum CvRows {
     Found(Vec<Map<String, Value>>),
-    Absent,
+    Absent(crate::sessions::CvOff),
     Why(String),
 }
 
@@ -112,6 +110,11 @@ fn cv_rows(global: &Path, settings: &DutyHostSettings<'_>) -> CvRows {
         Ok(Value::String(_)) | Ok(Value::Null) => "cv".to_owned(),
         Ok(other) => return CvRows::Why(format!("sessions.cv_exe is not text ({other})")),
         Err(why) => return CvRows::Why(why),
+    };
+    let exe = match crate::sessions::cv_here(&exe) {
+        Ok(Ok(program)) => program,
+        Ok(Err(why)) => return CvRows::Why(why),
+        Err(off) => return CvRows::Absent(off),
     };
     let bound = match setting_num(settings, "sessions.cv_timeout_s") {
         Ok(b) => b,
@@ -133,7 +136,7 @@ fn cv_rows(global: &Path, settings: &DutyHostSettings<'_>) -> CvRows {
         crate::sessions::CV_MAX_OUTPUT_BYTES,
     ) {
         Ok(g) => g,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return CvRows::Absent,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return CvRows::Absent(crate::sessions::CvOff::Absent),
         Err(e) => return CvRows::Why(format!("cv ls: {}", fleetd_infra::unit_census::io_class(&e))),
     };
     if !got.finished() {
@@ -338,8 +341,12 @@ fn session_ls(global: &Path, state_root: &Path) -> CliAnswer {
     let mut absent: Option<String> = None;
     let rows = match cv_rows(global, &settings) {
         CvRows::Found(r) => r,
-        CvRows::Absent => {
-            absent = Some(format!("{}; listing transcripts without it", absent_line("fleet session ls")));
+        CvRows::Absent(off) => {
+            let said = match off {
+                crate::sessions::CvOff::Chosen => format!("fleet session ls: {}", crate::sessions::NO_CV_HERE),
+                crate::sessions::CvOff::Absent => absent_line("fleet session ls"),
+            };
+            absent = Some(format!("{said}; listing transcripts without it"));
             transcript_rows(global, &settings)
         }
         CvRows::Why(why) => return refuse_lines(1, &format!("fleet session ls: {why}")),

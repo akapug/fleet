@@ -37,7 +37,7 @@ use crate::render::truthy;
 use crate::roster;
 use crate::settings::Settings;
 use crate::store::{slug, ChatStore};
-use fleetd_infra::fs::{create_private_dirs, read_regular, replace_atomic, ReplaceOptions};
+use fleetd_infra::fs::{create_private_dirs, replace_atomic, ReplaceOptions};
 use fleetd_seats::duty::TypeAs;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -818,7 +818,7 @@ fn ask_reads_first(text: &str) -> bool {
 }
 
 fn load_latch(path: &Path) -> Result<Option<Map<String, Value>>, String> {
-    match read_regular(path) {
+    match fleetd_infra::filecache::read_bounded(path, 4 << 20) {
         Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
             Ok(Value::Object(m)) => Ok(Some(m)),
             _ => Err(format!("{} is not a JSON object", path.display())),

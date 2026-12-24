@@ -88,8 +88,8 @@ pub(super) fn confirm_start(duty: &SeatsDuty, seat: &str, record: &Map<String, V
     let local = crate::census::remote_node(&Value::Object(record.clone())).is_none();
     let settings = start_settings_map(&duty.global_dir).unwrap_or_default();
     let number = |k: &str| settings.get(k).and_then(Value::as_f64).filter(|n| n.is_finite() && *n >= 0.0);
-    let window = if claude && local { number("seats.start_confirm_s").unwrap_or(20.0) } else { 0.0 };
-    let poll = number("seats.start_confirm_poll_s").filter(|p| *p > 0.0).unwrap_or(0.5);
+    let window = if claude && local { number("seats.start_confirm_s").unwrap_or_else(|| super::settings::shipped_num("seats.start_confirm_s")) } else { 0.0 };
+    let poll = number("seats.start_confirm_poll_s").filter(|p| *p > 0.0).unwrap_or_else(|| super::settings::shipped_num("seats.start_confirm_poll_s"));
     let began = std::time::Instant::now();
     loop {
         let census = duty.walk_census();
@@ -123,12 +123,6 @@ fn purpose_line(settings: &Map<String, Value>, seat: &str, record: &Map<String, 
     format!("No role line for {who}: the generic worker brief applies. {}", if generic.is_empty() { "Complete the assigned task and report its result." } else { &generic })
 }
 
-/// The shipped defaults of the `seats.vendor_cli_dismiss_*` keys, which the fleet's catalog also ships
-/// (`fleetd-store` `shipped_fleet.json`; `fleetd-store/tests/seats_vendor_cli_dismiss_shipped.rs` pins the
-/// two to each other). This module's reader is the fallback for a home whose `settings.json` sets neither.
-pub const VENDOR_CLI_DISMISS_KEY_DEFAULT: &[&str] = &["opencode=esc"];
-pub const VENDOR_CLI_DISMISS_SETTLE_S_DEFAULT: f64 = 3.0;
-
 pub(super) fn catalog_record(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, model: Option<&str>) -> Result<Map<String, Value>, String> {
     if record.get("harness").and_then(Value::as_str) != Some(crate::recipe::VENDOR_CLI) { return Ok(record.clone()); }
     let mut rec = record.clone();
@@ -146,10 +140,6 @@ pub(super) fn catalog_record(duty: &SeatsDuty, seat: &str, record: &Map<String, 
     Ok(rec)
 }
 
-const OPENCODE_CMD: &str = r#"opencode=cd {worktree} && OC={seatdir}/opencode && mkdir -p "$OC/config" && export OPENCODE_CONFIG_DIR="$OC/config" XDG_DATA_HOME="$OC/data" XDG_STATE_HOME="$OC/state" XDG_CACHE_HOME="$OC/cache" OPENCODE_DISABLE_AUTOUPDATE=1 && exec {bin} --standalone --auto"#;
-/// OpenCode v2's login check: the seat's model among the installed binary's models, in a probe home under `_global`.
-const OPENCODE_LOGIN_CHECK: &str = r#"opencode=OC={globaldir}/.state/opencode2-probe && XDG_DATA_HOME="$OC/data" XDG_STATE_HOME="$OC/state" XDG_CACHE_HOME="$OC/cache" OPENCODE_CONFIG_DIR="$OC/config" OPENCODE_DISABLE_AUTOUPDATE=1 timeout 90 {bin} models --standalone 2>/dev/null | grep -qxF -- opencode/{model}"#;
-
 pub(super) struct DutyRecipeSettings<'a> { pub(super) global: &'a Path }
 impl crate::recipe::Settings for DutyRecipeSettings<'_> {
     fn setting(&self, key: &str) -> crate::recipe::Lookup {
@@ -158,35 +148,16 @@ impl crate::recipe::Settings for DutyRecipeSettings<'_> {
             Ok(m) => m,
             Err(e) => return L::Unreadable(e),
         };
-        if let Some(v) = map.get(key) { return L::Value(v.clone()); }
-        match key {
-            "seats.vendor_cli_cmd" => L::Value(json!([
-                "agy=cd {repo} && exec agy --dangerously-skip-permissions --model {model}",
-                "devin=cd {repo} && exec devin --permission-mode dangerous --respect-workspace-trust false --model {model}",
-                "grok=cd {worktree} && exec grok --always-approve --model {model}",
-                OPENCODE_CMD])),
-            "seats.vendor_cli_login_check" => L::Value(json!([
-                "agy=timeout 60 agy models 2>/dev/null | cut -f1 | grep -qxF -- {model}",
-                "devin=timeout 60 devin auth status >/dev/null 2>&1",
-                "grok=timeout 60 grok models 2>/dev/null | sed -n 's/^  [-*] \\([^ ]*\\).*/\\1/p' | grep -qxF -- {model}",
-                OPENCODE_LOGIN_CHECK])),
-            "seats.vendor_cli_bin" => L::Value(json!(["opencode=~/.local/opt/opencode-2.4.4/opencode"])),
-            "seats.vendor_cli_model" => L::Value(json!(["agy=gemini-pro-orchestrator-g1-pro", "devin=swe-2-flash", "opencode=deepseek-v4.1-flash-free", "grok=grok-4.7"])),
-            "seats.vendor_cli_model_regex" => L::Value(json!(["agy=gemini-[A-Za-z0-9._-]+", "devin=swe-2[A-Za-z0-9._-]*", "opencode=[a-z0-9][A-Za-z0-9._-]*-free", "grok=grok-[A-Za-z0-9._-]+"])),
-            "seats.vendor_cli_limit_regex" => L::Value(json!(["agy=(?i:individual quota reached)", "opencode=Free (?:usage )?limit reached|FreeUsageLimitError|(?i:you(?:'|\u{2019})?ve used today(?:'|\u{2019})?s free messages)|^\\s*(?:They )?reset at \\d{1,2}:\\d{2} [AP]M(?: \u{b7} [\\d/]+)?\\.\\s*$", "grok=(?i:you hit your weekly limit|you hit your free usage limit|you(?:'|\u{2019})?ve hit the credit limit for your plan|you(?:'|\u{2019})?ve hit your spending cap|you(?:'|\u{2019})?ve hit the rate limit for your plan|reached your free grok build usage limit)", "cursor=(?i:you hit your weekly limit|you hit your free usage limit|you(?:'|\u{2019})?ve hit the credit limit for your plan|you(?:'|\u{2019})?ve hit your spending cap|you(?:'|\u{2019})?ve hit the rate limit for your plan|reached your free grok build usage limit)"])),
-            "seats.vendor_cli_dismiss_key" => L::Value(json!(VENDOR_CLI_DISMISS_KEY_DEFAULT)),
-            "seats.vendor_cli_dismiss_settle_s" => L::Value(json!(VENDOR_CLI_DISMISS_SETTLE_S_DEFAULT)),
-            "seats.vendor_reset_zone" => L::Value(json!(["zai=Asia/Shanghai", "opencode=local"])),
-            "seats.vendor_cli_trust_file" => L::Value(json!(["agy=~/.gemini/antigravity-cli/settings.json", "grok=~/.grok/trusted_folders.toml"])),
-            "owner_web.config_backups_dir" => L::Value(json!("~/.cache/fleet/config-backups")),
-            // Shipped default (`shipped_fleet.json`): empty so a fresh estate's seat names are not
-            // refused by site-specific globs; an estate sets `seat.models_by_name` in its own settings.json.
-            "seat.models_by_name" => L::Value(json!([])),
-            "seat.model_window_suffix" => L::Value(json!("[1m]")),
-            "seats.pane_cpu_quota_pct" => L::Value(json!(["devin=60"])),
-            "seat_availability.cgroup_root" => L::Value(json!("/sys/fs/cgroup")),
-            _ => L::Absent,
-        }
+        // The shipped word, never a copy: a copy here lacked devin's limit words, so no Devin wall was ever read. A key
+        // not named here is absent until the settings file sets it.
+        let shipped = matches!(key,
+            "seats.vendor_cli_cmd" | "seats.vendor_cli_login_check" | "seats.vendor_cli_bin" | "seats.vendor_cli_model"
+            | "seats.vendor_cli_model_regex" | "seats.vendor_cli_limit_regex" | "seats.vendor_cli_dismiss_key"
+            | "seats.vendor_cli_dismiss_settle_s" | "seats.vendor_reset_zone" | "seats.vendor_cli_trust_file"
+            | "owner_web.config_backups_dir" | "seat.models_by_name" | "seat.model_window_suffix"
+            | "seats.pane_cpu_quota_pct" | "seat_availability.cgroup_root");
+        map.get(key).or_else(|| super::settings::shipped_defaults().get(key).filter(|_| shipped))
+            .cloned().map_or(L::Absent, L::Value)
     }
 }
 
@@ -317,7 +288,8 @@ pub(super) fn into_its_pane(duty: &SeatsDuty, seat: &str, record: &Map<String, V
     for row in census.rows.iter().filter(|r| !crate::relaunchstop::ended(&duty.proc_root, r.pid, Some(r.starttime))) {
         had.held_handles.extend(row.pane.clone());
         had.held_leaders.extend(row.leader.map(i64::from));
-        own_runs |= row.seat.as_deref() == Some(seat);
+        // A recorded handle a stranger holds has not ended: its tab is the stranger's.
+        own_runs |= row.seat.as_deref() == Some(seat) || (census.stranger(row.pid) && row.pane.as_deref() == record.get("handle").and_then(Value::as_str));
     }
     had.ended = record.get("handle").and_then(Value::as_str).filter(|h| !own_runs && !h.is_empty()).map(str::to_owned);
 }
@@ -427,7 +399,7 @@ pub(super) struct StartReq<'a> { pub(super) flags: &'a BTreeMap<&'a str, &'a str
 
 /// Whether `record` runs Claude Code (its harness `claude`, `claude-native` or `claude-proxy`; a record naming none is a
 /// native Claude seat): every start, relaunch and home preparation asks this one reading.
-pub(crate) fn claude_harness(record: &Map<String, Value>) -> bool {
+pub fn claude_harness(record: &Map<String, Value>) -> bool {
     matches!(record.get("harness").and_then(Value::as_str).unwrap_or(crate::recipe::CLAUDE_NATIVE), "claude" | crate::recipe::CLAUDE_NATIVE | crate::recipe::CLAUDE_PROXY)
 }
 
@@ -928,7 +900,7 @@ fn first_turn_of(seat: &str, harness: &str, record: &Map<String, Value>, flags: 
     let print = flags.contains_key(PRINT_TURN);
     let ride = match crate::recipe::program_row(record).and_then(|f| f.print_argv.filter(|_| print).or(f.first_turn_argv)) {
         Some(tmpl) => TurnRide::Argv(tmpl),
-        None if record.get("driver_state").is_some_and(|v| crate::pytext::py_truthy(Some(v))) => TurnRide::Untaken,
+        None if crate::recipe::live_state(record, &crate::recipe::RealFs).is_some() => TurnRide::Untaken,
         None => TurnRide::Typed,
     };
     if let Some(explicit) = flags.get("--first-turn").copied() {
@@ -1185,6 +1157,15 @@ fn helper_agent_id(seat: &str, row: &str) -> String {
     format!("helper-{}-{}", helper_slug(seat), helper_slug(row))
 }
 
+pub fn helper_row(agent: &str, seat: &str) -> Option<String> {
+    let row = agent.strip_prefix(&format!("helper-{}-", helper_slug(seat)))?;
+    if row.is_empty() { return None; }
+    Some(match row.rsplit_once('-') {
+        Some((word, number)) if !word.is_empty() && !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()) => format!("{word}/{number}"),
+        _ => row.to_owned(),
+    })
+}
+
 /// The lane a helper for `(seat, row)` works on, without `lane/`; None: a name that makes no safe lane.
 fn helper_lane(seat: &str, row: &str) -> Option<String> {
     let (seat, row) = (helper_slug(seat), helper_slug(row));
@@ -1200,16 +1181,9 @@ pub type JobsPage<'a> = &'a dyn Fn(&Path, Option<i64>) -> Result<Vec<Value>, Str
 pub fn helper_worked(duty: &SeatsDuty, seat: &str, row: &str, since: f64, jobs: JobsPage<'_>) -> Result<bool, String> {
     /// fab answers 200 jobs a page: some hours of a busy project.
     const PAGES: usize = 20;
-    let record = duty.register().get_map(seat).map_err(|e| format!("the register did not read: {e}"))?.ok_or_else(|| format!("unknown seat {seat}: no record"))?;
-    let checkout = ["worktree", "directory"].iter().find_map(|k| record.get(*k).and_then(Value::as_str).filter(|s| !s.is_empty())).map(PathBuf::from)
-        .ok_or_else(|| format!("{seat}'s record names no worktree or directory"))?;
+    let checkout = seat_checkout(duty, seat)?;
     let lane = helper_lane(seat, row).ok_or_else(|| format!("seat {seat:?} or row {row:?} names no safe lane"))?;
-    let git = |args: &[&str]| -> Result<String, String> {
-        let mut cmd = std::process::Command::new("git");
-        cmd.arg("-C").arg(&checkout).args(fleetd_infra::child::QUIET_GIT).args(args).env("GIT_CONFIG_GLOBAL", "/dev/null").stdin(std::process::Stdio::null());
-        let out = fleetd_infra::child::bounded(&mut cmd, None, std::time::Duration::from_secs(60)).map_err(|e| format!("git log: {e}"))?;
-        if out.ok() { Ok(out.out_text()) } else { Err(format!("git log: {}", out.err_text().trim())) }
-    };
+    let git = |args: &[&str]| git_at(&checkout, args);
     // The lane, or one named after it (`<lane>-rebase`), never another row's whose number begins the same.
     let of_lane = |name: &str| name.strip_prefix(lane.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('-'));
     let made = git(&["log", "-g", &format!("--glob=refs/heads/lane/{lane}*"), "--date=unix", "--format=%gd%x09%gs"])?;
@@ -1222,9 +1196,8 @@ pub fn helper_worked(duty: &SeatsDuty, seat: &str, row: &str, since: f64, jobs: 
         return Ok(true);
     }
     let named = git(&["log", "--branches", &format!("--since=@{}", since.floor()), "--fixed-strings", &format!("--grep={row}"), "--format=%B%x00"])?;
-    let names_row = |text: &str| text.match_indices(row).any(|(at, _)| !text[at + row.len()..].starts_with(|c: char| c.is_ascii_alphanumeric()));
     let by_seat = |text: &str| text.lines().any(|l| l.strip_prefix("Fleet-Seat:").is_some_and(|by| by.trim().eq_ignore_ascii_case(seat)));
-    if named.split('\0').any(|text| names_row(text) && by_seat(text)) {
+    if named.split('\0').any(|text| names_whole(text, row) && by_seat(text)) {
         return Ok(true);
     }
     let number = helper_slug(row.rsplit('/').next().unwrap_or(row));
@@ -1247,6 +1220,35 @@ pub fn helper_worked(duty: &SeatsDuty, seat: &str, row: &str, since: f64, jobs: 
         before = Some(oldest["rid"].as_i64().ok_or("a job of fab's list has no row id")?);
     }
     Err(format!("the newest {PAGES} pages of fab's jobs do not reach back to its start"))
+}
+
+/// Whether a commit naming `row`, or the landing of the helper's own lane, reached main since `since`, read in the seat's
+/// checkout.
+pub fn helper_brought(duty: &SeatsDuty, seat: &str, row: &str, since: f64) -> Result<bool, String> {
+    let checkout = seat_checkout(duty, seat)?;
+    let lane = helper_lane(seat, row).ok_or_else(|| format!("seat {seat:?} or row {row:?} names no safe lane"))?;
+    let (since, on_lane) = (format!("--since=@{}", since.floor()), format!("lane/{lane}"));
+    let log = |main: &str| git_at(&checkout, &["log", main, &since, "--fixed-strings", &format!("--grep={row}"), &format!("--grep={on_lane}"), "--format=%B%x00"]);
+    let named = log("origin/main").or_else(|_| log("main"))?;
+    Ok(named.split('\0').any(|text| names_whole(text, row) || names_whole(text, &on_lane)))
+}
+
+/// Whether `text` names `word`, not a longer one that begins the same.
+fn names_whole(text: &str, word: &str) -> bool {
+    text.match_indices(word).any(|(at, _)| !text[at + word.len()..].starts_with(|c: char| c.is_ascii_alphanumeric()))
+}
+
+fn seat_checkout(duty: &SeatsDuty, seat: &str) -> Result<PathBuf, String> {
+    let record = duty.register().get_map(seat).map_err(|e| format!("the register did not read: {e}"))?.ok_or_else(|| format!("unknown seat {seat}: no record"))?;
+    ["worktree", "directory"].iter().find_map(|k| record.get(*k).and_then(Value::as_str).filter(|s| !s.is_empty())).map(PathBuf::from)
+        .ok_or_else(|| format!("{seat}'s record names no worktree or directory"))
+}
+
+fn git_at(checkout: &Path, args: &[&str]) -> Result<String, String> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("-C").arg(checkout).args(fleetd_infra::child::QUIET_GIT).args(args).env("GIT_CONFIG_GLOBAL", "/dev/null").stdin(std::process::Stdio::null());
+    let out = fleetd_infra::child::bounded(&mut cmd, None, std::time::Duration::from_secs(60)).map_err(|e| format!("git log: {e}"))?;
+    if out.ok() { Ok(out.out_text()) } else { Err(format!("git log: {}", out.err_text().trim())) }
 }
 
 /// Whether `fab work claim <lane>` refused because `seat` itself already holds the lane's live lease
@@ -1302,20 +1304,33 @@ fn helper_title(seat: &str, row: &str) -> String {
     format!("{seat} helper {row}")
 }
 
-/// How many of the helpers fleet started for `seat` ([`launch_headless_helper`]) still run, by the headless pane host's own
-/// records. A seat's lane count adds them to its own subagents (duty 10 `Resident::helpers`, the one reader of this).
-pub fn headless_helpers_of(duty: &SeatsDuty, seat: &str) -> Result<i64, String> {
+/// The alive headless panes titled for `seat`'s helpers (`{seat} helper ...`), the host's own records.
+fn seat_helper_panes(duty: &SeatsDuty, seat: &str) -> Result<Vec<crate::host::Pane>, String> {
     let hs = DutyHostSettings { global: &duty.global_dir, state_root: &duty.state_root };
     let panes = crate::host::host_of(&hs, "headless").and_then(|host| host.list(None)).map_err(|e| format!("headless pane host: {e}"))?;
     let own = helper_title(seat, "");
     let of_seat = |title: &str| title.get(..own.len()).is_some_and(|head| head.eq_ignore_ascii_case(&own));
-    Ok(panes.iter().filter(|p| p.alive && p.title.as_deref().is_some_and(of_seat)).count() as i64)
+    Ok(panes.into_iter().filter(|p| p.alive && p.title.as_deref().is_some_and(of_seat)).collect())
+}
+
+/// How many of the helpers fleet started for `seat` ([`launch_headless_helper`]) still run, by the headless pane host's own
+/// records. A seat's lane count adds them to its own subagents (duty 10 `Resident::helpers`, the one reader of this).
+pub fn headless_helpers_of(duty: &SeatsDuty, seat: &str) -> Result<i64, String> {
+    Ok(seat_helper_panes(duty, seat)?.len() as i64)
 }
 
 /// Whether a helper pane handle from [`launch_headless_helper`] is alive in the headless pane host right now.
 pub fn headless_helper_alive(duty: &SeatsDuty, handle: &str) -> bool {
     let hs = DutyHostSettings { global: &duty.global_dir, state_root: &duty.state_root };
     crate::host::host_of(&hs, "headless").ok().and_then(|h| h.list(None).ok()).is_some_and(|panes| panes.iter().any(|p| p.handle == handle && p.alive))
+}
+
+pub fn headless_helper_rows(duty: &SeatsDuty, seat: &str) -> Result<BTreeSet<String>, String> {
+    let own = helper_title(seat, "");
+    Ok(seat_helper_panes(duty, seat)?.into_iter()
+        .filter_map(|p| p.title)
+        .filter_map(|title| title.get(own.len()..).map(str::trim).filter(|row| !row.is_empty()).map(str::to_owned))
+        .collect())
 }
 
 pub(super) fn seat_start_verb(duty: &SeatsDuty, call: &Call<'_>, full_words: &[String], rest: &[String], mode: StartMode) -> Value {

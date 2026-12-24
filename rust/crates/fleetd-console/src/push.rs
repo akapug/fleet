@@ -333,27 +333,37 @@ impl PushHub {
         Ok(self.read_rows().into_iter().filter(|row| self.row_admitted(&settings, row)).collect())
     }
 
-    /// Whether a card has a device to go to. A settings file that does not read answers true, so the send is tried
+    /// Whether a push has a device to go to. A settings file that does not read answers true, so the send is tried
     /// and its reason is recorded rather than the leg going quietly missing.
-    pub fn card_ready(&self) -> bool {
+    pub fn ready(&self) -> bool {
         self.card_rows().map_or(true, |rows| !rows.is_empty())
     }
 
     /// A card landed on On You: `{"card":"ID"}` is the whole payload; the worker shows only
     /// "A card is waiting on you." and builds the link itself, so a push can never send the owner
-    /// anywhere but `/on-you?card=`. Every device at once, each under its own curl bound. Ok when one push
-    /// service took it; else why each refused, naming the node and never the endpoint (it is a capability).
+    /// anywhere but `/on-you?card=`.
     pub fn send_card(&self, card_id: &str) -> Result<(), String> {
         if !card_id_ok(card_id) {
             return Err("the card id is not one the phone's worker opens".to_owned());
         }
-        let payload = encode(&json!({"card": card_id})).map_err(|e| e.to_string())?;
+        self.send(&json!({"card": card_id}))
+    }
+
+    /// An alarm no card stands for: `{"alarm":"its title"}`, which the worker shows; the link is `/on-you`.
+    pub fn send_alarm(&self, title: &str) -> Result<(), String> {
+        self.send(&json!({"alarm": title.chars().take(200).collect::<String>()}))
+    }
+
+    /// Every device at once, each under its own curl bound. Ok when one push service took it; else why each refused,
+    /// naming the node and never the endpoint (it is a capability).
+    fn send(&self, message: &Value) -> Result<(), String> {
+        let payload = encode(message).map_err(|e| e.to_string())?;
         let rows = self.card_rows()?;
         if rows.is_empty() {
             return Err("no signed-in owner device is subscribed".to_owned());
         }
         let answers: Vec<Result<u16, String>> = std::thread::scope(|scope| {
-            let sends: Vec<_> = rows.iter().map(|row| scope.spawn(|| self.deliver(row, &payload))).collect();
+            let sends: Vec<_> = rows.iter().map(|row| scope.spawn(|| fleetd_infra::dutyio::fold("console-push", || self.deliver(row, &payload)))).collect();
             sends.into_iter().map(|s| s.join().unwrap_or_else(|_| Err("the send panicked".to_owned()))).collect()
         });
         let (mut took, mut gone, mut refused) = (false, Vec::new(), Vec::new());
@@ -748,15 +758,15 @@ mod tests {
         let (_s, global, hub) = hub();
         hub.handle_post("owner/phone", &fields(subscribe_body("https://fcm.googleapis.com/x")));
         // push_enabled absent/false: nothing is sent (and nothing can reach the network in a test).
-        assert!(!hub.card_ready());
+        assert!(!hub.ready());
         assert!(hub.send_card("card-1").is_err());
         // enabled but the device has no live session: skipped.
         fs::write(global.0.join("settings.json"), br#"{"console.push_enabled":true}"#).unwrap();
-        assert!(!hub.card_ready());
+        assert!(!hub.ready());
         assert_eq!(hub.send_card("card-1"), Err("no signed-in owner device is subscribed".to_owned()));
         // a settings file that does not read is said, not taken for off.
         fs::write(global.0.join("settings.json"), b"{").unwrap();
-        assert!(hub.card_ready() && hub.send_card("card-1").is_err());
+        assert!(hub.ready() && hub.send_card("card-1").is_err());
         assert_eq!(hub.read_rows().len(), 1, "a skipped send deletes nothing");
     }
 

@@ -336,8 +336,8 @@ fn positive(v: Option<&Value>) -> Option<f64> {
 }
 
 fn read_card(path: &Path, max_bytes: u64) -> Result<Option<Limits>, String> {
-    let bytes = match fleetd_infra::fs::read_no_follow(path, max_bytes, false) {
-        Ok((bytes, _)) => bytes,
+    let bytes = match fleetd_infra::filecache::read_bounded(path, max_bytes) {
+        Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("{} did not read ({e})", path.display())),
     };
@@ -637,7 +637,7 @@ pub fn memo_path(dir: &Path, seat: &str) -> PathBuf {
 impl Census {
     pub fn fresh(&self, seat: &str, now: f64, k: &Knobs) -> Option<SeatMemo> {
         let path = std::fs::canonicalize(memo_path(&self.dir, seat)).ok()?;
-        let (bytes, _) = fleetd_infra::fs::read_no_follow(&path, self.max_bytes, false).ok()?;
+        let bytes = fleetd_infra::filecache::read_bounded(&path, self.max_bytes).ok()?;
         let doc: Value = fleetd_infra::json::decode(&bytes).ok()?;
         if doc["seat"].as_str().map(str::to_lowercase) != Some(seat.to_lowercase()) || !fleetd_infra::json::py_eq_int(doc.get("v"), 1) {
             return None;
@@ -1557,6 +1557,28 @@ mod tests {
             cached.load(&state, 4096).is_err(),
             "symlink substituted after caching must be rejected"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// danger: stuck: uncached Census::fresh re-reads every seat's stopguard-slots memo on every planner-resident round
+    #[test]
+    fn census_fresh_caches_settled_memo_files() {
+        let dir = std::env::temp_dir().join(format!("g5-pace-memo-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = 1_800_000_000.0;
+        let k = Knobs::of(&dir, &Settings::empty());
+        let census = Census { dir: dir.clone(), max_bytes: 1 << 20, stopped: BTreeSet::new() };
+        let memo_json = json!({"v": 1, "seat": "seat-a", "at": now - 5.0, "running": 2, "waiting": 0, "helpers": 0, "pad": "m".repeat(16_000)});
+        std::fs::write(memo_path(&dir, "seat-a"), memo_json.to_string()).unwrap();
+        let _clock = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(5));
+        let warm = census.fresh("seat-a", now, &k).expect("cold memo read");
+        assert_eq!(warm.running, Some(2));
+        let mark = fleetd_infra::proc::thread_read_mark();
+        let sum: i64 = (0..20).filter_map(|_| census.fresh("seat-a", now, &k)?.running).sum();
+        assert_eq!(sum, 40);
+        let delta = fleetd_infra::proc::thread_read_delta(mark).expect("/proc/thread-self/io rchar");
+        assert!(delta < 4096, "20 warm Census::fresh calls on settled 16 KiB memo must hit filecache (< 4 KiB), read {delta} B");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -34,7 +34,7 @@ impl Seat {
         self.meta(id, json!({}));
         self.wrote(id, "user", json!("THE BRIEF"), T0 - 50.0);
     }
-    fn open(&self, now: f64) -> Door { open(&self.root, "s", "sid", &self.dirs(), T0 - 100.0, ASK, KNOBS, now).unwrap() }
+    fn open(&self, now: f64) -> Door { open(&self.root, "s", "sid", &self.dirs(), T0 - 100.0, ASK, KNOBS, now, None).unwrap() }
     fn queue(&self) {
         let doc = crate::relaunchqueue::record("s", &["s".into()], "lead", "t", "p", "/exit", &std::collections::BTreeMap::new(), false);
         crate::relaunchqueue::write(&self.root, "s", &doc).unwrap();
@@ -66,7 +66,7 @@ fn a_helper_is_told_once_only_when_its_time_is_up_and_then_counts_as_cut() {
     s.running(HELPER);
     s.open(T0);
     s.queue();
-    let look = |now: f64| step(&s.root, "s", &s.dirs(), true, KNOBS, now).unwrap();
+    let look = |now: f64| step(&s.root, "s", &s.dirs(), true, KNOBS, now, None).unwrap();
     assert!(matches!(look(T0 + 10.0), Step::Waits(_)));
     assert_eq!(tell(&s.root, "s", HELPER, T0 + 11.0), None, "it may still end by itself");
     assert!(matches!(look(T0 + 901.0), Step::Waits(w) if w.contains("commit")));
@@ -88,7 +88,7 @@ fn asking_again_keeps_the_clock_and_both_bounds_end_the_wait() {
     s.open(T0);
     s.queue();
     assert_eq!(s.open(T0 + 600.0).until, T0 + 900.0);
-    let look = |now: f64| step(&s.root, "s", &s.dirs(), false, KNOBS, now).unwrap();
+    let look = |now: f64| step(&s.root, "s", &s.dirs(), false, KNOBS, now, None).unwrap();
     assert!(matches!(look(T0 + 899.0), Step::Waits(_)));
     assert!(matches!(look(T0 + 900.0), Step::Waits(_)));
     assert!(matches!(look(T0 + 1019.0), Step::Waits(_)));
@@ -97,9 +97,9 @@ fn asking_again_keeps_the_clock_and_both_bounds_end_the_wait() {
     let dirs = vec![s.root.join("new/subagents"), s.root.join("sid/subagents")];
     std::fs::create_dir_all(s.root.join("sid")).unwrap();
     std::fs::rename(&s.dir, &dirs[1]).unwrap();
-    let door = open(&s.root, "s", "new", &dirs, T0 - 100.0, ASK, KNOBS, T0 + 960.0).unwrap();
+    let door = open(&s.root, "s", "new", &dirs, T0 - 100.0, ASK, KNOBS, T0 + 960.0, None).unwrap();
     assert_eq!((door.session.as_str(), door.asked_at, door.until, door.helpers[0].told_at), ("new", T0, T0 + 1020.0, Some(T0 + 950.0)));
-    let look = |now: f64| step(&s.root, "s", &dirs, false, KNOBS, now).unwrap();
+    let look = |now: f64| step(&s.root, "s", &dirs, false, KNOBS, now, None).unwrap();
     assert!(matches!(look(T0 + 1019.0), Step::Waits(_)));
     assert_eq!(look(T0 + 1020.0), Step::Due);
 }
@@ -109,7 +109,7 @@ fn asking_again_keeps_the_clock_and_both_bounds_end_the_wait() {
 fn a_drain_that_asks_again_keeps_its_clock_and_holds_new_helpers() {
     let s = Seat::new();
     s.running(HELPER);
-    let ask = |now: f64| open(&s.root, "s", "sid", &s.dirs(), T0 - 100.0, Ask { drain: true, ..ASK }, KNOBS, now).unwrap();
+    let ask = |now: f64| open(&s.root, "s", "sid", &s.dirs(), T0 - 100.0, Ask { drain: true, ..ASK }, KNOBS, now, None).unwrap();
     ask(T0);
     assert_eq!(ask(T0 + 500.0).until, T0 + 900.0);
     assert!(refusal(&s.root, "s", "Agent", T0 + 510.0, KNOBS).is_some());
@@ -121,9 +121,9 @@ fn work_nobody_can_be_told_of_is_waited_for_by_the_first_bound_and_named() {
     let s = Seat::new();
     let shells = crate::relaunchqueue::shells_in("live background work (agent a lane; shell a long build)");
     assert_eq!(shells.as_deref(), Some("a long build"));
-    open(&s.root, "s", "sid", &s.dirs(), T0 - 100.0, Ask { work: shells.as_deref(), ..ASK }, KNOBS, T0).unwrap();
+    open(&s.root, "s", "sid", &s.dirs(), T0 - 100.0, Ask { work: shells.as_deref(), ..ASK }, KNOBS, T0, None).unwrap();
     s.queue();
-    let look = |now: f64| step(&s.root, "s", &s.dirs(), true, KNOBS, now).unwrap();
+    let look = |now: f64| step(&s.root, "s", &s.dirs(), true, KNOBS, now, None).unwrap();
     assert!(matches!(look(T0 + 899.0), Step::Waits(_)));
     assert_eq!(look(T0 + 900.0), Step::Due);
     let door = stopped(&s.root, "s", "sid", &s.dirs(), 0.0, T0 + 901.0).unwrap();
@@ -153,10 +153,10 @@ fn a_helper_that_was_interrupted_has_ended_wherever_its_transcript_was_left() {
     let stop = json!([{"type": "text", "text": "[Request interrupted by user]"}]);
     s.running(HELPER);
     s.wrote(HELPER, "user", stop.clone(), T0 - 40.0);
-    assert_eq!(living(&s.dirs(), T0 - 100.0), Reading::default());
+    assert_eq!(living(&s.dirs(), T0 - 100.0, None), Reading::default());
     // Continued since, it runs.
     s.wrote(HELPER, "user", json!("go on"), T0 - 30.0);
-    assert_eq!(living(&s.dirs(), T0 - 100.0).helpers.len(), 1);
+    assert_eq!(living(&s.dirs(), T0 - 100.0, None).helpers.len(), 1);
     let project = s.root.join("project");
     for sid in ["first", "now"] {
         std::fs::create_dir_all(project.join(sid).join("subagents")).unwrap();
@@ -165,11 +165,11 @@ fn a_helper_that_was_interrupted_has_ended_wherever_its_transcript_was_left() {
     let own = vec![project.join("now/subagents")];
     std::fs::copy(s.dir.join(format!("agent-{HELPER}.meta.json")), own[0].join(format!("agent-{HELPER}.meta.json"))).unwrap();
     std::fs::rename(s.dir.join(format!("agent-{HELPER}.jsonl")), project.join(format!("first/subagents/agent-{HELPER}.jsonl"))).unwrap();
-    let found = living(&own, T0 - 100.0);
+    let found = living(&own, T0 - 100.0, None);
     assert_eq!((found.helpers.len(), found.helpers[0].brief.as_str()), (1, "THE BRIEF"), "it runs, and is read where it was left");
     let far = Seat { root: s.root.join("far"), dir: project.join("first/subagents") };
     far.wrote(HELPER, "user", stop, T0 - 20.0);
-    assert_eq!(living(&own, T0 - 100.0), Reading::default());
+    assert_eq!(living(&own, T0 - 100.0, None), Reading::default());
     // A cold-file cleaner packs both that session and the helper: it is still found, and still ended.
     for plain in [project.join("first.jsonl"), far.dir.join(format!("agent-{HELPER}.jsonl"))] {
         let bytes = std::fs::read(&plain).unwrap();
@@ -177,7 +177,7 @@ fn a_helper_that_was_interrupted_has_ended_wherever_its_transcript_was_left() {
         std::fs::write(plain.with_extension("jsonl.zst"), [&[0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x38], &head[..3], bytes.as_slice()].concat()).unwrap();
         std::fs::remove_file(&plain).unwrap();
     }
-    assert_eq!(living(&own, T0 - 100.0), Reading::default(), "a packed transcript read as none");
+    assert_eq!(living(&own, T0 - 100.0, None), Reading::default(), "a packed transcript read as none");
 }
 
 #[test]
@@ -197,31 +197,31 @@ fn a_helper_that_did_not_come_back_is_carried_into_the_next_restart() {
 fn what_does_not_read_is_unknown_and_only_what_is_missing_is_nobody() {
     let since = T0 - 100.0;
     let s = Seat::new();
-    assert_eq!(living(&[s.root.join("never/subagents")], since), Reading::default(), "a session that started none has no folder");
+    assert_eq!(living(&[s.root.join("never/subagents")], since, None), Reading::default(), "a session that started none has no folder");
 
     // A tool's result is one line, of any length.
     s.running(HELPER);
     s.wrote(HELPER, "user", json!([{"type": "tool_result", "tool_use_id": "t1", "content": "x".repeat(300 * 1024)}]), T0 - 10.0);
-    let found = living(&s.dirs(), since);
+    let found = living(&s.dirs(), since, None);
     assert_eq!((found.helpers.len(), found.unread.len()), (1, 0), "{:?}", found.unread);
     // Just started: its transcript holds nothing yet.
     s.meta("abegun", json!({}));
     std::fs::write(s.dir.join("agent-abegun.jsonl"), "").unwrap();
-    assert_eq!(living(&s.dirs(), 0.0).helpers.len(), 2);
+    assert_eq!(living(&s.dirs(), 0.0, None).helpers.len(), 2);
     s.meta("abegun", json!({"finished": true}));
 
     // Its meta is torn: unknown while its transcript is this process's, an earlier process's otherwise.
     std::fs::write(s.dir.join(format!("agent-{HELPER}.meta.json")), "{\"agentType\": \"buil").unwrap();
-    let found = living(&s.dirs(), since);
+    let found = living(&s.dirs(), since, None);
     assert!(found.helpers.is_empty() && found.unknown().is_some_and(|why| why.contains(HELPER)), "{found:?}");
-    assert_eq!(living(&s.dirs(), T0), Reading::default());
+    assert_eq!(living(&s.dirs(), T0, None), Reading::default());
 
     // It holds the restart past both bounds, and one known before counts on as running.
     s.meta(HELPER, json!({}));
     s.open(T0);
     s.queue();
     std::fs::write(s.dir.join(format!("agent-{HELPER}.meta.json")), "").unwrap();
-    let look = |now: f64| step(&s.root, "s", &s.dirs(), false, KNOBS, now).unwrap();
+    let look = |now: f64| step(&s.root, "s", &s.dirs(), false, KNOBS, now, None).unwrap();
     assert!(matches!(look(T0 + 900.0), Step::Waits(_)));
     assert!(matches!(look(T0 + 1021.0), Step::Unread(why) if why.contains(HELPER)));
     assert_eq!(read(&s.root, "s").unwrap().helpers[0].fate, Fate::Running);
@@ -231,7 +231,7 @@ fn what_does_not_read_is_unknown_and_only_what_is_missing_is_nobody() {
     s.meta(HELPER, json!({}));
     let transcript = s.dir.join(format!("agent-{HELPER}.jsonl"));
     std::fs::OpenOptions::new().write(true).open(&transcript).unwrap().set_len(TAIL_MAX + 1024 * 1024).unwrap();
-    assert!(living(&s.dirs(), since).unknown().is_some_and(|why| why.contains("no whole record")));
+    assert!(living(&s.dirs(), since, None).unknown().is_some_and(|why| why.contains("no whole record")));
 
     // The folder is there and does not read.
     use std::os::unix::fs::PermissionsExt as _;
@@ -242,7 +242,7 @@ fn what_does_not_read_is_unknown_and_only_what_is_missing_is_nobody() {
         dir = s.root.join("no-folder");
         std::fs::write(&dir, "").unwrap();
     }
-    let found = living(&[dir.clone()], since);
+    let found = living(&[dir.clone()], since, None);
     std::fs::set_permissions(&s.dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     assert!(found.unknown().is_some_and(|why| why.contains(&*dir.to_string_lossy())), "{found:?}");
 }
@@ -257,7 +257,7 @@ fn a_folded_seats_helpers_are_carried_beside_its_new_session() {
     let after = json!({"type": "assistant", "timestamp": crate::record::epoch_ts(T0 - 5.0).unwrap(), "message": {"content": [{"type": "tool_use", "id": "t9", "name": "Bash", "input": {"command": "after the fold"}}]}});
     std::fs::create_dir_all(&dirs[0]).unwrap();
     std::fs::write(dirs[0].join(format!("agent-{HELPER}.jsonl")), format!("{after}\n")).unwrap();
-    let running = living(&dirs, T0 - 10.0).helpers;
+    let running = living(&dirs, T0 - 10.0, None).helpers;
     assert_eq!((running.len(), running[0].brief.as_str(), running[0].inside), (1, "THE BRIEF", true));
     assert!(running[0].last_act.as_ref().is_some_and(|a| a.contains("after the fold")));
     let door = stopped(&s.root, "s", "new", &dirs, T0 - 100.0, T0).unwrap();
@@ -273,7 +273,7 @@ fn a_folded_seats_helpers_are_carried_beside_its_new_session() {
     assert_eq!(std::fs::read_to_string(dirs[0].join(format!("agent-{HELPER}.jsonl"))).unwrap(), whole);
     // The new session's copy is the one that goes on: finished there, it is no ghost of the folder it left.
     std::fs::write(dirs[0].join(format!("agent-{HELPER}.meta.json")), json!({"finished": true}).to_string()).unwrap();
-    assert_eq!(living(&dirs, T0 - 100.0), Reading::default());
+    assert_eq!(living(&dirs, T0 - 100.0, None), Reading::default());
 }
 
 #[test]
@@ -357,7 +357,7 @@ const ENDS: &[(&str, &str, &str)] = &[
 
 #[test]
 fn every_place_that_ends_an_agents_process_is_named_with_how_it_meets_the_door() {
-    const CALLS: [&str; 11] = ["\"terminal.close\",", "\"terminal.stopExact\",", "host.stop(", ")?.stop(", "stop_first(", "stop_in_place(", "signal_verified(", "exit, true)", "exit_text, true)", "type_into_bounded(seat, &handle, exit", "send_keys(\"/exit"];
+    const CALLS: [&str; 12] = ["close_proven(", "\"terminal.close\",", "\"terminal.stopExact\",", "host.stop(", ")?.stop(", "stop_first(", "stop_in_place(", "signal_verified(", "exit, true)", "exit_text, true)", "type_into_bounded(seat, &handle, exit", "send_keys(\"/exit"];
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_owned();
     let mut todo: Vec<PathBuf> = std::fs::read_dir(&crates).unwrap().flatten().map(|e| e.path().join("src")).filter(|p| p.is_dir()).collect();
     let mut found = BTreeSet::new();

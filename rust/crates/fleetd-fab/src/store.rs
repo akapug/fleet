@@ -1,5 +1,6 @@
 //! The `FabStore` trait and its domain records.
 
+use crate::run_history::RunHistory;
 use crate::{base64_encode, now_ms, FabError, DEFAULT_SCHEMA_VERSION};
 use crate::rows::Rows;
 use fleetd_infra::crypto::{hex_decode_lower, sha256_hex};
@@ -691,7 +692,9 @@ pub struct StoreSnapshot {
     #[serde(default)] pub room_grants: Vec<RoomGrant>, #[serde(default)] pub room_deliveries: Rows<RoomDelivery>,
     #[serde(default)] pub room_ops: Vec<RoomOp>, pub state_leases: BTreeMap<String, StateLease>,
     pub witness_heads: BTreeMap<String, WitnessHead>, pub witness_history: BTreeMap<String, Vec<WitnessHead>>,
-    pub receipts: BTreeMap<String, Receipt>, #[serde(default)] pub wall_samples: Vec<WallSample>,
+    pub receipts: BTreeMap<String, Receipt>,
+    /// The finished runs placement learns from.
+    #[serde(default)] pub wall_samples: RunHistory,
     /// Set once finished jobs are on disk alone, past `store.finished_jobs_load_bytes` at the open or since: every job
     /// submitted since this moment is in `jobs`, an older finished one may not be. A read over an earlier window says so.
     #[serde(skip)] pub finished_held_since_ms: Option<u64>,
@@ -713,7 +716,7 @@ impl StoreSnapshot {
             red_holds: BTreeMap::new(), under_holds: BTreeMap::new(),
             bookings: Bookings::default(), displaced_bookings: Bookings::default(), booking_ends: Vec::new(), room_grants: Vec::new(), room_deliveries: Rows::default(),
             room_ops: Vec::new(), state_leases: BTreeMap::new(), witness_heads: BTreeMap::new(),
-            witness_history: BTreeMap::new(), receipts: BTreeMap::new(), wall_samples: Vec::new(), finished_held_since_ms: None,
+            witness_history: BTreeMap::new(), receipts: BTreeMap::new(), wall_samples: RunHistory::default(), finished_held_since_ms: None,
             extra: BTreeMap::new(),
         }
     }
@@ -749,6 +752,76 @@ impl StoreSnapshot {
             let mut oldest: Vec<(u64, String)> = self.receipts.iter().map(|(k, r)| (r.created_ms, k.clone())).collect();
             oldest.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
             for (_, k) in oldest.iter().take(drop) { self.receipts.remove(k); }
+        }
+    }
+
+    /// Forget the witness history past the store's bounds: older than `keep_ms` (0: none by age), and past the newest `max`
+    /// (0: no count bound), oldest first by timestamp. The bounds mirror what the database keeps for witness heads
+    /// (`store.witness_history_keep_days`, `store.witness_history_max`): a witness the process holds answers no longer than the rows do.
+    pub fn prune_witness_history(&mut self, keep_ms: u64, max: u64) {
+        if keep_ms > 0 {
+            let floor = now_ms().saturating_sub(keep_ms);
+            for heads in self.witness_history.values_mut() {
+                heads.retain(|h| h.ts_ms >= floor);
+            }
+            self.witness_history.retain(|_, heads| !heads.is_empty());
+        }
+        if max > 0 {
+            let total: usize = self.witness_history.values().map(|v| v.len()).sum();
+            if (total as u64) > max {
+                let drop = total - max as usize;
+                let mut all: Vec<(u64, String, usize)> = Vec::new();
+                for (stream, heads) in self.witness_history.iter() {
+                    for (i, h) in heads.iter().enumerate() {
+                        all.push((h.ts_ms, stream.clone(), i));
+                    }
+                }
+                all.sort_unstable_by_key(|a| a.0);
+                for (_, stream, i) in all.into_iter().take(drop) {
+                    if let Some(heads) = self.witness_history.get_mut(&stream) {
+                        if i < heads.len() { heads.remove(i); }
+                    }
+                }
+                self.witness_history.retain(|_, heads| !heads.is_empty());
+            }
+        }
+    }
+
+    /// Forget the room operations past the store's bounds: older than `keep_ms` (0: none by age), and past the newest `max`
+    /// (0: no count bound), oldest first by creation. The bounds mirror what the database keeps for room ops
+    /// (`store.room_ops_keep_days`, `store.room_ops_max`): a room op the process holds answers no longer than the rows do.
+    pub fn prune_room_ops(&mut self, keep_ms: u64, max: u64) {
+        if keep_ms > 0 {
+            let floor = now_ms().saturating_sub(keep_ms);
+            self.room_ops.retain(|op| op.created_ms >= floor);
+        }
+        if max > 0 && (self.room_ops.len() as u64) > max {
+            let drop = self.room_ops.len() - max as usize;
+            let mut oldest: Vec<(u64, usize)> = self.room_ops.iter().enumerate().map(|(i, op)| (op.created_ms, i)).collect();
+            oldest.sort_unstable_by_key(|a| a.0);
+            let mut to_remove: Vec<usize> = oldest.into_iter().take(drop).map(|(_, i)| i).collect();
+            to_remove.sort_unstable();
+            for i in to_remove.into_iter().rev() {
+                if i < self.room_ops.len() { self.room_ops.remove(i); }
+            }
+        }
+    }
+
+    /// Forget the room deliveries past the store's bounds: older than `keep_ms` (0: none by age), and past the newest `max`
+    /// (0: no count bound), oldest first by creation, then by op_id. The bounds mirror what the database keeps for room posts
+    /// (`store.room_deliveries_keep_days`, `store.room_deliveries_max`): a room delivery the process holds answers no longer than the rows do.
+    pub fn prune_room_deliveries(&mut self, keep_ms: u64, max: u64) {
+        if keep_ms > 0 {
+            let floor = now_ms().saturating_sub(keep_ms);
+            self.room_deliveries.forget(|_, d| d.created_ms < floor);
+        }
+        if max > 0 && (self.room_deliveries.len() as u64) > max {
+            let drop = self.room_deliveries.len() - max as usize;
+            let mut oldest: Vec<(u64, String)> = self.room_deliveries.iter().map(|(k, d)| (d.created_ms, k.clone())).collect();
+            oldest.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            for (_, k) in oldest.iter().take(drop) {
+                let _ = self.room_deliveries.remove(k.as_str());
+            }
         }
     }
 

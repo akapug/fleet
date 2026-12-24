@@ -1,0 +1,205 @@
+//! What came onto main past the door, and what the project's own look for secrets says of it.
+//!
+//! The door asks that look of each change before main has it. A merge by hand, or a push of another tool, has no such answer: the
+//! engine writes its row under the commit's own name (`enter::Door::write_down`), and asks here, from the commit before to that
+//! one. A red takes nothing out: a key that was public must be changed, and is not hidden by a revert. No answer is no pass:
+//! it is asked again and is said for as long as it stands.
+
+use crate::kinds::{Answer, Check, Oid, Place, Proof};
+use crate::log::{Entry, Event, LandedRef};
+use crate::words::{self, PastScan};
+use std::collections::BTreeMap;
+
+/// One that nobody asked about within this long of its landing row is not asked any more: before this look was here pushes
+/// came whose own tree has no such command yet. It is counted on the page.
+const YOUNG_MS: u64 = 86_400_000;
+/// A red stands on the page for this long. The room has had its row, and nothing says when a key was changed.
+const RED_MS: u64 = 7 * 86_400_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Said {
+    Nothing,
+    /// No answer, and since when that is known.
+    Silent(u64),
+    Clean,
+    /// When, the answer, and what the engine wrote of it. None: it ended before it had written that.
+    Red(u64, Box<Proof>, Option<PastScan>),
+}
+
+#[derive(Debug, Default)]
+pub struct Scans {
+    pub read_to: u64,
+    /// The first landing of a log is the main that the engine began on, and nobody pushed that past it.
+    begun: bool,
+    /// By the row of its landing.
+    past: BTreeMap<u64, (u64, LandedRef, Said)>,
+}
+
+impl Scans {
+    pub fn read(&mut self, entries: &[Entry]) {
+        let read_to = self.read_to;
+        for e in entries.iter().filter(|e| e.seq > read_to) {
+            match &e.event {
+                Event::Landed(l) => {
+                    if std::mem::replace(&mut self.begun, true) && l.undoes.is_none() && l.change.0 == l.place.commit.as_str() {
+                        self.past.extend(LandedRef::from_entry(e).map(|l| (e.seq, (e.at_ms, l, Said::Nothing))));
+                    }
+                }
+                Event::Answered(p) if p.check == Check::Secrets => {
+                    let Some(said) = self.said(&p.place.commit) else { continue };
+                    *said = match (&p.answer, &*said) {
+                        (Answer::Passed, _) => Said::Clean,
+                        (Answer::Failed, _) => Said::Red(e.at_ms, Box::new(p.clone()), None),
+                        (Answer::NotAnswered(_), Said::Nothing) => Said::Silent(e.at_ms),
+                        (Answer::NotAnswered(_), was) => was.clone(),
+                    };
+                }
+                Event::Beat { did, .. } => {
+                    if let Some(scan) = words::past_scan(did) {
+                        if let Some(Said::Red(.., line)) = self.said(&scan.commit) {
+                            *line = Some(scan);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.read_to = entries.last().map_or(self.read_to, |e| e.seq.max(self.read_to));
+    }
+
+    fn said(&mut self, commit: &Oid) -> Option<&mut Said> {
+        self.past.values_mut().rev().find(|(_, l, _)| l.place.commit == *commit).map(|(.., said)| said)
+    }
+
+    /// Those without an answer, the newest first, and whether that was written already.
+    pub fn owed(&self, now_ms: u64) -> impl Iterator<Item = (&LandedRef, bool)> {
+        self.past.values().rev().filter_map(move |(at_ms, l, said)| match said {
+            Said::Nothing if now_ms.saturating_sub(*at_ms) < YOUNG_MS => Some((l, false)),
+            Said::Silent(_) => Some((l, true)),
+            _ => None,
+        })
+    }
+
+    /// The red ones that nothing was written of yet: the process ended between the answer and its words.
+    pub fn untold(&self) -> impl Iterator<Item = (&LandedRef, &Proof)> {
+        self.past.values().filter_map(|(_, l, said)| if let Said::Red(_, red, None) = said { Some((l, &**red)) } else { None })
+    }
+
+    /// The lines of the page. `asks`: the project has such a look.
+    pub fn say(&self, now_ms: u64, asks: bool) -> Vec<String> {
+        let min = |at: u64| now_ms.saturating_sub(at) / 60_000;
+        let (mut out, mut old) = (Vec::new(), Vec::new());
+        for (at_ms, l, said) in self.past.values().rev() {
+            let who = format!("{} by {}, which came past the door", l.place.commit, l.author);
+            match said {
+                Said::Red(at, _, scan) if now_ms.saturating_sub(*at) < RED_MS => {
+                    out.push(format!("RED {}, since {} min", scan.as_ref().map_or_else(|| format!("{} of {who}", crate::kinds::SECRETS), PastScan::line), min(*at)));
+                }
+                Said::Silent(at) => out.push(format!("UNKNOWN: {} has no answer for {who}, since {} min: it is asked again, and that commit is not clean", crate::kinds::SECRETS, min(*at))),
+                Said::Nothing if asks && now_ms.saturating_sub(*at_ms) < YOUNG_MS => out.push(format!("{} is not answered yet for {who} {} min ago", crate::kinds::SECRETS, min(*at_ms))),
+                Said::Nothing if asks => old.push(&l.place.commit.as_str()[..12]),
+                _ => {}
+            }
+        }
+        if !old.is_empty() {
+            out.push(format!("{} commits came past the door before anything looked for secrets in such, and nothing has: {}", old.len(), old.iter().take(6).copied().collect::<Vec<_>>().join(" ")));
+        }
+        out
+    }
+
+    pub fn approx_bytes(&self) -> u64 {
+        (self.past.len() * std::mem::size_of::<(u64, (u64, LandedRef, Said))>()) as u64
+    }
+}
+
+/// So many paths of a commit are named where the look itself named none of them.
+const PATHS: usize = 6;
+
+/// What is written of a red look at `place`: which commit, whose, and in which of the files it changed. The names are Git's own.
+/// What the look printed is only searched for them, and nothing of it is taken over.
+pub fn found(place: &Place, author: &str, paths: &[String], printed: Option<&str>, job: String) -> PastScan {
+    let named: Vec<String> = paths.iter().filter(|p| printed.is_some_and(|text| names(text, p))).cloned().collect();
+    let (files, sure) = if named.is_empty() { (paths, false) } else { (&named[..], true) };
+    PastScan { commit: place.commit.clone(), author: author.to_owned(), files: files.iter().take(PATHS).cloned().collect(), more: files.len().saturating_sub(PATHS), sure, job }
+}
+
+/// Whether the text names this path, and not a longer one that holds it.
+fn names(text: &str, path: &str) -> bool {
+    let part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-');
+    // A file with a plain word for a name is one only where a line of it is named.
+    let plain = !path.contains(['/', '.']);
+    text.match_indices(path).any(|(at, _)| {
+        let before = &text[..at];
+        // A look can begin a path with "./", or with the letter that Git's diff puts before it.
+        let before = before.strip_suffix("./").or_else(|| before.strip_suffix("a/")).or_else(|| before.strip_suffix("b/")).unwrap_or(before);
+        let mut after = text[at + path.len()..].chars();
+        let ends = match after.next() {
+            Some('/') => false,
+            next if plain => next == Some(':'),
+            Some('.') => !after.next().is_some_and(part),
+            Some(c) => !part(c),
+            None => true,
+        };
+        ends && !before.ends_with(|c: char| part(c) || matches!(c, '/' | '.'))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kinds::{ChangeId, Landed, Touched};
+
+    fn oid(c: char) -> Oid {
+        Oid::try_from(c.to_string().repeat(40)).unwrap()
+    }
+    fn place(c: char) -> Place {
+        Place { commit: oid(c), tree: oid(c), parent: oid('f') }
+    }
+
+    /// danger: false-green: a push past the door that nobody has looked at, or that gave no answer, reads as clean on the page
+    #[test]
+    fn a_push_past_the_door_stays_on_the_page_until_its_look_has_passed() {
+        let landed = |c: char, name: &str, undoes: Option<&str>| Event::Landed(Landed { change: ChangeId(name.into()), author: "ann".into(), place: place(c), touched: Touched::default(), chosen: vec![], asked_at_ms: 0, waited: vec![], undoes: undoes.map(|u| ChangeId(u.into())) });
+        let said = |c: char, answer: Answer| Event::Answered(Proof { check: Check::Secrets, place: place(c), answer, inputs: None, runner: "box".into(), job: "j".into(), started_ms: 0, ended_ms: 0, core_ms: 0 });
+        let mut scans = Scans::default();
+        let mut seq = 0;
+        let mut tell = |scans: &mut Scans, event: Event| {
+            seq += 1;
+            scans.read(&[Entry::new(seq, 1_000, event)]);
+        };
+        let owed = |scans: &Scans, now: u64| scans.owed(now).map(|(l, _)| l.place.commit.as_str()[..1].to_owned()).collect::<String>();
+        // The main it began on, a change of its own, and an undo.
+        tell(&mut scans, landed('a', oid('a').as_str(), None));
+        tell(&mut scans, landed('b', "lane/x", None));
+        tell(&mut scans, landed('c', "lane/x~2", Some("lane/x")));
+        assert!(scans.say(2_000, true).is_empty() && owed(&scans, 2_000).is_empty());
+        tell(&mut scans, landed('d', oid('d').as_str(), None));
+        tell(&mut scans, landed('e', oid('e').as_str(), None));
+        assert_eq!(owed(&scans, 2_000), "ed");
+        assert!(scans.say(2_000, true).len() == 2 && scans.say(2_000, false).is_empty());
+        tell(&mut scans, said('e', Answer::NotAnswered("box gone".into())));
+        tell(&mut scans, said('d', Answer::Failed));
+        assert_eq!((owed(&scans, 2_000), scans.untold().count()), ("e".into(), 1));
+        let page = scans.say(61_000, true);
+        assert!(page.len() == 2 && page[0].starts_with("UNKNOWN: ") && page[0].contains("since 1 min") && !page[0].contains("box gone") && page[1].starts_with("RED "), "{page:?}");
+        // However long it stays silent, and also after a day.
+        assert_eq!(owed(&scans, 3 * YOUNG_MS), "e");
+        tell(&mut scans, said('e', Answer::Passed));
+        assert!(owed(&scans, 2_000).is_empty() && scans.say(61_000, true).len() == 1);
+        // An old one that nobody ever asked about is no job, and is counted.
+        tell(&mut scans, landed('9', oid('9').as_str(), None));
+        let late = 2 * YOUNG_MS;
+        assert!(owed(&scans, late).is_empty() && scans.say(late, true).iter().any(|l| l.starts_with("1 commits came past the door before")), "{:?}", scans.say(late, true));
+    }
+
+    /// danger: secret: a path that only looks like one the look named is told in its place, or the look's own words are
+    #[test]
+    fn only_a_path_of_the_commit_that_the_look_names_whole_is_told() {
+        let paths: Vec<String> = ["a", "keys/a.env", "x/keys/a.env", "web/b"].map(String::from).into();
+        let files = |printed: &str| found(&place('d'), "ann", &paths, Some(printed), "j".into());
+        assert_eq!(files("./keys/a.env:3: quibblewort").files, ["keys/a.env"]);
+        assert_eq!(files("in x/keys/a.env, and in web/bb").files, ["x/keys/a.env"]);
+        assert_eq!(files("2 added lines look like a key").files, paths);
+        assert!(!files("2 added lines look like a key").sure && files("+++ b/web/b").sure);
+    }
+}

@@ -178,8 +178,6 @@
 {"id":"land-check-queue-door-hook-and-rail-cure"}
 {"id":"identity-add-explicit-null-capabilities-refused"}
 {"id":"fab-closed-door-waits-for-the-next-fabd"}
-{"id":"duty10-longtail-family-word-both-sides"}
-{"id":"duty10-longtail-no-plan-pace-rung"}
 {"id":"duty10-usage-summary-unreadable-record-wording"}
 {"id":"duty10-lanes-no-keyspend-rooms"}
 {"id":"duty10-capboard-seats-from-register"}
@@ -284,11 +282,10 @@
 {"id":"hub-cost-file-root-not-a-walk"}
 {"id":"fab-p0-land-floor-by-finish"}
 {"id":"seat-key-esc-at-cli-question"}
-{"id":"notary-digest-json-masked"}
-{"id":"fab-require-no-node-holds-while-a-node-is-down"}
 {"id":"beacon-stop-is-not-said-to-a-helper"}
 {"id":"door-note-once-a-seat-and-only-enrolled-rules"}
 {"id":"drop-fleet-throughput"}
+{"id":"notary-digest-json-masked"}
 {"id":"guards-narrowed-note-when-only-own-turn-at-risk"}
 {"id":"a-seen-ask-is-said-once-more"}
 {"id":"class-brief-toy-first-no-live-first-note"}
@@ -304,6 +301,7 @@
 {"id":"rules-judge-every-folder-a-command-may-run-in"}
 {"id":"shell-reader-relative-cd-from-each-folder"}
 {"id":"helper-brief-returns-at-its-compaction"}
+{"id":"fab-require-no-node-holds-while-a-node-is-down"}
 {"id":"task-grant-is-read-for-another-checkout-of-the-same-repository"}
 {"id":"a-stranger-or-a-seat-on-an-owner-ask-cannot-abandon-a-row"}
 {"id":"a-whole-list-write-that-loses-anothers-words-is-refused"}
@@ -312,3 +310,11 @@
 {"id":"pane-typing-writes-the-typed-row"}
 {"id":"drop-toolsecrets-run-half-1223"}
 {"id":"said-done-report-is-not-a-promise"}
+{"id":"spawn-lastgood-lines-go-into-the-brief"}
+{"id":"drop-fab-disk"}
+{"id":"drop-step-reuse-report"}
+{"id":"drop-fleet-capacity-longtail"}
+{"id":"drop-tokencost-usage-record"}
+{"id":"drop-helper-pool"}
+{"id":"drop-runnext-stub"}
+{"id":"self-rest-freezes-nothing"}

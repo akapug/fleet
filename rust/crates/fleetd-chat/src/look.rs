@@ -87,21 +87,23 @@ pub fn answers_only(store: &ChatStore, settings: &crate::settings::Settings, sea
     matches!(rest_record(store, settings, seat), Reader::Read(rec) if !rest::over(&rec, now) && rest::answers_only(&rec))
 }
 
-pub fn rest_refusal(store: &ChatStore, seat: &str, now: f64, hold_s: f64) -> Option<String> {
-    let mut held = rest_holds_waits(store, seat, now, hold_s)?;
+pub fn rest_refusal(store: &ChatStore, seat: &str, now: f64) -> Option<String> {
+    let mut held = rest_holds_waits(store, seat, now)?;
     let register = fleetd_seats::record::Register::new(store.global_dir.join("seats"), store.settings_root().join("seats"));
     if let Ok(Some(record)) = register.get_map(seat) {
         if let Some(Ok(_)) = fleetd_seats::served::end_by_served_turn(store.settings_root(), seat, &record, now) {
-            held = rest_holds_waits(store, seat, now, hold_s)?;
+            held = rest_holds_waits(store, seat, now)?;
         }
     }
     Some(format!("fleet chat wait for {seat}: {seat} is {held}, so its waiter does not re-arm and nothing was armed. Finish the step in hand, checkpoint, and end your turn; the rest's end (`fleet seat rest {seat} --end`) brings the seat back."))
 }
 
-/// The one rest test both of a resting seat's doors ask: `Some(the rest's phrase)` when `seat` rests past a wait of `hold_s` (an open-ended rest, an `until` beyond the hold, or a record that will not read), else None.
-pub fn rest_holds_waits(store: &ChatStore, seat: &str, now: f64, hold_s: f64) -> Option<String> {
+/// The one rest test both of a resting seat's doors ask: `Some(the rest's phrase)` when `seat` rests past a wait's hold, `chat.wait_hold_ms` as read here and nowhere else for this test (an open-ended rest, an `until` beyond the hold, or a record that will not read), else None.
+pub fn rest_holds_waits(store: &ChatStore, seat: &str, now: f64) -> Option<String> {
     use fleetd_seats::wake::{rest, Reader};
-    match rest_record(store, &store.settings(), seat) {
+    let settings = store.settings();
+    let hold_s = settings.int("chat.wait_hold_ms").max(0) as f64 / 1000.0;
+    match rest_record(store, &settings, seat) {
         Reader::Absent => None,
         // A seat that rests for pace answers asks: its watch stays armed, and [`look`] rings it for those alone.
         Reader::Read(rec) if rest::over(&rec, now) || rest::answers_only(&rec) || rec.until.is_some_and(|until| until <= now + hold_s) => None,

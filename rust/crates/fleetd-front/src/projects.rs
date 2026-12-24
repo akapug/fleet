@@ -7,7 +7,7 @@ use fleetd_infra::time::now_epoch as now;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
-const USAGE: &str = "usage: fleet projects [--all] | list | move | add | state | residency | credhome | forget | restore | forgotten | repoint\n  fleet projects [--all]                 the activity board, newest first: light, last seen, sessions, folder\n  fleet projects list                    every registered project: its name and its folder\n  fleet projects add PATH [--name NAME] [--reason TEXT] [--apply]       register one owned Git checkout\n  fleet projects state [NAME (green|yellow|orange|red|clear) --reason TEXT [--apply]]   the authored light\n  fleet projects residency [NAME (lan-only|may-leave-lan|clear) --reason TEXT [--apply]] may turn text leave the LAN\n  fleet projects credhome [NAME (HOME|PROVIDER:HOME|clear) --reason TEXT [--apply]]     the home a project's lead spends\n  fleet projects forget NAME [--apply] | restore NAME [--apply] | forgotten             registry membership\n  fleet projects repoint NAME --from PATH (--to PATH | --undo) [--apply]               a folder someone else moved\n  fleet projects publish                 rebuild the projection and every per-project mirror; writes no authority\n  fleet projects gate                    still the old release's (routes.json keeps_old)\n  fleet projects move NAME TO            a preview: every record naming NAME's folder and what it becomes; changes nothing\n  fleet projects move NAME TO --apply    moves the folder and every one of those records, journaled (needs seats.manage)\n  fleet projects move --rollback RUN     a preview of undoing run RUN; add --apply to undo it (newest run first)\n  fleet projects move --records          who records a project path, and why each record moves or is kept\nLeaving off --apply is always a preview. TO is an absolute path that doesn't exist yet.";
+const USAGE: &str = "usage: fleet projects [--all] | list | move | add | state | residency | credhome | forget | restore | forgotten | repoint\n  fleet projects [--all]                 the activity board, newest first: light, last seen, sessions, folder\n  fleet projects list                    every registered project: its name and its folder\n  fleet projects add PATH [--name NAME] [--reason TEXT] [--apply]       register one owned Git checkout, and find, try and set what `fleet land enter` asks of a change there\n  fleet projects state [NAME (green|yellow|orange|red|clear) --reason TEXT [--apply]]   the authored light\n  fleet projects residency [NAME (lan-only|may-leave-lan|clear) --reason TEXT [--apply]] may turn text leave the LAN\n  fleet projects credhome [NAME (HOME|PROVIDER:HOME|clear) --reason TEXT [--apply]]     the home a project's lead spends\n  fleet projects forget NAME [--keep-log] [--apply] | restore NAME [--apply] | forgotten             registry membership\n  fleet projects repoint NAME --from PATH (--to PATH | --undo) [--apply]               a folder someone else moved\n  fleet projects publish                 rebuild the projection and every per-project mirror; writes no authority\n  fleet projects gate                    still the old release's (routes.json keeps_old)\n  fleet projects move NAME TO            a preview: every record naming NAME's folder and what it becomes; changes nothing\n  fleet projects move NAME TO --apply    moves the folder and every one of those records, journaled (needs seats.manage)\n  fleet projects move --rollback RUN     a preview of undoing run RUN; add --apply to undo it (newest run first)\n  fleet projects move --records          who records a project path, and why each record moves or is kept\nLeaving off --apply is always a preview. TO is an absolute path that doesn't exist yet.";
 
 /// The folders `fleet projects move --apply` may write under: the example line names a project inside one of them.
 const WRITE_ROOTS: &str = "project_move.write_roots";
@@ -33,7 +33,7 @@ const SUBVERBS: [&str; 12] = [
 
 /// `cli.run`'s data for `words` (`projects ...`): the router hands duty 1 every word of the noun, and this answers the
 /// built subverbs; known-unbuilt subverbs return `not_implemented`, and unknown subverbs refuse at rc 2 with `did you mean`.
-pub(crate) fn answer(state_root: &Path, global: &Path, words: &[String], cwd: Option<&str>, by: &str) -> Result<Value, Refusal> {
+pub(crate) fn answer(state_root: &Path, global: &Path, words: &[String], cwd: Option<&str>, by: &str, caller: Option<&Value>) -> Result<Value, Refusal> {
     let (projection, authored) = fleetd_store::registry_bindings::registry_paths(state_root, global);
     let layers = Layers { projection, authored };
     let args = words.get(1..).unwrap_or_default();
@@ -44,10 +44,10 @@ pub(crate) fn answer(state_root: &Path, global: &Path, words: &[String], cwd: Op
         None => Ok(board(&layers, args, now())),
         Some(word) if word.starts_with('-') => Ok(board(&layers, args, now())),
         Some("list") => Ok(list(&layers, global, args)),
-        Some("add") => Ok(add(&layers, global, &args[1..], cwd).to_value()),
+        Some("add") => Ok(set_up(&layers, global, &args[1..], cwd).unwrap_or_else(|| add(&layers, global, &args[1..], cwd, caller).to_value())),
         Some("state") => Ok(state(&layers, global, &args[1..], by)),
         Some("repoint") => Ok(repoint(&layers, global, args)),
-        Some("forget") => Ok(membership_by_name("forget", &layers, global, args, fleetd_store::registry_write::forget)),
+        Some("forget") => Ok(forget(&layers, global, args)),
         Some("restore") => Ok(membership_by_name("restore", &layers, global, args, fleetd_store::registry_write::restore)),
         Some("credhome") if args.len() == 1 => Ok(credhomes(&layers)),
         Some("move" | "residency" | "credhome" | "forgotten" | "publish" | "gate") => {
@@ -336,7 +336,7 @@ fn lock_wait(global: &Path) -> std::time::Duration {
 }
 
 /// The token after `flag` (the guard already refused a flag with no value).
-fn opt<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+pub(crate) fn opt<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     args.iter().position(|w| w == flag).and_then(|i| args.get(i + 1)).map(String::as_str)
 }
 
@@ -350,25 +350,27 @@ fn unchanged(line: String) -> Value {
     json!({"lines": [line.clone()], "notes": [], "rc": 0, "unchanged": line})
 }
 
-fn add(layers: &Layers, global: &Path, args: &[String], cwd: Option<&str>) -> fleetd_infra::duty::CliAnswer {
-    use fleetd_infra::duty::CliAnswer;
-    use fleetd_store::registry_write::{register_git, Refusal as RegRefusal, Request};
-    const ADD_USAGE: &str = "projects add <path> [--name NAME] [--reason TEXT] [--trunk refs/heads/BRANCH] [--apply]";
-    let Some(first) = args.first().filter(|s| !s.starts_with('-')) else {
-        return CliAnswer::refuse(2, format!("usage: {ADD_USAGE}"));
-    };
-    if let Some(answer) = guarded("fleet projects add", &args[1..], &["--apply"], &["--name", "--reason", "--trunk"], ADD_USAGE) {
-        return answer;
+/// Finding, trying and setting what a project's landings ask, by a process at the caller's terminal, once `add` has nothing
+/// against this checkout. None: the list alone is asked for (`--list-only`), or there is no commit to try anything on.
+fn set_up(layers: &Layers, global: &Path, args: &[String], cwd: Option<&str>) -> Option<Value> {
+    if args.is_empty() || args.iter().any(|a| a == "--list-only") {
+        return None;
     }
-    let trunk = opt(args, "--trunk");
-    if let Some(t) = trunk {
-        if !(t.starts_with("refs/heads/") && t.len() > "refs/heads/".len()) {
-            return CliAnswer::refuse(2, "fleet projects add: declare a full branch ref (refs/heads/BRANCH); no trunk is inferred".into());
-        }
+    let only: Vec<String> = args.iter().filter(|a| *a != "--apply").cloned().collect();
+    let preview = add(layers, global, &only, cwd, None);
+    let (path, name) = placed(args, cwd).ok()?; // fail-open-allow: add refuses it in its own words
+    if preview.rc != 0 || trunk_git(Path::new(&path), &["for-each-ref", "--count=1", "refs/heads", "refs/remotes"], false).out.trim().is_empty() {
+        return None;
     }
-    // `os.path.expanduser`, then a relative path against the caller's folder, then `os.path.normpath`.
+    let words = ["add".to_owned(), path, name].into_iter().chain(args[1..].iter().cloned()).collect::<Vec<_>>();
+    Some(crate::project_setup::exec(global, &words))
+}
+
+/// The checkout `add` names, as `os.path.expanduser`, then against the caller's folder, then `os.path.normpath`; and its name.
+fn placed(args: &[String], cwd: Option<&str>) -> Result<(String, String), String> {
+    let first = args.first().map_or("", String::as_str);
     let home = std::env::var("HOME").unwrap_or_default();
-    let expanded = match first.as_str() {
+    let expanded = match first {
         "~" => home.clone(),
         p => p.strip_prefix("~/").map_or_else(|| p.to_string(), |rest| format!("{}/{rest}", home.trim_end_matches('/'))),
     };
@@ -377,7 +379,7 @@ fn add(layers: &Layers, global: &Path, args: &[String], cwd: Option<&str>) -> fl
     } else {
         match cwd.filter(|c| c.starts_with('/')) {
             Some(c) => format!("{}/{expanded}", c.trim_end_matches('/')),
-            None => return CliAnswer::refuse(2, "fleet projects add: a relative path needs the caller's folder, which this call did not carry; name the checkout whole".into()),
+            None => return Err("a relative path needs the caller's folder, which this call did not carry; name the checkout whole".into()),
         }
     };
     let mut parts: Vec<&str> = Vec::new();
@@ -390,15 +392,47 @@ fn add(layers: &Layers, global: &Path, args: &[String], cwd: Option<&str>) -> fl
             c => parts.push(c),
         }
     }
-    let path = format!("/{}", parts.join("/"));
+    let name = opt(args, "--name").unwrap_or_else(|| parts.last().copied().unwrap_or(""));
+    Ok((format!("/{}", parts.join("/")), name.to_owned()))
+}
+
+fn add(layers: &Layers, global: &Path, args: &[String], cwd: Option<&str>, caller: Option<&Value>) -> fleetd_infra::duty::CliAnswer {
+    use fleetd_infra::duty::CliAnswer;
+    use fleetd_store::registry_write::{register_git, Refusal as RegRefusal, Request};
+    const ADD_USAGE: &str = "projects add <path> [--name NAME] [--reason TEXT] [--remote NAME] [--trunk refs/heads/BRANCH] [--test COMMAND|none] [--quick COMMAND|none] [--risky found|none|PATTERN,...] [--public yes|no] [--even-red] [--apply] | <path> --list-only [--apply]";
+    if args.first().is_none_or(|s| s.starts_with('-')) {
+        return CliAnswer::refuse(2, format!("usage: {ADD_USAGE}"));
+    }
+    if let Some(answer) = guarded("fleet projects add", &args[1..], &crate::project_setup::ADD_FLAGS, &crate::project_setup::ADD_VALUED, ADD_USAGE) {
+        return answer;
+    }
+    let trunk = opt(args, "--trunk");
+    if let Some(t) = trunk {
+        if !(t.starts_with("refs/heads/") && t.len() > "refs/heads/".len()) {
+            return CliAnswer::refuse(2, "fleet projects add: declare a full branch ref (refs/heads/BRANCH); no trunk is inferred".into());
+        }
+    }
+    let (path, name) = match placed(args, cwd) {
+        Ok(placed) => placed,
+        Err(why) => return CliAnswer::refuse(2, format!("fleet projects add: {why}")),
+    };
     let apply = args[1..].iter().any(|w| w == "--apply");
-    let name = opt(args, "--name").map(str::to_owned).unwrap_or_else(|| parts.last().copied().unwrap_or("").to_string());
     let reason = opt(args, "--reason").unwrap_or("registered explicitly via `fleet projects add`").to_string();
     let wait = lock_wait(global);
     let refuse = |e: RegRefusal| match e {
         RegRefusal::ValueError(sentence) => CliAnswer::refuse(1, format!("fleet projects add: {sentence}")),
         RegRefusal::Unchanged(line) => CliAnswer::out(0, vec![line]),
     };
+    // One that was forgotten comes back as it was: its team and what else was written about it are kept with it.
+    let archived = layer_strict(&layers.authored).ok().and_then(|auth| Some(auth.get("forgotten_projects")?.get(&name)?.get("record")?.get("path")?.as_str()? == path)); // fail-open-allow: the write door reads it again
+    if archived == Some(true) {
+        if !apply {
+            return CliAnswer::out(0, vec![format!("fleet projects: dry-run add {name} ({path}): it was forgotten and comes back as it was"), "  repeat with --apply to register it".into()]);
+        }
+        if let Err(e) = fleetd_store::registry_write::restore(&layers.projection, &layers.authored, &name, true, wait) {
+            return refuse(e);
+        }
+    }
     let preview = Request { name: &name, path: &path, reason: &reason, apply: false, expect: None };
     let plan = match register_git(&layers.projection, &layers.authored, &preview, wait) {
         Ok(plan) => plan,
@@ -407,14 +441,16 @@ fn add(layers: &Layers, global: &Path, args: &[String], cwd: Option<&str>) -> fl
     let rec_path = plan.record.get("path").and_then(PyJson::as_str).unwrap_or("").to_string();
     // Validate explicit --trunk fail-closed BEFORE applying registry changes (never leave half-registered on bad ref).
     if let Some(t) = trunk {
-        if let Err(why) = declare_trunk_config(Path::new(&rec_path), t, None, false) {
+        if let Err(why) = declare_trunk_config(Path::new(&rec_path), t, opt(args, "--remote"), false) {
             return CliAnswer::refuse(2, format!("fleet projects add: {why}"));
         }
     }
     let plan = if apply {
         let write = Request { name: &name, path: &path, reason: &reason, apply: true, expect: Some(plan.expect.as_str()) };
         match register_git(&layers.projection, &layers.authored, &write, wait) {
-            Ok(plan) => plan,
+            Ok(written) => written,
+            // On the list already: its trunk may still be owed.
+            Err(RegRefusal::Unchanged(_)) if trunk.is_some() => plan,
             Err(e) => return refuse(e),
         }
     } else {
@@ -423,7 +459,7 @@ fn add(layers: &Layers, global: &Path, args: &[String], cwd: Option<&str>) -> fl
     let field = |k: &str| plan.record.get(k).and_then(PyJson::as_str).unwrap_or("").to_string();
     let rec_path = field("path");
     let trunk_line = match trunk {
-        Some(t) => match declare_trunk_config(Path::new(&rec_path), t, None, apply) {
+        Some(t) => match declare_trunk_config(Path::new(&rec_path), t, opt(args, "--remote"), apply) {
             Ok(decl) => format!(
                 "  trunk: {} {} on {} (git config fab.trunkRef / fab.trunkRemote)",
                 if apply { "declared" } else { "--apply declares" },
@@ -438,10 +474,38 @@ fn add(layers: &Layers, global: &Path, args: &[String], cwd: Option<&str>) -> fl
         format!("fleet projects: {} add {} ({rec_path})", if apply { "applied" } else { "dry-run" }, field("name")),
         trunk_line,
     ];
+    lines.extend(join_team(global, &field("name"), caller, apply, wait));
     if !apply {
         lines.push("  repeat with --apply to register it".into());
     }
     CliAnswer::out(0, lines)
+}
+
+/// The first member of a project's new team, through `fleet team set` and by its own rule: only who may set a team is put on
+/// one, so adding a project lets nobody into its main who could not go there before. A team that stands is left alone.
+fn join_team(global: &Path, key: &str, caller: Option<&Value>, apply: bool, wait: std::time::Duration) -> Option<String> {
+    use fleetd_seats::team;
+    let name = caller?.get("name")?.as_str().filter(|n| !n.is_empty() && !n.contains(['/', ':']) && !n.starts_with('.'))?;
+    if !apply {
+        return Some(format!("  team: --apply makes {name} its lead, where nobody is on it yet and {name} may set teams"));
+    }
+    let read = team::home_policy(global).and_then(|policy| team::team_of(global, key, &policy));
+    match read {
+        Err(why) => return Some(format!("  team: not read ({why}). Next: fleet team {key}")),
+        Ok(Some(stands)) => return Some(format!("  team: stands already, at version {}. Next: fleet team {key} says who is on it", stands.v)),
+        Ok(None) => {}
+    }
+    // fail-open-allow: a person has no seat record, and then no model family is claimed for them
+    let record = fleetd_infra::fs::read_no_follow(&global.join("fleetd-front/seats").join(format!("{name}.json")), 1 << 20, false).ok();
+    let record = record.and_then(|(raw, _)| serde_json::from_slice::<Value>(&raw).ok()).unwrap_or_default();
+    let family = record["family"].as_str().map(str::trim).filter(|f| !f.is_empty() && !f.contains(':')).unwrap_or("unknown");
+    let words = ["team", "set", key, "--expect", "0", "--add", &format!("{name}:lead:{family}"), "--reason", "added the project", "--apply"].map(str::to_owned);
+    let said = team::serve(global, &words, caller, wait);
+    if said["rc"] == 0 {
+        return Some(format!("  team: {name} leads it, so {name}'s changes may go in (fleet team {key} shows it and how to add others)"));
+    }
+    Some(format!("  team: nobody is on it, and {name} may not set teams. Next: a seat holding {} runs: fleet {} --apply",
+        team::TEAM_GRANT, format_args!("team set {key} --expect 0 --add {name}:lead:{family} --reason TEXT")))
 }
 
 const TRUNK_SELECTION_ENV: [&str; 17] = [
@@ -461,7 +525,7 @@ fn first_line(s: &str) -> &str {
     s.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("")
 }
 
-fn trunk_git(root: &Path, args: &[&str], raw: bool) -> fleetd_tasks::git::Ran {
+pub(crate) fn trunk_git(root: &Path, args: &[&str], raw: bool) -> fleetd_tasks::git::Ran {
     let git = fleetd_tasks::git::Git { timeout: std::time::Duration::from_secs(10) };
     git.call(
         root,
@@ -852,6 +916,24 @@ fn membership_by_name(
     membership_answer(verb, name, apply, door(&layers.projection, &layers.authored, name, apply, lock_wait(global)))
 }
 
+fn forget(layers: &Layers, global: &Path, args: &[String]) -> Value {
+    use fleetd_store::registry_write as registry;
+    if args.iter().any(|a| a == "--list-only") {
+        let words: Vec<String> = args.iter().filter(|a| *a != "--list-only").cloned().collect();
+        return membership_by_name("forget", layers, global, &words, registry::forget_standing);
+    }
+    let name = args.get(1).map_or("", String::as_str);
+    let listed = layers.rows().ok().and_then(|rows| rows.into_iter().find(|(n, _)| n == name)); // fail-open-allow: the list's own refusal is said below
+    let Some((_, path)) = listed.filter(|(_, path)| Path::new(path).exists()) else {
+        return membership_by_name("forget", layers, global, args, registry::forget);
+    };
+    if let Some(answer) = guarded("fleet projects forget", &args[2..], &["--apply", "--keep-log"], &[], MEMBERSHIP_USAGE) {
+        return answer.to_value();
+    }
+    let words = ["forget".to_owned(), path, name.to_owned()].into_iter().chain(args[2..].iter().cloned()).collect::<Vec<_>>();
+    crate::project_setup::exec(global, &words)
+}
+
 fn repoint(layers: &Layers, global: &Path, args: &[String]) -> Value {
     use fleetd_store::registry_write::{repoint as repoint_door, RepointRequest};
     let usage = || json!({"lines": [], "notes": [format!("usage: {MEMBERSHIP_USAGE}")], "rc": 2});
@@ -922,5 +1004,29 @@ mod hardening_tests {
         assert!(bare.contains("declare a full branch ref"), "{bare}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod join_team_tests {
+    use super::*;
+
+    /// danger: refusal: a seat that may set no team adds a repository and is let into its main by that alone
+    #[test]
+    fn who_adds_a_project_leads_it_only_where_they_may_set_teams() {
+        let home = std::env::temp_dir().join(format!("join-team-{}", std::process::id()));
+        let global = home.join(".fleet/_global");
+        std::fs::create_dir_all(home.join(".fab/_global")).unwrap();
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::write(global.join("registry.json"), json!({"version": 1, "projects": {"demo": {"name": "demo", "path": &home}}}).to_string()).unwrap();
+        let ask = |name: &str, caps: Value| join_team(&global, "demo", Some(&json!({"name": name, "capabilities": caps})), true, std::time::Duration::from_secs(1)).unwrap();
+        let team = || fleetd_seats::team::team_of(&global, "demo", &fleetd_seats::team::home_policy(&global).unwrap()).unwrap();
+        let said = ask("builder", json!(["settings.set"]));
+        assert!(said.contains("may not set teams") && said.contains("--add builder:lead:unknown") && team().is_none(), "{said}");
+        let said = ask("admin", json!(["seats.manage"]));
+        assert!(said.contains("admin leads it") && team().and_then(|t| t.lead()).as_deref() == Some("admin"), "{said}");
+        let said = ask("other", json!(["seats.manage"]));
+        assert!(said.contains("stands already") && team().unwrap().members.len() == 1, "{said}");
+        std::fs::remove_dir_all(&home).unwrap();
     }
 }

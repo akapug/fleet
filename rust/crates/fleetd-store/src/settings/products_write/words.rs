@@ -12,6 +12,8 @@ pub(super) struct UnderEnd {
     /// The override until the end, and as it stands after it (None: none, the key follows its default).
     pub live: Value,
     pub after: Option<Value>,
+    /// What the key stood to read after the end before this edit, for diff-only write checks on `after`.
+    pub prior: Value,
     pub until: String,
 }
 
@@ -132,8 +134,9 @@ impl Product {
         if live.is_none() && after.is_none() {
             return Ok(None);
         }
+        let prior_effective = prior.as_ref().unwrap_or(&beneath).clone();
         let live = live.or_else(|| raw.cloned()).unwrap_or(beneath);
-        Ok(Some(UnderEnd { live, after: after.or(prior), until: end }))
+        Ok(Some(UnderEnd { live, after: after.or(prior), prior: prior_effective, until: end }))
     }
 
     /// Refuse a person's whole-list write that would take out words another writer put on `canon`, or their end. The

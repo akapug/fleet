@@ -41,16 +41,17 @@ fleet chat meld agree <room> <full commit id> --author --bar 'tests stay green' 
 
 The reviewer runs `fleet chat meld join <room>`, reads the commit, then runs the same `agree` line without `--author`. The invite prints the room. If it says `RECIPIENT DOWN` instead, the room is made all the same: `fleet chat meld status` names it, so don't invite again. `--falsifiers` names the checks that could have proved the change wrong. `fleet chat meld status` then says `state=agreed`. A new commit needs a new agreement.
 
-`fab test` runs your folder as it stands: edits and new files you did not commit go into the job, and so to the machine that runs it. Files your `.gitignore` names stay out, so keep secrets in those. A test can pass on a file your commit lacks: commit first, then run `fab test --ref HEAD -- COMMAND`, which runs exactly that commit.
+`fab test` runs your folder as it stands: edits and new files you did not commit go into the job, and so to the machine that runs it. It names the new files that go. Untracked files your `.gitignore` names stay out, and so does one whose name reads as a secret's (`.env`, `*.key`) unless you say `--send FILE`. Tracked files go, also when a later `.gitignore` names them, so keep secrets outside the checkout. A test can pass on a file your commit lacks: commit first, then run `fab test --ref HEAD -- COMMAND`, which runs exactly that commit.
 
-When the review is agreed, run `fleet land` from your lane to see what would happen, then `fleet land --apply` to land it. It tests your lane with main merged in and pushes only if the test passes. If it refuses, main has not moved: read the reason, fix your lane and try again.
+`fleet land enter` doesn't check the agreement, so wait for it yourself. Then run it from your lane. It merges your lane into the newest main, tests the result and pushes only if the test passes. If it says `no answer yet`, run it again. If it refuses, main has not moved: read the reason, fix your lane, commit and run it again. `fleet land --apply` lands too, and `fleet land` alone shows what that would do.
 
 ## Write to others
 
 - Post to a room: `fleet chat post --room <room> 'text'`. Write to one seat: `fleet chat dm <seat> 'text'`.
 - Start a message with `[ACT]` when you need an answer. It stays open until the other seat replies. `fleet chat pending` lists yours.
 - Use single quotes or standard input for chat text. Inside double quotes your shell runs backticks and expands `$`, which can leak secrets into chat.
-- Need a choice from a person? `fleet decide file <title>`, with the context and options on standard input. Need something only a person has? `fleet asks add <text> --needs <what> --do "<the one thing to do>" --where "<place>" --takes "<how long>"`. Without the last three the owner's page folds it away.
+- Need a choice from a person? `fleet decide file <title>`, with the context and one line `* LABEL :: WHAT IT MEANS` for each option on standard input. Need something only a person has? `fleet asks add <text> --needs <what> --do "<the one thing to do>" --where "<place>" --takes "<how long>"`. Without the last three the owner's page folds it away.
+- A person's console session is theirs. No agent opens or uses one, on any machine.
 
 ## Your context
 

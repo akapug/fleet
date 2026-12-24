@@ -86,6 +86,89 @@ func TestAUnitTheGuardMovedNeverTakesASeatKeyByName(t *testing.T) {
 	}
 }
 
+// The .service of a unit that made cgroups of its own stands above the process, not beside its name: the unit is still a unit, so
+// it proves as its enrolled identity or as no one, and never as the owner.
+func TestAUnitsOwnSubCgroupIsStillTheUnit(t *testing.T) {
+	const unit = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/box.service"
+	const enrolled = "0::/user.slice/user-1000.slice/user@1000.service/agents.slice/agents-tools.slice/nightly.service"
+	home := t.TempDir()
+	global := filepath.Join(home, "_global")
+	if err := os.MkdirAll(filepath.Join(global, launchKeyDir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"muse", "nightly"} {
+		if err := os.WriteFile(keyOf(global, name), []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	raw, err := json.Marshal(map[string]any{"units": map[string]any{
+		"nightly.service": map[string]string{"name": "nightly", "key": keyOf(global, "nightly")}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(global, unitIdentities), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cgroup := filepath.Join(home, "cgroup")
+	old := selfCgroup
+	selfCgroup = cgroup
+	defer func() { selfCgroup = old }()
+	ownerGlobal, root := ownerRig(t)
+	for _, tc := range []struct{ name, cgroup, declared, want string }{
+		{"sub_cgroup", unit + "/payload", "muse", ""},
+		{"deep_sub_cgroup", unit + "/a/b/c", "muse", ""},
+		{"scope_in_it", unit + "/payload.scope", "muse", ""},
+		{"call_scope_in_it", unit + "/agents-muse.slice/fleet-call-1-1.scope", "muse", ""},
+		{"manager_name_in_it", unit + "/user@1000.service/run-p1-i2.scope", "muse", ""},
+		{"another_units_name_in_it", unit + "/nightly.service", "", ""},
+		{"system_unit", "0::/system.slice/box.service/payload", "muse", ""},
+		{"enrolled", enrolled, "", keyOf(global, "nightly")},
+		{"enrolled_sub_cgroup", enrolled + "/payload", "", keyOf(global, "nightly")},
+		{"enrolled_sub_cgroup_its_own_name", enrolled + "/payload", "nightly", keyOf(global, "nightly")},
+		{"enrolled_sub_cgroup_a_seats_name", enrolled + "/payload", "muse", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("FLEET_HOME", home)
+			t.Setenv("FLEET_CHAT_NAME", tc.declared)
+			t.Setenv("FLEETD_KEY_FILE", "")
+			t.Setenv("FLEET_KEY_SOURCE", "")
+			t.Setenv("FLEET_CELL_PROFILE", "")
+			if err := os.WriteFile(cgroup, []byte(tc.cgroup+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			unitIdentity()
+			seatIdentity()
+			if got := os.Getenv("FLEETD_KEY_FILE"); got != tc.want {
+				t.Errorf("%q declaring %q proves with %q, want %q", tc.cgroup, tc.declared, got, tc.want)
+			}
+			if got := ownerKey(tc.cgroup+"\n", ownerGlobal, root, envOf(nil), true); got != "" {
+				t.Errorf("%q took the owner's key %q", tc.cgroup, got)
+			}
+		})
+	}
+}
+
+// Every kind of place a seat's shell stands in keeps the seat's key by name: a pane's scope, a multiplexer's, a call's scope in
+// the seat's slice, a login's.
+func TestASeatsOwnPlacesKeepItsKeyByName(t *testing.T) {
+	const manager = "0::/user.slice/user-1000.slice/user@1000.service"
+	global := placeRig(t, "muse")
+	for name, cgroup := range map[string]string{
+		"orca_pane":         paneCgroup,
+		"tmux_pane":         manager + "/tmux-spawn-0b1c.scope\n",
+		"herdr_pane":        manager + "/app.slice/herdr-server.scope\n",
+		"harness_scope":     manager + "/agents.slice/agents-muse.slice/run-p1-i2.scope\n",
+		"helper_call":       manager + "/agents.slice/agents-muse.slice/fleet-call-1-1.scope\n",
+		"background_task":   manager + "/agents.slice/agents-tools.slice/run-p3-i4.scope\n",
+		"scopes_sub_cgroup": manager + "/agents.slice/agents-muse.slice/run-p1-i2.scope/payload\n",
+		"login":             loginSession,
+	} {
+		if key, seat, why := placeKey(cgroup, global, envOf(map[string]string{"FLEET_CHAT_NAME": "muse"})); key != keyOf(global, "muse") || seat != "muse" || why != "" {
+			t.Errorf("%s: key=%q name=%q why=%q", name, key, seat, why)
+		}
+	}
+}
+
 // A seat's own shell the guard moved keeps its seat: its key recorded the place, so its name, or neither, still finds the key,
 // and another seat's name does not.
 func TestASeatsMovedShellKeepsItsOwnKey(t *testing.T) {

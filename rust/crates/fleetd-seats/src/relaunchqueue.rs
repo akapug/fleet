@@ -197,6 +197,17 @@ pub fn promised(records_dir: &Path, seat: &str) -> bool {
     read(records_dir, seat).is_some_and(|d| !d.contains_key(TAKEN_BACK))
 }
 
+/// Set on a queue once its seat was told, inside a long turn, to end it ([`LONG_TURN_S`]).
+pub const LONG_TURN_TOLD: &str = "long_turn_told";
+/// Seconds a seat's own turn may run under a queued restart before the seat is told to end it (0: never).
+pub const LONG_TURN_S: &str = "seats.restart_long_turn_s";
+/// Why the queue's restart door is held shut (a version alone, or another lead's restart first), in words. The promise may be
+/// taken back meanwhile; the door that then opens gives it anew (duty/relaunch.rs `queued_door`).
+pub const DOOR_HELD: &str = "door_held";
+/// When the queue's exit was typed.
+pub const TYPED_AT: &str = "typed_at";
+/// When a seat was last told that its version-only restart waits.
+pub const SAID_AT: &str = "said_at";
 /// Set on a queue once the seat's lead was told that what it waits on does not read.
 pub const LEAD_TOLD: &str = "lead_told";
 /// The words of a reading that cannot tell whether background work runs. It is never read as none, nor as work whose time
@@ -232,11 +243,18 @@ pub fn write(records_dir: &Path, seat: &str, doc: &Map<String, Value>) -> Result
     // A re-ask writes a new record over the old one: the promise's clock and its take-back are the seat's, not the ask's.
     let mut doc = doc.clone();
     if let Some(was) = read(records_dir, seat) {
-        for key in [QUIET_AT, TAKEN_BACK, QUEUED_AT, FRESH_START, DRAIN_EXPIRED] {
+        for key in [QUIET_AT, TAKEN_BACK, QUEUED_AT, DOOR_HELD, SAID_AT, FRESH_START, DRAIN_EXPIRED, LONG_TURN_TOLD] {
             if let Some(v) = was.get(key) { doc.entry(key).or_insert_with(|| v.clone()); }
         }
     }
     crate::wake::write_atomic_json(&p, &Value::Object(doc))
+}
+
+/// The door of a queued ask opened: its hold, its take-back and its promise's clock end, which [`write`] would keep.
+// writes: fleet's own
+pub fn give_word_anew(records_dir: &Path, seat: &str, doc: &mut Map<String, Value>) -> Result<(), String> {
+    for key in [DOOR_HELD, TAKEN_BACK, QUIET_AT] { doc.remove(key); }
+    crate::wake::write_atomic_json(&checked_path(records_dir, seat)?, &Value::Object(doc.clone()))
 }
 
 /// What the home's refresh (crate::desk) said to a start that was then refused, for the first turn of the one that comes.
@@ -289,7 +307,7 @@ pub fn pids(doc: &Map<String, Value>) -> Vec<(i32, Option<u64>)> {
 pub fn phrase(doc: &Map<String, Value>) -> String {
     let text = |k: &str| doc.get(k).and_then(Value::as_str).unwrap_or("?");
     let mut said = if let Some(waits) = doc.get(WAITS).and_then(Value::as_str) {
-        format!("queued at {} by {}: nothing typed into pane {}, while {waits}; at the first look its pane is readable and its turn has ended with no background work of its own, or past the bounds of its restart door (seats.restart_helpers_wait_s, then seats.restart_helpers_cut_s), {} is typed, and it starts again once its process is gone", text("at"), text("by"), text("handle"), text("exit"))
+        format!("queued at {} by {}: nothing typed into pane {}, while {waits}; at the first look its pane is readable and its turn has ended with no background work of its own, or, with its restart door open, past the door's bounds (seats.restart_helpers_wait_s, then seats.restart_helpers_cut_s), {} is typed, and it starts again once its process is gone", text("at"), text("by"), text("handle"), text("exit"))
     } else if doc.get(TURN_END).and_then(Value::as_bool) == Some(true) {
         let ends = match text("exit") { "" | "?" => "its pane's process is ended".to_owned(), exit => format!("{exit} is typed") };
         let pids = pids(doc).iter().map(|(p, _)| p.to_string()).collect::<Vec<_>>().join(", ");

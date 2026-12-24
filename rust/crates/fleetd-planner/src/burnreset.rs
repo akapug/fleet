@@ -320,8 +320,8 @@ pub struct State {
 }
 
 fn load_state(path: &Path, max: u64) -> Result<State, String> {
-    match fleetd_infra::fs::read_no_follow(path, max, false) {
-        Ok((bytes, _)) => fleetd_infra::json::decode::<State>(&bytes).map_err(|e| format!("{} does not read ({e})", path.display())),
+    match fleetd_infra::filecache::read_bounded(path, max) {
+        Ok(bytes) => fleetd_infra::json::decode::<State>(&bytes).map_err(|e| format!("{} does not read ({e})", path.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(State::default()),
         Err(e) => Err(format!("{} did not read ({e})", path.display())),
     }
@@ -349,10 +349,9 @@ pub(crate) fn running(root: &Path, s: &Settings, seat: &str, now: f64) -> Option
     let path = crate::seatlive::memo_path(&s.path(root, "planner.slots_dir"), seat);
     let max = s.number("planner.slots_memo_max_bytes").unwrap_or_default() as u64;
     // fail-open-allow: a seat whose memo does not read has no running count (None), which the hold's line says as "memo unread"; nothing is admitted or capped on it
-    let (bytes, _) = fleetd_infra::fs::read_no_follow(&path, max, false).ok()?;
-    let doc: Value = fleetd_infra::json::decode(&bytes).ok()?;
-    let fresh = doc["at"].as_f64().is_some_and(|at| (0.0..s.number("stopguard.slots_memo_s").unwrap_or_default()).contains(&(now - at)));
-    fresh.then(|| doc["running"].as_u64()).flatten()
+    let memo = crate::reading::memo_at(&path, max).ok()??;
+    let fresh = (0.0..s.number("stopguard.slots_memo_s").unwrap_or_default()).contains(&(now - memo.at));
+    fresh.then(|| memo.running.and_then(|n| u64::try_from(n).ok())).flatten()
 }
 
 /// One login's reading from its native usage row (probe.rs `native_rows`), or why it does not read.

@@ -17,8 +17,6 @@ pub struct Checkout {
     pub trunk_ref: String,
     /// The commit whose code runs: this release's own sha, else `trunk_ref`.
     pub present_ref: String,
-    /// `<repo state>/.state/trunk-keeper`: one `<sha12>-<at>.log` per judge pass.
-    pub keeper_logs: PathBuf,
     /// `<repo state>/.state/landfast/lands.jsonl`: one row per land, its `cost`.
     pub land_ledger: PathBuf,
     /// git in `repo` under `bones.read_timeout_s`: the answer (exit code, stdout, stderr), or why it could not run.
@@ -55,22 +53,6 @@ fn flag_f64(args: &[String], name: &str, default: f64) -> f64 {
 
 fn format_compact_f64(v: f64) -> String {
     if (v - v.round()).abs() < 1e-9 { format!("{}", v.round() as i64) } else { format!("{v}") }
-}
-
-/// Extract `(?:into |branch ')((?:wt|lane)/[A-Za-z0-9._/-]+)` from a commit subject.
-pub fn lane_in(subject: &str) -> Option<String> {
-    for prefix in ["into ", "branch '"] {
-        let mut rest = subject;
-        while let Some(pos) = rest.find(prefix) {
-            let after = &rest[pos + prefix.len()..];
-            if after.starts_with("wt/") || after.starts_with("lane/") {
-                let end = after.bytes().take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-')).count();
-                if end > 3 { return Some(after[..end].to_string()); }
-            }
-            rest = &rest[pos + prefix.len()..];
-        }
-    }
-    None
 }
 
 pub fn pct(xs: &[f64], q: f64) -> Option<f64> {

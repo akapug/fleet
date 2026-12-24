@@ -4,6 +4,7 @@
 //! are weighed by how rare they are in briefs ([`TABLE`]) and the two briefs compared as a whole.
 //!
 //! What is told is what the closest session found, in its own last words. Its address alone was opened by 2 of 26.
+use fleetd_infra::cv::{cv_here, CvOff};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufRead, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -74,7 +75,8 @@ pub(super) struct Got {
 
 /// Where this host keeps what a search reads.
 pub(super) struct Place {
-    cv: String,
+    /// The program to ask, the fault of a set path that does not run, or why there is no cv here.
+    pub(super) cv: Result<Result<String, String>, CvOff>,
     homes: Vec<PathBuf>,
     projects: Vec<PathBuf>,
     /// An old project name and the one that took over its work.
@@ -94,7 +96,8 @@ fn json_file(path: &Path) -> Value {
 
 impl Place {
     pub(super) fn new<'a>(global: &Path, setting: impl Fn(&str) -> Option<&'a Value>) -> Self {
-        let seats = std::fs::read_dir(global.join("seats")).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned());
+        let register = fleetd_seats::record::Register::new(global.join("fleetd-front/seats"), global.join("seats"));
+        let seats = register.names().unwrap_or_default().into_iter();
         let mut names: BTreeSet<String> = seats.flat_map(|s| words(&s)).map(|w| stem(&w).to_owned()).collect();
         // This host's private names: read to weigh them less, never told.
         strings(&json_file(&global.join("local-names.json")), &mut |s| names.extend(words(s).iter().map(|w| stem(w).to_owned())));
@@ -103,7 +106,7 @@ impl Place {
             projects.extend(rows.values().filter_map(|p| p.get("path").unwrap_or(p).as_str()).map(PathBuf::from));
         }
         Self {
-            cv: setting("sessions.cv_exe").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).unwrap_or("cv").to_owned(),
+            cv: cv_here(setting("sessions.cv_exe").and_then(Value::as_str).unwrap_or_default()),
             homes: fleetd_seats::home::config_homes(&list(setting("door.hook_homes")), global.parent().unwrap_or(global)),
             projects,
             renamed: list(setting("assistant.start_history_renamed")).iter().filter_map(|r| r.split_once('=')).map(|(a, b)| (a.to_owned(), b.to_owned())).collect(),
@@ -320,8 +323,8 @@ fn queries(ask: &Ask, own: &Weights) -> (Vec<String>, Vec<String>) {
     (out, top.iter().map(|(_, w)| w.clone()).collect())
 }
 
-fn cv(place: &Place, query: &str) -> Result<Vec<Value>, String> {
-    let mut cmd = Command::new(&place.cv);
+fn cv(program: &str, query: &str) -> Result<Vec<Value>, String> {
+    let mut cmd = Command::new(program);
     cmd.args(["--frozen", "search", "--json", "--limit", HITS, query]);
     let got = fleetd_infra::child::capped(&mut cmd, None, CV_TIMEOUT, CV_MAX_BYTES).map_err(|e| format!("cv did not start: {e}"))?;
     if !got.ok() {
@@ -343,6 +346,14 @@ pub(super) fn run(place: &Place, who: &str, ask: &Ask) -> Got {
     }
     let (questions, words) = queries(ask, &own);
     let mut got = Got { words, ..Got::default() };
+    let program = match &place.cv {
+        Ok(Ok(program)) => program.as_str(),
+        Ok(Err(why)) => {
+            got.fault = Some(why.clone());
+            return got;
+        }
+        Err(_) => return got,
+    };
     let ways: [&dyn Fn() -> BTreeSet<String>; 2] = [&|| place.projects_of(&ask.cwd, &ask.text), &|| place.project_changed(&ask.text)];
     let projects = ways.iter().map(|way| way()).find(|found| !found.is_empty()).unwrap_or_default();
     if projects.is_empty() {
@@ -351,7 +362,7 @@ pub(super) fn run(place: &Place, who: &str, ask: &Ask) -> Got {
     }
     let mut hits: BTreeMap<String, (f64, Value)> = BTreeMap::new();
     let answers: Vec<_> = std::thread::scope(|s| {
-        let asked: Vec<_> = questions.iter().map(|q| s.spawn(move || cv(place, q))).collect();
+        let asked: Vec<_> = questions.iter().map(|q| s.spawn(move || fleetd_infra::dutyio::fold("history-search", move || cv(program, q)))).collect();
         asked.into_iter().map(|t| t.join().unwrap_or_else(|_| Err("the search thread ended early".into()))).collect()
     });
     for answer in answers {
@@ -440,16 +451,42 @@ fn said(row: &Value) -> String {
     }
 }
 
+/// Where fleet's own lines start at the end of a brief (rules/spawn_lastgood.ts MARK): none of them is the caller's words.
+const FLEET_MARK: &str = "\n\n[fleet wrote the lines below, not your caller]";
+
 fn first_in(text: impl BufRead) -> Option<First> {
     // fail-open-allow: a line that does not read is not the brief
     let row = text.lines().take(8).map_while(Result::ok).filter_map(|l| serde_json::from_str::<Value>(&l).ok()).find(|r| r["type"] == "user")?;
-    Some(First { text: said(&row), at: fleetd_infra::time::strptime_head_epoch(row["timestamp"].as_str()?)? as f64 })
+    let mut said = said(&row);
+    said.truncate(said.find(FLEET_MARK).unwrap_or(said.len()));
+    Some(First { text: said, at: fleetd_infra::time::strptime_head_epoch(row["timestamp"].as_str()?)? as f64 })
 }
 
 /// The prompt a session began with, and when.
 pub(super) fn first_prompt(path: &Path) -> Option<First> {
     // fail-open-allow: no transcript, no brief to search for
     first_in(std::io::BufReader::new(std::fs::File::open(path).ok()?.take(HEAD_BYTES)))
+}
+
+/// Of a headless helper's session: everything before its order, which stands behind the harness's own first
+/// records.
+const ORDER_BYTES: u64 = 8 * 1024 * 1024;
+
+/// The order a headless helper's own session was given: its first prompt that is not the "ready" one before it
+/// ([`fleetd_seats::recipe::BEFORE_ORDER`]). Err says why there is none.
+pub(super) fn order(path: &Path) -> Result<String, String> {
+    let file = fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true).map_err(|e| e.to_string())?;
+    for line in std::io::BufReader::new(file.take(ORDER_BYTES)).lines() {
+        let line = line.map_err(|e| e.to_string())?;
+        if !line.contains(r#""type":"user""#) { continue; }
+        // fail-open-allow: a line that does not read is not the order
+        let Ok(row) = serde_json::from_str::<Value>(&line) else { continue };
+        let said = said(&row);
+        if row["type"] == "user" && row["isMeta"] != true && row["isCompactSummary"] != true && !said.trim().is_empty() && said.trim() != fleetd_seats::recipe::BEFORE_ORDER {
+            return Ok(said);
+        }
+    }
+    Err("no order in its first records".to_owned())
 }
 
 /// The few words its parent named a helper's work with.
@@ -677,4 +714,24 @@ pub(super) fn render(got: &Got) -> Option<String> {
         }
     }
     Some(format!("{note}\n{foot}"))
+}
+
+#[cfg(test)]
+mod live_register_tests {
+    use super::*;
+
+    #[test]
+    fn a_private_name_is_learned_from_the_live_register_and_no_frozen_record() {
+        let global = std::env::temp_dir().join(format!("frozen-records-search-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&global);
+        let (live, old) = (global.join("fleetd-front/seats"), global.join("seats"));
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(live.join("zyxlive.json"), r#"{"seat":"zyxlive"}"#).unwrap();
+        std::fs::write(old.join("qvwfrozen.json"), r#"{"seat":"qvwfrozen","session":"other"}"#).unwrap();
+        let place = Place::new(&global, |_| None);
+        assert!(place.names.contains(stem("zyxlive")), "{:?}", place.names);
+        assert!(!place.names.contains(stem("qvwfrozen")), "{:?}", place.names);
+        let _ = std::fs::remove_dir_all(&global);
+    }
 }

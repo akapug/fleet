@@ -27,10 +27,27 @@ fn int(settings: &BTreeMap<String, Value>, key: &str) -> Option<i64> {
 }
 
 /// The typed ids a seat's fire log (and its rotated `.1`) shows used since `now - window_s`, most used first, then the
-/// most recently used, then by id: `(id, uses)`.
+/// most recently used, then by id: `(id, uses)`. Cached incrementally per log file via `filecache::AppendLogCache`
+/// so settled rotated `.1` logs read 0 bytes and growing live logs read only newly appended complete lines.
 pub(crate) fn uses(log: &Path, now: f64, window_s: f64) -> Vec<(String, usize)> {
+    use fleetd_infra::filecache::{AppendLogCache, FileStamp};
+    use std::io::{Seek, SeekFrom};
+    use std::sync::OnceLock;
+
+    const LOG_CACHE_CAP: usize = 32;
+    static CACHE: OnceLock<AppendLogCache<Vec<(f64, String)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| AppendLogCache::new(LOG_CACHE_CAP));
+
     let since = now - window_s;
     let mut seen: HashMap<String, (usize, f64)> = HashMap::new();
+    let mut record_event = |t: f64, id: &str| {
+        if t < since || id.is_empty() {
+            return;
+        }
+        let hit = seen.entry(id.to_string()).or_insert((0, t));
+        hit.0 += 1;
+        hit.1 = hit.1.max(t);
+    };
     let mut rotated = log.as_os_str().to_os_string();
     rotated.push(".1");
     for path in [PathBuf::from(rotated), log.to_path_buf()] {
@@ -39,37 +56,66 @@ pub(crate) fn uses(log: &Path, now: f64, window_s: f64) -> Vec<(String, usize)> 
         if modified.is_none_or(|m| m.as_secs_f64() < since) {
             continue;
         }
+        if let Some(evs) = cache.settled_hit(&path) {
+            for (t, id) in evs {
+                record_event(t, &id);
+            }
+            continue;
+        }
         let mut opts = OpenOptions::new();
         opts.read(true);
         // fail-open-allow: an unreadable fire log carries no practices; the carry it rides never fails on it.
-        let Ok(fh) = fleetd_infra::fs::open_no_follow(&path, &mut opts, true) else { continue };
-        let _ = fleetd_infra::lines::Lines::new(fh, 0).for_each(|line| {
-            if !line.terminated || line.over_long {
+        let Ok(mut fh) = fleetd_infra::fs::open_no_follow(&path, &mut opts, true) else { continue };
+        let Ok(meta) = fh.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let post_stamp = FileStamp::from_meta(&meta);
+        let (mut events, mut read_to) = match cache.resume_or_hit(&path, &mut fh, post_stamp) {
+            Ok(evs) => {
+                for (t, id) in evs {
+                    record_event(t, &id);
+                }
+                continue;
+            }
+            Err(resume) => resume,
+        };
+        if fh.seek(SeekFrom::Start(read_to)).is_err() {
+            continue;
+        }
+        let _ = fleetd_infra::lines::Lines::new(&fh, read_to).for_each(|line| {
+            if !line.terminated {
+                return;
+            }
+            read_to = line.at.saturating_add(line.len);
+            if line.over_long {
                 return;
             }
             let Ok(row) = serde_json::from_slice::<Value>(line.bytes()) else { return };
             let t = row.get("t").and_then(Value::as_f64).unwrap_or(f64::NEG_INFINITY);
-            if t < since {
+            if !t.is_finite() {
                 return;
             }
-            let mut used = |id: &str| {
-                if id.is_empty() {
-                    return;
-                }
-                let hit = seen.entry(id.to_string()).or_insert((0, t));
-                hit.0 += 1;
-                hit.1 = hit.1.max(t);
-            };
             match row.get("kind").and_then(Value::as_str) {
-                None => row.get("fired").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).for_each(&mut used),
+                None => {
+                    for id in row.get("fired").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+                        if !id.is_empty() {
+                            events.push((t, id.to_string()));
+                        }
+                    }
+                }
                 Some("check") if row.get("verdict").and_then(Value::as_str) == Some("matched") => {
-                    if let Some(note) = row.get("note").and_then(Value::as_str) {
-                        used(note);
+                    if let Some(note) = row.get("note").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                        events.push((t, note.to_string()));
                     }
                 }
                 _ => {}
             }
         });
+        for (t, id) in &events {
+            record_event(*t, id);
+        }
+        cache.store(&path, &mut fh, post_stamp, read_to, events);
     }
     let mut ranked: Vec<(String, usize, f64)> = seen.into_iter().map(|(id, (n, last))| (id, n, last)).collect();
     ranked.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.total_cmp(&a.2)).then_with(|| a.0.cmp(&b.0)));
@@ -281,5 +327,28 @@ mod tests {
     fn the_window_reads_in_hours() {
         assert_eq!(span(86_400), "24 h");
         assert_eq!(span(90), "90 s");
+    }
+
+    #[test]
+    fn uses_caches_settled_firelog_and_reads_only_growth() {
+        let d = dir("cache");
+        let log = d.join("seat.jsonl");
+        let t = now();
+        let pad = "p".repeat(16_384);
+        let row = format!("{}\n", json!({"t": t - 60.0, "fired": ["prior:a"], "pad": pad}));
+        fs::write(&log, &row).unwrap();
+        let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(5));
+        assert_eq!(uses(&log, t, 86_400.0), vec![("prior:a".into(), 1)]);
+        if let Some(r0) = fleetd_infra::proc::thread_read_bytes() {
+            for _ in 0..10 {
+                assert_eq!(uses(&log, t, 86_400.0), vec![("prior:a".into(), 1)]);
+            }
+            let delta = fleetd_infra::proc::thread_read_bytes().unwrap_or(r0).saturating_sub(r0);
+            assert!(delta < 32_768, "10 settled practices::uses calls must hit cache (read {delta} B)");
+        }
+        let mut f = fs::OpenOptions::new().append(true).open(&log).unwrap();
+        writeln!(f, "{}", json!({"t": t - 10.0, "fired": ["prior:a", "prior:b"]})).unwrap();
+        assert_eq!(uses(&log, t, 86_400.0), vec![("prior:a".into(), 2), ("prior:b".into(), 1)]);
+        let _ = fs::remove_dir_all(&d);
     }
 }

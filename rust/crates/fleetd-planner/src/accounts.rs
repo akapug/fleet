@@ -5,7 +5,6 @@
 
 use crate::Verb;
 use fleetd_infra::duty::CliAnswer;
-use fleetd_infra::fs::read_regular;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -92,7 +91,7 @@ fn shorts_path(root: &Path) -> PathBuf {
 }
 
 fn read_json_object(path: &Path) -> Result<Option<Map<String, Value>>, String> {
-    let bytes = match read_regular(path) {
+    let bytes = match fleetd_infra::filecache::read_bounded(path, 4 << 20) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("could not read {}: {e}", path.display())),
@@ -422,12 +421,12 @@ fn serve_store_retire(accounts_dir: &Path, suffix_pattern: &str, args: &[String]
 }
 
 fn read_marker_text(path: &Path) -> Result<Option<String>, String> {
-    let bytes = match read_regular(path) {
+    let bytes = match fleetd_infra::filecache::read_bounded(path, 1 << 20) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("could not read {}: {e}", path.display())),
     };
-    let text = String::from_utf8(bytes)
+    let text = String::from_utf8(bytes.to_vec())
         .map_err(|e| format!("{} is not valid UTF-8: {e}", path.display()))?;
     let trimmed = text.trim();
     Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))

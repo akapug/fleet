@@ -1,7 +1,8 @@
 //! The record of what is unread (unread.rs), filled from git, the review rows and the chat: each commit and each row once.
 
 use crate::kinds::{Fault, Oid};
-use crate::log::{self, Catalog, Entry, Event, IncrementalCache};
+use crate::enter::squash;
+use crate::log::{self, Entry, Event, IncrementalCache};
 use crate::unread::{self, Change, Commit, Count, Row, Said, Settings, Verdict};
 use fleetd_infra::child::{bounded, QUIET_GIT};
 use fleetd_infra::fs::LockGuard;
@@ -16,7 +17,6 @@ use std::time::{Duration, Instant};
 
 const LAST_COUNTED_CACHE_CAP: usize = 16;
 const UNREAD_ROWS_CACHE_CAP: usize = 16;
-const UNREAD_LOG_CACHE_CAP: usize = 16;
 
 #[derive(Default)]
 struct CachedUnreadRows {
@@ -43,43 +43,6 @@ fn unread_rows_cache() -> &'static IncrementalCache<CachedUnreadRows> {
     })
 }
 
-struct CachedUnreadLog {
-    next_seq: u64,
-    catalog: Catalog,
-    entries: Vec<Entry>,
-}
-
-impl Default for CachedUnreadLog {
-    fn default() -> Self {
-        Self { next_seq: 1, catalog: Catalog::default(), entries: Vec::new() }
-    }
-}
-
-impl CachedUnreadLog {
-    fn approx_bytes(&self) -> u64 {
-        std::mem::size_of::<Self>() as u64
-            + self.catalog.approx_bytes()
-            + (self.entries.capacity() * std::mem::size_of::<Entry>()) as u64
-    }
-}
-
-fn unread_log_cache() -> &'static IncrementalCache<CachedUnreadLog> {
-    static CACHE: OnceLock<IncrementalCache<CachedUnreadLog>> = OnceLock::new();
-    CACHE.get_or_init(|| {
-        IncrementalCache::new(
-            UNREAD_LOG_CACHE_CAP,
-            "land.unread_book.log",
-            "unread_book.rs:UNREAD_LOG_CACHE",
-            "unread_book.rs:UNREAD_LOG_CACHE_CAP",
-            CachedUnreadLog::approx_bytes,
-        )
-    })
-}
-
-fn keeps_for_unread(event: &Event) -> bool {
-    matches!(event, Event::Reading { .. } | Event::ReadingOver { .. } | Event::ReadAfter { .. } | Event::Read { .. } | Event::Landed(_))
-}
-
 fn scan_whole_lines(
     path: &Path,
     file: &mut File,
@@ -103,39 +66,11 @@ fn scan_whole_lines(
     Ok(())
 }
 
-fn unread_log_entries(log_path: &Path) -> Result<Vec<Entry>, Fault> {
-    if log_path.extension().is_some_and(|x| x == "zst") {
-        return Ok(crate::log::read(log_path)?.into_iter().filter(|e| keeps_for_unread(&e.event)).collect());
-    }
-    unread_log_cache().read(
-        log_path,
-        |file, read_to, state| {
-            scan_whole_lines(log_path, file, read_to, |line, from| {
-                let n = state.next_seq;
-                let (seq, entry) = match log::whole(line, &state.catalog, &mut log::stops) {
-                    Err(_) if line.contains(&0) && log::in_one_write(from) => return Ok(false),
-                    res => res.map_err(|e| Fault(format!("{}: line {n}: {e}", log_path.display())))?,
-                };
-                if seq != n {
-                    return Err(Fault(format!("{}: line {n} holds entry {seq}", log_path.display())));
-                }
-                if let Some(entry) = entry {
-                    if let Event::Listed { reads, gone, .. } = &entry.event {
-                        state.catalog.observe_listed(reads, gone);
-                    }
-                    if keeps_for_unread(&entry.event) {
-                        state.entries.push(entry);
-                    }
-                }
-                state.next_seq += 1;
-                Ok(true)
-            })
-        },
-        |state| state.entries.clone(),
-    )
+pub(crate) fn unread_log_entries(log_path: &Path) -> Result<Vec<Entry>, Fault> {
+    crate::heads::unread_entries(log_path)
 }
 
-type LastCounted = (u64, usize, usize, Option<u64>, Option<u64>, Option<(usize, usize)>);
+type LastCounted = (u64, usize, usize, Option<u64>, Option<u64>, Option<(usize, usize)>, Option<(usize, usize, usize, usize)>);
 
 #[derive(Default)]
 struct CachedLastCounted {
@@ -177,8 +112,8 @@ fn scan_last_counted(path: &Path) -> Result<Option<LastCounted>, Fault> {
         path,
         |file, read_to, state| {
             scan_unread_rows(path, file, read_to, &mut state.lines, |row| {
-                if let Row::Counted { at_ms, unread, first, oldest_ms, oldest_first_ms, read_bare } = row {
-                    state.counted = Some((at_ms, unread, first, oldest_ms, oldest_first_ms, read_bare));
+                if let Row::Counted { at_ms, unread, first, oldest_ms, oldest_first_ms, read_bare, sample } = row {
+                    state.counted = Some((at_ms, unread, first, oldest_ms, oldest_first_ms, read_bare, sample));
                 }
             })
         },
@@ -248,9 +183,10 @@ pub fn last(log: &Path, now_ms: u64) -> String {
     }
     match scan_last_counted(&path) {
         Err(Fault(why)) => format!("RED: what is unread is not known: {why}"),
-        // Only the first rank is shown: nobody owes a read of the rest, and a total would be read as a debt.
+        // Only the first rank is owed, with the day's sample beside it: nobody owes a read of the rest, and a
+        // total would be read as a debt.
         Ok(counted) => counted
-            .map_or("RED: what is unread was never counted whole".into(), |(at_ms, _unread, first, _oldest_ms, oldest_first_ms, read_bare)| {
+            .map_or("RED: what is unread was never counted whole".into(), |(at_ms, _unread, first, _oldest_ms, oldest_first_ms, read_bare, sample)| {
                 let min = |ms: u64| now_ms.saturating_sub(ms) / 60_000;
                 // The age of the oldest of the first rank, and only of it: a record from before holds none.
                 let oldest = if first == 0 {
@@ -260,14 +196,16 @@ pub fn last(log: &Path, now_ms: u64) -> String {
                 };
                 let still = if min(at_ms) >= 60 { "RED: nobody counts: " } else { "" };
                 let read = read_bare.map_or(String::new(), |(read, bare)| format!("; read in time {read}, of them bare {bare}"));
-                format!("{still}{first} changes of the first rank unread by another family{oldest}{read}; counted {} min ago", min(at_ms))
+                let drawn = sample.map_or(String::new(), |(t, tu, y, yu)| format!("; sample today {t} ({tu} unread), yesterday {y} ({yu} unread)"));
+                let list = if first == 0 { "" } else { "; list: fleet land unread" };
+                format!("{still}{first} changes of the first rank unread by another family{oldest}{read}{drawn}; counted {} min ago{list}", min(at_ms))
             }),
     }
 }
 
 impl<'a> Book<'a> {
-    /// Opens the record and brings it up to main.
-    pub fn open(s: &'a Settings, log: &Path, now_ms: u64) -> Result<Self, Fault> {
+    /// Opens the record and brings it up to main. `project` names the draw of the day's sample.
+    pub fn open(s: &'a Settings, log: &Path, project: &str, now_ms: u64) -> Result<Self, Fault> {
         let path = of(log);
         let lock = LockGuard::exclusive_until(&path.with_extension("lock"), Instant::now() + LOCK_WALL, Duration::from_millis(200)).map_err(at(&path))?;
         let (file, mut rows) = opened(&path)?;
@@ -289,7 +227,10 @@ impl<'a> Book<'a> {
                 let (first, oldest_first_ms) = (of_rank.len(), of_rank.iter().map(|c| c.came_ms).min());
                 let oldest_ms = count.unread.iter().map(|c| c.came_ms).min();
                 let read_bare = Some((count.in_time, count.bare));
-                book.put(vec![Row::Counted { at_ms: now_ms, unread: count.unread.len(), first, oldest_ms, oldest_first_ms, read_bare }])?;
+                let sample = unread::sample(&count, s, project, now_ms);
+                let unread_of = |of: &[&unread::Landing]| of.iter().filter(|l| !l.read).count();
+                let sample = (s.sample_a_day > 0).then(|| (sample.today.len(), unread_of(&sample.today), sample.yesterday.len(), unread_of(&sample.yesterday)));
+                book.put(vec![Row::Counted { at_ms: now_ms, unread: count.unread.len(), first, oldest_ms, oldest_first_ms, read_bare, sample }])?;
             }
         }
         Ok(book)
@@ -377,9 +318,11 @@ impl<'a> Book<'a> {
         // One that no head of this clone's memory explains is counted when a later head does.
         let new: Vec<&str> = listed.lines().map(|l| l.split(' ').next().unwrap_or(l)).filter(|id| !known.contains(id) && came.contains_key(id)).collect();
         self.missing = new.len();
+        let landed = |e: &Entry| if let Event::Landed(l) = &e.event { Some((l.place.commit.to_string(), l.author.clone())) } else { None };
+        let by: HashMap<String, String> = self.log.iter().filter_map(landed).collect();
         for some in new.chunks(self.s.at_once.max(1)) {
             let text = self.git(&["log", "--no-walk=unsorted", "--stdin", "--no-show-signature", "--no-renames", "--remerge-diff", "--numstat", COMMIT], Some(&(some.join("\n") + "\n")))?;
-            let rows = text.split('\x01').skip(1).map(|t| commit(t, &came).map(Row::Commit)).collect::<Result<Vec<_>, _>>()?;
+            let rows = text.split('\x01').skip(1).map(|t| commit(t, &came, &by).map(Row::Commit)).collect::<Result<Vec<_>, _>>()?;
             if rows.len() != some.len() {
                 return Err(Fault(format!("git told {} of {} commits", rows.len(), some.len())));
             }
@@ -504,7 +447,8 @@ fn since(marks: &[Row], file: &Path, mut each: impl FnMut(&str)) -> Result<Optio
 
 const COMMIT: &str = "--format=%x01%H%x02%P%x02%at%x02%(trailers:key=Fleet-Seat,valueonly,separator=%x2C)%x02%s%x02%b%x03";
 
-fn commit(text: &str, came: &HashMap<&str, u64>) -> Result<Commit, Fault> {
+/// `by` is whose each landing of the log is: the one commit of a squashed change keeps no trailer of its author's.
+fn commit(text: &str, came: &HashMap<&str, u64>, by: &HashMap<String, String>) -> Result<Commit, Fault> {
     let torn = || Fault(format!("git told a commit that does not read: {:?}", text.chars().take(80).collect::<String>()));
     let (head, files) = text.split_once('\x03').ok_or_else(torn)?;
     let [id, up, written, seat, subject, body] = head.splitn(6, '\x02').collect::<Vec<_>>()[..] else { return Err(torn()) };
@@ -521,7 +465,7 @@ fn commit(text: &str, came: &HashMap<&str, u64>) -> Result<Commit, Fault> {
         id: oid(id)?,
         parents: up.split_whitespace().map(oid).collect::<Result<_, _>>()?,
         came_ms: came.get(id).copied().ok_or_else(torn)?,
-        seat: seat.rsplit(',').next().unwrap_or_default().trim().to_owned(),
+        seat: Some(seat.rsplit(',').next().unwrap_or_default().trim()).filter(|s| !s.is_empty()).map(str::to_owned).or_else(|| squash::line(body).and_then(|(_, tip)| tip).and_then(|_| by.get(id).cloned())).unwrap_or_default(),
         subject: subject.to_owned(),
         written: written.parse().map_err(|_| torn())?,
         files: files.collect(),
@@ -617,6 +561,17 @@ mod tests {
     use super::*;
     use crate::kinds::{Answer, ChangeId, Check, Landed, Place, Proof, TestId, Touched};
     use crate::log::{Log, Rows};
+
+    // danger: false-green: a seat of the author's own family is given a squashed change to read, and its reading counts
+    #[test]
+    fn a_squash_landing_is_its_authors_by_the_log() {
+        let id = "a".repeat(40);
+        let came = HashMap::from([(id.as_str(), 1)]);
+        let by = HashMap::from([(id.clone(), "ann".to_owned())]);
+        let seat = |record: &str| commit(&format!("{id}\x02\x021\x02\x02Count\x02Why.\n\nLand-Record: {record}\x03"), &came, &by).unwrap().seat;
+        // A commit that takes a change out has no tip, and is nobody's to have written.
+        assert_eq!((seat(&format!("2 {id}")), seat("2")), ("ann".into(), String::new()));
+    }
 
     // danger: false-green: a typed line is counted as a reading of the code, or a reading with its finding as typed
     #[test]

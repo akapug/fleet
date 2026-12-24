@@ -646,7 +646,7 @@ pub fn read_only_row(row: &Map<String, Value>) -> bool {
 }
 
 /// Whether a task row is tagged as independent read/eval/batch work suitable for prioritizing during
-/// end-of-cycle API-credit drain: any ref in (`needs:read-only`, `api-drain`, `helper-pool`) or any
+/// end-of-cycle API-credit drain: any ref in (`needs:read-only`, `api-drain`) or any
 /// label in (`read-only`, `api-drain`), matched case-insensitively after trimming.
 fn is_drain_priority_row<R: RowFields>(row: &R) -> bool {
     let has_ref = row
@@ -659,7 +659,6 @@ fn is_drain_priority_row<R: RowFields>(row: &R) -> bool {
             let t = r.trim();
             t.eq_ignore_ascii_case("needs:read-only")
                 || t.eq_ignore_ascii_case("api-drain")
-                || t.eq_ignore_ascii_case("helper-pool")
         });
     if has_ref {
         return true;
@@ -758,6 +757,8 @@ struct HeldRow {
 #[derive(Clone, Debug, Default)]
 pub struct IdleIndex {
     held: BTreeMap<String, usize>,
+    /// How many of `held` a live stand-down holds.
+    stood_down: BTreeMap<String, usize>,
     unstarted: BTreeMap<String, Vec<HeldRow>>,
     free: BTreeMap<String, Vec<FreeRow>>,
     stale: BTreeMap<String, Vec<(usize, f64, String, String)>>,
@@ -766,23 +767,25 @@ pub struct IdleIndex {
 impl IdleIndex {
     pub fn build(rows: &BTreeMap<String, Value>, include_stale: bool) -> Self {
         let empty = BTreeMap::new();
-        Self::build_from_with(rows.iter(), include_stale, &empty, |a, b| a == b)
+        Self::build_from_with(rows.iter(), include_stale, &empty, |a, b| a == b, |_| false)
     }
 
-    pub fn build_maps<R: std::borrow::Borrow<Map<String, Value>>>(rows: &BTreeMap<String, R>, include_stale: bool) -> Self {
+    /// Build over map rows with `stood_down` naming the ids held by a live stand-down (so no caller builds an owed index
+    /// without answering it; cached clock-free callers use [`Self::build_maps_resolved`] and filter at wake time).
+    pub fn build_maps<R: std::borrow::Borrow<Map<String, Value>>>(rows: &BTreeMap<String, R>, include_stale: bool, stood_down: impl Fn(&str) -> bool) -> Self {
         let empty = BTreeMap::new();
-        Self::build_from_with(rows.iter().map(|(id, row)| (id, row.borrow())), include_stale, &empty, |a, b| a == b)
+        Self::build_from_with(rows.iter().map(|(id, row)| (id, row.borrow())), include_stale, &empty, |a, b| a == b, stood_down)
     }
 
     /// [`Self::build_maps`] with rename-lineage seat aliases and project alias matching for
-    /// close-proposal confirmation checks.
+    /// close-proposal confirmation checks (clock-free for cached callers that filter timed holds at wake time).
     pub fn build_maps_resolved<R: std::borrow::Borrow<Map<String, Value>>>(
         rows: &BTreeMap<String, R>,
         include_stale: bool,
         seat_aliases: &BTreeMap<String, String>,
         same_project: impl FnMut(&str, &str) -> bool,
     ) -> Self {
-        Self::build_from_with(rows.iter().map(|(id, row)| (id, row.borrow())), include_stale, seat_aliases, same_project)
+        Self::build_from_with(rows.iter().map(|(id, row)| (id, row.borrow())), include_stale, seat_aliases, same_project, |_| false)
     }
 
     fn build_from_with<'a, R: RowFields + 'a>(
@@ -790,6 +793,7 @@ impl IdleIndex {
         include_stale: bool,
         seat_aliases: &BTreeMap<String, String>,
         mut same_project: impl FnMut(&str, &str) -> bool,
+        stood_down: impl Fn(&str) -> bool,
     ) -> Self {
         let mut idx = Self::default();
         for (rid, row) in rows {
@@ -811,11 +815,21 @@ impl IdleIndex {
                     carried = true;
                 }
             }
+            let is_stood_down = stood_down(rid);
+            let mut hold = |seat: &str| {
+                *idx.held.entry(seat.to_owned()).or_insert(0) += 1;
+                if is_stood_down {
+                    *idx.stood_down.entry(seat.to_owned()).or_insert(0) += 1;
+                }
+            };
             for s in &marks {
-                *idx.held.entry(s.clone()).or_insert(0) += 1;
+                hold(s);
+            }
+            if let Some(mine) = owner.as_ref().map(|own| own.to_lowercase()).filter(|mine| !marks.contains(mine)) {
+                hold(&mine);
             }
             let needs_offer_check = (st == "open" && !carried) || owner.is_none() || include_stale;
-            let blocked = needs_offer_check && (has_active_blocker(row) || has_blocked_marker(row));
+            let blocked = is_stood_down || (needs_offer_check && (has_active_blocker(row) || has_blocked_marker(row)));
             if st == "open" && !carried && !blocked {
                 let project = row.field("project").and_then(Value::as_str).filter(|p| !p.is_empty());
                 let mut actionable = |seat: &str| {
@@ -845,9 +859,6 @@ impl IdleIndex {
             }
             if let Some(own) = owner {
                 let mine = own.to_lowercase();
-                if !marks.contains(&mine) {
-                    *idx.held.entry(mine.clone()).or_insert(0) += 1;
-                }
                 if include_stale && !blocked {
                     let only_self = marks.is_empty() || (marks.len() == 1 && marks.contains(&mine));
                     if let Some(scope) = row.field("project").and_then(Value::as_str).filter(|s| !s.is_empty()) {
@@ -951,12 +962,19 @@ impl IdleIndex {
         sc.into_iter().flatten().filter(|e| e.marks.iter().any(|m| live(m))).map(|e| e.rid.clone()).collect()
     }
 
+    /// Whether `seat` holds a row it is owed work on now: one no live stand-down holds.
+    pub fn owes(&self, seat: &str) -> bool {
+        let want = seat.to_lowercase();
+        let count = |of: &BTreeMap<String, usize>| of.get(&want).copied().unwrap_or(0);
+        count(&self.held) > count(&self.stood_down)
+    }
+
     pub fn unclaimed(&self, seat: &str, limit: usize, project: Option<&str>) -> (usize, Vec<String>) {
         self.unclaimed_with_drain(seat, limit, project, false)
     }
 
     /// Unclaimed candidate rows for `seat`: when `drain_priority` is true, rows carrying independent
-    /// read/eval/batch tags (`needs:read-only`, `api-drain`, `helper-pool`, or label `read-only` /
+    /// read/eval/batch tags (`needs:read-only`, `api-drain`, or label `read-only` /
     /// `api-drain`) rank before ordinary stateful build rows, preserving `(filed_at, id)` tie-break
     /// within each bucket. When `drain_priority` is false, matches `unclaimed` byte-for-byte.
     pub fn unclaimed_with_drain(
@@ -1357,8 +1375,8 @@ mod idle_index_build_maps_tests {
 
         for include_stale in [false, true] {
             let from_values = IdleIndex::build(&value_rows, include_stale);
-            let from_maps = IdleIndex::build_maps(&shared, include_stale);
-            let from_arcs = IdleIndex::build_maps(&arc_rows, include_stale);
+            let from_maps = IdleIndex::build_maps(&shared, include_stale, |_| false);
+            let from_arcs = IdleIndex::build_maps(&arc_rows, include_stale, |_| false);
             for seat in ["alice", "bob", "carol", "dave", "eve", "idle-worker"] {
                 for proj in [Some("alpha"), Some("beta"), Some("gamma"), None] {
                     assert_eq!(

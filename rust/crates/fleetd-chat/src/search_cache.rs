@@ -11,14 +11,14 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 const PROBE_BYTES: u64 = 64;
 const MAX_HELD_ROOMS: usize = 1024;
-const MAX_HELD_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_HELD_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_ROOM_BYTES: u64 = 24 * 1024 * 1024;
 const CHUNK_RAW_TARGET: usize = 64 * 1024;
 const CHUNK_SYNC_SEAL_MIN: usize = 8 * 1024;
@@ -321,6 +321,7 @@ struct HeldSearchRoom {
     dev: u64,
     ino: u64,
     len: u64,
+    settled_stamp: Option<crate::statkey::Stamp>,
     line_cap: u64,
     probe: Vec<u8>,
     rows: Vec<CachedRow>,
@@ -345,6 +346,7 @@ impl HeldSearchRoom {
             dev,
             ino,
             len: 0,
+            settled_stamp: None,
             line_cap,
             probe: Vec::new(),
             rows: Vec::new(),
@@ -739,9 +741,7 @@ fn scan_row_range(
 pub(crate) fn search_room_cached(
     file: &File,
     path: &Path,
-    dev: u64,
-    ino: u64,
-    size: u64,
+    meta: &std::fs::Metadata,
     name: &str,
     lowered: &str,
     seat: Option<&str>,
@@ -752,6 +752,8 @@ pub(crate) fn search_room_cached(
     hits: &mut NewestHits,
     faults: &mut Vec<String>,
 ) -> CacheSearchOutcome {
+    let (dev, ino, size) = (meta.dev(), meta.ino(), meta.len());
+    let settled_stamp = crate::statkey::checked_stamp_of(meta).filter(|&s| crate::statkey::is_settled(s));
     let slot = {
         let mut all = hold().lock().unwrap_or_else(|e| e.into_inner());
         all.tick += 1;
@@ -766,10 +768,11 @@ pub(crate) fn search_room_cached(
     let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
     let key_bytes = path.as_os_str().len() as u64;
     let kept = guard.take().filter(|h| {
-        (h.dev, h.ino) == (dev, ino)
-            && h.line_cap == line_cap
-            && h.len <= size
-            && file_probe(file, h.len).as_ref() == Some(&h.probe)
+        h.line_cap == line_cap
+            && ((settled_stamp.is_some() && h.settled_stamp == settled_stamp && h.len == size)
+                || ((h.dev, h.ino) == (dev, ino)
+                    && h.len <= size
+                    && file_probe(file, h.len).as_ref() == Some(&h.probe)))
     });
     let spill_path = spill_dir.map(|dir| spill_file_path(dir, path));
     let mut h = kept.unwrap_or_else(|| {
@@ -1010,6 +1013,7 @@ pub(crate) fn search_room_cached(
         faults.push(format!("{name} (torn-rows)"));
     }
 
+    h.settled_stamp = if h.len == size { settled_stamp } else { None };
     let kept_bytes = h.heap_bytes;
     let fits = kept_bytes <= MAX_ROOM_BYTES;
     *guard = fits.then_some(h);
@@ -1062,7 +1066,6 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::io::Write;
-    use std::os::unix::fs::MetadataExt;
     use std::time::Duration;
 
     #[test]
@@ -1171,9 +1174,7 @@ mod tests {
             let outcome = search_room_cached(
                 &file,
                 &path,
-                meta.dev(),
-                meta.ino(),
-                meta.len(),
+                &meta,
                 "room",
                 &pat.to_lowercase(),
                 seat,
@@ -1374,9 +1375,7 @@ mod tests {
             let outcome = search_room_cached(
                 &file,
                 &path,
-                meta.dev(),
-                meta.ino(),
-                meta.len(),
+                &meta,
                 "huge-room",
                 &pat.to_lowercase(),
                 seat,

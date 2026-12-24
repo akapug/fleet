@@ -200,6 +200,9 @@ func ownerDoorURL(table *routeTable) (string, error) {
 		return "", err
 	}
 	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return "", fmt.Errorf("there is no owner's door: with console.enabled=false fleetd opens none; else start fleetd")
+	}
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
 		return "", fmt.Errorf("ownerweb.json must be a private regular file; start the owner's door")
 	}

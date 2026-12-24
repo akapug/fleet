@@ -1,20 +1,18 @@
-//! Typed store read, lifecycle, standing, and report verbs:
-//! `list`, `get`, `counts`, `pinned`, `resolve`, `add`, `confirm`, `revise`, `evidence`,
-//! `supersede`, `retire`, `retract`, `lint`, `doctor`, `backup`.
+//! Typed store write-side verbs the `fleet store` commands drive: `add` (with its capture replay),
+//! `resolve`, `lint`, `doctor`, and the entry-mutation core. The read verbs (`list`, `get`, `counts`,
+//! `pinned`) and the lifecycle verbs (`confirm`, `revise`, `evidence`, `supersede`, `retire`,
+//! `retract`) live in `store_cmd_read`/`store_cmd_write`, which is where the served commands run.
 
 use crate::store_act;
-use crate::store_cmd_read::merge_csv;
 use crate::store_jit;
 use crate::store_model::{
     act_route, cells, expired, gate_ids, host_generic_words, load_all_rows, lock_dir, parse_entry,
     publish_entry, read_host_generic_words, routes, scoped_roots, scoped_walk, slug, split_gate,
     unfuse_keywords, valid_type, write_entry_cas, Fence, Generic, StoreEntry, WriteError,
-    STATUS_DELETE_ELIGIBLE, STATUS_LIVE, STATUS_PROVISIONAL, STATUS_RETIRED, STATUS_RETRACTED,
-    STATUS_SUPERSEDED, TYPE_ORDER,
+    STATUS_DELETE_ELIGIBLE, STATUS_LIVE, STATUS_PROVISIONAL,
 };
 use crate::store_resolve::{self, Census, Lane};
 use crate::time;
-use fleetd_infra::crypto;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -25,32 +23,6 @@ use std::time::{Duration, Instant};
 fn read_regular_utf8(path: &Path) -> io::Result<String> {
     String::from_utf8(fleetd_infra::fs::read_regular(path)?)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
-}
-
-/// Filter parameters for `list`.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct ListFilter {
-    pub entry_type: Option<String>,
-    pub status: Option<String>,
-    pub project: Option<String>,
-    pub include_expired: bool,
-    pub include_dormant: bool,
-}
-
-/// Summary counts by type and status.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StoreCounts {
-    pub total: usize,
-    pub by_type: BTreeMap<String, usize>,
-    pub by_status: BTreeMap<String, usize>,
-}
-
-/// Output of `pinned`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct PinnedReport {
-    pub entries: Vec<StoreEntry>,
-    pub count: usize,
-    pub total_bytes: usize,
 }
 
 /// Request to add a new store entry.
@@ -69,19 +41,6 @@ pub struct AddRequest {
     pub project: Option<String>,
     pub valid_until: String,
     pub body: String,
-}
-
-/// Request to revise an existing store entry.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct ReviseRequest {
-    pub statement: Option<String>,
-    pub keywords: Option<String>,
-    pub gloss: Option<String>,
-    pub gates: Option<String>,
-    pub load_class: Option<String>,
-    pub valid_until: Option<String>,
-    pub body: Option<String>,
-    pub expected_sha256: Option<String>,
 }
 
 /// Lint issue discovered in a store entry.
@@ -151,81 +110,9 @@ impl From<WriteError> for VerbError {
     }
 }
 
-/// `store list`: list merged entries with optional filters.
-/// When filtering to active statuses (`live`/`provisional`), superseded rows are excluded to match
-/// injection and `fleet store list`.
-pub fn list(state_root: &Path, filter: &ListFilter, now: f64) -> Vec<StoreEntry> {
-    let rows = load_all_rows(state_root, filter.project.as_deref(), now);
-    let active_only = filter
-        .status
-        .as_deref()
-        .is_some_and(|s| matches!(s, STATUS_LIVE | STATUS_PROVISIONAL));
-    let superseded = if active_only {
-        store_resolve::superseded_row_indices(&rows, filter.project.as_deref(), now)
-    } else {
-        HashSet::new()
-    };
-    rows.into_iter()
-        .enumerate()
-        .filter(|(i, e)| {
-            (!active_only || !superseded.contains(i))
-                && filter.entry_type.as_deref().is_none_or(|t| e.entry_type == t)
-                && filter.status.as_deref().is_none_or(|s| e.status == s)
-                && (filter.include_expired || !expired(e, now))
-                && (filter.include_dormant || e.load_class != "dormant")
-        })
-        .map(|(_, e)| e)
-        .collect()
-}
-
-/// `store get <id|type:id>`: resolve a single entry by exact id, slug, or `type:id`.
-pub fn get(state_root: &Path, query: &str, project: Option<&str>, now: f64) -> Option<StoreEntry> {
-    let (want_type, want_slug) = split_gate(query);
-    load_all_rows(state_root, project, now)
-        .into_iter()
-        .filter(|e| e.slug == want_slug && want_type.is_none_or(|t| e.entry_type == t))
-        .min_by_key(|e| TYPE_ORDER.iter().position(|t| *t == e.entry_type).unwrap_or(TYPE_ORDER.len()))
-}
-
-/// `store counts`: tally entries by type and status.
-pub fn counts(state_root: &Path, project: Option<&str>, now: f64) -> StoreCounts {
-    let rows = load_all_rows(state_root, project, now);
-    let mut out = StoreCounts { total: rows.len(), ..Default::default() };
-    for e in rows {
-        *out.by_type.entry(e.entry_type).or_insert(0) += 1;
-        *out.by_status.entry(e.status).or_insert(0) += 1;
-    }
-    out
-}
-
-/// `store pinned`: return pinned or `load_class: always` live entries with byte stats.
-pub fn pinned(state_root: &Path, project: Option<&str>, now: f64) -> PinnedReport {
-    let rows = load_all_rows(state_root, project, now);
-    let superseded = store_resolve::superseded_row_indices(&rows, project, now);
-    let entries: Vec<StoreEntry> = rows
-        .into_iter()
-        .enumerate()
-        .filter(|(i, e)| {
-            !superseded.contains(i)
-                && matches!(e.status.as_str(), STATUS_LIVE | STATUS_PROVISIONAL)
-                && !expired(e, now)
-                && (e.pin || e.load_class == "always")
-        })
-        .map(|(_, e)| e)
-        .collect();
-    let total_bytes = entries.iter().map(|e| e.whisper_line().len()).sum();
-    let count = entries.len();
-    PinnedReport { entries, count, total_bytes }
-}
-
 /// `store resolve`: prompt probe resolution through the stat-keyed JIT lane.
 pub fn resolve(state_root: &Path, prompt: &str, project: Option<&str>, cap: usize, now: f64) -> Vec<(StoreEntry, f64)> {
     store_jit::resolve_prompt_scored_at(state_root, prompt, project, now, cap)
-}
-
-/// `store add`: create a new entry with CAS (must not already exist) and oracle re-parse.
-pub fn add(state_root: &Path, req: AddRequest, now: f64) -> Result<(StoreEntry, String), VerbError> {
-    add_captured(state_root, req, &Capture::default(), now).map(|(e, sha, _)| (e, sha))
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -353,16 +240,6 @@ fn capture_replay(
         }
     }
     Ok(CaptureReceipt { fires: capture.fires.len(), quiet: capture.quiet.len() })
-}
-
-/// `store add` with its capture replay: nothing is written unless every case holds.
-pub fn add_captured(
-    state_root: &Path,
-    req: AddRequest,
-    capture: &Capture,
-    now: f64,
-) -> Result<(StoreEntry, String, CaptureReceipt), VerbError> {
-    add_captured_with_options(state_root, req, capture, &[], false, now)
 }
 
 /// `store add` with capture replay, write-time supersession links, and explicit `force_new` opt-out
@@ -518,230 +395,44 @@ pub fn add_captured_with_options(
             if !store_resolve::should_tombstone_target(&entry, old) {
                 continue;
             }
-            let typed = format!("{}:{}", old.entry_type, old.id);
-            mutate_entry(state_root, &typed, req.project.as_deref(), None, now, |e| {
-                e.status = STATUS_DELETE_ELIGIBLE.to_string();
-                e.superseded_by = entry.id.clone();
-                e.display.replaced_by = entry.id.clone();
-                Ok(())
+            // The tombstone writes through the same fence-and-one-read the add itself uses: the row
+            // that is edited and the hash the CAS judges are the same bytes, and no fenced writer can
+            // land between that read and this write.
+            let root = scoped_roots(state_root, &BTreeMap::new(), req.project.as_deref())
+                .into_iter()
+                .find(|r| r.name == old.source_root)
+                .ok_or_else(|| {
+                    VerbError::NotFound(format!(
+                        "superseded target {}: root {} not in this lens",
+                        old.id, old.source_root
+                    ))
+                })?;
+            let dir = old
+                .path
+                .parent()
+                .ok_or_else(|| VerbError::InvalidArg(format!("superseded target {} has no directory", old.id)))?;
+            let fence = Fence::of(state_root);
+            let _lock = lock_dir(dir, fence)?;
+            let bytes = fleetd_infra::fs::read_regular(&old.path).map_err(|e| {
+                if e.kind() == io::ErrorKind::NotFound {
+                    VerbError::NotFound(format!("superseded target {}: {e}", old.id))
+                } else {
+                    VerbError::Refused(format!("superseded target {} unreadable: {e}", old.id))
+                }
             })?;
+            let text = String::from_utf8(bytes)
+                .map_err(|e| VerbError::InvalidArg(format!("superseded target {}: {e}", old.id)))?;
+            let mut old_entry = parse_entry(&old.path, &text, &root)
+                .ok_or_else(|| VerbError::InvalidArg(format!("superseded target {} no longer parses", old.id)))?;
+            old_entry.status = STATUS_DELETE_ELIGIBLE.to_string();
+            old_entry.superseded_by = entry.id.clone();
+            old_entry.display.replaced_by = entry.id.clone();
+            old_entry.last_updated = time::iso_utc(now).unwrap_or_default();
+            // Written back where it was read: a legacy `prem-` file or a flat adopted root keeps its own path.
+            publish_entry(&old.path, &old_entry, &root, fence)?;
         }
     }
     Ok((entry, digest, receipt))
-}
-
-fn mutate_entry<F>(
-    state_root: &Path,
-    query: &str,
-    project: Option<&str>,
-    expected_sha256: Option<&str>,
-    now: f64,
-    f: F,
-) -> Result<(StoreEntry, String), VerbError>
-where
-    F: FnOnce(&mut StoreEntry) -> Result<(), VerbError>,
-{
-    let found = get(state_root, query, project, now)
-        .ok_or_else(|| VerbError::NotFound(format!("entry {query} not found")))?;
-    let path = found.path.clone();
-    let root = scoped_roots(state_root, &BTreeMap::new(), project)
-        .into_iter()
-        .find(|r| r.name == found.source_root)
-        .ok_or_else(|| {
-            VerbError::NotFound(format!(
-                "entry {query}: root {} not in this lens",
-                found.source_root
-            ))
-        })?;
-    let dir = path
-        .parent()
-        .ok_or_else(|| VerbError::InvalidArg(format!("entry {query} has no directory")))?;
-    // The fence first, then ONE read: the row that is edited and the hash the CAS judges are the same bytes,
-    // and no fenced writer can land between that read and this write.
-    let fence = Fence::of(state_root);
-    let _lock = lock_dir(dir, fence)?;
-    let bytes = fleetd_infra::fs::read_regular(&path).map_err(|e| {
-        if e.kind() == io::ErrorKind::NotFound { VerbError::NotFound(format!("entry {query}: {e}")) }
-        else { VerbError::Refused(format!("entry {query} unreadable: {e}")) }
-    })?;
-    let current_sha = crypto::sha256_hex(&bytes);
-    if let Some(expected) = expected_sha256 {
-        if expected != current_sha {
-            return Err(VerbError::Write(WriteError::CasMismatch {
-                expected: expected.to_string(),
-                actual: current_sha,
-            }));
-        }
-    }
-    let text = String::from_utf8(bytes)
-        .map_err(|e| VerbError::InvalidArg(format!("entry {query}: {e}")))?;
-    let mut entry = parse_entry(&path, &text, &root)
-        .ok_or_else(|| VerbError::InvalidArg(format!("entry {query} no longer parses")))?;
-    f(&mut entry)?;
-    entry.last_updated = time::iso_utc(now).unwrap_or_default();
-    // Written back where it was read: a legacy `prem-` file or a flat adopted root keeps its own path.
-    let digest = publish_entry(&path, &entry, &root, fence)?;
-    Ok((entry, digest))
-}
-
-/// `store confirm`: promote provisional -> live and bump confidence, tombstoning any live
-/// entries named in `supersedes` so only the newly confirmed rule stays in force.
-pub fn confirm(state_root: &Path, query: &str, project: Option<&str>, now: f64) -> Result<(StoreEntry, String), VerbError> {
-    let (confirmed, digest) = mutate_entry(state_root, query, project, None, now, |e| {
-        if e.status == STATUS_RETRACTED || e.status == STATUS_RETIRED {
-            return Err(VerbError::InvalidArg(format!("cannot confirm {} entry", e.status)));
-        }
-        e.status = STATUS_LIVE.to_string();
-        e.confidence = (e.confidence + 0.05).min(1.0);
-        Ok(())
-    })?;
-    for (want_type, target_slug) in store_resolve::parse_supersedes_refs(&confirmed.display.supersedes) {
-        let target_query = want_type.map_or_else(|| target_slug.clone(), |t| format!("{t}:{target_slug}"));
-        if let Some(old) = get(state_root, &target_query, project, now) {
-            if store_resolve::should_tombstone_target(&confirmed, &old)
-                && !(old.entry_type == confirmed.entry_type && old.slug == confirmed.slug)
-                && matches!(old.status.as_str(), STATUS_LIVE | STATUS_PROVISIONAL)
-            {
-                let typed = format!("{}:{}", old.entry_type, old.id);
-                mutate_entry(state_root, &typed, project, None, now, |e| {
-                    e.status = STATUS_DELETE_ELIGIBLE.to_string();
-                    e.superseded_by = confirmed.id.clone();
-                    e.display.replaced_by = confirmed.id.clone();
-                    Ok(())
-                })?;
-            }
-        }
-    }
-    Ok((confirmed, digest))
-}
-
-/// `store revise`: update statement, keywords, gloss, gates, load_class, valid_until, or body.
-pub fn revise(
-    state_root: &Path,
-    query: &str,
-    project: Option<&str>,
-    req: ReviseRequest,
-    now: f64,
-) -> Result<(StoreEntry, String), VerbError> {
-    mutate_entry(state_root, query, project, req.expected_sha256.as_deref(), now, |e| {
-        if let Some(stmt) = req.statement {
-            let trimmed = stmt.trim();
-            if trimmed.is_empty() {
-                return Err(VerbError::InvalidArg("statement cannot be empty".into()));
-            }
-            e.statement = trimmed.to_string();
-            if e.entry_type == "heuristic" {
-                e.moves = e.statement.clone();
-            }
-        }
-        if let Some(kw) = req.keywords { e.keywords = kw.trim().to_string(); }
-        if let Some(gloss) = req.gloss { e.gloss = gloss.trim().to_string(); }
-        if let Some(gates) = req.gates { e.gates = gates.trim().to_string(); }
-        if let Some(lc) = req.load_class {
-            if !matches!(lc.as_str(), "always" | "jit" | "dormant") {
-                return Err(VerbError::InvalidArg(format!("invalid load_class: {lc}")));
-            }
-            e.load_class = lc;
-        }
-        if let Some(vu) = req.valid_until {
-            if !vu.trim().is_empty() && time::iso_epoch(&vu).is_none() {
-                return Err(VerbError::InvalidArg(format!("invalid valid_until: {vu}")));
-            }
-            e.valid_until = vu.trim().to_string();
-        }
-        if let Some(body) = req.body { e.body = body; }
-        Ok(())
-    })
-}
-
-/// `store evidence`: attach an evidence citation and nudge confidence upward.
-pub fn evidence(
-    state_root: &Path,
-    query: &str,
-    project: Option<&str>,
-    citation: &str,
-    now: f64,
-) -> Result<(StoreEntry, String), VerbError> {
-    if citation.trim().is_empty() {
-        return Err(VerbError::InvalidArg("evidence citation must not be empty".into()));
-    }
-    let is_routing_cap = crate::store_settings::routing_confidence_cap(state_root);
-    mutate_entry(state_root, query, project, None, now, |e| {
-        e.evidence.push(citation.trim().to_string());
-        let raw_next = (e.confidence + 0.03).min(1.0);
-        e.confidence = if e.entry_type == "prior"
-            && crate::store_settings::is_routing_prior(state_root, &e.statement, &e.keywords)
-        {
-            // A routing/capacity prior is never raised above the cap; one already past it keeps its value.
-            raw_next.min(e.confidence.max(is_routing_cap))
-        } else {
-            raw_next
-        };
-        Ok(())
-    })
-}
-
-/// `store supersede`: mark `query` as superseded by `replacement_id` and backfill `supersedes`
-/// on `replacement_id` when the successor already exists in the store.
-pub fn supersede(
-    state_root: &Path,
-    query: &str,
-    replacement_id: &str,
-    project: Option<&str>,
-    now: f64,
-) -> Result<(StoreEntry, String), VerbError> {
-    let repl = replacement_id.trim();
-    if repl.is_empty() {
-        return Err(VerbError::InvalidArg("replacement_id must not be empty".into()));
-    }
-    let (old, digest) = mutate_entry(state_root, query, project, None, now, |e| {
-        e.status = STATUS_SUPERSEDED.to_string();
-        e.superseded_by = repl.to_string();
-        e.display.replaced_by = repl.to_string();
-        Ok(())
-    })?;
-    if let Some(succ) = get(state_root, repl, project, now) {
-        if succ.source_root != "culture"
-            && !(succ.entry_type == old.entry_type && succ.slug == old.slug)
-        {
-            let typed = format!("{}:{}", succ.entry_type, succ.id);
-            mutate_entry(state_root, &typed, project, None, now, |e| {
-                e.display.supersedes = merge_csv(&e.display.supersedes, Some(&old.id), None, None);
-                Ok(())
-            })?;
-        }
-    }
-    Ok((old, digest))
-}
-
-/// `store retire`: mark an entry retired.
-pub fn retire(state_root: &Path, query: &str, project: Option<&str>, now: f64) -> Result<(StoreEntry, String), VerbError> {
-    mutate_entry(state_root, query, project, None, now, |e| {
-        e.status = STATUS_RETIRED.to_string();
-        Ok(())
-    })
-}
-
-/// `store retract`: mark an entry retracted with reason and optional `--owner-said` citation.
-pub fn retract(
-    state_root: &Path,
-    query: &str,
-    reason: &str,
-    owner_said: Option<&str>,
-    project: Option<&str>,
-    now: f64,
-) -> Result<(StoreEntry, String), VerbError> {
-    if reason.trim().is_empty() {
-        return Err(VerbError::InvalidArg("retract reason must not be empty".into()));
-    }
-    mutate_entry(state_root, query, project, None, now, |e| {
-        e.status = STATUS_RETRACTED.to_string();
-        e.retracted_reason = reason.trim().to_string();
-        if let Some(said) = owner_said.filter(|s| !s.trim().is_empty()) {
-            e.owner_said = said.trim().to_string();
-        }
-        Ok(())
-    })
 }
 
 /// `store lint`: check entries for structural, temporal, gate, supersession, and keyword-specificity issues.
@@ -896,7 +587,7 @@ pub fn doctor(state_root: &Path, project: Option<&str>, _fix: bool) -> DoctorRep
 
 /// [`doctor`] against an explicit `deadline` (`deadline_ms` is what the report names). Files are read in walk order
 /// until the deadline passes; the rest are counted `unscanned` and the report is never `ok`.
-pub fn doctor_until(state_root: &Path, project: Option<&str>, deadline: Instant, deadline_ms: u64) -> DoctorReport {
+fn doctor_until(state_root: &Path, project: Option<&str>, deadline: Instant, deadline_ms: u64) -> DoctorReport {
     let roots = scoped_roots(state_root, &BTreeMap::new(), project);
     let (files, unread) = scoped_walk(&roots);
     let mut unreadable_files: Vec<String> = unread.iter().map(|u| u.path.display().to_string()).collect();

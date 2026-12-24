@@ -1323,9 +1323,18 @@ fn seat_reading(
     // No lane-end reader and no process census are bound: running_rows stays empty, program_alive absent.
     let lanes_why = "no lane-end reader is bound here";
     let (width, width_why) = declared_width(doc, memo.as_ref(), family);
+    let (door_walled, door_why) = if held.is_some() {
+        match fleetd_seats::walldoor::Door::new(root).walled_until(name, now) {
+            Ok(w) => (w, None),
+            Err(why) => (false, Some(why)),
+        }
+    } else {
+        (false, None)
+    };
     let mut why = rest_why
         .clone()
         .or_else(|| episode_why.clone())
+        .or_else(|| door_why.clone())
         .or(memo_why);
     if why.is_none() {
         why = width_why.clone();
@@ -1349,9 +1358,9 @@ fn seat_reading(
     seat.insert("width".into(), width.map(Value::from).unwrap_or(Value::Null));
     seat.insert(
         "parked".into(),
-        Value::Bool(episode_parked || resting || rest_why.is_some() || episode_why.is_some()),
+        Value::Bool(episode_parked || door_walled || resting || rest_why.is_some() || episode_why.is_some() || door_why.is_some()),
     );
-    seat.insert("walled".into(), Value::Bool(episode_parked));
+    seat.insert("walled".into(), Value::Bool(episode_parked || door_walled));
     seat.insert("running_rows".into(), json!([]));
     seat.insert("execution_rows".into(), execution_rows);
     seat.insert("execution_why".into(), Value::String(execution_why.into()));

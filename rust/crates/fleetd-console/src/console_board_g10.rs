@@ -817,138 +817,6 @@ pub(crate) fn read_seat_culture(seats_page: Option<&PageData>) -> Value {
     out
 }
 
-/// A badge's `age_s` as the board's compact age ("2h", "35m", "40s"); empty when the badge carries none.
-fn carry_age(age_s: Option<u64>) -> String {
-    match age_s {
-        Some(s) if s >= 3600 => format!("{}h", s / 3600),
-        Some(s) if s >= 60 => format!("{}m", (s + 30) / 60),
-        Some(s) => format!("{s}s"),
-        None => String::new(),
-    }
-}
-
-pub(crate) fn read_seat_carry(seats_page: Option<&PageData>) -> Value {
-    let basis = "in-process console seat cards (BackingStore::read_seats_stated; carry badge from seat_carry::eval_carry)";
-    let unread = |why: &str| json!({"state": "UNKNOWN", "why": why, "basis": basis});
-    let Some(page) = seats_page else {
-        return unread("console seat cards not read this pass");
-    };
-    if page.state != "ok" {
-        let why = page
-            .sources
-            .iter()
-            .find_map(|s| s.why.as_deref())
-            .filter(|w| !w.is_empty())
-            .unwrap_or("console seat cards unread");
-        return unread(why);
-    }
-    let Some(records) = page.facts.get("records").and_then(Value::as_array) else {
-        return unread("console seat cards missing records array");
-    };
-
-    let mut live_n = 0usize;
-    let mut badged = 0usize;
-    let mut red: Vec<(String, String, Option<u64>)> = Vec::new();
-    let mut amber: Vec<String> = Vec::new();
-    let mut green_n = 0usize;
-    let mut unjudged = 0usize;
-    for rec in records {
-        let Some(obj) = rec.as_object() else { continue };
-        let state = obj.get("state").and_then(Value::as_str).unwrap_or("");
-        if !LIVE_SEAT_STATES.contains(&state) {
-            continue;
-        }
-        live_n += 1;
-        let seat = obj.get("seat").and_then(Value::as_str).unwrap_or("?");
-        let Some(carry) = obj.get("traits").and_then(|t| t.get("carry")).and_then(Value::as_object) else {
-            unjudged += 1;
-            continue;
-        };
-        badged += 1;
-        match carry.get("color").and_then(Value::as_str).unwrap_or("") {
-            "red" => red.push((
-                seat.to_owned(),
-                carry.get("detail").and_then(Value::as_str).unwrap_or("").to_owned(),
-                carry.get("age_s").and_then(Value::as_u64),
-            )),
-            "yellow" => amber.push(seat.to_owned()),
-            "green" => green_n += 1,
-            _ => unjudged += 1,
-        }
-    }
-    if live_n == 0 {
-        return unread("the console lists no live seat");
-    }
-    if badged == 0 {
-        return unread("no carry badge read on any live seat");
-    }
-
-    let mut red_names: Vec<&str> = red.iter().map(|(s, _, _)| s.as_str()).collect();
-    red_names.sort_unstable();
-    let mut amber_names = amber.clone();
-    amber_names.sort_unstable();
-    let red_list = clip_str(&red_names.join(", "), 400);
-    let amber_list = clip_str(&amber_names.join(", "), 400);
-    let judged = red.len() + amber.len() + green_n;
-    let (verdict, mut summary) = if !red.is_empty() {
-        // Worst evidence first: a red badge with no age never produced carry evidence; else the oldest age.
-        let worst = red
-            .iter()
-            .max_by(|a, b| (a.2.is_none(), a.2.unwrap_or(0)).cmp(&(b.2.is_none(), b.2.unwrap_or(0))).then_with(|| b.0.cmp(&a.0)))
-            .expect("red non-empty");
-        let age = carry_age(worst.2);
-        let age_txt = if age.is_empty() { String::new() } else { format!(" ({age})") };
-        (
-            "red",
-            format!(
-                "RED: {} of {} live seats carry a red badge ({red_list}); worst {}{age_txt}: {}",
-                red.len(),
-                live_n,
-                worst.0,
-                clip_str(&worst.1, 140)
-            ),
-        )
-    } else if !amber.is_empty() {
-        (
-            "amber",
-            format!("AMBER: {} of {} live seats carry a yellow badge ({amber_list})", amber.len(), live_n),
-        )
-    } else if green_n > 0 {
-        (
-            "green",
-            if unjudged == 0 {
-                format!("GREEN: all {live_n} live seats carry a green badge")
-            } else {
-                format!("GREEN: {green_n} of {live_n} live seats carry a green badge")
-            },
-        )
-    } else {
-        ("grey", format!("GREY: {live_n} live seats, none judged yet"))
-    };
-    if unjudged > 0 && verdict != "grey" {
-        summary.push_str(&format!("; {unjudged} without a carry verdict"));
-    }
-    // The page's words are neutral: a badge detail or seat name carrying the migration word never reaches the page.
-    let summary = clean_word(&summary);
-
-    json!({
-        "verdict": verdict,
-        "live_seats": live_n,
-        "judged": judged,
-        "red": red.len(),
-        "amber": amber.len(),
-        "green": green_n,
-        "unjudged": unjudged,
-        "red_seats": red_names,
-        "amber_seats": amber_names,
-        "worst": red.iter()
-            .max_by(|a, b| (a.2.is_none(), a.2.unwrap_or(0)).cmp(&(b.2.is_none(), b.2.unwrap_or(0))).then_with(|| b.0.cmp(&a.0)))
-            .map(|(seat, detail, age)| json!({"seat": seat, "detail": detail, "age_s": age})),
-        "summary": summary,
-        "basis": basis,
-    })
-}
-
 pub(crate) fn gate10_culture_reading(sc: &Value) -> Value {
     let bar = format!(
         "no red seat-card badge on a live seat; a yellow one is said and fails nothing (console /seats: {}; waiter has no badge of its own, the assistant tool counts under mcps)",
@@ -970,40 +838,6 @@ pub(crate) fn gate10_culture_reading(sc: &Value) -> Value {
     let ok = sc.get("ok").cloned().unwrap_or(Value::Null);
     let why = sc.get("why").and_then(Value::as_str).map(str::to_owned);
     make_reading(CULTURE_LABEL, summary, ok, basis, why, &bar, CULTURE_SWEEP)
-}
-
-/// Attach `hub_drain`, `node_drain`, `boot_ready`, and `seat_culture` facts and wire Gate 10's readings onto
-/// `page`, reading the current boot under `proc_root` (the board's own [`crate::console_board::ConsoleSources`] root).
-pub(crate) fn attach_with_proc(page: &mut PageData, global: &Path, seats: Option<&PageData>, proc_root: &Path) {
-    let hd = read_hub_drain(global, proc_root);
-    let nd = read_node_drain(global);
-    let br = read_boot_ready(global, proc_root);
-    let sc = read_seat_culture(seats);
-    let cr = read_seat_carry(seats);
-    let drain_r = gate10_drain_reading(&hd, &nd);
-    let boot_ready_r = gate10_boot_ready_reading(&br);
-    let culture_r = gate10_culture_reading(&sc);
-
-    page.facts.insert("hub_drain".into(), hd);
-    page.facts.insert("node_drain".into(), nd);
-    page.facts.insert("boot_ready".into(), br);
-    page.facts.insert("seat_culture".into(), sc);
-    page.facts.insert("carry".into(), cr);
-
-    if let Some(rows) = page
-        .facts
-        .get_mut("gates")
-        .and_then(|g| g.get_mut("rows"))
-        .and_then(Value::as_array_mut)
-    {
-        if let Some(g10) = rows.iter_mut().find(|r| r.get("gate").and_then(Value::as_u64) == Some(10)) {
-            if let Some(readings) = g10.get_mut("readings").and_then(Value::as_array_mut) {
-                readings.insert(0, drain_r);
-                readings.insert(1, boot_ready_r);
-                readings.push(culture_r);
-            }
-        }
-    }
 }
 
 /// Where a release's boot in a virtual machine is filed (fleetd-release `export::follow::VM_BOOT_DIR`).
@@ -1098,7 +932,7 @@ pub(crate) fn vm_boot_reading(v: &Value, max_age_h: f64) -> Value {
     const BAR: &str = "scripts/release-vm-boot: on a machine with nothing but this release and made-up seats, the server and every seat are back by themselves after a reboot and after a power cut, and a broken unit planted last turns it red; the newest finished run counts, of the live release or of one it descends from and then at most goal.bar.vm_boot_max_age_h old";
     const SWEEP: &str = "found: scripts/release-vm-boot";
     let path = v["path"].as_str().unwrap_or("");
-    let keyed = |r: Value| crate::goal::keyed(r, VM_BOOT_MAX_AGE_KEY, json!(max_age_h));
+    let keyed = |r: Value| crate::ops_readings::keyed(r, VM_BOOT_MAX_AGE_KEY, json!(max_age_h));
     if v["verdict"].is_null() {
         return keyed(make_reading(LABEL, Value::Null, Value::Null, path, Some(v["why"].as_str().unwrap_or("no_sensor: unread").to_owned()), BAR, SWEEP));
     }
@@ -1113,56 +947,9 @@ pub(crate) fn vm_boot_reading(v: &Value, max_age_h: f64) -> Value {
     keyed(make_reading(LABEL, json!(format!("FAIL: {} ({of})", words("issues"))), json!(false), path, Some(words("issues")), BAR, SWEEP))
 }
 
-pub(crate) fn fallback_gate10_row(readings: Vec<Value>) -> Value {
-    json!({
-        "gate": 10,
-        "name": "power down / up",
-        "verdict": Value::Null,
-        "seed_measured": "not on the 12-07 board",
-        "items": Value::Null,
-        "a_main": Value::Null,
-        "a_lanes_seeded": Value::Null,
-        "a_lanes_left": Value::Null,
-        "a_landed_since_seed": Value::Null,
-        "b": Value::Null,
-        "c": Value::Null,
-        "unclassified": Value::Null,
-        "tips": {"landed": [], "on_lane": [], "unread": []},
-        "readings": readings
-    })
-}
-
-pub(crate) fn draw_drain_summary(v: &Value) -> String {
-    let verdict = v.get("verdict").and_then(Value::as_str).unwrap_or("UNKNOWN");
-    let recs = v.get("records").and_then(Value::as_array).map(Vec::len).unwrap_or(0);
-    let errs = v.get("errors").and_then(Value::as_array).map(Vec::len).unwrap_or(0);
-    format!("{verdict} ({recs} node record(s), {errs} custody error(s))")
-}
-
-pub(crate) fn draw_culture_summary(v: &Value) -> String {
-    const HTML_SUMMARY_MAX: usize = 240;
-    let verdict = v.get("verdict").and_then(Value::as_str).unwrap_or("UNKNOWN");
-    match v.get("summary").and_then(Value::as_str) {
-        Some(s) if s.chars().count() > HTML_SUMMARY_MAX => {
-            format!("{verdict}: {}…", clip_str(s, HTML_SUMMARY_MAX - 1))
-        }
-        Some(s) => format!("{verdict}: {s}"),
-        None => verdict.to_owned(),
-    }
-}
-
-/// The carry fact's line body: the summary already carries its verdict word (RED/AMBER/GREEN/GREY).
-pub(crate) fn draw_carry_summary(v: &Value) -> String {
-    match v.get("summary").and_then(Value::as_str) {
-        Some(s) => s.to_owned(),
-        None => v.get("verdict").and_then(Value::as_str).unwrap_or("UNKNOWN").to_owned(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use crate::backing::PageData;
-    use crate::console_board::{ConsoleBoard, ConsoleSources, CONFIG_FILE, PAGE as BOARD_PAGE};
     use crate::http::{Console, DomainWrite, WriteError, WriteOutcome};
     use crate::listen::ListenerKind;
     use crate::seat_card::TRAITS;
@@ -1190,68 +977,6 @@ mod tests {
     fn put(path: &Path, text: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
-    }
-
-    fn ok_health() -> PageData {
-        let facts = json!({
-            "status": "ok",
-            "gauges": {
-                "uptime_s": 100,
-                "hook_p50_ms": 2.0,
-                "hook_p95_ms": 10.0,
-                "hook_samples": 1,
-                "unanswered_calls": 0,
-                "refused_calls": 0,
-                "total_calls": 1
-            },
-            "bars": {},
-            "reasons": [],
-            "notes": []
-        });
-        PageData {
-            state: "ok".into(),
-            sources: Vec::new(),
-            facts: facts.as_object().cloned().unwrap(),
-        }
-    }
-
-    fn plant_board(root: &Path, include_gate10_in_seed: bool) -> ConsoleSources {
-        let g = root.join("global");
-        let journal = root.join("journal");
-        let ps = root.join("proc/self");
-        put(&g.join(CONFIG_FILE), &json!({"journal": journal, "land": root.join("land")}).to_string());
-        put(&ps.join("stat"), "4242 (fleetd) S 1 4242");
-        put(&ps.join("status"), "Name:\tfleetd\nRssAnon:\t 2048 kB\n");
-        let mut gates = vec![json!({
-            "gate": 1, "name": "hub usable", "verdict": "PARTIAL", "measured": "m",
-            "items": 1, "a_main": 0, "a_lanes": 0, "b": 0, "c": 0, "unclassified": 0, "tips": []
-        })];
-        if include_gate10_in_seed {
-            gates.push(json!({
-                "gate": 10, "name": "power down / up", "verdict": Value::Null, "measured": "not on the 12-07 board",
-                "items": 0, "a_main": 0, "a_lanes": 0, "b": 0, "c": 0, "unclassified": 0, "tips": []
-            }));
-        }
-        put(
-            &journal.join("gates-seed.json"),
-            &json!({"source": "table.md", "measured": "12-07", "base_main": "abc", "gates": gates}).to_string(),
-        );
-        ConsoleSources {
-            global: g,
-            proc_root: root.join("proc"),
-            proc_self: ps,
-            cgroup_root: root.join("cg"),
-            home: Some(root.join("home")),
-        }
-    }
-
-    fn gate10_reading_by_label<'a>(d: &'a Value, label: &str) -> &'a Value {
-        let rows = d["gates"]["rows"].as_array().expect("gates.rows array");
-        let g10 = rows.iter().find(|r| r["gate"] == json!(10)).expect("gate 10 row present");
-        let rs = g10["readings"].as_array().expect("gate 10 readings array");
-        rs.iter()
-            .find(|r| r["label"] == json!(label))
-            .unwrap_or_else(|| panic!("missing Gate 10 reading {label:?} in {rs:?}"))
     }
 
     fn manifest(node: &str, gen: &str, phase: &str, members: Vec<Member>) -> Manifest {
@@ -1288,25 +1013,32 @@ mod tests {
         PageData { state: "ok".into(), sources: Vec::new(), facts }
     }
 
+    fn leg1(global: &Path, proc_root: &Path) -> (Value, Value) {
+        let hd = super::read_hub_drain(global, proc_root);
+        let nd = super::read_node_drain(global);
+        let leg = super::gate10_drain_reading(&hd, &nd);
+        assert_eq!(leg["label"], json!("a drain before the power-down"), "{leg}");
+        (leg, json!({"hub_drain": hd, "node_drain": nd}))
+    }
+
     #[test]
     fn gate10_missing_node_drain_fails_closed() {
         let root = tmp("drain-missing");
-        let src = plant_board(&root, false);
-        let board = ConsoleBoard::new(src.clone(), false);
+        let global = root.join("global");
+        let proc_root = root.join("proc");
+        std::fs::create_dir_all(&global).unwrap();
+        plant_proc_boot(&proc_root, CUR_BOOT, CUR_BTIME);
 
-        let d = Value::Object(board.read_at_with_seats(&ok_health(), None, None, 1_797_200_100.0, true).facts);
-        let r = gate10_reading_by_label(&d, "a drain before the power-down");
+        let (r, doc) = leg1(&global, &proc_root);
         assert_eq!(r["ok"], json!(false), "missing node-drain must fail closed: {r}");
         assert!(
             r["value"].as_str().unwrap_or("").contains("never run"),
             "missing drain value should explain never run: {r}"
         );
-        assert_eq!(d["node_drain"]["verdict"], json!("FAIL"), "{}", d["node_drain"]);
+        assert_eq!(doc["node_drain"]["verdict"], json!("FAIL"), "{}", doc["node_drain"]);
 
-        // Empty node dir with no latest.json must also FAIL.
-        std::fs::create_dir_all(src.global.join(".state/node-drain/hub")).unwrap();
-        let d2 = Value::Object(board.read_at_with_seats(&ok_health(), None, None, 1_797_200_100.0, true).facts);
-        let r2 = gate10_reading_by_label(&d2, "a drain before the power-down");
+        std::fs::create_dir_all(global.join(".state/node-drain/hub")).unwrap();
+        let (r2, _) = leg1(&global, &proc_root);
         assert_eq!(r2["ok"], json!(false), "empty node-drain dir must fail closed: {r2}");
 
         let _ = std::fs::remove_dir_all(&root);
@@ -1317,34 +1049,34 @@ mod tests {
     #[test]
     fn gate10_corrupt_symlink_torn_and_failed_node_drain_fail_closed() {
         let root = tmp("drain-corrupt");
-        let src = plant_board(&root, true);
-        let board = ConsoleBoard::new(src.clone(), false);
-        let hub_dir = src.global.join(".state/node-drain/worker-a");
-        let read = || Value::Object(board.read_at_with_seats(&ok_health(), None, None, 1_797_200_100.0, true).facts);
+        let global = root.join("global");
+        let proc_root = root.join("proc");
+        std::fs::create_dir_all(&global).unwrap();
+        plant_proc_boot(&proc_root, CUR_BOOT, CUR_BTIME);
+        let hub_dir = global.join(".state/node-drain/worker-a");
 
         // 1. Corrupt JSON -> UNKNOWN fact; leg not passed.
         put(&hub_dir.join("latest.json"), "{not-valid-json");
-        let d = read();
+        let (r, d) = leg1(&global, &proc_root);
         assert_eq!(d["node_drain"]["verdict"], json!("UNKNOWN"), "{}", d["node_drain"]);
-        let r = gate10_reading_by_label(&d, "a drain before the power-down");
         assert_ne!(r["ok"], json!(true), "corrupt worker JSON must not pass: {r}");
         assert!(r["value"].as_str().unwrap_or("").contains("worker custody error"), "{r}");
 
         // 2. Torn custody (latest.json valid manifest, epoch pair missing) -> UNKNOWN fact.
         let m_torn = manifest("worker-a", "g1", DRAINED, vec![]);
         put(&hub_dir.join("latest.json"), &serde_json::to_string(&m_torn).unwrap());
-        let d2 = read();
+        let (r2, d2) = leg1(&global, &proc_root);
         assert_eq!(d2["node_drain"]["verdict"], json!("UNKNOWN"), "{}", d2["node_drain"]);
-        assert_ne!(gate10_reading_by_label(&d2, "a drain before the power-down")["ok"], json!(true));
+        assert_ne!(r2["ok"], json!(true));
 
         // 3. Symlinked latest.json -> UNKNOWN fact.
         let outside = root.join("outside.json");
         put(&outside, &serde_json::to_string(&m_torn).unwrap());
         std::fs::remove_file(hub_dir.join("latest.json")).unwrap();
         std::os::unix::fs::symlink(&outside, hub_dir.join("latest.json")).unwrap();
-        let d3 = read();
+        let (r3, d3) = leg1(&global, &proc_root);
         assert_eq!(d3["node_drain"]["verdict"], json!("UNKNOWN"), "{}", d3["node_drain"]);
-        assert_ne!(gate10_reading_by_label(&d3, "a drain before the power-down")["ok"], json!(true));
+        assert_ne!(r3["ok"], json!(true));
         std::fs::remove_file(hub_dir.join("latest.json")).unwrap();
 
         // 4. Valid custody manifest with a failed member -> FAIL fact, the seat named on the leg.
@@ -1361,10 +1093,9 @@ mod tests {
                 ..Default::default()
             }],
         );
-        nodedrain::write(&src.global, &m_fail).unwrap();
-        let d4 = read();
+        nodedrain::write(&global, &m_fail).unwrap();
+        let (r4, d4) = leg1(&global, &proc_root);
         assert_eq!(d4["node_drain"]["verdict"], json!("FAIL"), "{}", d4["node_drain"]);
-        let r4 = gate10_reading_by_label(&d4, "a drain before the power-down");
         assert_eq!(r4["ok"], json!(false), "no hub drain: FAIL: {r4}");
         assert!(r4["value"].as_str().unwrap_or("").contains("fleet-alpha"), "the failed worker seat is named: {r4}");
 
@@ -1446,18 +1177,6 @@ mod tests {
         for (id, bt) in [(OLD_BOOT, CUR_BTIME - 86_400), (PREV_BOOT, CUR_BTIME - 3_600), (CUR_BOOT, CUR_BTIME)] {
             put(&global.join(format!(".state/boot-ready/{id}.json")), &boot_ready_doc(1, id, bt, 12.5, (true, true, true, true)));
         }
-    }
-
-    /// Gate 10's readings after attach, on a page that carries only the fallback row; answers (leg 1, facts).
-    fn leg1(global: &Path, proc_root: &Path) -> (Value, Value) {
-        let mut facts = Map::new();
-        facts.insert("gates".into(), json!({"rows": [super::fallback_gate10_row(vec![])]}));
-        let mut page = PageData { state: "ok".into(), sources: Vec::new(), facts };
-        super::attach_with_proc(&mut page, global, None, proc_root);
-        let doc = Value::Object(page.facts);
-        let leg = doc["gates"]["rows"][0]["readings"][0].clone();
-        assert_eq!(leg["label"], json!("a drain before the power-down"), "{doc}");
-        (leg, doc)
     }
 
     const VM_NOW: f64 = 1_800_000_000.0;
@@ -1701,10 +1420,6 @@ mod tests {
 
     #[test]
     fn gate10_seat_culture_red_badge_fails_and_names_seat_and_traits() {
-        let root = tmp("culture-red");
-        let src = plant_board(&root, false);
-        let board = ConsoleBoard::new(src, false);
-
         let mut bad_traits = all_green_traits();
         bad_traits["hooks"] = json!({"color": "red", "detail": "no settings.json"});
         bad_traits["rules"] = json!({"color": "red", "detail": "CLAUDE.md missing"});
@@ -1716,21 +1431,20 @@ mod tests {
             json!({"seat": "fleet-beta", "state": "Working", "family": "codex", "traits": all_green_traits()}),
             json!({"seat": "old-seat", "state": "Retired", "family": "anthropic", "traits": retired_traits}),
         ]);
-        let d = Value::Object(board.read_at_with_seats(&ok_health(), None, Some(&sp), 1_797_200_100.0, true).facts);
-        let r = gate10_reading_by_label(&d, "every live seat carries its full fleet culture");
+        let sc = super::read_seat_culture(Some(&sp));
+        let r = super::gate10_culture_reading(&sc);
         assert_eq!(r["ok"], json!(false), "red badge on live seat must FAIL: {r}");
         let v = r["value"].as_str().unwrap_or("");
         assert!(v.contains("2 live seats of 3: 1 with a red badge"), "{r}");
         assert!(v.contains("fleet-alpha") && v.contains("hooks") && v.contains("rules"), "{r}");
         assert!(!v.contains("old-seat"), "retired seat must not fail live culture: {r}");
-        assert_eq!(d["seat_culture"]["verdict"], json!("FAIL"), "{}", d["seat_culture"]);
+        assert_eq!(sc["verdict"], json!("FAIL"), "{sc}");
 
         // Live seat without traits -> UNKNOWN (fail-closed).
         let sp_bare = seats_page(vec![
             json!({"seat": "fleet-bare", "state": "Listening", "family": "anthropic"}),
         ]);
-        let d_bare = Value::Object(board.read_at_with_seats(&ok_health(), None, Some(&sp_bare), 1_797_200_100.0, true).facts);
-        let r_bare = gate10_reading_by_label(&d_bare, "every live seat carries its full fleet culture");
+        let r_bare = super::gate10_culture_reading(&super::read_seat_culture(Some(&sp_bare)));
         assert!(r_bare["ok"].is_null(), "live seat without badges must be UNKNOWN: {r_bare}");
         assert!(r_bare["why"].as_str().unwrap_or("").contains("fleet-bare"), "{r_bare}");
 
@@ -1738,19 +1452,12 @@ mod tests {
         let sp_none = seats_page(vec![
             json!({"seat": "old-seat", "state": "Retired", "family": "anthropic", "traits": all_green_traits()}),
         ]);
-        let d_none = Value::Object(board.read_at_with_seats(&ok_health(), None, Some(&sp_none), 1_797_200_100.0, true).facts);
-        let r_none = gate10_reading_by_label(&d_none, "every live seat carries its full fleet culture");
+        let r_none = super::gate10_culture_reading(&super::read_seat_culture(Some(&sp_none)));
         assert!(r_none["ok"].is_null(), "zero live seats must be UNKNOWN: {r_none}");
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn gate10_seat_culture_zero_red_badges_passes() {
-        let root = tmp("culture-pass");
-        let src = plant_board(&root, false);
-        let board = ConsoleBoard::new(src, false);
-
         let mut yellow_ok = all_green_traits();
         yellow_ok["mcps"] = json!({"color": "yellow", "detail": "astool on PATH"});
         let sp = seats_page(vec![
@@ -1758,114 +1465,16 @@ mod tests {
             json!({"seat": "fleet-beta", "state": "Working", "family": "codex", "traits": yellow_ok}),
             json!({"seat": "fleet-gone", "state": "Gone", "family": "codex", "traits": {"hooks": {"color": "red", "detail": "gone"}}}),
         ]);
-        let d = Value::Object(board.read_at_with_seats(&ok_health(), None, Some(&sp), 1_797_200_100.0, true).facts);
-        let r = gate10_reading_by_label(&d, "every live seat carries its full fleet culture");
+        let sc = super::read_seat_culture(Some(&sp));
+        let r = super::gate10_culture_reading(&sc);
         assert_eq!(r["ok"], json!(true), "0 red badges on live seats must PASS: {r}");
         assert!(
             r["value"].as_str().unwrap_or("").contains("2 live seats of 3: 0 with a red badge"),
             "{r}"
         );
-        // A yellow badge is said by seat, badge and reason, and fails nothing.
         let v = r["value"].as_str().unwrap_or("");
         assert!(v.contains("1 with a yellow badge") && v.contains("fleet-beta") && v.contains("astool on PATH"), "{r}");
-        assert_eq!(d["seat_culture"]["verdict"], json!("PASS"), "{}", d["seat_culture"]);
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn carry_banner_red_names_seats_and_worst_detail() {
-        let root = tmp("carry-red");
-        let src = plant_board(&root, false);
-        let board = ConsoleBoard::new(src, false);
-
-        let sp = seats_page(vec![
-            json!({"seat": "fleet-alpha", "state": "Listening", "family": "anthropic",
-                   "traits": {"carry": {"color": "red", "detail": "last compaction missed: score dropped, owner words 3/10", "age_s": 7200}}}),
-            json!({"seat": "fleet-beta", "state": "Working", "family": "codex",
-                   "traits": {"carry": {"color": "red", "detail": "not opted in to memory carry (missing from optin-seats.json)"}}}),
-            json!({"seat": "fleet-gamma", "state": "Paused", "family": "anthropic",
-                   "traits": {"carry": {"color": "yellow", "detail": "one path only: hook delivered"}}}),
-            json!({"seat": "fleet-delta", "state": "Unattended", "family": "codex",
-                   "traits": {"carry": {"color": "green", "detail": "last compaction delivered"}}}),
-            json!({"seat": "old-seat", "state": "Retired", "family": "anthropic",
-                   "traits": {"carry": {"color": "red", "detail": "retired seat ignored"}}}),
-        ]);
-        let page = board.read_at_with_seats(&ok_health(), None, Some(&sp), 1_797_200_100.0, true);
-        let d = Value::Object(page.facts.clone());
-        let c = &d["carry"];
-        assert_eq!(c["verdict"], json!("red"), "{c}");
-        assert_eq!(c["live_seats"], json!(4), "retired seat not counted: {c}");
-        assert_eq!(c["red"], json!(2));
-        assert_eq!(c["amber"], json!(1));
-        assert_eq!(c["green"], json!(1));
-        assert_eq!(c["unjudged"], json!(0));
-        assert_eq!(c["red_seats"], json!(["fleet-alpha", "fleet-beta"]));
-        // Worst: the red badge with no age (never carried) outranks the aged missed compaction.
-        assert_eq!(c["worst"]["seat"], json!("fleet-beta"), "{c}");
-        let s = c["summary"].as_str().unwrap();
-        assert!(s.contains("RED: 2 of 4 live seats carry a red badge (fleet-alpha, fleet-beta)"), "{s}");
-        assert!(s.contains("worst fleet-beta: not opted in to memory carry"), "{s}");
-        assert!(!s.contains("old-seat"), "retired seat never reaches the banner: {s}");
-
-        // The page draws the banner as the digest's first row, ahead of `main`.
-        let html = crate::console_board::draw(&page);
-        let carry_at = html.find("<th>carry</th>").expect("carry row drawn");
-        let main_at = html.find("<th>main</th>").expect("main row drawn");
-        assert!(carry_at < main_at, "banner above main: {html}");
-        assert!(html.contains("RED: 2 of 4 live seats carry a red badge"), "{html}");
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn carry_banner_amber_green_grey_and_unread() {
-        let root = tmp("carry-shades");
-        let src = plant_board(&root, false);
-        let board = ConsoleBoard::new(src, false);
-
-        // Amber: one path only, no red.
-        let sp = seats_page(vec![
-            json!({"seat": "fleet-alpha", "state": "Listening", "traits": {"carry": {"color": "yellow", "detail": "one path only"}}}),
-            json!({"seat": "fleet-beta", "state": "Working", "traits": {"carry": {"color": "green", "detail": "delivered"}}}),
-        ]);
-        let d = Value::Object(board.read_at_with_seats(&ok_health(), None, Some(&sp), 1_797_200_100.0, true).facts);
-        assert_eq!(d["carry"]["verdict"], json!("amber"), "{}", d["carry"]);
-        assert!(d["carry"]["summary"].as_str().unwrap().contains("AMBER: 1 of 2 live seats carry a yellow badge (fleet-alpha)"), "{}", d["carry"]);
-
-        // Green with unjudged seats (an unknown-colored badge and a seat with no traits at all).
-        let sp = seats_page(vec![
-            json!({"seat": "fleet-alpha", "state": "Listening", "traits": {"carry": {"color": "green", "detail": "delivered"}}}),
-            json!({"seat": "fleet-beta", "state": "Working", "traits": {"carry": {"color": "unknown", "detail": "harness has no memory carry mechanism"}}}),
-            json!({"seat": "fleet-gamma", "state": "Paused"}),
-        ]);
-        let d = Value::Object(board.read_at_with_seats(&ok_health(), None, Some(&sp), 1_797_200_100.0, true).facts);
-        assert_eq!(d["carry"]["verdict"], json!("green"), "{}", d["carry"]);
-        assert_eq!(d["carry"]["unjudged"], json!(2), "{}", d["carry"]);
-        assert!(d["carry"]["summary"].as_str().unwrap().contains("GREEN: 1 of 3 live seats carry a green badge; 2 without a carry verdict"), "{}", d["carry"]);
-
-        // Grey: badges read but none judged (every live seat's carry is unknown-colored).
-        let sp = seats_page(vec![
-            json!({"seat": "fleet-alpha", "state": "Listening", "traits": {"carry": {"color": "unknown", "detail": "not read: power-compact store absent"}}}),
-        ]);
-        let d = Value::Object(board.read_at_with_seats(&ok_health(), None, Some(&sp), 1_797_200_100.0, true).facts);
-        assert_eq!(d["carry"]["verdict"], json!("grey"), "{}", d["carry"]);
-        assert!(d["carry"]["summary"].as_str().unwrap().contains("GREY:"), "{}", d["carry"]);
-
-        // Unread: no seats page -> UNKNOWN fact drawn with its why; live seats with no carry badge -> UNKNOWN.
-        let d = Value::Object(board.read_at_with_seats(&ok_health(), None, None, 1_797_200_100.0, true).facts);
-        assert_eq!(d["carry"]["state"], json!("UNKNOWN"), "{}", d["carry"]);
-        assert!(d["carry"]["why"].as_str().unwrap().contains("console seat cards not read"), "{}", d["carry"]);
-        let html = crate::console_board::draw(&PageData { state: "ok".into(), sources: Vec::new(), facts: d.as_object().cloned().unwrap() });
-        assert!(html.contains("<th>carry</th>"), "{html}");
-        assert!(html.contains("UNKNOWN: console seat cards not read this pass"), "{html}");
-
-        let sp = seats_page(vec![json!({"seat": "fleet-bare", "state": "Listening"})]);
-        let d = Value::Object(board.read_at_with_seats(&ok_health(), None, Some(&sp), 1_797_200_100.0, true).facts);
-        assert_eq!(d["carry"]["state"], json!("UNKNOWN"), "{}", d["carry"]);
-        assert!(d["carry"]["why"].as_str().unwrap().contains("no carry badge"), "{}", d["carry"]);
-
-        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(sc["verdict"], json!("PASS"), "{sc}");
     }
 
     // ---- end-to-end HTTP /progress?format=json with real Console + BackingStore::read_seats_stated
@@ -1946,25 +1555,12 @@ mod tests {
     fn gate10_http_progress_wires_in_process_seat_card_and_node_drain() {
         let root = tmp("http-e2e");
         let global = root.join("global");
-        let journal = root.join("journal");
         let user_home = root.join("user-home");
         let cfg_home = root.join("seat-cfg");
         let worktree = root.join("wt");
         std::fs::create_dir_all(&worktree).unwrap();
         std::fs::create_dir_all(&user_home).unwrap();
         put(&global.join("skills-hub/demo/SKILL.md"), "# Demo\n");
-        put(&global.join(CONFIG_FILE), &json!({"journal": journal, "land": root.join("land")}).to_string());
-        // Seed omits Gate 10 (exact live hub shape).
-        put(
-            &journal.join("gates-seed.json"),
-            &json!({
-                "source": "seed.md", "measured": "12-07", "base_main": "abc",
-                "gates": [{"gate": 1, "name": "hub usable", "verdict": "PARTIAL", "measured": "m",
-                           "items": 1, "a_main": 0, "a_lanes": 0, "b": 0, "c": 0, "unclassified": 0, "tips": []}]
-            })
-            .to_string(),
-        );
-        // Plant one live seat initially missing hooks/rules/skills/carry/creds -> red seat_card badges!
         put(
             &global.join("seats/fleet-demo.json"),
             &json!({
@@ -1978,7 +1574,6 @@ mod tests {
             .to_string(),
         );
         nodedrain::write(&global, &manifest("worker-a", "e2e", DRAINED, vec![])).unwrap();
-        // The whole-hub drain: an earlier boot (no live boot_id is all zeros), drained in 2001, before any real btime.
         let mut hd = hub_drain("e2e");
         hd.boot_id = Some("00000000-0000-0000-0000-000000000000".into());
         hd.at = 1_000_000_000.0;
@@ -2002,14 +1597,23 @@ mod tests {
                 .with_seat_walk(walk.clone())
         };
 
+        let find_rr = |doc: &Value, label: &str| -> Value {
+            doc["data"]["release_readings"]
+                .as_array()
+                .expect("release_readings array")
+                .iter()
+                .find(|r| r["label"] == json!(label))
+                .cloned()
+                .unwrap_or_else(|| panic!("missing release reading {label:?} in {}", doc["data"]["release_readings"]))
+        };
+
         // Pass 1: drain PASS, culture FAIL (red badges computed in-process by seat_card).
-        let (st, body) = http_get(&make_console(), "/progress?format=json");
+        let (st, body) = http_get(&make_console(), "/health?format=json");
         assert_eq!(st, 200, "{body}");
         let doc: Value = serde_json::from_str(&body).unwrap();
-        let data = &doc["data"];
-        let drain_r = gate10_reading_by_label(data, "a drain before the power-down");
+        let drain_r = find_rr(&doc, "a drain before the power-down");
         assert_eq!(drain_r["ok"], json!(true), "drain must PASS over HTTP: {drain_r}");
-        let cult_r = gate10_reading_by_label(data, "every live seat carries its full fleet culture");
+        let cult_r = find_rr(&doc, "every live seat carries its full fleet culture");
         assert_eq!(cult_r["ok"], json!(false), "missing seat culture must FAIL over HTTP: {cult_r}");
         assert!(cult_r["value"].as_str().unwrap_or("").contains("fleet-demo"), "{cult_r}");
 
@@ -2024,72 +1628,16 @@ mod tests {
         put(&global.join(".state/faces.json"), &json!({"fleet-demo": "Atlas"}).to_string());
         put(&global.join("carry/fleet-demo.json"), &json!({"seat": "fleet-demo", "items": []}).to_string());
 
-        let (st2, body2) = http_get(&make_console(), "/progress?format=json");
+        let (st2, body2) = http_get(&make_console(), "/health?format=json");
         assert_eq!(st2, 200, "{body2}");
         let doc2: Value = serde_json::from_str(&body2).unwrap();
-        let cult_r2 = gate10_reading_by_label(&doc2["data"], "every live seat carries its full fleet culture");
+        let cult_r2 = find_rr(&doc2, "every live seat carries its full fleet culture");
         assert_eq!(cult_r2["ok"], json!(true), "planted seat culture must PASS over HTTP: {cult_r2}");
 
-        let (st_html, html) = http_get(&make_console(), "/progress?tab=readings");
+        let (st_html, html) = http_get(&make_console(), "/health?tab=release");
         assert_eq!(st_html, 200);
-        assert!(html.contains("hub drain") && html.contains("node drain") && html.contains("seat culture"), "{html}");
+        assert!(html.contains("a drain before the power-down") && html.contains("every live seat carries its full fleet culture"), "{html}");
 
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn one_grader_page_and_q_goal_agree_and_an_unowned_red_stops_the_release() {
-        let root = tmp("one-grader");
-        let global = root.join("global");
-        let journal = root.join("journal");
-        put(&global.join(CONFIG_FILE), &json!({"journal": journal, "land": root.join("land")}).to_string());
-        put(&journal.join("gates-seed.json"), &json!({"source": "seed.md", "measured": "12-07", "base_main": "abc",
-            "gates": [{"gate": 1, "name": "hub usable", "verdict": "PARTIAL", "tips": []},
-                      {"gate": 3, "name": "seat off the hub", "verdict": "MOSTLY MET", "tips": []},
-                      {"gate": 6, "name": "big asks", "verdict": "NOT STARTED", "tips": []}]}).to_string());
-        // No hub drain record: gate 10's drain leg reads FAIL, the planted red.
-        let make_console = || {
-            Arc::new(Console::try_new(global.clone(), ConsoleSettings::default(), None, Arc::new(crate::signed::SignedIn), Arc::new(NoWriter)).unwrap().with_global_root(global.clone()))
-        };
-        let verdicts = |gates: &Value| -> BTreeMap<u64, String> {
-            gates.as_array().unwrap().iter().map(|g| (g["gate"].as_u64().unwrap(), g["verdict"].as_str().unwrap().to_owned())).collect()
-        };
-        for owned in [false, true] {
-            if owned {
-                put(&global.join("settings.json"), &json!({"incidents.board_owners": ["gate:10=seat-x"]}).to_string());
-            }
-            let console = make_console();
-            let (st, body) = http_get(&console, &format!("{}?format=json", BOARD_PAGE.path));
-            assert_eq!(st, 200, "{body}");
-            let page: Value = serde_json::from_str(&body).unwrap();
-            let page_verdicts = verdicts(&page["data"]["gates"]["rows"]);
-            let card = console.goal_card();
-            assert_eq!(verdicts(&card["gates"]), page_verdicts, "the card and the page grade alike: {card}");
-            let duty = crate::ConsoleDuty::new(&global, &global, &root.join("chat"));
-            let c = Arc::clone(&console);
-            duty.bind_boards(Arc::new(move |name| c.board(name)));
-            let answer = duty.answer(&["q", "compat", "fleet", "q", "goal", "--json"].map(String::from));
-            assert_eq!(answer.rc, 0, "{:?}", answer.notes);
-            let verb: Value = serde_json::from_str(&answer.lines[0]).unwrap();
-            assert_eq!(verdicts(&verb["gates"]), page_verdicts, "fleet q goal --json and the page grade alike");
-            let (_, html) = http_get(&console, &format!("{}?tab=gates", BOARD_PAGE.path));
-            for v in page_verdicts.values() {
-                assert!(html.contains(&crate::render::esc(v)), "the page draws {v}: {html}");
-            }
-            // The card carries the kept, merged and pending gates the seed names, never a retired one, and no seed words.
-            assert_eq!(page_verdicts.keys().copied().collect::<Vec<_>>(), vec![1, 3, 10], "{page_verdicts:?}");
-            assert_eq!(page_verdicts[&3], "PENDING RETIREMENT");
-            assert_eq!(page_verdicts[&10], "FAIL", "{card}");
-            assert!(!body.contains("MOSTLY MET") && !body.contains("NOT STARTED"), "seed verdict words are gone");
-            assert_eq!(card["retired"].as_array().map(Vec::len), Some(2));
-            let stops: Vec<u64> = card["release"]["stops"].as_array().unwrap().iter().filter_map(|s| s["gate"].as_u64()).collect();
-            let owned_reds: Vec<u64> = card["release"]["owned_reds"].as_array().unwrap().iter().filter_map(|s| s["gate"].as_u64()).collect();
-            if owned {
-                assert!(!stops.contains(&10) && owned_reds == vec![10], "an owned red is listed, not a stop: {card}");
-            } else {
-                assert!(stops.contains(&10) && card["release"]["go"] == json!(false), "an unowned red stops the release: {card}");
-            }
-        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2196,40 +1744,22 @@ mod tests {
         let latest = global.join(".state/boot-ready/latest.json");
         put(&latest, &boot_ready_doc(1, cur_boot, cur_btime, 15.4, (true, true, true, true)));
 
-        let mut facts = Map::new();
-        facts.insert(
-            "gates".into(),
-            json!({
-                "rows": [
-                    super::fallback_gate10_row(vec![json!({"label": "reboot-acceptance", "ok": Value::Null, "leg": true})])
-                ]
-            }),
-        );
-        let mut page = PageData { state: "ok".into(), sources: Vec::new(), facts };
-        super::attach_with_proc(&mut page, &global, None, &proc_root);
+        let br = super::read_boot_ready(&global, &proc_root);
+        assert_eq!(br["verdict"], json!("PASS"), "{br}");
+        assert_eq!(br["ok"], json!(true), "{br}");
 
-        let doc = Value::Object(page.facts);
-        assert_eq!(doc["boot_ready"]["verdict"], json!("PASS"), "{}", doc["boot_ready"]);
-        assert_eq!(doc["boot_ready"]["ok"], json!(true), "{}", doc["boot_ready"]);
-
-        let rows = doc["gates"]["rows"].as_array().unwrap();
-        let g10 = rows.iter().find(|r| r["gate"] == json!(10)).unwrap();
-        let readings = g10["readings"].as_array().unwrap();
-        assert_eq!(readings[0]["label"], json!("a drain before the power-down"), "{readings:?}");
-        assert_eq!(readings[1]["label"], json!("hands-free hub boot"), "{readings:?}");
-        assert_eq!(readings[1]["ok"], json!(true), "{}", readings[1]);
-        assert_eq!(readings[1]["leg"], json!(true), "{}", readings[1]);
-        let val = readings[1]["value"].as_str().unwrap_or("");
+        let r = super::gate10_boot_ready_reading(&br);
+        assert_eq!(r["label"], json!("hands-free hub boot"), "{r}");
+        assert_eq!(r["ok"], json!(true), "{r}");
+        assert_eq!(r["leg"], json!(true), "{r}");
+        let val = r["value"].as_str().unwrap_or("");
         assert!(
             val.contains("15.4s")
                 && val.contains("abcdef12")
                 && val.contains("crypttab_absent=true")
                 && val.contains("linger_enabled=true"),
-            "{}",
-            readings[1]
+            "{r}"
         );
-        assert_eq!(readings[2]["label"], json!("reboot-acceptance"), "{readings:?}");
-        assert_eq!(readings[3]["label"], json!("every live seat carries its full fleet culture"), "{readings:?}");
 
         let _ = std::fs::remove_dir_all(&root);
     }

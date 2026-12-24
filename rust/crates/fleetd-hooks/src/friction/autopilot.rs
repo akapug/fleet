@@ -16,11 +16,12 @@ use fleetd_infra::pyjson::dumps_value;
 use fleetd_infra::time::{epoch_ts_f64, UtcTimestamp};
 use serde_json::{json, Map, Value};
 
+use serde::{Deserialize, Serialize};
 use super::outcome::cause_ref;
 use super::{
-    category, excluded, json_answer, ledger_generations, match_cursor, open_regular_stamped,
-    read_cursor_probes, stream_friction_file, token_of, CursorMatch, FileCursor, Settings,
-    FRICTION_CACHE_MAX, MARK,
+    category, excluded, json_answer, ledger_generations, load_ckpt, match_cursor,
+    open_regular_stamped, read_cursor_probes, save_ckpt, token_of, CursorMatch, FileCursor,
+    Settings, FRICTION_CACHE_MAX, MARK,
 };
 
 /// Native task-verb operator bound by the front composition (`task.report`, `task.comment`, `task.update`).
@@ -260,7 +261,7 @@ fn push_key_of(row: &Value) -> Option<String> {
     row.get("push").and_then(Value::as_str).filter(|s| !s.is_empty()).map(|p| format!("push|{p}"))
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct CachedRefusalRow {
     at: f64,
     guard: String,
@@ -282,7 +283,7 @@ impl CachedRefusalRow {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct CachedAutopilotFile {
     path: PathBuf,
     excluded: Vec<String>,
@@ -295,6 +296,11 @@ static AUTOPILOT_FILE_CACHE: OnceLock<Mutex<Vec<Arc<CachedAutopilotFile>>>> = On
 
 fn autopilot_cache() -> &'static Mutex<Vec<Arc<CachedAutopilotFile>>> {
     AUTOPILOT_FILE_CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+#[cfg(test)]
+pub(super) fn clear_cache() {
+    autopilot_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 pub(super) fn heap_reading() -> fleetd_infra::heap::Reading {
@@ -323,18 +329,43 @@ fn scan_autopilot_file(path: &Path, settings: &Settings, out: &mut Vec<CachedRef
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
-    let existing = autopilot_cache().lock().ok().and_then(|mut held| {
-        let pos = held.iter().position(|e| {
-            e.path == path
-                && e.excluded == settings.exclude_project_prefixes
-                && e.bypass_prefix == settings.bypass_prefix
-        })?;
-        fleetd_infra::filecache::touch(&mut held, pos);
-        Some(Arc::clone(held.last()?))
-    });
+    let mut from_ckpt = false;
+    let existing = autopilot_cache()
+        .lock()
+        .ok()
+        .and_then(|mut held| {
+            let pos = held.iter().position(|e| {
+                e.path == path
+                    && e.excluded == settings.exclude_project_prefixes
+                    && e.bypass_prefix == settings.bypass_prefix
+            })?;
+            fleetd_infra::filecache::touch(&mut held, pos);
+            Some(Arc::clone(held.last()?))
+        })
+        .or_else(|| {
+            let mut loaded: CachedAutopilotFile = load_ckpt(path, "autopilot")?;
+            if loaded.excluded != settings.exclude_project_prefixes
+                || loaded.bypass_prefix != settings.bypass_prefix
+            {
+                return None;
+            }
+            loaded.path = path.to_path_buf();
+            from_ckpt = true;
+            Some(Arc::new(loaded))
+        });
+    let promote_cached = |cached: &Arc<CachedAutopilotFile>, out: &mut Vec<CachedRefusalRow>| {
+        if from_ckpt {
+            if let Ok(mut held) = autopilot_cache().lock() {
+                fleetd_infra::filecache::hold_newest(&mut held, FRICTION_CACHE_MAX, Arc::clone(cached), |a, b| {
+                    a.path == b.path && a.excluded == b.excluded && a.bypass_prefix == b.bypass_prefix
+                });
+            }
+        }
+        out.extend(cached.rows.iter().cloned());
+    };
     if let (Some(stamp), true, Some(cached)) = (pre_stamp, pre_settled, existing.as_ref()) {
         if cached.cursor.stamp == stamp {
-            out.extend(cached.rows.iter().cloned());
+            promote_cached(cached, out);
             return Ok(());
         }
     }
@@ -352,7 +383,7 @@ fn scan_autopilot_file(path: &Path, settings: &Settings, out: &mut Vec<CachedRef
     let (mut entry, start_off) = match existing.as_ref() {
         Some(cached) => match match_cursor(&mut file, &cached.cursor, post_stamp) {
             CursorMatch::Unchanged => {
-                out.extend(cached.rows.iter().cloned());
+                promote_cached(cached, out);
                 return Ok(());
             }
             CursorMatch::Append => ((**cached).clone(), cached.cursor.read_to),
@@ -417,6 +448,7 @@ fn scan_autopilot_file(path: &Path, settings: &Settings, out: &mut Vec<CachedRef
         entry.cursor.head_probe = head;
         entry.cursor.tail_probe = tail;
     }
+    save_ckpt(path, "autopilot", &entry.cursor, &entry);
     let entry = Arc::new(entry);
     if let Ok(mut held) = autopilot_cache().lock() {
         fleetd_infra::filecache::hold_newest(&mut held, FRICTION_CACHE_MAX, Arc::clone(&entry), |a, b| {
@@ -443,19 +475,52 @@ fn read_friction_refusals(
 }
 
 fn read_checkins(global_dir: &Path) -> Result<Vec<Value>, String> {
+    use fleetd_infra::filecache::{AppendLogCache, FileStamp};
+    static CHECKINS_CACHE: OnceLock<AppendLogCache<Vec<Value>>> = OnceLock::new();
+    let cache = CHECKINS_CACHE.get_or_init(|| AppendLogCache::new(16));
     let mut out = Vec::new();
     let prev = global_dir.join(".state/seat-mood.jsonl.1");
     let live = global_dir.join(".state/seat-mood.jsonl");
     for path in [prev, live] {
-        stream_friction_file(&path, |raw, terminated| {
-            if !terminated {
-                return;
+        if let Some(rows) = cache.settled_hit(&path) {
+            out.extend(rows);
+            continue;
+        }
+        let mut fh = match fleetd_infra::fs::open_no_follow(&path, std::fs::OpenOptions::new().read(true), true) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("unreadable: {}", fleetd_infra::unit_census::io_class(&e))),
+        };
+        let meta = fh.metadata().map_err(|e| format!("unreadable: {}", fleetd_infra::unit_census::io_class(&e)))?;
+        if !meta.is_file() {
+            return Err("unreadable: InvalidInput".to_owned());
+        }
+        let post_stamp = FileStamp::from_meta(&meta);
+        let (mut rows, mut read_to) = match cache.resume_or_hit(&path, &mut fh, post_stamp) {
+            Ok(rows) => {
+                out.extend(rows);
+                continue;
             }
-            if let Ok(row) = fleetd_infra::json::decode::<Value>(raw) {
-                out.push(row);
-            }
-        })
-        .map_err(|e| format!("unreadable: {}", fleetd_infra::unit_census::io_class(&e)))?;
+            Err(resume) => resume,
+        };
+        fh.seek(SeekFrom::Start(read_to))
+            .map_err(|e| format!("unreadable: {}", fleetd_infra::unit_census::io_class(&e)))?;
+        fleetd_infra::lines::Lines::new(&fh, read_to)
+            .for_each(|line| {
+                if !line.terminated {
+                    return;
+                }
+                read_to = line.at.saturating_add(line.len);
+                if line.over_long {
+                    return;
+                }
+                if let Ok(row) = fleetd_infra::json::decode::<Value>(line.bytes()) {
+                    rows.push(row);
+                }
+            })
+            .map_err(|e| format!("unreadable: {}", fleetd_infra::unit_census::io_class(&e)))?;
+        cache.store(&path, &mut fh, post_stamp, read_to, rows.clone());
+        out.extend(rows);
     }
     Ok(out)
 }

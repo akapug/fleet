@@ -4,6 +4,7 @@ use crate::{
     crypto::{sha256, Sha256Running},
     peer::effective_uid as euid,
 };
+use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
@@ -37,10 +38,8 @@ const LEGACY_RECORD: u64 = 112;
 const READ_CHUNK: usize = 64 << 10;
 const ADVISE_STRIDE: u64 = 16 << 20;
 
-/// What a verification proved: the ledger's identity, the end of its sealed bytes and the last seal, the chain's
-/// verified size and file identity, and the record a crash left owed (the unsealed suffix, or the whole first root)
-/// to write before the next append's.
-#[derive(Clone, Debug)]
+/// What a verification proved: the ledger's identity, the end of its sealed bytes and the last seal, the chain's verified size and file identity, and the record a crash left owed (the unsealed suffix, or the whole first root) to write before the next append's.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Seal {
     pub dev: u64,
     pub ino: u64,
@@ -69,7 +68,7 @@ pub fn seed() -> [u8; 32] {
 }
 
 /// Compare both timestamps at full resolution, including in a same-length rewrite.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Identity {
     key: (u64, u64),
     mode: u32,

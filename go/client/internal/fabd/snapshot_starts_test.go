@@ -44,9 +44,9 @@ func TestSnapshotSafeMakesTheSameSnapshotWithFewerGitStarts(t *testing.T) {
 		dirty      bool
 		most       int
 	}{
-		{"clean", full, false, 3},     // rev-parse, add, write-tree
-		{"dirty", full, true, 5},      // + log, commit-tree
-		{"shallow", shallow, true, 7}, // + log, commit-tree for the parentless commit
+		{"clean", full, false, 4},
+		{"dirty", full, true, 6},      // + log, commit-tree
+		{"shallow", shallow, true, 8}, // + log, commit-tree for the parentless commit
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.dirty {

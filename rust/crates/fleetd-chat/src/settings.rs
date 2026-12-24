@@ -83,6 +83,9 @@ impl Settings {
         map
     }
 
+    /// The dir these settings stand in: `ChatStore::settings_root` when they are a store's own.
+    pub(crate) fn root(&self) -> &Path { self.file.parent().unwrap_or(Path::new(".")) }
+
     /// The effective value of a catalogued key.
     pub fn value(&self, key: &str) -> Value {
         let row = catalog().get(key).unwrap_or_else(|| panic!("duty 9 reads {key}, which no catalog defines"));
@@ -116,8 +119,7 @@ impl Settings {
 
     /// The rows of `seats.role_traits`, which the seats duty resolves (fleetd-seats `role_trait_rows`): what each role does.
     pub fn role_traits(&self) -> Vec<String> {
-        let root = self.file.parent().unwrap_or(Path::new("."));
-        fleetd_seats::duty::role_trait_rows(fleetd_infra::fs::effective_settings_root(root))
+        fleetd_seats::duty::role_trait_rows(fleetd_infra::fs::effective_settings_root(self.root()))
     }
 
     pub fn words(&self, key: &str) -> Vec<String> {

@@ -452,8 +452,8 @@ pub(crate) fn load_record(
 ) -> Result<Option<Value>, String> {
     // A missing record is the reader's own absence; any other read failure (a symlink, a special file, a record over the
     // bound) is UNKNOWN naming why, never an error that stops `fleet creds`.
-    let bytes = match fleetd_infra::fs::read_no_follow(path, RECORD_MAX_BYTES, false) {
-        Ok((b, _)) => b,
+    let bytes = match fleetd_infra::filecache::read_bounded(path, RECORD_MAX_BYTES) {
+        Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("{what} did not read ({e})")),
     };
@@ -536,7 +536,7 @@ fn unread_window(field: &str, read_at: Option<f64>, now: f64, failed: Option<&st
 fn pooled_keys(root: &Path, s: &Settings, now: f64) -> Option<BTreeSet<String>> {
     let path = s.path(root, "planner.pace_record");
     let max = s.number("planner.pace_record_max_bytes").unwrap_or_default() as u64;
-    let (bytes, _) = fleetd_infra::fs::read_no_follow(&path, max, false).ok()?;
+    let bytes = fleetd_infra::filecache::read_bounded(&path, max).ok()?;
     let doc: Value = serde_json::from_slice(&bytes).ok()?;
     if doc["fresh_until"].as_f64().is_some_and(|until| until <= now) { return None; }
     Some(doc["pools"].as_array().into_iter().flatten()
@@ -585,9 +585,9 @@ fn catalog_text(root: &Path, s: &Settings) -> Result<String, String> {
     }
     let path = s.path(root, "planner.meters_catalog");
     let max = s.number("planner.meters_catalog_max_bytes").unwrap_or_default() as u64;
-    let (bytes, _) = fleetd_infra::fs::read_no_follow(&path, max, false)
+    let bytes = fleetd_infra::filecache::read_bounded(&path, max)
         .map_err(|e| format!("the meter catalogue {} did not read ({e})", path.display()))?;
-    String::from_utf8(bytes).map_err(|e| format!("the meter catalogue {} is not UTF-8 ({e})", path.display()))
+    String::from_utf8(bytes.to_vec()).map_err(|e| format!("the meter catalogue {} is not UTF-8 ({e})", path.display()))
 }
 
 #[derive(Default)]

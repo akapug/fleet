@@ -8,7 +8,7 @@ use super::transcript::{
 use super::walls::{self, refusal_wall, state_walls, stated_reset, QUOTA_WALL};
 use super::{
     cred, held_endings, journal_minutes, key_line, line, lines, pi_minutes, proxy_minutes, rates,
-    read_memo, replay, seat_ending, sources, Found, Held, Journal, JournalFollower, JournalOnce,
+    read_memo, replay, sources, Found, Held, Journal, JournalFollower, JournalOnce,
     Reader, Row, Rows, SeatEnding, BELOW_COUNT, BREACH, FEW, OVERLOAD, UNDER,
 };
 use crate::settings::Settings;
@@ -676,15 +676,19 @@ fn zai_wall_seat(f: &Fleet, events: &[Ev]) -> Found {
 #[test]
 fn the_real_1310_line_is_a_quota_wall_with_its_reset_in_zais_zone() {
     let zi = zoneinfo();
-    let (state, reset) = refusal_wall(Some(429), Z1310, Some("Asia/Shanghai"), ZNOW, &zi);
+    let (state, reset) = refusal_wall(Some(429), Z1310, Some("Asia/Shanghai"), ZNOW, ZNOW, &zi);
     assert_eq!(state, QUOTA_WALL);
     assert_eq!(reset.unwrap().at, Some(Z1310_RESET));
-    let (state, reset) = refusal_wall(Some(429), Z1310, None, ZNOW, &zi);
+    let (state, reset) = refusal_wall(Some(429), Z1310, None, ZNOW, ZNOW, &zi);
     assert_eq!(state, QUOTA_WALL);
     let reset = reset.unwrap();
     assert!(reset.at.is_none());
     assert!(reset.why.contains("UNKNOWN"));
-    let (state, _) = refusal_wall(Some(429), "API Error: Request rejected (429) \u{00b7} [1302][Rate limit reached for requests]", Some("Asia/Shanghai"), ZNOW, &zi);
+    // danger: stuck: a direct seat's weekly wall stated nowhere keeps its line dispatchable until the reset.
+    let (_, weekly) = refusal_wall(Some(429), "You've hit your weekly limit \u{b7} resets in 4d", None, ZNOW, ZNOW, &zi);
+    assert_eq!(weekly.and_then(|w| w.at), Some(ZNOW + 4.0 * 86_400.0));
+    assert_eq!(walls::wall_window("weekly limit, resets in 5 hours", ZNOW, ZNOW + 18_000.0), "weekly");
+    let (state, _) = refusal_wall(Some(429), "API Error: Request rejected (429) \u{00b7} [1302][Rate limit reached for requests]", Some("Asia/Shanghai"), ZNOW, ZNOW, &zi);
     assert_eq!(state, "RATE-LIMITED");
 }
 
@@ -710,10 +714,10 @@ fn a_direct_seat_at_the_1310_wall_is_stated_walled_until_the_reset() {
     assert_eq!((said[0].state.as_deref(), said[0].resets_at), (Some("QUOTA-WALL"), Some(Z1310_RESET)));
     let (ledger, why) = crate::stated::load_at(&crate::stated::path(&f.root));
     assert!(why.is_none(), "{why:?}");
-    let wall = crate::stated::seat_wall(&ledger, "zai-seat", ZNOW, 100.0, 12.0 * 3600.0, None).expect("stated wall");
+    let wall = crate::stated::walls(&ledger, ZNOW, 100.0, 12.0 * 3600.0).into_iter().find(|w| w.seats.iter().any(|s| s == "zai-seat")).expect("stated wall");
     assert_eq!(wall.account, format!("zai#{}", cred(ZKEY)));
     assert_eq!(wall.window, "weekly");
-    assert!(crate::stated::seat_wall(&ledger, "zai-seat", Z1310_RESET + 1.0, 100.0, 30.0 * 86_400.0, None).is_none());
+    assert!(!crate::stated::walls(&ledger, Z1310_RESET + 1.0, 100.0, 30.0 * 86_400.0).iter().any(|w| w.seats.iter().any(|s| s == "zai-seat")));
     assert!(state_walls(&rows.endings, &s, &f.root, ZNOW)[0].stated);
 }
 
@@ -789,9 +793,6 @@ fn review_f1_a_read_that_keeps_failing_never_keeps_a_stale_ending_fresh() {
     assert_eq!(kept["zai-seat"].read_until, Some(ZNOW));
     assert_eq!(kept["zai-seat"].clean_at, Some(ZNOW - 600.0));
     assert_eq!(kept["zai-seat"].ending, Some(ending));
-    let memo = json!({"endings": kept}).as_object().unwrap().clone();
-    assert!(seat_ending(&memo, "zai-seat", ZNOW, 900.0).0.is_some());
-    assert!(seat_ending(&memo, "zai-seat", ZNOW + 3600.0, 900.0).0.is_none());
 }
 
 #[test]
@@ -1078,7 +1079,7 @@ fn each_family_reads_its_provider() {
     };
     assert_eq!(got(&["codex"]), (0.05, Some("codex".into())));
     assert_eq!(got(&["openai-codex"]), (0.05, Some("openai".into())));
-    assert_eq!(got(&["alpha-morph-demolc-ds41f", "acme-morph-ultra-k31"]), (0.01, Some("morph".into())));
+    assert_eq!(got(&["alpha-morph-demomc-ds41f", "acme-morph-ultra-k31"]), (0.01, Some("morph".into())));
     assert_eq!(got(&["codex", "morph"]), (0.01, Some("morph".into())));
     assert_eq!(got(&["zai"]), (0.01, None));
     let custom = make_settings(&[("bones.key429.share", json!(0.02))]);
@@ -1220,7 +1221,7 @@ fn the_ending_cursor_is_kept_in_the_memo_across_a_restart() {
     h.pass.fire(NOW).unwrap();
     let memo = read_memo(&h.f.root).unwrap();
     assert_eq!(serde_json::from_value::<BTreeMap<String, Held>>(memo["endings"].clone()).unwrap(), held);
-    assert_eq!(seat_ending(&memo, "zai-seat", NOW + 30.0, 540.0).0.unwrap()["status"], json!(429));
+    assert_eq!(memo["endings"]["zai-seat"]["ending"]["status"], json!(429));
     // A fresh Pass loads the memo's endings and keeps them when a reading holds no cursor (`held: None`).
     let mut reloaded = Pass::new(&h.f.root, None, None).with_test_hooks(
         Box::new(|_| Rows::default()),

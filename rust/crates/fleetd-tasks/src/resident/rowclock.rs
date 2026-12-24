@@ -69,6 +69,8 @@ pub struct Knobs {
     pub horizon_s: f64,
     pub per_look: usize,
     pub git_max: usize,
+    /// `tasks.standdown.principal_lift_max_h` in seconds, as [`crate::actuator::standdown_hold`] takes it.
+    pub lift_s: f64,
 }
 
 impl Knobs {
@@ -88,6 +90,7 @@ impl Knobs {
             horizon_s: num(HORIZON_H, HORIZON_H_DEFAULT).max(0.0) * 3600.0,
             per_look: num(PER_LOOK, PER_LOOK_DEFAULT).max(0.0) as usize,
             git_max: num(GIT_MAX, GIT_MAX_DEFAULT).max(1.0) as usize,
+            lift_s: super::idleassigned::standdown_lift_s(v),
         }
     }
 
@@ -218,11 +221,13 @@ fn apply_git_evidence(
     }
 }
 
-/// The clock start: the filing, or the last custody change after it.
-fn clock_start(row: &Map<String, Value>) -> Option<f64> {
+/// The clock start: the filing, or the last custody change or the end of a stand-down after it (`standdown_end`, so the
+/// time a reason re-test was owed counts as held too).
+fn clock_start(row: &Map<String, Value>, lift_s: f64) -> Option<f64> {
     let filed = row.get("created").and_then(parse_ts_epoch).or_else(|| row.get("ts").and_then(parse_ts_epoch))?;
     let custody = [row.get("custody_updated").and_then(parse_ts_epoch), row.get("takeover").and_then(|t| t.get("ts")).and_then(parse_ts_epoch)];
-    Some(custody.into_iter().flatten().fold(filed, f64::max))
+    let lapsed = row.get("standdown").and_then(Value::as_object).and_then(|sd| crate::actuator::standdown_end(sd, lift_s));
+    Some(custody.into_iter().chain([lapsed]).flatten().fold(filed, f64::max))
 }
 
 /// The proof-shaped tokens of the owner's own comments, in order.
@@ -345,7 +350,10 @@ pub fn clocked(rows: &BTreeMap<String, Arc<Map<String, Value>>>, commits: &[(Str
         }
         let priority = s(row, "priority").to_ascii_uppercase();
         let Some(&window_s) = k.windows.get(&priority) else { continue };
-        let Some(start) = clock_start(row) else { continue };
+        if crate::actuator::stood_down(row, now, k.lift_s).is_some() {
+            continue;
+        }
+        let Some(start) = clock_start(row, k.lift_s) else { continue };
         if now - start > k.horizon_s {
             continue;
         }
@@ -467,6 +475,17 @@ pub enum Began {
 /// With no `cutoff` any of it, of any age, stands. With one ([`began_cutoff`]) only a live lease on the row's lane or a
 /// commit made since does; the rest is named and left.
 pub fn started(root: &Path, bound: Option<&Path>, row: &Map<String, Value>, cutoff: Option<f64>) -> Result<Began, String> {
+    let id = s(row, "id");
+    if !id.is_empty() {
+        let standing = crate::custody::standing_lanes_at(root, crate::clock::now())?;
+        if let Some(live) = standing.get(id) {
+            let noun = if live.len() == 1 { "lane" } else { "lanes" };
+            let named: Vec<String> = live.iter().map(|(lane, holder)| {
+                if holder.is_empty() { lane.clone() } else { format!("{lane} ({holder})") }
+            }).collect();
+            return Ok(Began::Stands(format!("live {noun} {} stands for it", named.join(", "))));
+        }
+    }
     if cutoff.is_none() {
         if let Some(why) = row_evidence(row, s(row, "owner")) {
             return Ok(Began::Stands(why));
@@ -475,7 +494,6 @@ pub fn started(root: &Path, bound: Option<&Path>, row: &Map<String, Value>, cuto
     let settings = values(root);
     let project = [s(row, "project"), s(row, "about")].into_iter().find(|p| !p.is_empty()).ok_or("the row names no project")?;
     let fab_home = settings.get("tasks.fab_home").and_then(Value::as_str).unwrap_or("");
-    let id = s(row, "id");
     let key = crate::custodyserve::project_key(root, Some(project)).unwrap_or_else(|| project.to_owned());
     let mut repos: Vec<PathBuf> = crate::commitproof::project_checkouts(root, &key, fab_home).into_iter().filter(|r| crate::vcs::common_of(r).is_some()).collect();
     if repos.is_empty() {
@@ -530,12 +548,7 @@ pub fn started(root: &Path, bound: Option<&Path>, row: &Map<String, Value>, cuto
     }
     let Some(since) = cutoff else { return Ok(Began::Left(Vec::new())) };
     if !lanes.is_empty() {
-        let book = fleetd_infra::claimsbook::path(root)?;
-        let grants: Map<String, Value> = match fleetd_infra::fs::read_regular(&book) {
-            Ok(bytes) => fleetd_infra::json::decode(&bytes).map_err(|e| format!("the lease book did not read: {e}"))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Map::new(),
-            Err(e) => return Err(format!("the lease book did not read: {e}")),
-        };
+        let grants = crate::custody::read_grants_raw(root)?;
         let now = crate::clock::now();
         for lane in &lanes {
             let of_lane = format!(":{lane}");
@@ -772,7 +785,7 @@ fn arg<'a>(b: &'a Breach, k: &str) -> &'a str {
 }
 
 fn evidence_line(row: &str) -> String {
-    format!("no commit on a lane or main names {row}, no lane is recorded on it, its next step names no commit git knows, and no comment of its owner carries one or a job id")
+    format!("no commit on a lane or main names {row}, no lane is recorded on it, its next step names no commit git knows (whole, all 40 digits), and no comment of its owner carries one or a job id")
 }
 
 fn page_owner(tell: &Tell, b: &Breach) -> Answer {

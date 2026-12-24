@@ -5,7 +5,7 @@ use crate::render::{
     ack_runs, cut_line, empty_room_line, field, fmt, is_row_id, run_line, short_line, whole, Budget, Index, Line, Prefix,
     Row, Verifier, SHORT_CHARS,
 };
-use crate::rows::{read_checked, Checked};
+use crate::rows::{read_checked, read_checked_path, Checked};
 use crate::settings::Settings;
 use crate::store::{dm_room, slug, ChatStore, DM_PREFIX};
 use fleetd_infra::duty::Refusal;
@@ -1005,6 +1005,54 @@ pub fn read_answer(
             read_any_lane,
             already_gated,
         );
+    }
+    if let Some(spec) = text(req, "seq") {
+        if ref_id.is_some() || flag(req, "short") || present(req, "since").is_some() || present(req, "limit").is_some()
+            || present(req, "last").is_some() || present(req, "after").is_some() || present(req, "recent").is_some()
+        {
+            return Ok(refused("fleet chat read: --seq prints one row by its printed number, so it takes no --id, --since, --limit, --last, --after, --recent, --follow or --short"));
+        }
+        let n = match py_int(spec) {
+            Some(n) if n >= 1 => n as usize,
+            _ => {
+                return Ok(refused(format!(
+                    "fleet chat read: --seq wants a positive integer — the row number `fleet chat read` prints beside the row (`--since N` is the zero-based offset instead); got {spec:?}"
+                )));
+            }
+        };
+        let src = match &pinned_auth {
+            Some(auth) => read_checked_path(r.store, &auth.path),
+            None => read_checked(r.store, &room),
+        };
+        let total = src.total();
+        if n > total {
+            return Ok(refused(format!(
+                "fleet chat read: --seq {n} is past {label}'s last row ({total}); the rows run 1..={total} — replay deliberately with --since 0 or inspect the newest with --last N"
+            )));
+        }
+        let i = n - 1;
+        let here = &src.rows[i];
+        let refs = src.refs();
+        let idx = Index::of(&refs);
+        let use_idx = own.then_some(&idx);
+        let prefix = Prefix::of(&refs);
+        let v = Verifier::new(r.store);
+        let run = [(i, here)];
+        let line = cut_line(&run, &prefix, use_idx, run_line(&run, &prefix, use_idx, &v), flag(req, "full"), r.settings, &v);
+        let shown = if room.starts_with(DM_PREFIX) { "dm".to_string() } else { room.clone() };
+        let mut out = format!("fleet chat [{shown}] {}", line.text);
+        if flag(req, "full") && !line.partial {
+            out = crate::render::wrap(&out, r.settings.usize("chat.full_wrap_cols"));
+        }
+        let printed = vec![(i, here, Some(Line { text: out.clone(), partial: line.partial }))];
+        let receipts = if own {
+            vec![json!({"room": room, "receipt": receipt(&printed), "whole_ids": vec![here.get("id").cloned().unwrap_or(Value::Null)]})]
+        } else {
+            Vec::new()
+        };
+        let mut a = answer(vec![out], Vec::new(), 0);
+        a.insert("receipts".into(), Value::Array(receipts));
+        return Ok(a);
     }
     let since = match integer(req, "since", "fleet chat: --since wants a nonnegative integer room-row offset, not minutes; use --recent 30m for time or catchup for unread delivery", 0) {
         Ok(v) => v,

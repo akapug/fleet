@@ -8,10 +8,10 @@
 //!   tick `trunk-fetch`       every `bones.keeper_lag.fetch_every_s`: brings the trunk ref up to date, so the reflog moves.
 //!   pass `landmeter`         every `land.meter.every_s`: what main's new commits close or name on the task rows, the rows of
 //!                            dead seats, and the bands of `fleet land meter` (land/lander/meter.rs).
-//!   sub `main-steps`         mainsteps.rs: each new step of main, read for the evidence of its landing.
+//!   `past`                   in `stand`: a push past a landing engine, told in its project's room (past.rs).
 
 pub mod lands;
-pub mod mainsteps;
+mod past;
 pub mod projectlands;
 pub mod stand;
 
@@ -73,14 +73,8 @@ pub struct Conf {
     pub meter_every_s: f64,
     pub project_lands_hours: f64,
     pub main_watch_enabled: bool,
-    /// Explicit predecessor state directory. None leaves its timer and outputs alone.
-    pub main_watch_handover_dir: Option<String>,
     /// (seat, path glob) pairs, from `seat=glob` words.
     pub main_watch_seat_paths: Vec<(String, String)>,
-    pub main_watch_settle_s: f64,
-    pub main_watch_retry_s: f64,
-    pub main_watch_max_steps: usize,
-    pub main_watch_max_details: usize,
     /// Where the next read comes from; None (`Conf::read`) keeps the values as given.
     live: Option<fleetd_bones::settings::Live>,
 }
@@ -112,7 +106,6 @@ impl Conf {
                 _ => d.iter().map(|s| (*s).to_owned()).collect(),
             }
         };
-        use mainsteps::defaults as md;
         Conf {
             retain_s: num("bones.retain_days", 7.0, 1.0, 90.0) * DAY,
             read_timeout_s: num("bones.read_timeout_s", 60.0, 5.0, 600.0) as u64,
@@ -124,15 +117,10 @@ impl Conf {
             left_after_s: num("land.left_after_s", 3600.0, 600.0, 604_800.0),
             meter_every_s: num("land.meter.every_s", 120.0, 30.0, 3600.0),
             project_lands_hours: num("land.project_lands.hours", 24.0, 0.04, 8760.0),
-            main_watch_enabled: flag("main_watch.enabled", md::ENABLED),
-            main_watch_handover_dir: named("main_watch.handover_dir"),
-            main_watch_seat_paths: words("main_watch.seat_paths", md::SEAT_PATHS).iter()
+            main_watch_enabled: flag("main_watch.enabled", true),
+            main_watch_seat_paths: words("main_watch.seat_paths", &[]).iter()
                 .filter_map(|w| w.split_once('=')).filter(|(s, g)| !s.is_empty() && !g.is_empty())
                 .map(|(s, g)| (s.to_owned(), g.to_owned())).collect(),
-            main_watch_settle_s: num("main_watch.settle_s", md::SETTLE_S, 0.0, 3600.0),
-            main_watch_retry_s: num("main_watch.retry_s", md::RETRY_S, 10.0, 86_400.0),
-            main_watch_max_steps: num("main_watch.max_steps", md::MAX_STEPS, 1.0, 10_000.0) as usize,
-            main_watch_max_details: num("main_watch.max_details", md::MAX_DETAILS, 0.0, 100.0) as usize,
             live: None,
         }
     }
@@ -389,12 +377,11 @@ fn mount_land(m: &Mounter, land: &Held, conf: &Conf, binds: &Binds, w: &Where) -
 
 /// Mount every duty 4 watch on `bones`: the watch over the landing systems, which reads no checkout, then what follows the
 /// measured one. A checkout that resolves now has its jobs mounted now (a file read, no process); one that does not is the
-/// deferred resolve's to find, when the settings that name it move. The keyed room door is main-steps' own.
+/// deferred resolve's to find, when the settings that name it move. The room door is for a push past an engine.
 pub fn mount(bones: &Bones, binds: Binds, stands: &stand::Held, room: Option<Arc<dyn crate::land::ports::RoomPost>>) -> Result<Held, String> {
     let conf = Conf::live(bones.live());
-    stand::mount(bones, stands, &conf, &binds)?;
+    stand::mount(bones, stands, &conf, &binds, room)?;
     let land: Held = Arc::new(Mutex::new(Land { live: Some(bones.live()), ..Land::default() }));
-    mainsteps::mount(&bones.mounter(), &land, &conf, &binds.fleet_home, room)?;
     lands::mount(bones, &land)?;
     let found = resolve(&conf, &binds);
     let mounted = match &found {
@@ -428,7 +415,6 @@ pub fn measured(land: &Held, binds: &Binds) -> fleetd_bones::land_passes::Measur
             present_ref: release.map_or_else(|| w.trunk_ref.clone(), str::to_owned),
             repo: w.repo,
             trunk_ref: w.trunk_ref,
-            keeper_logs: w.state.join("trunk-keeper"),
             land_ledger: w.state.join("landfast/lands.jsonl"),
             git: Arc::new(move |args: &[&str]| {
                 let ran = crate::land::git::run(&repo, args, timeout, &[]);

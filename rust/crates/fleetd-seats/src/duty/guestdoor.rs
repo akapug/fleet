@@ -35,10 +35,41 @@ fn named_in(words: &Value, seat: &str) -> Option<(String, u32)> {
     })
 }
 
-/// The seat rule's fact that a guest runs on another computer, with when it was last heard from (its chat presence beat:
-/// a post or a call of its own). `names` are the seat's own and the one its record is bound to; `last_heard` is read for
-/// a guest only.
-pub(crate) fn elsewhere(facts: &mut crate::state::Facts, words: Option<Value>, names: &[&str], now: f64, last_heard: impl FnOnce() -> Result<Option<f64>, String>) {
+/// The guest's own gate file under the fleet home (`<fleet home>/remote-seat/gates/<seat>.json`), the one the wake
+/// command named by `seats.guest_wake_argv` writes and reads. Its `run.node` is the ssh name of the computer the guest
+/// runs on, the name the fleet already keeps for it. Nothing here writes it.
+const GATE_REL: &str = "remote-seat/gates";
+
+/// The computer `names` run on, read off the first of their gate files whose `run.node` reads: `Ok(None)` when no gate
+/// of theirs stands or names none, `Err` naming why one that stands would not read. The seat's own record is never
+/// consulted and none is written: the gate is the guest's own record of where it runs.
+pub(crate) fn gate_node(global_dir: &Path, names: &[&str]) -> Result<Option<String>, String> {
+    let home = (global_dir.file_name().and_then(|n| n.to_str()) == Some("_global"))
+        .then(|| global_dir.parent()).flatten().unwrap_or(global_dir);
+    let mut unread = String::new();
+    for name in names {
+        let path = home.join(GATE_REL).join(format!("{name}.json"));
+        let bytes = match fleetd_infra::fs::read_regular(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => { unread = format!("{} unreadable ({e})", path.display()); continue; }
+        };
+        let node = serde_json::from_slice::<Value>(&bytes).ok()
+            .and_then(|doc| doc.get("run").and_then(Value::as_object)
+                .and_then(|run| run.get("node")).and_then(Value::as_str).map(str::to_owned))
+            .filter(|n| !n.trim().is_empty());
+        match node {
+            Some(node) => return Ok(Some(node)),
+            None => { unread = format!("{} names no run.node", path.display()); }
+        }
+    }
+    if unread.is_empty() { Ok(None) } else { Err(unread) }
+}
+
+/// The seat rule's fact that a guest runs on another computer, with the computer's own name and when it was last heard
+/// from (its chat presence beat: a post or a call of its own). `names` are the seat's own and the one its record is
+/// bound to; `last_heard` is read for a guest only.
+pub(crate) fn elsewhere(facts: &mut crate::state::Facts, words: Option<Value>, names: &[&str], global_dir: &Path, now: f64, last_heard: impl FnOnce() -> Result<Option<f64>, String>) {
     if !words.is_some_and(|w| names.iter().any(|seat| named_in(&w, seat).is_some())) {
         return;
     }
@@ -47,8 +78,15 @@ pub(crate) fn elsewhere(facts: &mut crate::state::Facts, words: Option<Value>, n
         Ok(None) => "when it was last heard from is not known (no chat beat of it is recorded)".to_owned(),
         Err(why) => format!("when it was last heard from is not known ({why})"),
     };
+    // The name the fleet keeps for the guest (its gate file's `run.node`) and what wakes it there: no window of its own
+    // stands on that machine, and a session of it starts only when a message comes for it (this module's own rule).
+    let on = match gate_node(global_dir, names) {
+        Ok(Some(node)) => format!("runs on {node}"),
+        Ok(None) => "runs on another computer".to_owned(),
+        Err(why) => format!("runs on another computer (its gate file would not say which: {why})"),
+    };
     facts.elsewhere = crate::Fact::Bool(true);
-    facts.details.insert("elsewhere".into(), format!("runs on another computer; {heard}"));
+    facts.details.insert("elsewhere".into(), format!("{on}; it has no window there: a session of it starts only when a message comes for it; {heard}"));
 }
 
 /// When each guest's door last said no, and its words.
@@ -67,6 +105,17 @@ impl SeatsDuty {
     /// How many sessions a day a waiting row may start for `seat`; None when it is no guest (or its word names no number).
     pub fn guest_sessions(&self, seat: &str) -> Option<u32> {
         self.guest_entry(seat).map(|(_, day)| day)
+    }
+
+    /// The name of the computer `seat` runs on, read off its own gate file (the one `seats.guest_wake_argv`'s command
+    /// reads): `Ok(None)` when the seat is no guest or its gate stands or names none, `Err` naming why one that stands
+    /// would not read. A board reads this for a seat whose state word says it runs on another computer; the word itself
+    /// is a state word and stays one.
+    pub fn guest_node(&self, seat: &str) -> Result<Option<String>, String> {
+        if self.guest_entry(seat).is_none() {
+            return Ok(None);
+        }
+        gate_node(&self.global_dir, &[seat])
     }
 
     /// Ask `seat`'s own machine to start one session, unless the seat is held or said no a moment ago.

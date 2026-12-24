@@ -22,6 +22,7 @@ pub mod claimsbook;
 pub mod codex_pool_policy;
 pub mod codexreset;
 pub mod crypto;
+pub mod cv;
 pub mod device_map;
 pub mod duties;
 pub mod duty;
@@ -72,6 +73,8 @@ pub mod mask;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod netlink;
 #[cfg(unix)]
+pub mod nofile;
+#[cfg(unix)]
 pub mod notary_chain;
 #[cfg(unix)]
 pub mod notary_receipt;
@@ -97,6 +100,7 @@ pub mod seat_name;
 pub mod session_gate;
 pub mod settings_keyed;
 pub mod settings_until;
+pub mod seatfamily;
 pub mod shell;
 pub mod slhdsa;
 pub mod text;

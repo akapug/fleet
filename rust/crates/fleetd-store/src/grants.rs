@@ -1027,6 +1027,25 @@ mod hardening_w3_tests {
         }
     }
 
+    // danger: login: a room message from a device he never listed would stand as his rule for a seat
+    #[test]
+    fn a_console_message_backs_a_rule_or_grant_only_from_a_listed_device() {
+        let dir = std::env::temp_dir().join(format!("g5-grants-console-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".state")).unwrap();
+        let row = |device: &str| serde_json::json!({"id": format!("{device}-1"), "text": format!("ship from {device}"), "seat": null, "at": "2026-12-24T22:12:00Z",
+            "speaker_by": "console", "device": device, "place": {"room": "garden", "record": "r1"}}).to_string() + "\n";
+        fs::write(dir.join(".state/owner-words.jsonl"), ["listed", "login", "hub"].map(row).concat()).unwrap();
+        let settings = BTreeMap::from([(RULES_SETTING.to_string(), serde_json::json!(["seat-a=listed-1,login-1,hub-1"]))]);
+        let shown = rules(&dir, &settings, Who { seat: Some("seat-a"), family: None, tier: None });
+        // A grant stands on the same words.
+        let proven = |id: &str| own_words(standing_row(&dir, &settings, id).unwrap().as_object().unwrap(), &[]).is_ok();
+        let backs = ["listed-1", "login-1", "hub-1"].map(proven);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(shown.contains("ship from listed") && !shown.contains("ship from login") && !shown.contains("ship from hub"), "{shown}");
+        assert_eq!(backs, [true, false, false]);
+    }
+
     // danger: reached-people: a program's line typed into a pane becomes an authorization in his name
     #[test]
     fn a_grant_is_only_words_a_trusted_source_gives_to_him() {

@@ -292,7 +292,7 @@ pub(crate) fn console_due_truth(duty: Option<Arc<dyn Duty>>) -> fleetd_console::
 }
 
 /// Duty 1's `NotaryDuty` reader for the console's `/signing` seats section, sharing the resident's warm
-/// `Checker`/`Window`/`Witnesses` caches instead of rebuilding a second reader.
+/// `Checker`/`Window`/`Witnesses` caches instead of cold_filling a second reader.
 pub(crate) fn console_signing_seats(duty: Option<Arc<dyn Duty>>) -> fleetd_console::SigningSeats {
     Arc::new(move || {
         match duty
@@ -580,7 +580,6 @@ fn console_ops(registry: Arc<Registry>, roster: Arc<Identities>, settings: &Sett
 }
 
 pub(crate) type TailnetRebinder = Arc<dyn Fn() -> Result<String, String> + Send + Sync>;
-pub(crate) type BoardDoc = Arc<dyn Fn() -> Result<Value, String> + Send + Sync>;
 
 /// Late-bound hub Layer 1 slots filled once `start_web_listeners` constructs the console and binds its optional
 /// tailnet ("phone") listener: mutable phone_door status (so Tier 2 in-process tailnet rebind updates live status)
@@ -590,8 +589,6 @@ pub(crate) struct WebStackSlots {
     pub(crate) phone_door: Arc<Mutex<Option<fleetd_bones::stack_pass::hub::PhoneDoorStatus>>>,
     pub(crate) console_pages: Arc<OnceLock<fleetd_bones::stack_pass::hub::ConsolePagesRead>>,
     pub(crate) tailnet_rebind: Arc<OnceLock<TailnetRebinder>>,
-    /// The incident watch's board read: this process asks its own console, which gives its JSON to a session only.
-    pub(crate) board_doc: Arc<OnceLock<BoardDoc>>,
     /// Duty 5's `stack_pass::look::Held` handle, so the served console reuses the fresh `stack-fab`
     /// `fab capacity --json` reading in-process instead of spawning duplicate `fab` subprocesses on `/nodes` and `/pulse`.
     pub(crate) stack_hub: Arc<OnceLock<fleetd_bones::stack_pass::look::Held>>,
@@ -735,42 +732,6 @@ fn start_web_listeners(
     // The door sets the owner's host-only cookie; the console must see that same host.
     door_settings.host_name = console_settings.host_name.clone();
 
-    let door_listener = TcpListener::bind((door_settings.bind_host.as_str(), door_settings.port))
-        .map_err(|e| format!("owner door bind {}:{}: {e}", door_settings.bind_host, door_settings.port))?;
-    let actual_door_port = door_listener
-        .local_addr()
-        .map_err(|e| format!("owner door local_addr: {e}"))?
-        .port();
-    door_settings.port = actual_door_port;
-
-    let console_listener = if console_settings.enabled {
-        match TcpListener::bind((console_settings.bind_host.as_str(), console_settings.port)) {
-            Ok(listener) => match listener.local_addr() {
-                Ok(addr) => {
-                    console_settings.port = addr.port();
-                    door_settings.console_port = addr.port();
-                    Some(listener)
-                }
-                Err(e) => {
-                    say!(
-                        "fleetd: console not served on {}:{} ({e}): settings web.bind, console.port",
-                        console_settings.bind_host, console_settings.port
-                    );
-                    None
-                }
-            },
-            Err(e) => {
-                say!(
-                    "fleetd: console not served on {}:{} ({e}): settings web.bind, console.port",
-                    console_settings.bind_host, console_settings.port
-                );
-                None
-            }
-        }
-    } else {
-        None
-    };
-
     let seats = crate::seats_duty(global, state_root, chat_dir);
     let press: fleetd_seats::atrest::Press = Arc::new(move |seat: &str, interrupt: bool, label: &str| seats.at_rest_pressed(seat, interrupt, label));
     let mut store = DecisionStore::new(global.to_path_buf(), chat_dir.to_path_buf(), state_root.to_path_buf())
@@ -792,12 +753,68 @@ fn start_web_listeners(
         store = store.with_seat_verb(verb);
     }
     store = store.with_node_verb(owner_node_verb(global, state_root));
+    if let Some(seats) = duty(2) {
+        store = store.with_pane_questions(Arc::new(move || {
+            let duty = seats.as_any().and_then(|any| any.downcast_ref::<fleetd_seats::SeatsDuty>());
+            duty.ok_or("the seats duty is not here")?.pane_questions()
+        }));
+    }
+    // His answer to one, by the same key verb his terminal runs, as him.
+    if let Some(seats) = duty(2) {
+        let (roster, owner) = (Arc::<Identities>::clone(identities), store.owner_name().to_owned());
+        store = store.with_pane_choose(Arc::new(move |seat: &str, id: &str, choice: &str| {
+            let duty = seats.as_any().and_then(|any| any.downcast_ref::<fleetd_seats::SeatsDuty>()).ok_or("the seats duty is not here")?;
+            let caller = json!({"principal_id": owner, "name": owner, "capabilities": ["seats.manage"]});
+            let call = Call { op: WORDS_OP, request: &Map::new(), caller: Some(&caller), roster: &*roster, deadline: Instant::now() + Duration::from_secs(60) };
+            duty.choose_in_pane(&call, seat, id, choice)
+        }));
+    }
     let decisions = Arc::new(store);
     // The seat waker's note of what waits for him counts this page's own cards.
     if let Some(seats) = duty(2).as_deref().and_then(Duty::as_any).and_then(|any| any.downcast_ref::<fleetd_seats::SeatsDuty>()) {
-        let page = Arc::clone(&decisions);
-        seats.bind_waiting(Arc::new(move || page.waiting_cards()));
+        let (page, settings) = (Arc::clone(&decisions), console_settings.clone());
+        seats.bind_waiting(Arc::new(move || page.waiting_cards(&settings)));
     }
+    if !console_settings.enabled {
+        for name in ["ownerweb.json", "ownerweb.token"] {
+            let _ = std::fs::remove_file(state_root.join("run").join(name));
+        }
+        say!("fleetd: console off (console.enabled=false): no web port is opened, so no pages and no `fleet door` sign-in");
+        return Ok(None);
+    }
+
+    let door_listener = TcpListener::bind((door_settings.bind_host.as_str(), door_settings.port))
+        .map_err(|e| format!("owner door bind {}:{}: {e}", door_settings.bind_host, door_settings.port))?;
+    let actual_door_port = door_listener
+        .local_addr()
+        .map_err(|e| format!("owner door local_addr: {e}"))?
+        .port();
+    door_settings.port = actual_door_port;
+
+    let console_listener = match TcpListener::bind((console_settings.bind_host.as_str(), console_settings.port)) {
+        Ok(listener) => match listener.local_addr() {
+            Ok(addr) => {
+                console_settings.port = addr.port();
+                door_settings.console_port = addr.port();
+                Some(listener)
+            }
+            Err(e) => {
+                say!(
+                    "fleetd: console not served on {}:{} ({e}): settings web.bind, console.port",
+                    console_settings.bind_host, console_settings.port
+                );
+                None
+            }
+        },
+        Err(e) => {
+            say!(
+                "fleetd: console not served on {}:{} ({e}): settings web.bind, console.port",
+                console_settings.bind_host, console_settings.port
+            );
+            None
+        }
+    };
+
     let backend = Arc::new(ConsoleDoorBackend::new(Arc::clone(&decisions)));
     let push_hub = crate::owner_push_hub(state_root, global);
     let door = Arc::new(
@@ -945,8 +962,6 @@ fn start_web_listeners(
             console_duty.bind_boards(std::sync::Arc::new(move |name| console.upgrade().ok_or("the console is stopping")?.board(name)));
         }
         {
-            let console_s = Arc::downgrade(&console);
-            chat_page.bind_scoreboard(std::sync::Arc::new(move || console_s.upgrade().map_or(serde_json::Value::Null, |c| c.goal_card())));
             let console_b = Arc::downgrade(&console);
             chat_page.bind_briefing(std::sync::Arc::new(move || {
                 console_b.upgrade().map_or_else(fleetd_console::VoiceBriefing::default, |c| c.voice_briefing())
@@ -962,8 +977,6 @@ fn start_web_listeners(
         };
         crate::startlog::console(&console.settings().url());
         if let Some(slots) = web_slots {
-            let board = Arc::downgrade(&console);
-            let _ = slots.board_doc.set(Arc::new(move || board.upgrade().ok_or("the console is stopping")?.board_doc()));
             let weak_console = Arc::downgrade(&console);
             let _ = slots.console_pages.set(Arc::new(move || {
                 let c = weak_console.upgrade()?;
@@ -990,6 +1003,9 @@ fn start_web_listeners(
                             draws: t.draws,
                             p50_ms: t.p50_ms,
                             p95_ms: t.p95_ms,
+                            second_ms: t.second_ms,
+                            cold_fills: t.cold_fills,
+                            cold_fill_p95_ms: t.cold_fill_p95_ms,
                             overweight,
                             reads,
                         }
@@ -1004,6 +1020,9 @@ fn start_web_listeners(
                             draws: 0,
                             p50_ms: None,
                             p95_ms: None,
+                            second_ms: None,
+                            cold_fills: 0,
+                            cold_fill_p95_ms: None,
                             overweight,
                             reads,
                         });
@@ -1018,6 +1037,9 @@ fn start_web_listeners(
                             draws: 0,
                             p50_ms: None,
                             p95_ms: None,
+                            second_ms: None,
+                            cold_fills: 0,
+                            cold_fill_p95_ms: None,
                             overweight: Vec::new(),
                             reads: sample_reads(page),
                         });

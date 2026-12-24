@@ -120,7 +120,7 @@ pub trait Readers: Send + Sync {
     /// `stopguard.slots_memo_s` and `stopguard.spawn_recount_s`.
     fn number(&self, key: &str) -> f64;
     /// How many times a seat's width its working and parked helpers may reach together (`ceilings::parked_x`).
-    fn parked_x(&self) -> f64 {
+    fn parked_x(&self, _seat: &str) -> f64 {
         1.0
     }
     /// Where the memos are.
@@ -211,6 +211,8 @@ struct Seat {
     reported: Vec<Value>,
     /// The background tasks that have printed nothing for `subagent_cap.quiet_task_s`.
     quiet: Vec<Value>,
+    /// The helpers that stand at a permission question.
+    asked: Vec<Value>,
     doc: Option<Value>,
     written: f64,
     recounts: VecDeque<f64>,
@@ -240,6 +242,7 @@ impl Seat {
     fn same_count(&self, doc: &Value) -> bool {
         doc["running"] == json!(self.running) && doc["helpers"].as_i64().unwrap_or(0) == self.helpers && doc["waiting"] == json!(self.waiting) && doc["reported"] == json!(self.reported)
             && doc["quiet"].as_array().map(Vec::as_slice).unwrap_or_default() == self.quiet
+            && doc["asked"].as_array().map(Vec::as_slice).unwrap_or_default() == self.asked
     }
     fn is_devin(&self) -> bool {
         matches!(self.devin, Some(Some(_)))
@@ -620,7 +623,7 @@ impl<R: Readers> SeatLive<R> {
             // A Devin seat's lanes are its store's, bound to its one live process's start and its own worktree; its count
             // says nothing of waits or reports, so a record that resolved to Devin after a transcript count must not keep
             // that count's parked helpers and reported rows on the memo.
-            (rec.waiting, rec.reported, rec.quiet) = (None, Vec::new(), Vec::new());
+            (rec.waiting, rec.reported, rec.quiet, rec.asked) = (None, Vec::new(), Vec::new(), Vec::new());
             let since = rec.harness.as_ref().and_then(|h| self.devin_since_with_rows(seat, h, tick_rows));
             let worktree = worktree.as_deref().filter(|w| w.starts_with('/'));
             let (Some(since), Some(worktree)) = (since, worktree) else {
@@ -672,7 +675,7 @@ impl<R: Readers> SeatLive<R> {
         }
         let got = if rec.own_unread() { None } else { rec.payload.as_ref().and_then(|p| self.readers.count(p, now)) };
         (rec.running, rec.waiting) = (got.as_ref().map(|n| n.live), got.as_ref().map(|n| n.waiting));
-        (rec.reported, rec.quiet) = got.map(|n| (n.reported, n.quiet)).unwrap_or_default();
+        (rec.reported, rec.quiet, rec.asked) = got.map(|n| (n.reported, n.quiet, n.asked)).unwrap_or_default();
     }
 
     /// Check both identities after reading the ancestry and epoch: either PID may have been reused since the hook or
@@ -740,19 +743,23 @@ impl<R: Readers> SeatLive<R> {
             }
             return; // an unread count writes no memo: the reader then says UNKNOWN for this seat
         };
+        let free = crate::ceilings::free_of(cap, Some(running), rec.waiting, self.readers.parked_x(seat));
         // A recount that moved neither the count nor the cap, on the same session and not yet due, writes nothing and
         // reads no roster.
         if !payload_changed
-            && rec.doc.as_ref().is_some_and(|d| rec.same_count(d) && d["effective"] == json!(cap))
+            && rec.doc.as_ref().is_some_and(|d| rec.same_count(d) && d["effective"] == json!(cap) && d["free"] == json!(free))
             && now - rec.written < half
         {
             return;
         }
-        let mut doc = json!({"seat": seat, "free": crate::ceilings::free_of(cap, Some(running), rec.waiting, self.readers.parked_x()), "running": running, "waiting": rec.waiting, "reported": rec.reported, "effective": cap,
+        let mut doc = json!({"seat": seat, "free": free, "running": running, "waiting": rec.waiting, "reported": rec.reported, "effective": cap,
                              "subagents": rec.census_payload, "project": self.readers.project(seat),
                              "family": self.readers.provider(seat), "offers": [], "offers_why": OFFERS_WHY, "by": WRITER});
         if !rec.quiet.is_empty() {
             doc["quiet"] = json!(rec.quiet);
+        }
+        if !rec.asked.is_empty() {
+            doc["asked"] = json!(rec.asked);
         }
         if rec.helpers > 0 {
             doc["helpers"] = json!(rec.helpers);
@@ -954,8 +961,11 @@ impl Readers for Wired {
     fn number(&self, key: &str) -> f64 {
         self.settings().number(key).unwrap_or_default()
     }
-    fn parked_x(&self) -> f64 {
-        crate::ceilings::parked_x(&self.settings())
+    fn parked_x(&self, seat: &str) -> f64 {
+        let held = self.resident.held();
+        let s = held.inputs.settings.clone().unwrap_or_else(|_| crate::settings::Settings::empty());
+        let family = held.inputs.family_of(seat).ok();
+        crate::ceilings::parked_x(&s, Some(seat), family.as_deref())
     }
     fn words(&self, key: &str) -> Vec<String> {
         self.settings().words(key)

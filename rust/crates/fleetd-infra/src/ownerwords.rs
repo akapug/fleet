@@ -58,20 +58,69 @@ pub fn private(row: &serde_json::Map<String, serde_json::Value>) -> bool {
 /// no typist, and that fleet did not type a line does not say who did.
 pub const LISTED_ID: &str = "agy-";
 
+/// Where in his console a message was sent from, as the console's own server decided it; a record row says it in `device`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SentFrom {
+    /// A signed-in device of his: on his network login (`console.owner_logins`) or named in `console.owner_devices`, and no
+    /// machine that agents run on (`console.worker_devices`).
+    Device,
+    /// The hub's own address: no device is known there.
+    Hub,
+}
+
+/// Where a console message was sent from, with his network's name for the device: shown to him beside his words, never proof.
+#[derive(Clone, Debug)]
+pub struct Sender {
+    pub from: SentFrom,
+    pub name: Option<String>,
+}
+
+impl From<SentFrom> for Sender {
+    fn from(from: SentFrom) -> Self {
+        Self { from, name: None }
+    }
+}
+
+/// From this stamp on a console row that does not say where it was sent from proves nobody.
+const DEVICE_SAID_FROM: &str = "2026-12-24T14:00:00Z";
+
+impl SentFrom {
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Device => "device",
+            Self::Hub => "hub",
+        }
+    }
+}
+
 /// The words of a record row that a trusted source gives to the person at the keys, or who else they are from. The one door
 /// from the record to proof: an order, a grant and a quote of his stand on `Ok` alone; an `Err` row is context, shown as not
-/// proven. Two sources give a row to a person: his signed-in console, for that very message, and Claude Code's own stamp on
+/// proven. Two sources give a row to a person: his console, for that very message from a signed-in device of his, and Claude Code's own stamp on
 /// that prompt (human, typed or queued; both writers ask it), which a tool typing into a pane gets too, so a program's
 /// part is taken out by its fixed heads. WHICH person it was is the row's `speaker`.
 pub fn attributed(row: &serde_json::Map<String, serde_json::Value>) -> Result<std::borrow::Cow<'_, str>, &'static str> {
     let word = |k: &str| row.get(k).and_then(|v| v.as_str()).unwrap_or("");
     if word("speaker_by") == "console" {
-        return Ok(word("text").into());
+        return match row.get("device").map(|d| d.as_str().unwrap_or("")) {
+            // No field: written before the record said it; each of those came from a device of his. A later row must say it.
+            None if (1..).contains(&word("at").len()) && word("at") < DEVICE_SAID_FROM => Ok(word("text").into()),
+            None => Err("a device the record does not name"),
+            Some(d) if d == SentFrom::Device.word() || d == "listed" => Ok(word("text").into()),
+            Some(d) if d == SentFrom::Hub.word() => Err("the hub's own address, where no device is known"),
+            Some(_) => Err("a device the record does not name"),
+        };
     }
     if word("id").starts_with(LISTED_ID) {
         return Err("someone its list does not name");
     }
     crate::programtext::typed_part(word("text")).ok_or("a program")
+}
+
+/// The seat a message he typed in his console was sent to, as the words typed at a pane stand at that pane's seat: a private
+/// message that proves him ([`attributed`]) names one; a room post is typed to nobody.
+pub fn sent_to(row: &serde_json::Map<String, serde_json::Value>) -> Option<&str> {
+    let word = |k: &str| row.get(k).and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+    word("to").filter(|_| word("speaker_by") == Some("console") && attributed(row).is_ok())
 }
 
 /// What a model call says when the model was reached and wrote no text (it thought to its token limit): an unusable answer,
@@ -349,6 +398,24 @@ pub fn append_rows(path: &Path, rows: &[serde_json::Value]) -> Result<usize, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // danger: login: a console message from a device he never listed would be read as his order
+    #[test]
+    fn a_console_row_is_his_only_from_a_device_of_his() {
+        let row = |device: serde_json::Value| serde_json::json!({"speaker_by": "console", "text": "water the beds", "device": device}).as_object().unwrap().clone();
+        for his in [SentFrom::Device.word(), "listed"] {
+            assert_eq!(attributed(&row(his.into())).as_deref(), Ok("water the beds"), "{his}");
+        }
+        for device in [SentFrom::Hub.word().into(), "".into(), "Device".into(), "login".into(), serde_json::Value::Null, true.into()] {
+            assert!(attributed(&row(device.clone())).is_err(), "{device}");
+        }
+        let mut before = row("".into());
+        before.remove("device");
+        for (at, his) in [("2026-12-22T17:54:06Z", true), ("2026-12-24T14:00:00Z", false), ("2027-01-02T00:00:00Z", false), ("", false)] {
+            before.insert("at".into(), at.into());
+            assert_eq!(attributed(&before).is_ok(), his, "{at}");
+        }
+    }
 
     #[test]
     fn one_prompt_written_twice_has_one_twin_key() {

@@ -428,7 +428,7 @@ pub fn lead_text(due: &Due, lead: Option<&str>, wake: &str, arm: &str) -> String
 pub fn latch_path(global: &Path) -> PathBuf { LATCH.iter().fold(global.to_path_buf(), |p, part| p.join(part)) }
 
 fn read_latch(path: &Path) -> Result<Map<String, Value>, String> {
-    match fleetd_infra::fs::read_regular(path) {
+    match fleetd_infra::filecache::read_bounded(path, 4 << 20) {
         Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
             Ok(Value::Object(m)) => Ok(m),
             _ => Err(format!("the DEAF-wake latch {} does not read as an object", path.display())),

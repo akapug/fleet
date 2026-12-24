@@ -1,7 +1,7 @@
 
 use crate::settings::Settings;
 use fleetd_infra::crypto::{hex_encode, sha256};
-use fleetd_infra::fs::{read_no_follow, replace_atomic, ReplaceOptions};
+use fleetd_infra::fs::{replace_atomic, ReplaceOptions};
 use fleetd_infra::ledger_resume::{self, bits_json, bits_of, checkpoint_path, fold_kept, pace_this_thread, Checkpoint, LedgerCursor};
 use serde_json::{json, Map, Value};
 use fleetd_bones::clock::{Body, Ctx, Outcome};
@@ -339,7 +339,7 @@ pub(crate) fn published_shares(root: &Path, now: f64) -> BTreeMap<String, (i64, 
 /// stale.
 fn fresh_seat_facts(root: &Path, now: f64) -> Map<String, Value> {
     let path = root.join(".state/rulehost/seat-facts.json");
-    let Ok((bytes, _)) = read_no_follow(&path, 8 << 20, false) else { return Map::new() };
+    let Ok(bytes) = fleetd_infra::filecache::read_bounded(&path, 8 << 20) else { return Map::new() };
     let Ok(doc) = fleetd_infra::json::decode::<Value>(&bytes) else { return Map::new() };
     let fresh = doc["at"].as_f64().zip(doc["max_age_s"].as_f64()).is_some_and(|(at, max)| (0.0..=max).contains(&(now - at)));
     doc["seats"].as_object().filter(|_| fresh).cloned().unwrap_or_default()
@@ -348,8 +348,8 @@ fn fresh_seat_facts(root: &Path, now: f64) -> Map<String, Value> {
 pub(crate) fn publish_seat_facts_error(root: &Path, reason: &str, now: f64) {
     if !root.join(".state").is_dir() { return; }
     let path = root.join(".state/rulehost/seat-facts.json");
-    let prev = match read_no_follow(&path, 8 << 20, false) {
-        Ok((b, _)) => match fleetd_infra::json::decode::<Value>(&b) {
+    let prev = match fleetd_infra::filecache::read_bounded(&path, 8 << 20) {
+        Ok(b) => match fleetd_infra::json::decode::<Value>(&b) {
             Ok(doc) if doc.is_object() => Some(doc),
             _ => return,
         },
@@ -366,7 +366,7 @@ fn write_seat_facts(root: &Path, seats: Map<String, Value>, groups: Map<String, 
     let as_of = fleetd_infra::time::UtcTimestamp::from_unix_parts(at.max(0.0) as i64, 0).map(|t| t.format_utc_seconds());
     let next = json!({"v": 1, "version": "v1", "at": at, "as_of": as_of, "max_age_s": 900.0, "last_error": last_error, "seats": seats, "groups": groups});
     let path = root.join(".state/rulehost/seat-facts.json");
-    if let Ok((bytes, _)) = read_no_follow(&path, 8 << 20, false) {
+    if let Ok(bytes) = fleetd_infra::filecache::read_bounded(&path, 8 << 20) {
         if let Ok(prev) = fleetd_infra::json::decode::<Value>(&bytes) {
             // A login verified again at a later minute is no change of a fact.
             let timeless = |doc: &Value| {
@@ -588,7 +588,7 @@ mod audit18_fail_open_state_tests {
         let profile_b = dir.join("profile-b");
         std::fs::create_dir_all(&profile_a).unwrap();
         std::fs::create_dir_all(&profile_b).unwrap();
-        let link = dir.join("fleet-claude-home");
+        let link = dir.join("fleet-demopb-claude-home");
         symlink(&profile_a, &link).unwrap();
         std::fs::write(
             dir.join("settings.json"),
@@ -617,12 +617,12 @@ mod audit18_fail_open_state_tests {
         assert!(pass.wants("asked"));
 
         // Actual account switch: atomically retarget the symlink to profile-b -> MUST wake immediately.
-        let tmp_link = dir.join(".fleet-claude-home.tmp");
+        let tmp_link = dir.join(".fleet-demopb-claude-home.tmp");
         symlink(&profile_b, &tmp_link).unwrap();
         std::fs::rename(&tmp_link, &link).unwrap();
         assert!(
             pass.wants(&trigger),
-            "retargeting fleet-claude-home to another profile dir must wake seat-facts immediately"
+            "retargeting fleet-demopb-claude-home to another profile dir must wake seat-facts immediately"
         );
         // Once observed, further writes inside profile-b are suppressed again.
         std::fs::write(profile_b.join(".claude.json"), r#"{"numStartups":1}"#).unwrap();
@@ -633,7 +633,7 @@ mod audit18_fail_open_state_tests {
 
         // Unlinking the symlink must also wake.
         std::fs::remove_file(&link).unwrap();
-        assert!(pass.wants(&trigger), "unlinking fleet-claude-home must wake seat-facts");
+        assert!(pass.wants(&trigger), "unlinking fleet-demopb-claude-home must wake seat-facts");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -100,8 +100,13 @@ const HUB_KEPT: readonly string[] = ["~/.fleet/_global/artifacts/**", "~/.fleet/
 const HUB_KEPT_WHY =
   " is the hub's own execution or its owner's recovery (the fleet's signed releases and hook binaries, the guard's " +
   "settings file, /boot), which no setting opens. Ask the operator to make this change.";
-/** The lease book, which a task's write grant trusts (`claimedTask`): only the work verbs write it. */
-const LEASE_BOOK = "~/.fleet/_global/chat/.claims.json";
+/** The lease book's file name; its folder comes with the claims (`claims.state`). A task's write grant trusts it
+ * (`claimedTask`), so only the work verbs write it, and a book of another name, which the refusal misses, opens nothing. */
+const LEASE_BOOK = ".claims.json";
+/** The book a root holds when its settings name none (`fleetd.chat_dir` default `chat` under the fleet global): a
+ * tool writing it moves a task's grant. The settings-named book is the primary; this is the second, so a root whose
+ * settings name another book does not leave this one open. */
+const DEFAULT_BOOK = "~/.fleet/_global/chat/.claims.json";
 const LEASE_BOOK_WHY =
   " is the lease book, which a task's write grant trusts, so no tool writes it: `fab work claim LANE --task task/N` and " +
   "`fab work release LANE` do.";
@@ -727,6 +732,7 @@ function claimedTask(host: Host, common: string, branch: string | null): { reado
   const none = { task: "", shut: "" };
   if (branch === null || !branch.startsWith("lane/")) return none;
   const claims = host.fact("claims.state");
+  if (typeof claims.book !== "string" || basename(claims.book) !== LEASE_BOOK) return none;
   const held = claims.state === null ? null : claims.state["worktree:" + basename(dirname(common)) + ":" + branch.slice(5)];
   if (typeof held !== "object" || held === null || Array.isArray(held)) return none;
   const row = held as { readonly [key: string]: Json };
@@ -869,8 +875,14 @@ function isProtected(host: Host, target: string, cwd: string | null, hub: boolea
   if (HUB_KEPT.some((p) => { const pat = hostPattern(host, p, home, getAbsParts); return coversFolded(getAbsFold(), pat); })) {
     return { kind: "refuse", reason: "Protected write: " + path + HUB_KEPT_WHY, name: "protected-write" };
   }
-  if (basename(getAbsFold()) === ".claims.json" && coversFolded(getAbsFold(), hostPattern(host, LEASE_BOOK, home, getAbsParts))) {
-    return { kind: "refuse", reason: "Protected write: " + path + LEASE_BOOK_WHY, name: "protected-write" };
+  if (basename(getAbsFold()) === LEASE_BOOK) {
+    // The book the settings name (from `claims.state`, never a written path), and the book a root holds when its
+    // settings name none. A book of another name is not one of these, so it opens nothing.
+    const claims = host.fact("claims.state");
+    const book = typeof claims.book === "string" ? claims.book : "";
+    if (getAbsFold() === casefold(hostPattern(host, DEFAULT_BOOK, home, getAbsParts)) || (book !== "" && getAbsFold() === casefold(realpath(host, book)))) {
+      return { kind: "refuse", reason: "Protected write: " + path + LEASE_BOOK_WHY, name: "protected-write" };
+    }
   }
   const relFold = casefold(relative);
   if (relFold === ".git/info/exclude") return null;

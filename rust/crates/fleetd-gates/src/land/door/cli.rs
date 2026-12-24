@@ -8,7 +8,7 @@ use std::process::Command;
 use fleetd_infra::fs::{open_no_follow, read_regular};
 use serde_json::{json, Value};
 
-use super::merge::{merge_keyed_jsonl, MergeOutcome, MergePolicy, MergeRule, Sides};
+use super::merge::{merge_keyed_jsonl, MergeOutcome, MergePolicy};
 
 /// Execute a `land-door` subcommand using standard I/O.
 pub fn run(args: &[String]) -> i32 {
@@ -159,7 +159,6 @@ fn cmd_merge_file(
     let mut out_path: Option<PathBuf> = None;
     let mut policy_path: Option<PathBuf> = None;
     let mut key_field: Option<String> = None;
-    let mut admissions = [None, None, None];
 
     let mut i = 0;
     while i < args.len() {
@@ -171,17 +170,6 @@ fn cmd_merge_file(
             "--out" => out_path = Some(PathBuf::from(next_val(args, &mut i, "--out")?)),
             "--policy" => policy_path = Some(PathBuf::from(next_val(args, &mut i, "--policy")?)),
             "--key-field" => key_field = Some(next_val(args, &mut i, "--key-field")?.to_owned()),
-            flag @ ("--admissions-base" | "--admissions-ours" | "--admissions-theirs") => {
-                let index = match flag {
-                    "--admissions-base" => 0,
-                    "--admissions-ours" => 1,
-                    _ => 2,
-                };
-                let file = PathBuf::from(next_val(args, &mut i, flag)?);
-                if file.as_os_str().is_empty() || admissions[index].replace(file).is_some() {
-                    return Err(CliErr::usage(format!("merge-file: {flag} needs one explicit side file")));
-                }
-            }
             other => return Err(CliErr::usage(format!("merge-file: unknown arg {other:?}"))),
         }
         i += 1;
@@ -213,24 +201,9 @@ fn cmd_merge_file(
     if rule.is_none() && key_field.is_none() {
         key_field = attribute_key(Path::new("."), &path)?;
     }
-    let outcome = match (rule, admissions) {
-        (Some(MergeRule::DutyBudgets { admissions_path }), [Some(b), Some(o), Some(t)]) => {
-            let (b, o, t) = (read_required_utf8(&b)?, read_required_utf8(&o)?, read_required_utf8(&t)?);
-            policy.merge_in_tree(&path, |p| {
-                if p == path {
-                    Some(Sides { base: &base, ours: &ours, theirs: &theirs })
-                } else if p == admissions_path {
-                    Some(Sides { base: &b, ours: &o, theirs: &t })
-                } else {
-                    None
-                }
-            })
-        }
-        (None, [None, None, None]) if key_field.is_some() => {
-            merge_keyed_jsonl(key_field.as_deref().unwrap_or_default(), &base, &ours, &theirs)
-        }
-        (_, [None, None, None]) => policy.merge(&path, &base, &ours, &theirs),
-        _ => return Err(CliErr::usage("merge-file: --admissions-base, --admissions-ours, and --admissions-theirs must be supplied together for a duty budget rule")),
+    let outcome = match (rule, key_field) {
+        (None, Some(key)) => merge_keyed_jsonl(&key, &base, &ours, &theirs),
+        _ => policy.merge(&path, &base, &ours, &theirs),
     };
 
     match outcome {

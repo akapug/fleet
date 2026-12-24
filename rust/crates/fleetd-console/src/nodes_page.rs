@@ -324,7 +324,7 @@ fn opened(n: &Node, name: &str, guessed: bool, h: &History, w: &Window, c: &Colo
 }
 
 /// The line of answers over the boxes.
-fn figures(nodes: &[Node], doc: &Value) -> String {
+fn figures(nodes: &[Node], doc: &Value, view: &View) -> String {
     let up: Vec<&Node> = nodes.iter().filter(|n| n.up()).collect();
     let sum = |of: &dyn Fn(&Node) -> Option<f64>| -> String {
         let read: Vec<f64> = up.iter().filter_map(|n| of(n)).collect();
@@ -333,8 +333,8 @@ fn figures(nodes: &[Node], doc: &Value) -> String {
         format!("{}{}", nice(read.iter().sum()), if left > 0 { format!(" <small>({left} not read)</small>") } else { String::new() })
     };
     let mut out = format!("<p class=\"figs\"><span><b>{} of {}</b> machines up</span><span><b>{}</b> cores free of {}</span>", up.len(), nodes.len(), sum(&|n| n.free()), sum(&|n| n.budget().or(Some(0.0))));
-    let _ = write!(out, "<span><b>{}</b> claimed</span><span><b>{}</b> used</span>", sum(&|n| n.running("claimed_cores")), sum(&|n| n.running("busy_cores")));
-    let _ = write!(out, "<span><a href=\"{ROUTE}?tab=queue\">{}</a>{}</span>", esc(&crate::pages_b2::queue_count_words(&doc["queue"])), uopt(&doc["queue"], "oldest_wait_s").filter(|_| doc["queue"]["queued"] != 0).map(|s| format!(", oldest {}", age_hm(s as f64))).unwrap_or_default());
+    let _ = write!(out, "<span><b>{}</b> busy</span>", sum(&|n| n.running("busy_cores")));
+    let _ = write!(out, "<span><a href=\"{}\">{}</a>{}</span>", view.with(|v| v.tab = "queue"), esc(&crate::pages_b2::queue_count_words(&doc["queue"])), uopt(&doc["queue"], "oldest_wait_s").filter(|_| doc["queue"]["queued"] != 0).map(|s| format!(", oldest {}", age_hm(s as f64))).unwrap_or_default());
     if let Some((n, pct)) = up.iter().filter_map(|n| Some((n, n.load_pct()?))).max_by(|a, b| a.1.total_cmp(&b.1)) {
         let _ = write!(out, "<span>busiest {} <b{}>{pct:.0}%</b></span>", esc(n.name), if pct > 100.0 { " class=\"hot\"" } else { "" });
     }
@@ -448,7 +448,7 @@ fn until(hold: &Value) -> String { fopt(hold, "expires_at").map_or_else(|| "no e
 fn boxes(doc: &Value, view: &View, history: &Result<std::sync::Arc<History>, String>, settings: &ConsoleSettings, press: bool) -> String {
     let nodes: Vec<Node> = arr_field(doc, "nodes").iter().map(Node::new).collect();
     let names: Vec<&str> = nodes.iter().map(|n| n.name).collect();
-    let mut out = figures(&nodes, doc);
+    let mut out = figures(&nodes, doc, view);
     if sv(doc, "basis") == "snapshot" {
         let _ = write!(out, "<p class=\"notice warn\">Not live: these are the last utilization snapshot's numbers, {} old. fab did not answer: {}</p>", esc(&age(fopt(doc, "at"))), esc(sv(doc, "why")));
     }
@@ -510,6 +510,9 @@ fn queue(doc: &Value) -> String {
     if q.get("unplaced").is_some() {
         let n = |k: &str| uopt(q, k).map_or_else(|| "not read".into(), |v| v.to_string());
         let _ = write!(out, "<p>{} wait for room, {} for the box they ask for, {} are pinned to one box by their caller. Oldest wait {}.</p>", n("unplaced"), n("pin_waiting"), n("hard_pinned"), uopt(q, "oldest_wait_s").map_or_else(|| "not read".into(), |s| age_hm(s as f64)));
+    }
+    if let (Some(min), Some(h)) = (uopt(q, "beside_room_min"), uopt(q, "beside_room_h")) {
+        let _ = write!(out, "<p>Jobs waited {min} minutes in the last {h} hours while a box had the cores and memory for them.</p>");
     }
     match doc.get("queued").and_then(Value::as_array) {
         None => out.push_str("<p class=\"sub\">fab sent no list of the waiting jobs.</p>"),

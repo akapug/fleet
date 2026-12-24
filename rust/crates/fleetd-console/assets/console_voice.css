@@ -30,8 +30,12 @@
 .verr{position:absolute;bottom:130px;max-width:86vw;padding:12px 24px;border-radius:8px;background:#ff6b6b;color:#fff;font-size:14px;text-align:center}
 .verr[hidden]{display:none}
 .vbar{position:absolute;bottom:max(40px,env(safe-area-inset-bottom));display:flex;gap:24px;align-items:center}
+.vloud{position:absolute;bottom:calc(max(40px,env(safe-area-inset-bottom)) + 84px);display:flex;gap:12px;align-items:center;font-size:14px;color:rgba(255,255,255,.75)}
+.vloud[hidden]{display:none}
+.vloud input{width:min(14rem,50vw);height:32px;accent-color:#4ecdc4}
 .vbtn{width:56px;height:56px;display:flex;align-items:center;justify-content:center;background:rgba(255,255,255,.1);border:0;border-radius:50%;color:#fff;cursor:pointer;touch-action:manipulation}
 .vbtn svg{width:24px;height:24px}
+.vbtn[hidden],.vchips[hidden]{display:none}
 .vbtn.off{background:#ff6b6b}
 .vmain{width:72px;height:72px;box-shadow:0 4px 20px rgba(0,0,0,.3)}
 .vmain.send{background:#4ecdc4;box-shadow:0 4px 20px rgba(78,205,196,.5)}
@@ -47,10 +51,3 @@
 .vdemoin input{flex:1;min-width:0;padding:10px 14px;font:inherit;font-size:16px;color:#fff;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.25);border-radius:10px}
 .vdemoin input::placeholder{color:rgba(255,255,255,.4)}
 .vdemoin button{padding:10px 18px;border:0;border-radius:10px;background:#4ecdc4;color:#1a1a2e;font-weight:600;cursor:pointer}
-.vfb{display:flex;flex-direction:column;gap:16px;align-items:center;max-width:22rem;text-align:center}
-.vfb h2{margin:0;font-size:20px}
-.vfb p{margin:0;font-size:15px;line-height:1.45;color:rgba(255,255,255,.75)}
-.vfb .vfbacts{display:flex;gap:12px}
-.vfbacts button{padding:12px 22px;border:0;border-radius:10px;font-size:16px;font-weight:600;cursor:pointer}
-.vfbacts .go{background:#4ecdc4;color:#1a1a2e}
-.vfbacts .end{background:#c0392b;color:#fff}

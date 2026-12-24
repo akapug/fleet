@@ -496,7 +496,7 @@ pub(crate) fn write_record(path: &Path, rec: &Value) -> Result<(), String> {
 /// Read a versioned JSON record for a write path: `NotFound` is `Ok(None)`; unreadable/corrupt/invalid records are `Err`
 /// so callers never wipe existing state on I/O or decode failure.
 pub(crate) fn try_load_versioned(path: &Path, v: u64, key: &str) -> Result<Option<Value>, String> {
-    let (bytes, _) = match fleetd_infra::fs::read_no_follow(path, RECORD_MAX_BYTES, false) {
+    let bytes = match fleetd_infra::filecache::read_bounded(path, RECORD_MAX_BYTES) {
         Ok(got) => got,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("{}: {e}", path.display())),
@@ -896,7 +896,7 @@ impl Body for Pass {
         let poll = s.number("orcaread.poll_s").unwrap_or(300.0);
         let poll = if poll.is_finite() { poll.clamp(1.0, 86_400.0) } else { 300.0 };
         ctx.wake_in(fleetd_infra::time::safe_duration_secs(poll));
-        if !s.flag("orcaread.enabled") {
+        if !s.flag("orcaread.enabled") || !fleetd_bones::panehost::orca_used(&self.root) {
             return Outcome::Unchanged;
         }
         match self.tick(now) {

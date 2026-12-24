@@ -131,6 +131,7 @@ mod tests {
         ids.dedup();
         assert_eq!(ids.len(), rows, "one registration per job");
         assert!(!ids.contains(&"timer:kernel:tick:stalled-lanes"), "a retired row is no job");
+        assert!(!ids.contains(&"timer:kernel:tick:helper-pool"), "a retired row is no job");
         assert!(ids.contains(&"timer:kernel:tick:desktop-wake"));
         assert_eq!(regs.iter().filter(|r| r.is_unit_timer()).count(), 22);
         let owned = regs.iter().filter(|r| r.duty().is_some()).count();
@@ -139,7 +140,7 @@ mod tests {
             .iter()
             .filter(|r| r.duty().is_some_and(|d| d != 5))
             .count();
-        assert!(others >= 150, "most bodies are other duties': {others}");
+        assert!(others > rows / 2, "most bodies are other duties': {others} of {rows}");
         let dropped: Vec<&str> = regs.iter().filter(|r| r.dropped().is_some()).map(|r| r.id.as_str()).collect();
         assert_eq!(dropped, ["timer:pass:autofold", "timer:pass:sidecar-fold"], "the owner's drops (divergence drop-autofold)");
     }

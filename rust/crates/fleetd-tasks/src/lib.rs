@@ -113,7 +113,7 @@ pub const SERVED_OPS: [&str; 23] = [
 
 /// The `cli.run` verbs this duty answers, each the first words of a CLI ledger row naming duty 8 (ledger/duty8.jsonl): the
 /// routes `fleet lanes`, `fleet note`, `fleet stale` and the `fleet q` books it owns.
-pub const VERBS: [&str; 19] = [
+pub const VERBS: [&str; 18] = [
     "lanes",
     "q lanes",
     "task mirror",
@@ -121,7 +121,6 @@ pub const VERBS: [&str; 19] = [
     "stale",
     "stale sweep",
     "q places",
-    "q helper-pool",
     "q saiddone",
     "q acts",
     "q asks",
@@ -290,7 +289,6 @@ pub struct Tasks {
     pid_namer: Mutex<Option<PidNamer>>,
     /// The mounted `asks` projection's query reader (`fleet q asks`), bound by the front's composition.
     asks_reader: Mutex<Option<resident::asks::AsksReader>>,
-    pool_reader: Mutex<Option<resident::helperpool::PoolReader>>,
     /// The mounted bones kernel's projection inventory (`fab projections`), bound by the front's composition.
     projections_reader: Mutex<Option<ProjectionsReader>>,
     /// The goal rounds running now, and those held back after a round that did not record (crate::goalround).
@@ -323,7 +321,7 @@ pub type PrereadCompute =
 
 pub type ProjectionsReader = std::sync::Arc<dyn Fn() -> Result<Value, String> + Send + Sync>;
 
-/// Which records a reader across a duty seam wants copied out (`Tasks::rows_where` takes it as is): the helper pool's own rows, the planner's held, owned or ranked rows.
+/// Which records a reader across a duty seam wants copied out (`Tasks::rows_where` takes it as is): the planner's held, owned or ranked rows.
 pub type Keep<'a> = dyn Fn(&Map<String, Value>) -> bool + 'a;
 /// One selection from a held snapshot of the record (`Tasks::select`): the records `Keep` passes, copied out.
 pub type Pick<'a> = dyn Fn(&Keep<'_>) -> Vec<Value> + 'a;
@@ -333,8 +331,6 @@ pub type Select<'a> = dyn Fn(&Pick<'_>) -> Vec<Value> + 'a;
 /// to leave the routed ones out names its reason here; every other door of [`Tasks`] reads both.
 #[derive(Clone, Copy, Debug)]
 pub enum NativeOnly {
-    /// The helper pool's own rows: it files, marks and closes them itself, through the native record.
-    HelperPool,
     FrictionOutcome,
     /// The friction autopilot follows the rows it filed itself, natively, and writes only those.
     FrictionAutopilot,
@@ -376,7 +372,6 @@ impl Tasks {
             lane_grader: Mutex::new(None),
             pid_namer: Mutex::new(None),
             asks_reader: Mutex::new(None),
-            pool_reader: Mutex::new(None),
             projections_reader: Mutex::new(None),
             rounds: Mutex::default(),
             preread_compute,
@@ -498,14 +493,20 @@ impl Tasks {
     /// Who a seat name stored earlier is NOW (`fleetd_seats::duty::SeatsDuty::who_is_now`): the one read every router here
     /// makes in place of trusting the stored name, over this root's lineage, roster and rest records.
     pub fn who_is_now(&self, name: &str) -> Result<fleetd_seats::duty::Resolved, String> {
-        let domain = match self.custody_domain() {
-            Some(domain) => domain,
-            None => {
-                let (chat_dir, state_root) = fleetd_chat::store::resolve_store_paths(&self.root, None);
-                custodyserve::Domain { state_root, chat_dir }
-            }
-        };
-        domain.seats(&self.root).who_is_now(name).map_err(|e| e.to_string())
+        self.seat_domain().seats(&self.root).who_is_now(name).map_err(|e| e.to_string())
+    }
+
+    /// Where the seat records are read from: the bound custody domain, else the root's own store paths.
+    pub(crate) fn seat_domain(&self) -> custodyserve::Domain {
+        self.custody_domain().unwrap_or_else(|| {
+            let (chat_dir, state_root) = fleetd_chat::store::resolve_store_paths(&self.root, None);
+            custodyserve::Domain { state_root, chat_dir }
+        })
+    }
+
+    /// The fleet global directory (`_global`) this task duty serves.
+    pub(crate) fn global_dir(&self) -> &Path {
+        &self.root
     }
 
     /// The bound custody seat domain (`state_root`, `chat_dir`), when composed by the front.
@@ -594,15 +595,6 @@ impl Tasks {
             Some(whose) => format!("live work of {whose}"),
             None => "live work".to_owned(),
         }
-    }
-
-    /// The CLI and the kernel read the same helper claims and readiness marks.
-    pub fn with_pool_reader(&self, reader: resident::helperpool::PoolReader) {
-        *self.pool_reader.lock().unwrap_or_else(|e| e.into_inner()) = Some(reader);
-    }
-
-    pub(crate) fn pool_reader(&self) -> Option<resident::helperpool::PoolReader> {
-        self.pool_reader.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Bind the mounted `asks` projection's query reader (`fleet q asks`).

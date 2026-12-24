@@ -92,26 +92,27 @@ pub(crate) fn classify(code: i64, text: &str) -> &'static str {
 }
 
 pub(crate) use fleetd_seats::health::{stated_reset_in as stated_reset, StatedReset as Reset};
+use fleetd_seats::health::{reset_of_text, Reset as SeatsReset};
 pub(crate) use fleetd_seats::pytext::epoch_ts;
 
-pub(crate) fn refusal_wall(code: Option<i64>, text: &str, zone: Option<&str>, now: f64, zoneinfo: &Path) -> (&'static str, Option<Reset>) {
+pub(crate) fn refusal_wall(code: Option<i64>, text: &str, zone: Option<&str>, at: f64, now: f64, zoneinfo: &Path) -> (&'static str, Option<Reset>) {
     let state = code.map_or(UNKNOWN, |c| classify(c, text));
-    (state, (state == QUOTA_WALL).then(|| stated_reset(text, zone, now, zoneinfo)))
+    (state, (state == QUOTA_WALL).then(|| {
+        let mut reset = stated_reset(text, zone, now, zoneinfo);
+        if reset.zone.is_none() {
+            if let SeatsReset::Dated(end) = reset_of_text(text, at, zone) {
+                if end > now { reset = Reset { at: Some(end), zone: None, why: format!("its refusal dates the wall's end {}", epoch_ts(end)) }; }
+            }
+        }
+        reset
+    }))
 }
 
 pub(crate) fn wall_window(text: &str, at: f64, reset_at: f64) -> &'static str {
-    let low = text.to_lowercase();
-    let mut named = std::collections::BTreeSet::new();
-    for (word, window) in [("5-hour", "5h"), ("5 hours", "5h"), ("daily", "daily"), ("weekly", "weekly"), ("7 days", "weekly"), ("monthly", "monthly")] {
-        if has_word(&low, word) {
-            named.insert(window);
-        }
-    }
-    if named.len() == 1 {
-        return named.into_iter().next().expect("one");
-    }
-    let left = reset_at - at;
-    if left <= 5.0 * 3600.0 { "5h" } else if left <= 86_400.0 { "daily" } else if left <= 7.0 * 86_400.0 { "weekly" } else { "monthly" }
+    fleetd_seats::health::named_window(text).unwrap_or_else(|| {
+        let left = reset_at - at;
+        if left <= 5.0 * 3600.0 { "5h" } else if left <= 86_400.0 { "daily" } else if left <= 7.0 * 86_400.0 { "weekly" } else { "monthly" }
+    })
 }
 
 pub(crate) fn wall_account(provider: Option<&str>, cred: Option<&str>, seat: &str) -> String {
@@ -139,7 +140,7 @@ pub(crate) fn state_walls(endings: &[SeatEnding], settings: &Settings, root: &Pa
         let zone = e.provider.as_deref().and_then(|p| fleetd_seats::health::vendor_zone(p, &zones));
         let mut said = Said { seat: e.seat.clone(), state: None, at: e.at, resets_at: None, stated: false, why: None };
         let text = e.text.clone().unwrap_or_default();
-        let (state, reset) = refusal_wall(e.status, &text, zone.as_deref(), now, &zoneinfo);
+        let (state, reset) = refusal_wall(e.status, &text, zone.as_deref(), e.at, now, &zoneinfo);
         said.state = Some(state.to_owned());
         let Some(reset) = reset else {
             said.why = Some("not a quota wall".into());

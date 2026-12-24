@@ -91,6 +91,10 @@ pub fn refresher_with_homes(
     let setting = crate::residentpasses::Setting::from_duty(settings);
     let setting: SettingsFn = Arc::new(move |key: &str| setting.found(key));
     let helper_duty = Arc::clone(&seats);
+    let helper_census = seats
+        .helper_census()
+        .cloned()
+        .unwrap_or_else(|| fleetd_planner::census::helper_census(global));
     type Memo = Option<(Instant, Arc<BTreeMap<String, Map<String, Value>>>)>;
     let memo: Arc<Mutex<Memo>> = Arc::new(Mutex::new(None));
     let read = Arc::new(move || -> Arc<BTreeMap<String, Map<String, Value>>> {
@@ -102,7 +106,7 @@ pub fn refresher_with_homes(
     });
     let names_read = Arc::clone(&read);
     let seat_names: SeatNamesFn = Arc::new(move || names_read().keys().cloned().collect());
-    let helpers: fleetd_bones::precompute::HelpersFn = Arc::new(move |seat: &str| helpers_of(&helper_duty, seat));
+    let helpers: fleetd_bones::precompute::HelpersFn = Arc::new(move |seat: &str| helpers_of(&helper_duty, &helper_census, seat));
     let seat_record: SeatRecordFn = Arc::new(move |seat: &str| read().get(seat).cloned());
     let (tell, target_setting) = (crate::landtell::bones(chat_dir, state_root), Arc::clone(&setting));
     let post: PostFn = Arc::new(move |text: &str, key: &str| {
@@ -214,10 +218,14 @@ pub fn latch_with_homes(
         Arc::new(move |seat: &str, pid: u32| detector.confirm(seat, pid, Arc::clone(&record)))
     };
     // The same door Seams.relaunch uses (lib.rs seat_bodies): no flags, so the verb runs at the end of the turn.
+    let latch_helpers = door
+        .helper_census()
+        .cloned()
+        .unwrap_or_else(|| fleetd_planner::census::helper_census(global));
     let relaunch: fleetd_bones::latch::Relaunch = Arc::new(move |seat: &str| {
         let (rc, mut said) = door.relaunch_by_kernel(seat, &[]);
         // The refusal goes into a page: with helpers running (or unknown) its reader must not run the verb again by hand.
-        let helpers = if rc == Some(0) { Some(0) } else { helpers_of(&door, seat) };
+        let helpers = if rc == Some(0) { Some(0) } else { helpers_of(&door, &latch_helpers, seat) };
         if helpers != Some(0) {
             said = format!("{said}. Do not force it: {}; look at `fleet seat state {seat}`", fleetd_bones::seat_passes::keep_up(helpers));
         }
@@ -242,8 +250,19 @@ pub fn latch_with_homes(
     fleetd_bones::latch::mount(bones, every, detect, seat_record, read_turn, confirm, relaunch, limit, page)
 }
 
-fn helpers_of(seats: &fleetd_seats::SeatsDuty, seat: &str) -> Option<usize> {
-    seats.records().ok().and_then(|mut all| all.remove(seat)).and_then(|record| seats.helpers_running(&record))
+/// Count running helpers of `seat` through `census.rs` (`HelperCensus::seat_helpers`); `None` is UNKNOWN, never 0.
+pub fn helpers_of(
+    seats: &fleetd_seats::SeatsDuty,
+    census: &fleetd_seats::atrest::HelperCensus,
+    seat: &str,
+) -> Option<usize> {
+    let record = seats.records().ok()?.remove(seat)?;
+    let pids = if fleetd_seats::duty::claude_harness(&record) {
+        Vec::new()
+    } else {
+        seats.live_seat_pids(&record, seat)
+    };
+    (census.seat_helpers)(&record, &pids, seats.proc_dir()).ok()
 }
 
 /// The source asks for one reader per poll. Resolve each session as before; only the

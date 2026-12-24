@@ -1,4 +1,5 @@
 
+use crate::git::{Git, How};
 use crate::settings::Settings;
 use crate::text::repr;
 use crate::{argv, clock, Tasks, TaskUnion};
@@ -13,6 +14,9 @@ const SCHEMA: &str = "fleet-stale-sweep/1";
 const OPEN: [&str; 2] = ["open", "in_progress"];
 const SENDER: &str = "stale-bot";
 const FLAGS: [&str; 5] = ["--dry-run", "--apply", "--quiet", "--json", "--ensure-timer"];
+
+const TRUNK_GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const TRUNK_LOG_MAX: usize = 20_000;
 
 const USAGE: &str = "usage: fleet stale sweep [--dry-run] [--apply] [--quiet] [--json] [--ensure-timer]
        fleet stale doctor
@@ -201,6 +205,164 @@ fn due_past<R: std::borrow::Borrow<Map<String, Value>>>(rows: &BTreeMap<String, 
     (out, unread)
 }
 
+#[derive(Debug)]
+struct Proposal {
+    id: String,
+    /// Who answers it: the project's authored lead, or the project itself when nobody is named to answer.
+    who: String,
+    proposed_by: String,
+    /// How long the proposal has stood, in seconds.
+    held_s: i64,
+    /// How it is confirmed, or what makes a lead able to confirm it — the SAME words `fab task show` prints for this
+    /// row (`crate::verbs::close::way_out`), never a second wording.
+    command: String,
+}
+
+#[derive(Debug)]
+struct Landed {
+    id: String,
+    owner: String,
+    title: String,
+    /// How long ago the naming commit reached the trunk, in seconds.
+    age_s: i64,
+    sha: String,
+}
+
+fn marked_waits(row: &Map<String, Value>) -> bool {
+    row.get("refs")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .any(|r| r.starts_with("waits:"))
+}
+
+fn last_note(row: &Map<String, Value>) -> Option<f64> {
+    let newest = row
+        .get("comments")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|c| stamp(c.get("at")))
+        .fold(None, |best: Option<f64>, at| Some(best.map_or(at, |b| b.max(at))));
+    newest.or_else(|| ["created", "at", "ts"].iter().find_map(|k| stamp(row.get(*k))))
+}
+
+fn proposals<R: std::borrow::Borrow<Map<String, Value>>>(
+    root: &Path,
+    rows: &BTreeMap<String, R>,
+    now: f64,
+    reach_s: u64,
+) -> (Vec<Proposal>, u64) {
+    let (mut out, mut unled) = (Vec::new(), 0u64);
+    for (id, row) in rows {
+        let row: &Map<String, Value> = row.borrow();
+        if crate::record::closed(row) || marked_waits(row) {
+            continue;
+        }
+        let Some(proposal) = row.get("close_proposal").filter(|p| p.is_object()) else { continue };
+        let at = stamp(proposal.get("at")).or_else(|| last_note(row)).unwrap_or(now);
+        if now - at > reach_s as f64 {
+            continue;
+        }
+        let project = crate::verbs::tagged_project(row);
+        let key = project.and_then(|p| crate::custodyserve::project_key(root, Some(p)));
+        let policy = fleetd_seats::team::home_policy(root);
+        let team: Result<Option<fleetd_seats::team::Team>, String> = match (&key, &policy) {
+            (Some(key), Ok(policy)) => fleetd_seats::team::team_of(root, key, policy),
+            (Some(_), Err(why)) => Err(why.clone()),
+            (None, _) => Ok(None),
+        };
+        let named = team.as_ref().ok().and_then(Option::as_ref).and_then(|t| t.lead());
+        if named.is_none() {
+            unled += 1;
+        }
+        out.push(Proposal {
+            id: id.clone(),
+            who: named.unwrap_or_else(|| project.unwrap_or("<no project>").to_owned()),
+            proposed_by: proposal.get("by").and_then(Value::as_str).unwrap_or_default().to_owned(),
+            held_s: (now - at).max(0.0) as i64,
+            command: crate::verbs::close::way_out(row, project, &team, proposal),
+        });
+    }
+    out.sort_by(|a, b| a.held_s.cmp(&b.held_s).then_with(|| a.id.cmp(&b.id)));
+    (out, unled)
+}
+
+fn landed<R: std::borrow::Borrow<Map<String, Value>>>(
+    rows: &BTreeMap<String, R>,
+    commits: &[(String, f64, String)],
+    now: f64,
+    reach_s: u64,
+) -> (Vec<Landed>, u64) {
+    let (mut out, mut unread) = (Vec::new(), 0u64);
+    for (id, row) in rows {
+        let row: &Map<String, Value> = row.borrow();
+        if crate::record::closed(row) || marked_waits(row) {
+            continue;
+        }
+        let Some(note) = last_note(row) else {
+            unread += 1;
+            continue;
+        };
+        let Some((sha, at, _)) = commits.iter().find(|(_, _, msg)| crate::resident::rowclock::cites(msg, id)) else {
+            continue;
+        };
+        if now - at > reach_s as f64 || *at <= note {
+            continue;
+        }
+        out.push(Landed {
+            id: id.clone(),
+            owner: text_of(row, "owner"),
+            title: text_of(row, "title"),
+            age_s: (now - *at).max(0.0) as i64,
+            sha: sha.chars().take(11).collect(),
+        });
+    }
+    out.sort_by(|a, b| b.age_s.cmp(&a.age_s).then_with(|| a.id.cmp(&b.id)));
+    (out, unread)
+}
+
+fn measured_checkout(st: &Settings) -> Option<PathBuf> {
+    let named = st.measured_repo.trim();
+    if !named.is_empty() {
+        return Some(PathBuf::from(named));
+    }
+    fleetd_seats::oldcopy::measured_repo(&|_| None, fleetd_seats::identity::running_release_root().as_deref()).map(PathBuf::from)
+}
+
+fn trunk_commits(repo: &Path, st: &Settings, git: &Git, since: f64, max: usize) -> Result<Vec<(String, f64, String)>, String> {
+    let Some((_, common)) = crate::vcs::common_of(repo) else {
+        return Err(format!("{} is no readable checkout", repo.display()));
+    };
+    let trunk = crate::commitproof::trunk_reference(repo, &common, git, st.board.git_file_bytes)?;
+    let ran = git.call(
+        repo,
+        &[
+            "log",
+            &trunk,
+            &format!("--since=@{}", since.floor() as i64),
+            &format!("-n{max}"),
+            "--format=%H%x1f%ct%x1f%s",
+        ],
+        How { read: true, ..How::default() },
+    );
+    if !ran.ok() {
+        return Err(format!("git log {trunk} in {}: {}", repo.display(), ran.err.trim()));
+    }
+    let out: Vec<(String, f64, String)> = ran
+        .out
+        .lines()
+        .filter_map(|line| {
+            let (sha, rest) = line.split_once('\x1f')?;
+            let (at, msg) = rest.split_once('\x1f')?;
+            let at = at.trim().parse::<f64>().ok()?;
+            (!sha.is_empty()).then(|| (sha.to_owned(), at, msg.to_owned()))
+        })
+        .collect();
+    Ok(out)
+}
+
 fn fmt_age(seconds: i64) -> String {
     if seconds >= 86_400 {
         format!("{}d", seconds / 86_400)
@@ -211,7 +373,7 @@ fn fmt_age(seconds: i64) -> String {
     }
 }
 
-fn digest(owner: &str, items: &[&Item], bound: u64, late: &[&Late]) -> String {
+fn digest(owner: &str, items: &[&Item], bound: u64, late: &[&Late], proposals: &[&Proposal], landed: &[&Landed]) -> String {
     let mut out = vec![format!("fleet stale sweep: {} row(s) untouched past {}{}", items.len(), fmt_age(bound as i64), if owner.is_empty() { " (no owner recorded)" } else { "" })];
     for item in items {
         let title = if item.title.is_empty() { String::new() } else { format!("\"{}\" ", item.title.chars().take(60).collect::<String>()) };
@@ -226,11 +388,33 @@ fn digest(owner: &str, items: &[&Item], bound: u64, late: &[&Late]) -> String {
             out.push(format!("  {:<14} {:<6} {title}-> late; move the due, or close it with a cause", item.id, fmt_age(item.past_s)));
         }
     }
+    // A row that LOOKS done: it names what to do with it, because a digest that names a thing and says nothing about
+    // what to do is a nag, not a list.
+    if !proposals.is_empty() {
+        out.push(format!("  {} close proposal(s) standing, oldest first — only the project lead may end one:", proposals.len()));
+        for p in proposals {
+            out.push(format!(
+                "  {:<14} {:<5} proposed by {}, {}d ago -> confirm it or say why not: {}",
+                p.id,
+                fmt_age(p.held_s),
+                if p.proposed_by.is_empty() { "an unnamed seat" } else { p.proposed_by.as_str() },
+                (p.held_s as f64 / 86_400.0).floor() as i64,
+                crate::text::cut(&p.command.replace('\n', " / "), 400)
+            ));
+        }
+    }
+    if !landed.is_empty() {
+        out.push(format!("  {} row(s) whose number stands in a commit on the trunk newer than your last note:", landed.len()));
+        for item in landed {
+            let title = if item.title.is_empty() { String::new() } else { format!("\"{}\" ", item.title.chars().take(60).collect::<String>()) };
+            out.push(format!("  {:<14} {:<6} {title}-> landed {what} as {sha}: landed: criterion met? close it with the cause, or move the due", item.id, fmt_age(item.age_s), what = fmt_age(item.age_s), sha = item.sha));
+        }
+    }
     out.push("Reply CONCUR or OVERRULE per line, on the row in `fab task`.".into());
     out.join("\n")
 }
 
-fn fingerprint(owner: &str, items: &[&Item], late: &[&Late]) -> String {
+fn fingerprint(owner: &str, items: &[&Item], late: &[&Late], proposals: &[&Proposal], landed: &[&Landed]) -> String {
     let mut ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
     ids.sort();
     let mut days: Vec<i64> = items.iter().map(|i| i.age_s.div_euclid(86_400)).collect();
@@ -239,7 +423,15 @@ fn fingerprint(owner: &str, items: &[&Item], late: &[&Late]) -> String {
     late_ids.sort();
     let mut late_days: Vec<i64> = late.iter().map(|i| i.past_s.div_euclid(86_400)).collect();
     late_days.sort();
-    let key = pyjson::dumps_value(&json!([owner, ids, days, late_ids, late_days]), None, true);
+    let mut prop_ids: Vec<&str> = proposals.iter().map(|p| p.id.as_str()).collect();
+    prop_ids.sort();
+    let mut prop_days: Vec<i64> = proposals.iter().map(|p| p.held_s.div_euclid(86_400)).collect();
+    prop_days.sort();
+    let mut land_ids: Vec<&str> = landed.iter().map(|l| l.id.as_str()).collect();
+    land_ids.sort();
+    let mut land_days: Vec<i64> = landed.iter().map(|l| l.age_s.div_euclid(86_400)).collect();
+    land_days.sort();
+    let key = pyjson::dumps_value(&json!([owner, ids, days, late_ids, late_days, prop_ids, prop_days, land_ids, land_days]), None, true);
     fleetd_infra::crypto::sha256_hex(key.as_bytes())[..16].to_owned()
 }
 
@@ -315,6 +507,12 @@ struct Report {
     late: usize,
     late_unread: u64,
     due_bound_s: u64,
+    proposals: usize,
+    unled: u64,
+    landed: usize,
+    /// Why the trunk could not be read, when a checkout IS named: the pass says this rather than answering the clean
+    /// pass of "nothing landed". An estate that names no checkout measures no trunk and says nothing.
+    trunk: Vec<String>,
     at: f64,
 }
 
@@ -334,6 +532,10 @@ impl Report {
             ("late".into(), n(self.late as u64)),
             ("late_unread".into(), n(self.late_unread)),
             ("due_bound_s".into(), n(self.due_bound_s)),
+            ("proposals".into(), n(self.proposals as u64)),
+            ("unled".into(), n(self.unled)),
+            ("landed".into(), n(self.landed as u64)),
+            ("trunk".into(), PyJson::Array(self.trunk.iter().map(|w| s(w)).collect())),
             ("at".into(), PyJson::Float(self.at)),
         ])
     }
@@ -364,6 +566,17 @@ impl Report {
         if self.late > 0 || self.late_unread > 0 {
             out.push(format!("  {} open row(s) past their own due by more than {}; {} carry a due that does not read", self.late, fmt_age(self.due_bound_s as i64), self.late_unread));
         }
+        if self.proposals > 0 || self.landed > 0 {
+            out.push(format!(
+                "  {} close proposal(s) standing{} and {} open row(s) whose work reached the trunk after their last note",
+                self.proposals,
+                if self.unled > 0 { format!(", {} of them naming no lead", self.unled) } else { String::new() },
+                self.landed
+            ));
+        }
+        for why in &self.trunk {
+            out.push(format!("  trunk UNREADABLE: {why} — no row is named as landed, which is not the same as none"));
+        }
         out
     }
 }
@@ -384,6 +597,29 @@ fn sweep<R: std::borrow::Borrow<Map<String, Value>>>(root: &Path, st: &Settings,
     for item in &items {
         by_owner.entry(item.owner.as_str()).or_default().push(item);
     }
+    let reach_s = st.stale_look_days * 86_400;
+    let (proposals, unled) = proposals(root, rows, now, reach_s);
+    let mut trunk: Vec<String> = Vec::new();
+    let landed = match measured_checkout(st) {
+        // No checkout is named: the three settings that name one are all optional, so this estate measures no trunk.
+        // Nothing to read is not a fault, and nothing is said; a checkout that IS named and refuses below is.
+        None => Vec::new(),
+        Some(repo) => match trunk_commits(&repo, st, &Git { timeout: TRUNK_GIT_TIMEOUT }, now - reach_s as f64, TRUNK_LOG_MAX) {
+            Ok(commits) => landed(rows, &commits, now, reach_s).0,
+            Err(why) => {
+                trunk.push(why);
+                Vec::new()
+            }
+        },
+    };
+    let mut prop_by_lead: BTreeMap<&str, Vec<&Proposal>> = BTreeMap::new();
+    for p in &proposals {
+        prop_by_lead.entry(p.who.as_str()).or_default().push(p);
+    }
+    let mut land_by_owner: BTreeMap<&str, Vec<&Landed>> = BTreeMap::new();
+    for item in &landed {
+        land_by_owner.entry(item.owner.as_str()).or_default().push(item);
+    }
     let path = state_path(root, st);
     // A pass that may record holds the latch's lock from its read to its record.
     let held = if post { latch_lock(&path, st) } else { None };
@@ -397,23 +633,38 @@ fn sweep<R: std::borrow::Borrow<Map<String, Value>>>(root: &Path, st: &Settings,
             owners.push(owner);
         }
     }
+    // A lead with a proposal standing on one of his rows, and an owner whose work reached the trunk after his last
+    // note, are named too: a row that LOOKS done is owed its answer whoever happens to hold it.
+    for who in prop_by_lead.keys().chain(land_by_owner.keys()) {
+        if !owners.iter().any(|o| o == who) {
+            owners.push(who);
+        }
+    }
     owners.sort();
     for owner in owners {
         let group = by_owner.get(owner).map_or(&[][..], |v| &v[..]);
         let late_group = late_by_owner.get(owner).map_or(&[][..], |v| &v[..]);
-        let print = fingerprint(owner, group, late_group);
+        let prop_group = prop_by_lead.get(owner).map_or(&[][..], |v| &v[..]);
+        let land_group = land_by_owner.get(owner).map_or(&[][..], |v| &v[..]);
+        let print = fingerprint(owner, group, late_group, prop_group, land_group);
         let still = |item: &&Item| still_latched(latched.get(&item.id), &print, now, st.stale_repropose_s);
         let late_still = |item: &&Late| still_latched(latched.get(&item.id), &print, now, st.stale_repropose_s);
         // An ask is held only when there IS one and every row of it is still latched. `all` over an empty group is
         // vacuously true, so an owner with no untouched row but a row past its own due would be held by nothing.
-        let held = (!group.is_empty() || !late_group.is_empty()) && group.iter().all(still) && late_group.iter().all(late_still);
+        let held = (!group.is_empty() || !late_group.is_empty() || !prop_group.is_empty() || !land_group.is_empty())
+            && group.iter().all(still)
+            && late_group.iter().all(late_still)
+            && prop_group.iter().all(|p| still_latched(latched.get(&p.id), &print, now, st.stale_repropose_s))
+            && land_group.iter().all(|l| still_latched(latched.get(&l.id), &print, now, st.stale_repropose_s));
         if held {
             kept += group.len();
             continue;
         }
         let mut fresh: Vec<String> = group.iter().filter(|i| !still(i)).map(|i| i.id.clone()).collect();
         fresh.extend(late_group.iter().filter(|i| !still_latched(latched.get(&i.id), &print, now, st.stale_repropose_s)).map(|i| i.id.clone()));
-        let text = digest(owner, group, bound, late_group);
+        fresh.extend(prop_group.iter().filter(|p| !still_latched(latched.get(&p.id), &print, now, st.stale_repropose_s)).map(|p| p.id.clone()));
+        fresh.extend(land_group.iter().filter(|l| !still_latched(latched.get(&l.id), &print, now, st.stale_repropose_s)).map(|l| l.id.clone()));
+        let text = digest(owner, group, bound, late_group, prop_group, land_group);
         digests.push((if owner.is_empty() { "(unowned)".to_owned() } else { owner.to_string() }, text.clone()));
         if !post || quiet {
             continue;
@@ -438,7 +689,24 @@ fn sweep<R: std::borrow::Borrow<Map<String, Value>>>(root: &Path, st: &Settings,
         record(&path, &latched, now);
     }
     drop(held);
-    Report { swept: items.len(), digests, posted, failed, latched: kept, unmeasured, unavailable: unavailable.to_vec(), bound_s: bound, late: late.len(), late_unread, due_bound_s: due_after, at: now }
+    Report {
+        swept: items.len(),
+        digests,
+        posted,
+        failed,
+        latched: kept,
+        unmeasured,
+        unavailable: unavailable.to_vec(),
+        bound_s: bound,
+        late: late.len(),
+        late_unread,
+        due_bound_s: due_after,
+        proposals: proposals.len(),
+        unled,
+        landed: landed.len(),
+        trunk,
+        at: now,
+    }
 }
 
 fn doctor(root: &Path, st: &Settings) -> CliAnswer {
@@ -555,6 +823,12 @@ pub fn tick(root: &Path, st: &Settings, rows: &BTreeMap<String, Map<String, Valu
         if report.late > 0 || report.late_unread > 0 {
             out.push_str(&format!("staletick: {} open row(s) past their own due by more than {}, {} carry a due that does not read\n", report.late, fmt_age(report.due_bound_s as i64), report.late_unread));
         }
+        if report.proposals > 0 || report.landed > 0 {
+            out.push_str(&format!("staletick: {} close proposal(s) standing, {} of them naming no lead, {} open row(s) whose work reached the trunk after their last note\n", report.proposals, report.unled, report.landed));
+        }
+        for why in &report.trunk {
+            out.push_str(&format!("staletick: trunk UNREADABLE \u{2014} {why}; no row is named as landed, which is not the same as none\n"));
+        }
     }
     let mut err = String::new();
     for why in &report.unavailable {
@@ -661,6 +935,51 @@ mod hardening_w3_tests {
         ] {
             assert!(!the_append_race(not), "{not:?} is the record's own answer, not the append's race");
         }
+    }
+
+    #[test]
+    fn the_digest_names_both_lists_with_what_to_do_and_a_waits_row_stays_out() {
+        let now = clock::now();
+        let reach = 604_800u64;
+        let root = std::env::temp_dir().join(format!("t14625-tooth-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let row = |id: &str, owner: &str, extra: Value| -> Map<String, Value> {
+            let mut m = json!({"id": id, "state": "open", "owner": owner, "title": id, "project": "p", "created": now - reach as f64})
+                .as_object().unwrap().clone();
+            for (k, v) in extra.as_object().unwrap() {
+                m.insert(k.clone(), v.clone());
+            }
+            m
+        };
+        let mut rows: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
+        rows.insert("task/11".into(), row("task/11", "seat-a", json!({"close_proposal": {"by": "seat-a", "at": now - 172_800.0, "reason": "cured", "flags": ["--cause"]}})));
+        rows.insert("task/12".into(), row("task/12", "seat-b", json!({})));
+        rows.insert("task/13".into(), row("task/13", "seat-c", json!({"refs": ["waits:task/99"], "close_proposal": {"by": "seat-c", "at": now - 3600.0, "reason": "waiting"}})));
+
+        let (props, _) = proposals(&root, &rows, now, reach);
+        assert_eq!(props.len(), 1, "only the standing proposal is named: {props:?}");
+        assert_eq!(props[0].id, "task/11");
+        // What to do about it, in the SAME words `fab task show` gives this row (crate::verbs::close::way_out): the
+        // lead's close command when a lead is authored, else the command that makes one nameable.
+        assert!(props[0].command.contains("fleet team set p"), "{}", props[0].command);
+
+        let commits = vec![("abc123def456".to_owned(), now - 3600.0, "fix(front): the stale sweep names task/12".to_owned())];
+        let (landed, unread) = landed(&rows, &commits, now, reach);
+        assert_eq!((unread, landed.len()), (0, 1), "only the row a commit names is landed: {landed:?}");
+        assert_eq!(landed[0].id, "task/12");
+
+        let props_ref: Vec<&Proposal> = props.iter().collect();
+        let landed_ref: Vec<&Landed> = landed.iter().collect();
+        let text = digest("seat-a", &[], 0, &[], &props_ref, &landed_ref);
+        let said = |what: &str| text.lines().find(|l| l.contains(what)).unwrap_or_default().to_owned();
+        for (row, want) in [("task/11", "confirm it or say why not"), ("task/12", "landed: criterion met?")] {
+            let line = said(row);
+            assert!(!line.is_empty(), "{row} is not named in the digest:\n{text}");
+            assert!(line.contains(want), "{row} is named with no {want}: {line}");
+        }
+        assert!(!text.contains("task/13"), "a waits row is out of both lists: {text}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

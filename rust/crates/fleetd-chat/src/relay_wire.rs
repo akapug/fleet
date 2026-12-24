@@ -168,7 +168,7 @@ fn call_gateway(gw: &Value, request: &Value, timeout: Duration, ssh_bin: &OsStr)
         kill_and_reap(&mut child);
         Ok(None)
     });
-    let stderr_reader = std::thread::spawn(move || drain_gateway_stderr(stderr, GATEWAY_STDERR_MAX_BYTES));
+    let stderr_reader = std::thread::spawn(move || fleetd_infra::dutyio::fold("chat-relay-stderr", move || drain_gateway_stderr(stderr, GATEWAY_STDERR_MAX_BYTES)));
     let mut pipe = Pipe { r: stdout, w: stdin };
     let result = exchange(&mut pipe, request, None, timeout, OsStr::new("ssh-keygen"));
     drop(pipe);

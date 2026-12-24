@@ -13,7 +13,7 @@
 //! conflict. Nothing here touches a worktree, index or ref: the resolved tree is built in a scratch index, and the caller
 //! writes `files` into its own merge.
 
-use super::super::door::merge::{MergeOutcome, MergePolicy, MergeRule, Sides};
+use super::super::door::merge::{MergeOutcome, MergePolicy, MergeRule};
 use super::super::git::{self, is_oid};
 use super::{realpath, Lander};
 use serde_json::Value;
@@ -328,70 +328,13 @@ impl Lander {
         }
     }
 
-    /// The budget admissions under `dir` on the merge base, main and the lane, each side rendered as JSONL (one file's
-    /// JSON compacted a line, in path order): the companion record the door composes checks/budgets.json against. An
-    /// admission file in conflict is no companion (one file an id: only the same id added twice can conflict).
-    fn companion_admissions_jsonl(
-        &self,
-        where_: &Path,
-        main: &str,
-        lane: &str,
-        stages: &BTreeMap<String, BTreeMap<u8, (String, String)>>,
-        dir: &str,
-    ) -> Result<(String, String, String), String> {
-        let prefix = format!("{}/", dir.trim_end_matches('/'));
-        if let Some(p) = stages.keys().find(|p| p.starts_with(&prefix)) {
-            return Err(format!("admission {p} is in conflict"));
+    fn resolve_door_policy(&self, door: &MergePolicy, path: &str, raw: (&[u8], &[u8], &[u8])) -> Result<DoorResolved, Conflict> {
+        let (base, ours, theirs) = (utf8_side("base", raw.0)?, utf8_side("ours", raw.1)?, utf8_side("theirs", raw.2)?);
+        match door.merge(path, base, ours, theirs) {
+            MergeOutcome::Merged(out) => Ok(DoorResolved { data: out.into_bytes() }),
+            MergeOutcome::Refused(why) => Err(Conflict(why)),
+            MergeOutcome::Pinned(_) => Err(Conflict("door merge returned pin-only outcome".into())),
         }
-        let mb = self.git_ok(where_, &["merge-base", main, lane], &[], None)?;
-        let render = |rev: &str| -> Result<String, String> {
-            let names = self.git_ok(where_, &["ls-tree", "-r", "--name-only", rev, "--", &prefix], &[], None)?;
-            let mut out = String::new();
-            for name in names.lines().filter(|n| !n.is_empty()) {
-                let raw = self.blob(where_, &format!("{rev}:{name}"))?;
-                let v: Value = serde_json::from_slice(&raw).map_err(|e| format!("{name} at {rev} is not JSON: {e}"))?;
-                out.push_str(&v.to_string());
-                out.push('\n');
-            }
-            Ok(out)
-        };
-        Ok((render(&mb)?, render(main)?, render(lane)?))
-    }
-
-    fn resolve_door_policy(
-        &self,
-        where_: &Path,
-        revs: (&str, &str),
-        stages: &BTreeMap<String, BTreeMap<u8, (String, String)>>,
-        door: &MergePolicy,
-        path: &str,
-        raw: (&[u8], &[u8], &[u8]),
-    ) -> Result<DoorResolved, Conflict> {
-        let (bs, os, ts) = (utf8_side("base", raw.0)?, utf8_side("ours", raw.1)?, utf8_side("theirs", raw.2)?);
-        let companion: Option<(String, (String, String, String))> = match door.rule_for(path) {
-            Some(MergeRule::DutyBudgets { admissions_path }) => {
-                let sides = self
-                    .companion_admissions_jsonl(where_, revs.0, revs.1, stages, admissions_path)
-                    .map_err(|e| Conflict(format!("companion {admissions_path}: {e}")))?;
-                Some((admissions_path.clone(), sides))
-            }
-            _ => None,
-        };
-        let outcome = door.merge_in_tree(path, |q| {
-            if q == path {
-                return Some(Sides { base: bs, ours: os, theirs: ts });
-            }
-            companion.as_ref().and_then(|(cp, (cb, co, ct))| {
-                (q == cp.as_str()).then_some(Sides { base: cb.as_str(), ours: co.as_str(), theirs: ct.as_str() })
-            })
-        });
-        let data = match outcome {
-            MergeOutcome::Merged(out) => out.into_bytes(),
-            MergeOutcome::Refused(why) => return Err(Conflict(why)),
-            MergeOutcome::Pinned(_) => return Err(Conflict("door merge returned pin-only outcome".into())),
-        };
-        // The admissions are files of their own, which the merge already joined: no companion is written back.
-        Ok(DoorResolved { data })
     }
 
     pub(super) fn derived_join(&self, where_: &Path, main: &str, lane: &str) -> Joined {
@@ -493,7 +436,7 @@ impl Lander {
                 Rule::Keyed(field) => (keyed_join(&base, &ours, &theirs, field), format!("rows keyed by {field}")),
                 Rule::Append => (append_join(&base, &ours, &theirs), APPEND_ATTR.to_owned()),
                 Rule::Regen(pin) => (placeholder(&base, &ours, &theirs, pin.as_deref()), REGEN_ATTR.to_owned()),
-                Rule::DoorPolicy => match self.resolve_door_policy(where_, (main, lane), &stages, &door, p, (&base, &ours, &theirs)) {
+                Rule::DoorPolicy => match self.resolve_door_policy(&door, p, (&base, &ours, &theirs)) {
                     Ok(DoorResolved { data }) => (Ok(data), "door/merge".to_owned()),
                     Err(e) => (Err(e), "door/merge".to_owned()),
                 },
@@ -1084,54 +1027,6 @@ mod tests {
     }
 
 
-    fn budget_admission(id: &str, delta: i64, base: &str) -> String {
-        let admission = serde_json::json!({
-            "id": id, "crate": "fleetd-gates", "delta": delta, "base": base, "date": "12-11", "why": "a raise for the test"
-        });
-        format!("{admission}\n")
-    }
-
-    fn adm_path(id: &str) -> String {
-        format!("checks/admissions/budget/{id}.json")
-    }
-
-    #[test]
-    fn budgets_json_resolves_via_door_merge_with_admissions_companion() {
-        let bp = "checks/budgets.json";
-        let base_b = "{\n  \"duties\": [\n    {\n      \"duty\": 4,\n      \"crate\": \"fleetd-gates\",\n      \"budget\": 100\n    }\n  ]\n}\n";
-        let main_b = "{\n  \"duties\": [\n    {\n      \"duty\": 4,\n      \"crate\": \"fleetd-gates\",\n      \"budget\": 110\n    }\n  ]\n}\n";
-        let lane_b = "{\n  \"duties\": [\n    {\n      \"duty\": 4,\n      \"crate\": \"fleetd-gates\",\n      \"budget\": 120\n    }\n  ]\n}\n";
-        let (mp, lp) = (adm_path("raise-main"), adm_path("raise-lane"));
-        let (main_a, lane_a) = (budget_admission("raise-main", 10, "aaaaaaa"), budget_admission("raise-lane", 20, "bbbbbbb"));
-        let (root, lander, m, l) = setup_join_repo(
-            "budgets-ok",
-            &[(bp, base_b)],
-            &[(bp, main_b), (mp.as_str(), main_a.as_str())],
-            &[(bp, lane_b), (lp.as_str(), lane_a.as_str())],
-        );
-        match lander.derived_join(&root.join("repo"), &m, &l) {
-            super::Joined::Ok { files: Some(files), .. } => {
-                let got_b = files.iter().find(|(k, _)| k == bp).expect("budgets.json joined");
-                let doc: serde_json::Value = serde_json::from_slice(&got_b.1).unwrap();
-                assert_eq!(doc["duties"][0]["budget"], 130);
-            }
-            other => panic!("expected Joined::Ok for backed budgets.json raises, got {other:?}"),
-        }
-        let _ = std::fs::remove_dir_all(&root);
-
-        let (root2, lander2, m2, l2) = setup_join_repo(
-            "budgets-unbacked",
-            &[(bp, base_b)],
-            &[(bp, main_b), (mp.as_str(), main_a.as_str())],
-            &[(bp, lane_b)],
-        );
-        match lander2.derived_join(&root2.join("repo"), &m2, &l2) {
-            super::Joined::Refuse(why) => assert!(why.contains("duty_budgets"), "expected duty_budgets refusal: {why}"),
-            other => panic!("expected Joined::Refuse on unbacked budget raise, got {other:?}"),
-        }
-        let _ = std::fs::remove_dir_all(&root2);
-    }
-
     #[test]
     fn destination_minus_merge_opts_out_of_door_and_derived_joins() {
         let p = "rust/crates/fleetd-store/src/settings/shipped_fleet.json";
@@ -1167,57 +1062,6 @@ mod tests {
             other => panic!("destination merge=binary must opt suite.rs out of derived_join, got {other:?}"),
         }
         let _ = std::fs::remove_dir_all(&root2);
-
-        let bp = "checks/budgets.json";
-        let base_b = "{\n  \"duties\": [\n    {\n      \"duty\": 4,\n      \"crate\": \"fleetd-gates\",\n      \"budget\": 100\n    }\n  ]\n}\n";
-        let main_b = "{\n  \"duties\": [\n    {\n      \"duty\": 4,\n      \"crate\": \"fleetd-gates\",\n      \"budget\": 110\n    }\n  ]\n}\n";
-        let lane_b = "{\n  \"duties\": [\n    {\n      \"duty\": 4,\n      \"crate\": \"fleetd-gates\",\n      \"budget\": 120\n    }\n  ]\n}\n";
-        let (mp, lp) = (adm_path("raise-main"), adm_path("raise-lane"));
-        let (main_a, lane_a) = (budget_admission("raise-main", 10, "aaaaaaa"), budget_admission("raise-lane", 20, "bbbbbbb"));
-        let b_attrs = "checks/budgets.json -merge\n";
-        let (root3, lander3, m3, l3) = setup_join_repo(
-            "optout-budgets",
-            &[(".gitattributes", b_attrs), (bp, base_b)],
-            &[(bp, main_b), (mp.as_str(), main_a.as_str())],
-            &[(bp, lane_b), (lp.as_str(), lane_a.as_str())],
-        );
-        match lander3.derived_join(&root3.join("repo"), &m3, &l3) {
-            super::Joined::NotMine(_) => {}
-            other => panic!("destination -merge must opt checks/budgets.json out of derived_join, got {other:?}"),
-        }
-        let _ = std::fs::remove_dir_all(&root3);
-    }
-
-    #[test]
-    fn budgets_json_admissions_on_both_sides_count_once_and_stay_files() {
-        let bp = "checks/budgets.json";
-        let base_b = "{\n  \"duties\": [\n    {\n      \"duty\": 4,\n      \"crate\": \"fleetd-gates\",\n      \"budget\": 100\n    }\n  ]\n}\n";
-        let main_b = "{\n  \"duties\": [\n    {\n      \"duty\": 4,\n      \"crate\": \"fleetd-gates\",\n      \"budget\": 115\n    }\n  ]\n}\n";
-        let lane_b = "{\n  \"duties\": [\n    {\n      \"duty\": 4,\n      \"crate\": \"fleetd-gates\",\n      \"budget\": 130\n    }\n  ]\n}\n";
-        let (sp, mp, lp) = (adm_path("raise-shared"), adm_path("raise-main"), adm_path("raise-lane"));
-        let shared = budget_admission("raise-shared", 10, "aaaaaaa");
-        let (main_a, lane_a) = (budget_admission("raise-main", 5, "ccccccc"), budget_admission("raise-lane", 20, "bbbbbbb"));
-        let (root, lander, m, l) = setup_join_repo(
-            "budgets-shared-admission",
-            &[(bp, base_b)],
-            &[(bp, main_b), (sp.as_str(), shared.as_str()), (mp.as_str(), main_a.as_str())],
-            &[(bp, lane_b), (sp.as_str(), shared.as_str()), (lp.as_str(), lane_a.as_str())],
-        );
-        let repo = root.join("repo");
-        match lander.derived_join(&repo, &m, &l) {
-            super::Joined::Ok { tree, files: Some(files), .. } => {
-                let got_b = files.iter().find(|(k, _)| k == bp).expect("budgets.json joined");
-                let doc: serde_json::Value = serde_json::from_slice(&got_b.1).unwrap();
-                assert_eq!(doc["duties"][0]["budget"], 135, "the shared admission counts once: 115 + 20");
-                assert!(files.iter().all(|(k, _)| k == bp), "only budgets.json is joined; the admissions merged as files");
-                for (p, want) in [(sp.as_str(), shared.as_str()), (mp.as_str(), main_a.as_str()), (lp.as_str(), lane_a.as_str())] {
-                    let got = run_git(&repo, &["cat-file", "blob", &format!("{tree}:{p}")]);
-                    assert_eq!(format!("{got}\n"), *want, "the merged tree holds {p} as written");
-                }
-            }
-            other => panic!("expected Joined::Ok for budgets + admissions on both sides, got {other:?}"),
-        }
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -838,6 +838,11 @@ pub struct ConsolePageSample {
     pub draws: usize,
     pub p50_ms: Option<f64>,
     pub p95_ms: Option<f64>,
+    pub second_ms: Option<f64>,
+    /// Draws that ran the hold's cold fill inline — kept out of `draws`/`p50_ms`/`p95_ms` as cold draws.
+    pub cold_fills: usize,
+    /// p95 over the cold-fill draws' walls — what a cold-fill draw waits for.
+    pub cold_fill_p95_ms: Option<f64>,
     /// Budget overrun descriptions, e.g. `"bytes 300000 > 262144"`, empty when within budget.
     pub overweight: Vec<String>,
     /// The page's own read bytes since the console started; `None` when no build was measured.
@@ -847,14 +852,17 @@ pub struct ConsolePageSample {
 /// Late-bound reader for console page timings and budget overruns.
 pub type ConsolePagesRead = Arc<dyn Fn() -> Option<Vec<ConsolePageSample>> + Send + Sync>;
 
+const PAGE_P95_TWO_OVER_DRAWS: usize = 20;
+
 /// Hub item `console pages`: `Ok` when warm draws meet bar (or `< page_min_draws` warm-up),
 /// `Broken` naming slow or overweight pages, `Unmeasured` when unbound.
 pub fn console_pages_item(bars: &Bars, pages: Option<&[ConsolePageSample]>) -> StackItem {
     let bar = format!(
-        "p50 < {}ms, p95 < {}ms (min {} warm draws)",
+        "p50 < {}ms, p95 < {}ms (min {} warm draws; under {} the p95 break wants two over)",
         fmt_g(bars.page_p50_ms),
         fmt_g(bars.page_p95_ms),
-        bars.page_min_draws
+        bars.page_min_draws,
+        PAGE_P95_TWO_OVER_DRAWS
     );
     let Some(list) = pages else {
         return StackItem::new("console pages", LayerState::Unmeasured, "no console page metrics bound on this front", bar);
@@ -884,6 +892,19 @@ pub fn console_pages_item(bars: &Bars, pages: Option<&[ConsolePageSample]>) -> S
         }
         clause
     };
+    let cold_rows: Vec<String> = list
+        .iter()
+        .filter(|p| p.cold_fills > 0)
+        .map(|p| match p.cold_fill_p95_ms {
+            Some(p95) => format!("{} {} cold-fill (p95 {:.0}ms)", p.page, p.cold_fills, p95),
+            None => format!("{} {} cold-fill", p.page, p.cold_fills),
+        })
+        .collect();
+    let cold_clause = if cold_rows.is_empty() {
+        String::new()
+    } else {
+        format!("; cold-fill draws: {}", join_few(&cold_rows))
+    };
     let mut bad = Vec::new();
     let mut judged: Vec<&ConsolePageSample> = Vec::new();
     for p in list {
@@ -892,7 +913,8 @@ pub fn console_pages_item(bars: &Bars, pages: Option<&[ConsolePageSample]>) -> S
         }
         if p.draws >= bars.page_min_draws {
             let slow_p50 = p.p50_ms.is_some_and(|v| v >= bars.page_p50_ms);
-            let slow_p95 = p.p95_ms.is_some_and(|v| v >= bars.page_p95_ms);
+            let slow_p95 = p.p95_ms.is_some_and(|v| v >= bars.page_p95_ms)
+                && (p.draws >= PAGE_P95_TWO_OVER_DRAWS || p.second_ms.is_some_and(|v| v >= bars.page_p95_ms));
             if slow_p50 || slow_p95 {
                 bad.push(format!(
                     "{} p50 {:.0}ms p95 {:.0}ms over {} warm draws",
@@ -906,7 +928,7 @@ pub fn console_pages_item(bars: &Bars, pages: Option<&[ConsolePageSample]>) -> S
         }
     }
     if !bad.is_empty() {
-        return StackItem::new("console pages", LayerState::Broken, format!("{}{reads_clause}", join_few(&bad)), bar);
+        return StackItem::new("console pages", LayerState::Broken, format!("{}{reads_clause}{cold_clause}", join_few(&bad)), bar);
     }
     if let Some(worst) = judged.iter().copied().max_by(|a, b| {
         a.p95_ms
@@ -919,23 +941,24 @@ pub fn console_pages_item(bars: &Bars, pages: Option<&[ConsolePageSample]>) -> S
             "console pages",
             LayerState::Ok,
             format!(
-                "{} page(s) within bar (slowest {}: p50 {:.0}ms, p95 {:.0}ms over {} warm draws){}",
+                "{} page(s) within bar (slowest {}: p50 {:.0}ms, p95 {:.0}ms over {} warm draws){}{}",
                 judged.len(),
                 worst.page,
                 worst.p50_ms.unwrap_or_default(),
                 worst.p95_ms.unwrap_or_default(),
                 worst.draws,
-                reads_clause
+                reads_clause,
+                cold_clause
             ),
             bar,
         );
     }
     let max_draws = list.iter().map(|p| p.draws).max().unwrap_or(0);
     let reading = if list.is_empty() {
-        format!("warm-up: 0 warm draws (needs {} per page){}", bars.page_min_draws, reads_clause)
+        format!("warm-up: 0 warm draws (needs {} per page){}{cold_clause}", bars.page_min_draws, reads_clause)
     } else {
         format!(
-            "warm-up: max {max_draws} warm draws across {} page(s) (needs {}){}",
+            "warm-up: max {max_draws} warm draws across {} page(s) (needs {}){}{cold_clause}",
             list.len(),
             bars.page_min_draws,
             reads_clause

@@ -280,6 +280,9 @@ fn armed(gate: &UnixListener, child: &mut Child, deadline: Instant, poll: Durati
                 std::thread::sleep(poll.min(left));
                 continue;
             }
+            Err(e) if fleetd_infra::nofile::is_fd_exhausted(&e) => {
+                return Err(fleetd_infra::nofile::format_accept_emfile("handover-gate", &e));
+            }
             Err(e) => return Err(format!("the gate: {e}")),
         };
         // Only the child this front started arms its gate.

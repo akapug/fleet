@@ -42,6 +42,7 @@ const (
 		"  not served, and refused by name: --steps, --state, --control, --cache-results, --rerun-since, --focus, --plan,\n" +
 		"  --volume, --role, --isolated-toolchain"
 	jobUsage = "usage: fab job <get|list|log|cancel|wait|tail|top|artifacts|resize|priority> [OPTIONS] [JOB_ID]\n" +
+		"  fab job log JOB [--offset N] --follow   its log from byte N on as it grows, to the job's end; exits with its result\n" +
 		"  fab job list --waiting        this project's waiting jobs, one line each with why it waits\n" +
 		"  fab job priority JOB CLASS    put your own waiting job in another class: p0, normal or background"
 	resizeUsage = "usage: fab job resize JOB [--cores N] [--wall-min M]  (cores between 1 and the cores the job asked; " +
@@ -304,6 +305,7 @@ func cmdTestRouted(args []string, onboard func() string) int {
 		priority       string
 		minSpeed       string
 		excludeAsked   []string // --exclude-host, beside FAB_EXCLUDE_HOSTS
+		sendNamed      []string // --send, untracked files that go whatever their name
 		speedNamed     bool
 		compilerUse    string
 		patchSource    string
@@ -489,6 +491,12 @@ func cmdTestRouted(args []string, onboard func() string) int {
 				return 1
 			}
 			servesRaw = append(servesRaw, v)
+		case "--send":
+			v, ok := needVal(flagName)
+			if !ok {
+				return 1
+			}
+			sendNamed = append(sendNamed, v)
 		case "--host":
 			v, ok := needVal(flagName)
 			if !ok {
@@ -752,6 +760,10 @@ func cmdTestRouted(args []string, onboard func() string) int {
 		fmt.Fprintln(os.Stderr, "fab: --snapshot sends the working tree, so it goes with none of --no-snapshot, --ref, --patch and"+
 			" --again: drop one. Nothing was submitted")
 		return 1
+	case len(sendNamed) > 0 && (noSnapshot && !snapshot || ref != "" || patchNamed || lane.againNamed):
+		fmt.Fprintln(os.Stderr, "fab: --send names a file git does not track, and --no-snapshot, --ref, --patch and --again send a commit:"+
+			" drop one. Nothing was submitted")
+		return 1
 	case openHome && isolatedHome:
 		fmt.Fprintln(os.Stderr, "fab: --open-home and --isolated-home ask for opposite homes: drop one. Nothing was submitted")
 		return 1
@@ -821,6 +833,9 @@ func cmdTestRouted(args []string, onboard func() string) int {
 	if len(hubPorts) > 0 && fallback {
 		fmt.Fprintln(os.Stderr, "fab: --hub-port cannot be used with --fallback: the port is forwarded to one node, so the job cannot move to another")
 		return 1
+	}
+	if !lane.againNamed { // a rerun keeps what its own record required
+		requires = append(excludeHosts(os.Getenv("FAB_REQUIRE")), requires...) // a list as FAB_EXCLUDE_HOSTS is one
 	}
 	if len(command) == 0 && suite == "" && !lane.againNamed {
 		fmt.Fprintln(os.Stderr, "fab: test requires a command after -- (or --suite NAME)")
@@ -997,7 +1012,8 @@ func cmdTestRouted(args []string, onboard func() string) int {
 			return 1
 		}
 	} else {
-		tip, tree, err = fabclient.SnapshotSafe(repoDir, fabclient.Held(b, project, repoID))
+		tip, tree, err = fabclient.SnapshotSafe(repoDir, fabclient.Held(b, project, repoID),
+			fabclient.Sending{Named: sendNamed, Quiet: quiet})
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "%v\n", err)
 			return 1
@@ -1365,7 +1381,7 @@ func cmdJob(args []string) int {
 	var clientRoot, project, key, reason, submittedBy, generation string
 	var cores, wallMin string
 	var hasCores, hasWallMin bool
-	var running, waiting, sizeOnly, asJSON, hasGeneration bool
+	var running, waiting, sizeOnly, follow, asJSON, hasGeneration bool
 	var limit int
 	var before *int64
 	var offset int64
@@ -1491,6 +1507,8 @@ func cmdJob(args []string) int {
 			}
 			hasOffset = true
 			offset = n
+		case "-f", "--follow":
+			follow = true
 		case "--bytes":
 			v, ok := needVal(flagName)
 			if !ok {
@@ -1510,6 +1528,10 @@ func cmdJob(args []string) int {
 			}
 			positional = append(positional, a)
 		}
+	}
+	if follow && (verb != "log" || sizeOnly) {
+		fmt.Fprintln(os.Stderr, "fab: --follow is fab job log JOB [--offset N] --follow")
+		return 1
 	}
 	if verb != "resize" && (hasCores || hasWallMin) {
 		fmt.Fprintf(os.Stderr, "fab job %s: --cores and --wall-min are fab job resize's (%s)\n", verb, resizeUsage)
@@ -1629,6 +1651,17 @@ func cmdJob(args []string) int {
 			}
 			fmt.Fprintf(os.Stderr, "fab: %s has no node yet, so no log to size\n", jobID)
 			return fabclient.ExitUnknown
+		}
+		if follow {
+			if hasBytes {
+				fmt.Fprintln(os.Stderr, "fab job log: --follow goes to the job's end; it takes no --bytes")
+				return 1
+			}
+			code, err := fabclient.FollowLog(b, project, jobID, offset, os.Stdout, os.Stderr)
+			if err != nil {
+				return exitForErr(err)
+			}
+			return code
 		}
 		if hasOffset || hasBytes {
 			if err := printNodeLogPages(b, project, jobID, offset, bytesLimit, os.Stdout); err != nil {

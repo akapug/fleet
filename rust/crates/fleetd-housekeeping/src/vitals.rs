@@ -23,7 +23,6 @@ pub const PRODUCER: &str = "fleet";
 pub const ON_KEY: &str = "vitals.collect";
 pub const PATH_KEY: &str = "vitals.path";
 pub const STALE_KEY: &str = "vitals.stale_after_s";
-pub const INTERVAL_KEY: &str = "vitals.interval_s";
 pub const DEVICES_KEY: &str = "vitals.devices";
 pub const CLAIM_KEY: &str = "vitals.claim_file";
 pub const PROBE_TIMEOUT_KEY: &str = "vitals.probe_timeout_s";
@@ -32,16 +31,13 @@ pub const SSH_KEY: &str = "vitals.ssh_argv";
 pub const SELF_ALIASES_KEY: &str = "vitals.self_aliases";
 pub const FAB_CLI_KEY: &str = "forge.fab_cli";
 pub const STATE_FILE: &str = "vitals-cores.json";
-pub const SERVICE_NAME: &str = "fleet-vitals-collect.service";
-pub const TIMER_NAME: &str = "fleet-vitals-collect.timer";
-pub const UNIT_DIR_DEFAULT: &str = "~/.config/systemd/user";
 
 pub const IDLE_FRACTION: f64 = 0.25;
 pub const IDLE_MIN_S: f64 = 600.0;
 pub const KEEP_S: f64 = 3600.0;
 
 pub const USAGE: &str = concat!(
-    "usage: fleet vitals collect [--dry] [--json] [--install-timer]\n",
+    "usage: fleet vitals collect [--dry] [--json]\n",
     "       one publishing pass of every box's schema-1 vitals; --dry writes nothing and prints the document",
 );
 
@@ -53,7 +49,6 @@ pub struct VitalsSettings {
     pub collect: bool,
     pub path: String,
     pub stale_after_s: i64,
-    pub interval_s: i64,
     pub devices: String,
     pub claim_file: String,
     pub probe_timeout_s: i64,
@@ -62,8 +57,6 @@ pub struct VitalsSettings {
     /// Fab node names that are this box (fab calls the node fabd runs beside `local`): read in process, one row.
     pub self_aliases: Vec<String>,
     pub fab_cli: String,
-    pub service_slice: String,
-    pub unit_dir: String,
 }
 
 impl Default for VitalsSettings {
@@ -78,7 +71,6 @@ impl VitalsSettings {
             collect: s.bool(ON_KEY),
             path: s.text(PATH_KEY),
             stale_after_s: s.int(STALE_KEY),
-            interval_s: s.int(INTERVAL_KEY),
             devices: s.text(DEVICES_KEY),
             claim_file: s.text(CLAIM_KEY),
             probe_timeout_s: s.int(PROBE_TIMEOUT_KEY),
@@ -86,8 +78,6 @@ impl VitalsSettings {
             ssh_argv: s.words(SSH_KEY),
             self_aliases: s.words(SELF_ALIASES_KEY),
             fab_cli: s.text(FAB_CLI_KEY),
-            service_slice: s.text("servicetier.slice"),
-            unit_dir: UNIT_DIR_DEFAULT.to_string(),
         }
     }
 }
@@ -263,6 +253,7 @@ pub fn parse_fab_queue(text: &str) -> Map<String, Value> {
             "unplaced": n("queued"), "pin_waiting": n("pin_waiting"), "hard_pinned": n("hard_pinned"),
             "placed": p.get("placed").cloned().unwrap_or(Value::Null),
             "oldest_wait_s": p.get("oldest_wait_s").cloned().unwrap_or(Value::Null),
+            "beside_room_min": p.get("beside_room_min").cloned().unwrap_or(Value::Null), "beside_room_h": p.get("beside_room_h").cloned().unwrap_or(Value::Null),
             "scope": "all",
         }));
     }
@@ -967,6 +958,31 @@ pub fn disks(hot_base: &str, types: &[String], table: &[(String, String, String,
     out.into_iter().map(Value::Object).collect()
 }
 
+/// The drives the box holds, from `lsblk -b -d -n -P` (DRIVES_ARGV): `[{name, kind, bytes, model}]`, NVMe first, then by
+/// name. `kind` is `nvme` (on the NVMe bus itself, never an adapter that hides one), `ssd`, `spinning` or `usb`. Loop
+/// images, RAM disks, optical and empty readers are no drives.
+pub fn drives(lsblk_out: &str) -> Vec<Value> {
+    let field = |line: &str, key: &str| -> String {
+        let at = format!("{key}=\"");
+        line.strip_prefix(&at).or_else(|| line.split_once(&format!(" {at}")).map(|(_, r)| r))
+            .and_then(|r| r.split_once('"')).map(|(v, _)| v.trim().to_owned()).unwrap_or_default()
+    };
+    let mut out: Vec<Value> = lsblk_out.lines().filter_map(|line| {
+        let (name, bytes) = (field(line, "NAME"), field(line, "SIZE").parse::<u64>().unwrap_or(0));
+        let no_drive = ["loop", "zram", "ram", "nbd", "sr", "fd"].iter().any(|p| name.starts_with(p));
+        if field(line, "TYPE") != "disk" || name.is_empty() || bytes == 0 || no_drive { return None; }
+        let kind = match field(line, "TRAN").as_str() {
+            "nvme" => "nvme",
+            "usb" => "usb",
+            _ if field(line, "ROTA") == "1" => "spinning",
+            _ => "ssd",
+        };
+        Some(json!({ "name": name, "kind": kind, "bytes": bytes, "model": field(line, "MODEL") }))
+    }).collect();
+    out.sort_by_key(|d| (d["kind"] != "nvme", d["name"].as_str().unwrap_or("").to_owned()));
+    out
+}
+
 /// Whether the filesystem mounted at `target` holds the build storage `hot_base` (vitals_probe.py's mark): the mount
 /// itself, or a mount under which it lies, the root only when it is the root itself.
 fn holds_hot(hot_base: &str, target: &str) -> bool {
@@ -1552,6 +1568,8 @@ pub struct BoxReading {
     pub mounts: String,
     /// `df -B1 -T -P -x TYPE...`'s stdout, empty when df could not answer.
     pub df: String,
+    /// `lsblk`'s rows of whole drives (DRIVES_ARGV), empty when it could not answer.
+    pub drives: String,
     /// /proc/meminfo.
     pub meminfo: String,
     /// /proc/loadavg.
@@ -1617,6 +1635,8 @@ pub fn payload_from_reading(settings: &VitalsSettings, r: &BoxReading) -> Map<St
     if let Some(w) = power_w { specs.insert("power_w".into(), json!(w)); }
     if !cards.is_empty() { specs.insert("gpu_cards".into(), Value::Array(cards)); }
     let claim = r.claim.trim();
+    let held = drives(&r.drives);
+    if !held.is_empty() { specs.insert("drives".into(), Value::Array(held)); }
     json_obj(json!({
         "jobs": [],
         "disks": filesystems,
@@ -1629,6 +1649,8 @@ pub fn payload_from_reading(settings: &VitalsSettings, r: &BoxReading) -> Map<St
 
 const SMI_QUERY: [&str; 3] =
     ["nvidia-smi", "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw", "--format=csv,noheader,nounits"];
+
+const DRIVES_ARGV: [&str; 7] = ["lsblk", "-b", "-d", "-n", "-P", "-o", "NAME,TYPE,SIZE,ROTA,TRAN,MODEL"];
 
 /// The nvidia-smi argv the local probe runs: `FLEET_VITALS_SMI_BIN` names the binary (default nvidia-smi). A test points
 /// it at a path that cannot answer so the box reads no NVIDIA card (the source implementation reads the binary off PATH,
@@ -1653,6 +1675,7 @@ pub fn probe_local_box(settings: &VitalsSettings) -> Map<String, Value> {
         hot_base,
         home,
         df: probe_child(&df_argv(&types), settings.probe_timeout_s).unwrap_or_default(),
+        drives: probe_child(&DRIVES_ARGV, settings.probe_timeout_s).unwrap_or_default(),
         mounts,
         meminfo: read_bounded(Path::new("/proc/meminfo"), PROBE_READ_BYTES),
         loadavg: read_bounded(Path::new("/proc/loadavg"), 256),
@@ -1704,6 +1727,7 @@ pub fn remote_probe_script(settings: &VitalsSettings) -> String {
          set -- -B1 -T -P {named}\n\
          for t in $(awk '$3 ~ /^fuse\\./ {{print $3}}' /proc/mounts 2>/dev/null | sort -u); do set -- \"$@\" -x \"$t\"; done\n\
          echo '{SECTION}df'; $T df \"$@\" 2>/dev/null\n\
+         echo '{SECTION}drives'; $T {drives} 2>/dev/null\n\
          echo '{SECTION}meminfo'; cat /proc/meminfo 2>/dev/null\n\
          echo '{SECTION}loadavg'; cat /proc/loadavg 2>/dev/null\n\
          echo '{SECTION}cpus_online'; cat /sys/devices/system/cpu/online 2>/dev/null\n\
@@ -1749,6 +1773,7 @@ pub fn remote_probe_script(settings: &VitalsSettings) -> String {
          echo '{SECTION}end'\n\
          exit 0\n",
         named = named.join(" "),
+        drives = DRIVES_ARGV.join(" "),
     )
 }
 
@@ -1764,6 +1789,7 @@ pub fn parse_remote_reading(out: &str) -> Option<BoxReading> {
                 "home" => Some(&mut r.home),
                 "mounts" => Some(&mut r.mounts),
                 "df" => Some(&mut r.df),
+                "drives" => Some(&mut r.drives),
                 "meminfo" => Some(&mut r.meminfo),
                 "loadavg" => Some(&mut r.loadavg),
                 "cpus_online" => Some(&mut r.cpus_online),
@@ -1978,7 +2004,7 @@ where
     }
     let probe = &probe;
     let answers: Vec<(String, Map<String, Value>)> = std::thread::scope(|scope| {
-        let running: Vec<_> = targets.into_iter().map(|host| { let h = host.clone(); (host, scope.spawn(move || probe(&h))) }).collect();
+        let running: Vec<_> = targets.into_iter().map(|host| { let h = host.clone(); (host, scope.spawn(move || fleetd_infra::dutyio::fold("vitals-probe", || probe(&h)))) }).collect();
         running
             .into_iter()
             .map(|(host, h)| {
@@ -2076,6 +2102,48 @@ where
     Value::Object(doc)
 }
 
+/// The most of the vitals.devices TOML one pass reads; one cut there does not parse, and the page says so.
+const DECLARED_MAX_BYTES: u64 = 4 << 20;
+
+/// The `[[device]]` rows of the vitals.devices TOML that say what drives a box holds: (host, said).
+fn declared_drives(devices: &str) -> Result<Vec<(String, String)>, String> {
+    if devices.trim().is_empty() { return Ok(Vec::new()); }
+    let path = expand_path(devices, None);
+    let bytes = fleetd_infra::fs::read_head(&path, DECLARED_MAX_BYTES).map_err(|e| format!("{}: {e}", path.display()))?;
+    let doc: toml::Table = toml::from_str(&String::from_utf8_lossy(&bytes)).map_err(|e| format!("{}: {}", path.display(), e.message()))?;
+    let word = |row: &toml::Value, key: &str| row.get(key).and_then(toml::Value::as_str).unwrap_or("").trim().to_owned();
+    Ok(doc.get("device").and_then(toml::Value::as_array).into_iter().flatten()
+        .map(|row| (word(row, "host"), word(row, "drives"))).filter(|(h, d)| !h.is_empty() && !d.is_empty()).collect())
+}
+
+/// The drives of the boxes this pass could not read. A box read before keeps that reading with its time
+/// (`drives_read`), from the document it replaces; one never read says what its vitals.devices row says
+/// (`drives_said`), until a reading stands in its place. Rows of boxes the document has no node for go to `declared`.
+fn add_known_drives(doc: &mut Value, before: Option<&Value>, declared: Result<Vec<(String, String)>, String>) {
+    let now = doc["generated"].clone();
+    for node in doc["nodes"].as_array_mut().into_iter().flatten().filter_map(Value::as_object_mut) {
+        if node.contains_key("drives") { node.insert("drives_read".into(), now.clone()); continue; }
+        let old = before.and_then(|b| b["nodes"].as_array()?.iter().find(|o| o["host"] == node["host"] && o["drives"].is_array()));
+        if let Some(old) = old {
+            node.insert("drives".into(), old["drives"].clone());
+            node.insert("drives_read".into(), old["drives_read"].clone());
+        }
+    }
+    let said = match declared {
+        Ok(said) => said,
+        Err(why) => { doc["devices_error"] = Value::String(why); return; }
+    };
+    doc["devices_count"] = json!(said.len());
+    let mut other = Vec::new();
+    for (host, said) in said {
+        match doc["nodes"].as_array_mut().into_iter().flatten().find(|n| n["host"] == host.as_str()) {
+            Some(node) => if !node["drives"].is_array() { node["drives_said"] = Value::String(said); },
+            None => other.push(json!({ "host": host, "drives_said": said })),
+        }
+    }
+    if !other.is_empty() { doc["declared"] = Value::Array(other); }
+}
+
 /// Publish the vitals document: returns `(state, detail)` where `state` is `"off"`, `"yielded"`, or `"published"`.
 // writes: fleet's own
 pub fn publish_with<P>(
@@ -2101,7 +2169,10 @@ where
         return Ok(("yielded".to_string(), format!("{why}; nothing written")));
     }
     let bookings = load_card_bookings(&settings.fab_cli, Some(fab_home));
-    let doc = collect_with(state_root, fab_home, now_s, keep, fab, probe, bookings);
+    let mut doc = collect_with(state_root, fab_home, now_s, keep, fab, probe, bookings);
+    // fail-open-allow: with no document to replace, a box this pass could not read shows its declared drives or none
+    let before = fleetd_infra::fs::read_head(&path, 16 << 20).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    add_known_drives(&mut doc, before.as_ref(), declared_drives(&settings.devices));
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -2122,88 +2193,16 @@ where
     ))
 }
 
-/// Render systemd unit files for `fleet vitals collect --install-timer`.
-pub fn render_timer_units(interval_s: i64, cwd: &Path, slice_name: &str) -> (String, String) {
-    let fleet_bin = which_bin("fleet")
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "fleet".to_string());
-    let service = format!(
-        "[Service]\nType=oneshot\nSlice={slice_name}\nWorkingDirectory={}\nExecStart={fleet_bin} vitals collect\nTimeoutStartSec={}s\n",
-        cwd.display(),
-        interval_s * 2
-    );
-    let timer = format!(
-        "[Timer]\nOnStartupSec={interval_s}s\nOnUnitInactiveSec={interval_s}s\nAccuracySec=1s\n\n[Install]\nWantedBy=timers.target\n"
-    );
-    (service, timer)
-}
-
-/// Install systemd timer units; injectable `systemctl_runner` for testability.
-// writes: ~/.config/systemd/user; asked fleet vitals collect --install-timer
-pub fn install_timer_with<R>(
-    settings: &VitalsSettings,
-    cwd: &Path,
-    systemctl_runner: R,
-) -> (bool, String)
-where
-    R: Fn(&[&str]) -> Option<(i32, String)>,
-{
-    const SYSTEMCTL_UNAVAIL: &str =
-        "systemctl unavailable; run `fleet vitals collect` from another scheduler";
-    let fail = |msg: String| (false, format!("fleet vitals collect --install-timer: {msg}"));
-    let udir = expand_path(&settings.unit_dir, None);
-    if let Err(e) = fs::create_dir_all(&udir) {
-        return fail(format!("mkdir failed ({e})"));
-    }
-    let (service, timer) = render_timer_units(settings.interval_s, cwd, &settings.service_slice);
-    let mut wrote = Vec::new();
-    for (name, body) in [(SERVICE_NAME, service), (TIMER_NAME, timer)] {
-        let path = udir.join(name);
-        match fleetd_infra::fs::read_regular(&path) {
-            Ok(existing) if existing == body.as_bytes() => continue,
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return (false, format!("fleet vitals collect --install-timer: read failed ({e})")),
-        }
-        if let Err(e) = replace_atomic(&path, body.as_bytes(), ReplaceOptions { mode: 0o644 }) {
-            return fail(format!("write failed ({e})"));
-        }
-        wrote.push(path);
-    }
-    if systemctl_runner(&["--user", "daemon-reload"]).is_none() {
-        return (false, SYSTEMCTL_UNAVAIL.to_string());
-    }
-    match systemctl_runner(&["--user", "enable", "--now", TIMER_NAME]) {
-        None => (false, SYSTEMCTL_UNAVAIL.to_string()),
-        Some((0, _)) => {
-            let verb = if wrote.is_empty() { "already installed, unchanged" } else { "installed" };
-            (true, format!("{verb} every {}s ({})", settings.interval_s, udir.join(TIMER_NAME).display()))
-        }
-        Some((_, stderr)) => {
-            let short: String = stderr.trim().chars().take(200).collect();
-            fail(format!("enable failed ({short})"))
-        }
-    }
-}
-
-pub fn systemctl(args: &[&str], timeout_s: i64) -> Option<(i32, String)> {
-    let bin = which_bin("systemctl")?;
-    let (rc, _out, err) = run_bounded(bin.to_str()?, args, None, Duration::from_secs(timeout_s.max(1) as u64));
-    Some((rc, err))
-}
-
-pub fn serve_cli<P, R>(
+pub fn serve_cli<P>(
     settings: &VitalsSettings,
     state_root: &Path,
     fab_home: &Path,
     args: &[&str],
     now_s: i64,
     probe: P,
-    systemctl_runner: R,
 ) -> CommandOutput
 where
     P: Fn(&str) -> Map<String, Value> + Sync,
-    R: Fn(&[&str]) -> Option<(i32, String)>,
 {
     let usage_out = |rc: i32| {
         if rc == 0 { CommandOutput::ok(USAGE, json!({ "usage": USAGE })) }
@@ -2232,16 +2231,9 @@ where
         };
         CommandOutput::ok(out, payload)
     };
-    // `--install-timer` still runs even when `vitals.collect` is false!
     if rest.contains(&"--install-timer") {
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let (ok, detail) = install_timer_with(settings, &cwd, systemctl_runner);
-        return CommandOutput {
-            rc: i32::from(!ok),
-            stdout: detail.clone(),
-            stderr: String::new(),
-            payload: json!({ "installed": ok, "detail": detail }),
-        };
+        let why = "fleet vitals collect --install-timer: the door renders fleet-vitals-collect from routes.json timers.vitals_collect; nothing is installed here";
+        return CommandOutput::err(2, why.to_string(), json!({ "error": "install_timer" }));
     }
     if !settings.collect {
         if rest.contains(&"--dry") {
@@ -2253,7 +2245,8 @@ where
     if rest.contains(&"--dry") {
         let fab = fetch_fab_snapshot(settings);
         let bookings = load_card_bookings(&settings.fab_cli, Some(fab_home));
-        let doc = collect_with(state_root, fab_home, now_s, false, fab, probe, bookings);
+        let mut doc = collect_with(state_root, fab_home, now_s, false, fab, probe, bookings);
+        add_known_drives(&mut doc, None, declared_drives(&settings.devices));
         let text = serde_json::to_string_pretty(&doc).unwrap_or_default();
         return CommandOutput::ok(text, doc);
     }
@@ -2272,8 +2265,31 @@ where
 mod tests {
     use super::*;
 
+    /// A person had to say twice which drives he had put in his boxes. What a box says itself comes first, an earlier
+    /// reading stands while it does not answer, and what he said stands only for a box never read.
     #[test]
-    fn fail_open_cure_load_maintenance_and_install_timer_refuse_symlinks() {
+    fn a_boxs_drives_are_its_own_reading_then_the_last_one_then_what_was_said() {
+        let lsblk = "NAME=\"sda\" TYPE=\"disk\" SIZE=\"4000787030016\" ROTA=\"1\" TRAN=\"sata\" MODEL=\"HDD 4T\"\n\
+                     NAME=\"loop3\" TYPE=\"loop\" SIZE=\"4096\" ROTA=\"0\" TRAN=\"\" MODEL=\"\"\n\
+                     NAME=\"sr0\" TYPE=\"rom\" SIZE=\"1073741312\" ROTA=\"0\" TRAN=\"sata\" MODEL=\"DVD\"\n\
+                     NAME=\"nvme0n1\" TYPE=\"disk\" SIZE=\"256060514304\" ROTA=\"0\" TRAN=\"nvme\" MODEL=\"FAST 256\"\n";
+        let read = Value::Array(drives(lsblk));
+        assert_eq!(read, json!([{"name": "nvme0n1", "kind": "nvme", "bytes": 256060514304u64, "model": "FAST 256"},
+                                {"name": "sda", "kind": "spinning", "bytes": 4000787030016u64, "model": "HDD 4T"}]));
+        let mut first = json!({"generated": "T1", "nodes": [{"host": "a", "drives": read}, {"host": "b"}]});
+        let said = || Ok(vec![("a".to_owned(), "wrong".to_owned()), ("b".to_owned(), "one SSD".to_owned()), ("c".to_owned(), "two".to_owned())]);
+        add_known_drives(&mut first, None, said());
+        assert!(first["nodes"][0]["drives_said"].is_null(), "{first}");
+        assert_eq!(first["nodes"][1]["drives_said"], "one SSD");
+        assert_eq!(first["declared"], json!([{"host": "c", "drives_said": "two"}]));
+        let mut second = json!({"generated": "T2", "nodes": [{"host": "a"}, {"host": "b"}]});
+        add_known_drives(&mut second, Some(&first), said());
+        assert_eq!((&second["nodes"][0]["drives"], &second["nodes"][0]["drives_read"]), (&read, &json!("T1")));
+        assert!(second["nodes"][0]["drives_said"].is_null(), "{second}");
+    }
+
+    #[test]
+    fn load_maintenance_refuses_a_symlink() {
         let suffix = fleetd_infra::crypto::hex_encode(&fleetd_infra::crypto::random_bytes::<8>().unwrap());
         let dir = std::env::temp_dir().join(format!("fleetd-hk-vitals-sym-{suffix}"));
         let maint = dir.join("fab-maint");
@@ -2287,22 +2303,6 @@ mod tests {
         assert!(loaded.contains_key("real-node"));
         assert!(!loaded.contains_key("sym-node"), "load_maintenance must refuse symlink");
 
-        let udir_ok = dir.join("units-ok");
-        let mut vs = VitalsSettings::from_settings(&Settings::default());
-        vs.unit_dir = udir_ok.to_string_lossy().into_owned();
-        let (ok, msg) = install_timer_with(&vs, &dir, |_| Some((0, String::new())));
-        assert!(ok, "missing unit files should install cleanly: {msg}");
-
-        let udir_sym = dir.join("units-sym");
-        fs::create_dir_all(&udir_sym).unwrap();
-        let target = dir.join("unit-target");
-        fs::write(&target, "keep-me\n").unwrap();
-        let sym_unit = udir_sym.join(SERVICE_NAME);
-        std::os::unix::fs::symlink(&target, &sym_unit).unwrap();
-        vs.unit_dir = udir_sym.to_string_lossy().into_owned();
-        let (ok, msg) = install_timer_with(&vs, &dir, |_| Some((0, String::new())));
-        assert!(!ok && msg.contains("read failed"), "symlinked unit must fail closed, got ok={ok} msg={msg}");
-        assert!(fs::symlink_metadata(&sym_unit).unwrap().file_type().is_symlink(), "symlink must not be clobbered");
         let _ = fs::remove_dir_all(&dir);
     }
 }

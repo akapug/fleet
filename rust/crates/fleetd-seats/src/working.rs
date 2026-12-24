@@ -447,8 +447,13 @@ pub fn open_requests(proc_root: &Path, pid: i64, port: u16) -> usize {
 const TREE_HOPS: usize = 64;
 const TREE_MAX: usize = 4096;
 
-/// The kernel's own children of `pid` (every thread's `task/<tid>/children`).
+/// The kernel's own children of `pid` (every thread's `task/<tid>/children` on Linux; `proc_listchildpids` on macOS).
 fn children(proc_root: &Path, pid: i64) -> Vec<i64> {
+    #[cfg(target_os = "macos")]
+    if proc_root == Path::new("/proc") {
+        let Ok(pid_u32) = u32::try_from(pid) else { return Vec::new() };
+        return fleetd_infra::proc::children_of(pid_u32).into_iter().map(i64::from).collect();
+    }
     let Ok(tasks) = std::fs::read_dir(proc_root.join(pid.to_string()).join("task")) else { return Vec::new() };
     let mut found: Vec<i64> = tasks
         .flatten()
@@ -462,6 +467,13 @@ fn children(proc_root: &Path, pid: i64) -> Vec<i64> {
 }
 
 fn argv(proc_root: &Path, pid: i64) -> Vec<String> {
+    #[cfg(target_os = "macos")]
+    if proc_root == Path::new("/proc") {
+        let Ok(pid_u32) = u32::try_from(pid) else { return Vec::new() };
+        return fleetd_infra::proc::macos_procargs2(pid_u32)
+            .map(|a| a.argv.into_iter().map(|w| String::from_utf8_lossy(&w).into_owned()).collect())
+            .unwrap_or_default();
+    }
     // fail-open-allow: gather::proc_cmdline's rule: an unread cmdline (a process gone mid-walk) is no tool shell
     std::fs::read(proc_root.join(pid.to_string()).join("cmdline"))
         .map(|raw| raw.split(|b| *b == 0).filter(|w| !w.is_empty()).map(|w| String::from_utf8_lossy(w).into_owned()).collect())
@@ -498,10 +510,18 @@ pub fn tool_process_of(proc_root: &Path, pids: &[i64]) -> Result<Option<(i64, St
     if pids.is_empty() {
         return Err("no process of the seat is named".to_owned());
     }
-    if let Some(gone) = pids.iter().find(|p| !proc_root.join(p.to_string()).join("task").is_dir()) {
+    if let Some(gone) = pids.iter().find(|p| !proc_exists(proc_root, **p)) {
         return Err(format!("process {gone} is not in the process table"));
     }
     Ok(pids.iter().find_map(|pid| tool_process(proc_root, *pid)))
+}
+
+fn proc_exists(proc_root: &Path, pid: i64) -> bool {
+    #[cfg(target_os = "macos")]
+    if proc_root == Path::new("/proc") {
+        return u32::try_from(pid).is_ok_and(fleetd_infra::proc::macos_pid_exists);
+    }
+    proc_root.join(pid.to_string()).join("task").is_dir()
 }
 
 /// The first live tool process tree under `pid` that is not a waiter's: (its pid, what it runs).

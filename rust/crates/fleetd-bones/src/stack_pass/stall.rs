@@ -629,3 +629,44 @@ fn echo_item(s: &StallSettings, runs: &BTreeMap<String, Value>, now: f64, bar: S
     };
     StackItem::new("keystroke echo", state, format!("{head} {tail}"), bar)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// The receipt's DEFAULT is a state path, not a repo-relative one. A release tree is replaced on every deploy, so a
+    /// receipt written under it is lost and the gate reads UNMEASURED forever.
+    #[test]
+    fn the_receipt_default_resolves_under_the_state_root_not_a_release_tree() {
+        let s = StallSettings::read(&Map::new()).expect("the named defaults");
+        let state = PathBuf::from("/state");
+        let release = PathBuf::from("/release");
+        let got = resolve_path(&s.receipt_file, Some(&release), None, Some(&state)).expect("resolves");
+        assert!(got.starts_with(&state), "the default receipt lands under the state root: {got:?}");
+        assert!(!got.starts_with(&release), "never under a release tree that the next deploy replaces: {got:?}");
+    }
+
+    /// A receipt AT the state path is READ and MEASURED: the wake item stops reading Unmeasured. This is the whole
+    /// point of the path change — the reader and the writer must agree on a path that survives a deploy.
+    #[test]
+    fn a_receipt_at_the_state_path_measures_the_wake_leg() {
+        let dir = std::env::temp_dir().join(format!("stall-receipt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("staging")).unwrap();
+        let receipt = json!({"runs": {"steady_1213_2359Z": {
+            "placement": {"in_app_slice": true, "nice": 0, "cgroup": "app.slice"},
+            "self_cost_pct": 0.5,
+            "phases": [{"phase": "steady", "wake": {"wakes": 60000, "p99_ms": 0.9, "max_ms": 3.1}}]
+        }}});
+        std::fs::write(dir.join("staging/desktop-stall-1108-full.json"), receipt.to_string()).unwrap();
+        let s = StallSettings::read(&Map::new()).expect("the named defaults");
+        let reading = sample(&s, None, None, Some(&dir));
+        assert!(reading.runs.is_some(), "the receipt at the state path is read: {reading:?}");
+        // `now` is the receipt's own moment, so the run is fresh against the default max age.
+        let items = items(&s, &reading, run_stamp("steady_1213_2359Z", 1.0e9).expect("a stamped run") + 60.0);
+        let wake = items.iter().find(|i| i.item == "timer-wake p99").expect("the wake item");
+        assert_ne!(wake.state, LayerState::Unmeasured, "a read receipt measures the leg: {wake:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

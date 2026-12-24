@@ -51,6 +51,8 @@ pub type Asks = Arc<dyn Fn(&str, f64) -> Result<Vec<Value>, String> + Send + Syn
 
 /// What each seat that holds old git lanes hears of them (fleetd-tasks work/old.rs `clauses`).
 pub type OldLanes = Arc<dyn Fn() -> Result<BTreeMap<String, String>, String> + Send + Sync>;
+/// A seat's line of finished lanes nobody handed in, given once (fleetd-tasks work/unhanded.rs `take`).
+pub type Once = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 /// How often the pass asks for them: it runs git, and a lane grows old by the hour.
 const OLD_LANES_S: f64 = 600.0;
 
@@ -71,6 +73,8 @@ pub struct Reading {
     pub reported: Vec<(String, String)>,
     /// One line each for the background tasks that have printed nothing for long, with the stop that ends each.
     pub quiet: Vec<String>,
+    /// The helpers that stand at a permission question nobody is shown, each by its question's delivery key and its line.
+    pub asked: Vec<(String, String)>,
     /// The most helpers it may have alive, parked ones with the working.
     pub alive_limit: Option<i64>,
     pub effective: Option<i64>,
@@ -123,10 +127,26 @@ impl Reading {
     }
 }
 
+/// A helper at a permission question as its seat is told it, once a question (the helper and its script's number are the key).
+fn asked_line(helper: &Value, now: f64) -> Option<(String, String)> {
+    let id = helper["id"].as_str()?;
+    let said = |k: &str, open: &str, end: &str| helper[k].as_str().filter(|v| !v.is_empty()).map(|v| format!(" {open}{v}{end}")).unwrap_or_default();
+    let min = ((now - num(&helper["since"])?) / 60.0) as u64;
+    Some((format!("asked/{id}/{}", helper["eval"].as_str()?),
+          format!("your helper {id}{} has stood for {min} min at a permission question that nobody is shown and fleet does not answer{}: \
+                   TaskStop {id}, and start it again with a form of the command that asks nothing", said("label", "(", ")"), said("cmd", "(`", "`)"))))
+}
+
 /// A silent background task as its seat is told it: whose, what it runs, how long it has printed nothing and run, and the stop.
+/// A helper whose own call nobody answers (`act`) is told by its own words.
 fn quiet_line(task: &Value, now: f64) -> Option<String> {
     let id = task["id"].as_str()?;
     let minutes = |at: &Value| num(at).map(|at| ((now - at) / 60.0) as u64);
+    if let Some(act) = task["act"].as_str() {
+        let label = task["label"].as_str().filter(|l| !l.is_empty()).map(|l| format!(" ({l})")).unwrap_or_default();
+        let act = if act.is_empty() { String::new() } else { format!(" (`{act}`)") };
+        return Some(format!("helper {id}{label} has written nothing for {} min with a call unanswered{act}: perhaps it waits for a permission nobody sees. Send it that act in another form, or TaskStop {id}", minutes(&task["since"])?));
+    }
     let cmd = task["cmd"].as_str().filter(|c| !c.is_empty()).map(|c| format!(" (`{c}`)")).unwrap_or_default();
     let owner = match (task["helper"].as_str().filter(|h| !h.is_empty()), task["label"].as_str().filter(|l| !l.is_empty())) {
         (Some(helper), Some(label)) => format!(" of finished helper {helper} ({label})"),
@@ -333,12 +353,23 @@ impl Reader {
         doc.reported = memo["reported"].as_array().into_iter().flatten()
             .filter_map(|h| Some((h["id"].as_str()?.to_owned(), h["label"].as_str().unwrap_or_default().to_owned()))).collect();
         doc.quiet = memo["quiet"].as_array().into_iter().flatten().filter_map(|t| quiet_line(t, now)).collect();
+        doc.asked = memo["asked"].as_array().into_iter().flatten().filter_map(|h| asked_line(h, now)).collect();
         doc.effective = int(&memo["effective"]);
-        doc.bursts = crate::capacity::register_record(&self.root, s, seat)
-            .is_some_and(|r| crate::board::bursts(r["family"].as_str(), r["role"].as_str(), s));
-        bound_by_measured_ceiling(&mut doc, &self.root, now, s);
-        bound_by_pace_cut(&mut doc, &self.root, now, s);
-        doc.alive_limit = doc.effective.map(|e| crate::ceilings::alive_limit(e, crate::ceilings::parked_x(s)));
+        let rec = crate::capacity::register_record(&self.root, s, seat);
+        doc.bursts = rec.as_ref().is_some_and(|r| crate::board::bursts(r["family"].as_str(), r["role"].as_str(), s));
+        let native_fam = rec.as_ref()
+            .filter(|r| r["harness"].as_str() == Some(s.text("seats.native_harness").as_str()))
+            .map(|_| s.text("seats.native_family"));
+        let family = rec.as_ref().and_then(|r| r["family"].as_str()).filter(|f| !f.is_empty())
+            .or(native_fam.as_deref().filter(|f| !f.is_empty()))
+            .or_else(|| memo["family"].as_str().filter(|f| !f.is_empty() && *f != "UNKNOWN"));
+        let px = crate::ceilings::parked_x(s, Some(seat), family);
+        bound_by_measured_ceiling(&mut doc, &self.root, now, s, px);
+        bound_by_pace_cut(&mut doc, &self.root, now, s, px);
+        if let Some(room) = crate::ceilings::free_of(doc.effective, doc.running, doc.helpers_waiting, px) {
+            doc.available = Some(doc.available.map_or(room, |a| a.min(room)));
+        }
+        doc.alive_limit = doc.effective.map(|e| crate::ceilings::alive_limit(e, px));
         let label = memo["project"].as_str().filter(|l| !l.is_empty());
         let project = label.and_then(|l| fleetd_tasks::custodyserve::project_key(&self.root, Some(l)));
         let lead = match &project {
@@ -511,8 +542,8 @@ impl Reader {
         let (kind, pattern) = source.split_once(':').unwrap_or((source, ""));
         let path = crate::meters::expand(&s.text("capacity.width_hardware_snapshot"));
         let bound = s.number("capacity.width_resource_max_bytes").unwrap_or_default() as u64;
-        let held: Option<Value> = fleetd_infra::fs::read_no_follow(&path, bound, false).ok()
-            .and_then(|(bytes, _)| fleetd_infra::json::decode(&bytes).ok());
+        let held: Option<Value> = fleetd_infra::filecache::read_bounded(&path, bound).ok()
+            .and_then(|bytes| fleetd_infra::json::decode(&bytes).ok());
         let Some(plan) = held.as_ref().and_then(|h| h.get("plan")).filter(|p| p.is_object()) else {
             return none("hardware plan absent or unread");
         };
@@ -611,7 +642,7 @@ fn reason(row: &Row, seat: &str) -> Option<(String, bool)> {
 /// A seat at that ceiling owes no lane: the memo's free slots count the qualified width the planner withheld, so they and the
 /// width text are clamped here, at the one reader every width clause, deficit and owing row is built from. An unread, stale or
 /// fallback ceiling is not published, so it changes nothing; off with [`crate::capacity::MEASURED_BINDS_KEY`] false.
-fn bound_by_measured_ceiling(doc: &mut Reading, root: &Path, now: f64, s: &Settings) {
+fn bound_by_measured_ceiling(doc: &mut Reading, root: &Path, now: f64, s: &Settings, px: f64) {
     if s.get(crate::capacity::MEASURED_BINDS_KEY) == Value::Bool(false) {
         return;
     }
@@ -620,23 +651,23 @@ fn bound_by_measured_ceiling(doc: &mut Reading, root: &Path, now: f64, s: &Setti
     if doc.effective.is_some_and(|e| e <= ceiling) || crate::capacity::seat_word_stands(root, s, &doc.seat, now) {
         return;
     }
-    clamp_to(doc, running, ceiling, s);
+    clamp_to(doc, running, ceiling, px);
 }
 
 /// The lane cut the main-seat pace made and that stands now bounds the width of the seat it was made for, its own word
 /// included: the pace is the one actuator that may (the ambient measured ceiling never does, [`bound_by_measured_ceiling`]).
-fn bound_by_pace_cut(doc: &mut Reading, root: &Path, now: f64, s: &Settings) {
+fn bound_by_pace_cut(doc: &mut Reading, root: &Path, now: f64, s: &Settings, px: f64) {
     let Some(running) = doc.running else { return };
     let Some(cut) = crate::autoswitch::lane_cuts_with(root, s, now).ok().and_then(|c| c.get(&doc.seat).and_then(|(lanes, _, _)| i64::try_from(*lanes).ok())) else { return };
     if doc.effective.is_some_and(|e| e <= cut) {
         return;
     }
-    clamp_to(doc, running, cut, s);
+    clamp_to(doc, running, cut, px);
 }
 
-fn clamp_to(doc: &mut Reading, running: i64, ceiling: i64, s: &Settings) {
+fn clamp_to(doc: &mut Reading, running: i64, ceiling: i64, px: f64) {
     doc.effective = Some(ceiling);
-    let room = crate::ceilings::free_of(Some(ceiling), Some(running), doc.helpers_waiting, crate::ceilings::parked_x(s)).unwrap_or(0);
+    let room = crate::ceilings::free_of(Some(ceiling), Some(running), doc.helpers_waiting, px).unwrap_or(0);
     doc.available = Some(doc.available.map_or(room, |a| a.min(room)));
 }
 
@@ -709,7 +740,7 @@ pub fn hand_days(root: &Path, now: f64, days: i64) -> Vec<String> {
         Err(e) => return vec![format!("width, by day: {} did not read ({e})", dir.display())],
     };
     for path in files.flatten().map(|f| f.path()).filter(|p| p.extension().is_some_and(|e| e == "json")) {
-        let Some(doc) = fleetd_infra::fs::read_regular(&path).ok().and_then(|b| fleetd_infra::json::decode::<Value>(&b).ok()) else { continue };
+        let Some(doc) = fleetd_infra::filecache::read_bounded(&path, 4 << 20).ok().and_then(|b| fleetd_infra::json::decode::<Value>(&b).ok()) else { continue };
         let Some(seat) = doc["state"]["seat"].as_str() else { continue };
         for day in doc["state"]["days"].as_array().into_iter().flatten() {
             let Some(at) = day["day"].as_i64().filter(|d| *d >= from) else { continue };
@@ -755,13 +786,14 @@ pub struct Width {
     old_lanes: Option<OldLanes>,
     /// When the pass last asked for the old lanes, and what it heard; a turn reads only this.
     old: Mutex<(f64, BTreeMap<String, String>)>,
+    once: Option<Once>,
 }
 
 impl Width {
     pub fn new(root: &Path, tasks: Option<Tasks>, poster: Option<Poster>, tell: Option<fleetd_bones::bnw::Tell>) -> Width {
         Width { root: root.to_path_buf(), reader: Reader::new(root, tasks), state: Mutex::new(WidthState::default()),
                 posted: Mutex::new(BTreeSet::new()), told: Mutex::new(BTreeMap::new()), said: Mutex::new(BTreeMap::new()), poster,
-                tell, asks: None, old_lanes: None, old: Mutex::default() }
+                tell, asks: None, old_lanes: None, old: Mutex::default(), once: None }
     }
 
     /// Wire the reader of a seat's open asks, which `room` names before the ready rows.
@@ -773,6 +805,12 @@ impl Width {
     /// Wire the reader of the git lanes seats hold and work in no more, which `notes` says from the last pass.
     pub fn with_old_lanes(mut self, old_lanes: OldLanes) -> Width {
         self.old_lanes = Some(old_lanes);
+        self
+    }
+
+    /// Wire the line a seat hears once, which `notes` takes.
+    pub fn with_once(mut self, once: Once) -> Width {
+        self.once = Some(once);
         self
     }
 
@@ -822,47 +860,6 @@ impl Width {
         hold(&self.state).owing_facts(now)
     }
 
-    /// Whether a confirmed recipient receipt already covers `lane-owing/<seat>@<since>` for `owner`
-    /// and the obligation's owed task row within `capacity.owing_retell_s` at `now`.
-    ///
-    /// Returns `false` (preserving recovery oversight) on any non-`lane-owing/` obligation, missing
-    /// task id in `why`, unreadable settings, unknown receipt (e.g. post-restart), undelivered first
-    /// post (`owner` absent from confirmed `recipients`), changed task row, or expired retell window.
-    pub fn owing_receipt_covers(&self, owner: &str, oid: &str, why: &str, now: f64) -> bool {
-        if !now.is_finite() {
-            return false;
-        }
-        let Some(rest) = oid.strip_prefix(LANE_OWING_PREFIX) else {
-            return false;
-        };
-        let Some((seat, _since)) = rest.rsplit_once('@') else {
-            return false;
-        };
-        if seat.is_empty() {
-            return false;
-        }
-        let Some(task_id) = why
-            .rsplit_once("oldest not-running held row ")
-            .map(|(_, id)| id.trim())
-            .filter(|id| !id.is_empty() && *id != "None")
-        else {
-            return false;
-        };
-        let Ok(settings) = Settings::load(&self.root) else {
-            return false;
-        };
-        let retell = settings.number(RETELL).unwrap_or_default();
-        if !retell.is_finite() {
-            return false;
-        }
-        let owner_key = fold(owner);
-        hold(&self.told).get(&fold(seat)).is_some_and(|receipt| {
-            receipt.row == task_id
-                && receipt.recipients.contains(&owner_key)
-                && (retell <= 0.0 || (now >= receipt.at && now - receipt.at < retell))
-        })
-    }
-
     /// The union a hook call reads: the nonblocking reader where one is wired. None while a cold ledger still warms.
     fn hook_union(&self) -> Option<Fold> {
         match &self.reader.hook_tasks {
@@ -899,14 +896,19 @@ impl Width {
             // A prompt never waits on the width: a post the clock cannot take is no clause lost.
             let _ = poster.post(EVENT, seat, data);
         }
-        doc.notes().into_iter().chain(old).collect()
+        let once = self.once.as_ref().and_then(|take| take(seat));
+        doc.notes().into_iter().chain(old).chain(once).collect()
     }
 
+    /// A seat lane-fill already serves ([`lanefill_serves`]) is not DM'd its `[ACT]` line: lane-fill tells that seat once a
+    /// window to start its owned rows, so a second `[ACT]` DM here would be two surfaces telling one seat the same thing
+    /// (the journal's Map #12 fast cure). The lead `[FYI]` line and `WidthState::owing_facts` stay either way.
     fn deliver_once(&self, key: &str, seat: &str, lead: Option<&str>, now: f64, render: &dyn Fn(&str) -> String) -> (String, bool) {
         if !may_page(&self.root, seat, now) {
             return (format!("{seat} rests; nobody is paged for its work"), false);
         }
-        let mut recipients = vec![seat.to_owned()];
+        let served = lanefill_serves(&self.root, seat);
+        let mut recipients = if served { Vec::new() } else { vec![seat.to_owned()] };
         if let Some(l) = lead.filter(|l| !l.is_empty() && fold(l) != fold(seat) && may_page(&self.root, l, now)) {
             recipients.push(l.to_owned());
         }
@@ -936,6 +938,22 @@ impl Width {
             return (format!("post undelivered: {}", errors.join("; ")), false);
         }
         (if sent.is_empty() { format!("posted at opening: {}", recipients.join(", ")) } else { format!("posted {}", sent.join(", ")) }, true)
+    }
+
+    /// Tell `seat` of each helper of its own that stands at a permission question, once a question: its parent may sleep
+    /// until that helper ends, so the line goes as a row that wakes it. A seat at rest reads no memo and is told nothing.
+    fn tell_asked(&self, seat: &str, asked: &[(String, String)]) {
+        let Some(tell) = &self.tell else { return };
+        for (key, line) in asked {
+            let pkey = (key.clone(), fold(seat));
+            if hold(&self.posted).contains(&pkey) {
+                continue;
+            }
+            match tell(seat, &format!("[ACT] @{seat} {line}"), &format!("bones/width/{key}/{}", fold(seat))) {
+                Err(e) if !e.starts_with(REUSED) => eprintln!("width: {seat} was not told of its helper's question ({e}); the next look tries again"),
+                _ => { hold(&self.posted).insert(pkey); }
+            }
+        }
     }
 
     /// The lane-owing post: once per seat and owed row, whichever episode's obligation asks, again only when the seat comes
@@ -1015,6 +1033,41 @@ impl Kind {
 fn may_page(root: &Path, seat: &str, now: f64) -> bool {
     let s = Settings::load(root).unwrap_or_else(|_| Settings::empty());
     rests(root, &s, seat, now).is_none()
+}
+
+/// Whether lane-fill already serves `seat` (the journal's Map #12 fast cure): lane-fill's `names` closure
+/// (fleetd-front/src/lib.rs) tells a seat once a window to start its owned rows as parallel subagents, so a lane-owing
+/// `[ACT]` DM to the SAME seat would be the second telling of one fact by two surfaces. The scope is lane-fill's own:
+/// `bones.lanefill.enabled`, and the seat is `lanefill.headless_seats` `=on`, OR a vendor-CLI seat (`turn_source ==
+/// TURN_DRIVER`) whose family a `bones.lanefill.families` pattern matches. The lead `[FYI]` line and `WidthState::owing_facts`
+/// stay: only the seat's own `[ACT]` DM is skipped, because lane-fill tells that seat. Read at delivery; a setting that does
+/// not read serves no seat, so the `[ACT]` DM stays (fail-open to the one surface that was already there).
+fn lanefill_serves(root: &Path, seat: &str) -> bool {
+    let s = Settings::load(root).unwrap_or_else(|_| Settings::empty());
+    if !s.flag("bones.lanefill.enabled") {
+        return false;
+    }
+    if words_seat_on(&s.get("lanefill.headless_seats"), seat) {
+        return true;
+    }
+    let families = match s.get("bones.lanefill.families") {
+        Value::Array(a) => a.iter().filter_map(Value::as_str).map(|w| w.trim().to_lowercase()).filter(|w| !w.is_empty()).collect::<Vec<_>>(),
+        Value::String(t) => t.split([',', ' ']).map(|w| w.trim().to_lowercase()).filter(|w| !w.is_empty()).collect::<Vec<_>>(),
+        _ => Vec::new(),
+    };
+    let record = crate::capacity::register_record(root, &s, seat);
+    let word = |k: &str| record.as_ref().and_then(|r| r.get(k)).and_then(Value::as_str).unwrap_or_default().to_lowercase();
+    fleetd_seats::recipe::turn_source(&word("harness")) == fleetd_seats::recipe::TURN_DRIVER
+        && families.iter().any(|pat| fleetd_infra::glob::fnmatch_case(&word("family"), pat))
+}
+
+/// The `<seat>=on` words of a `lanefill.headless_seats` list: the seat's own flag, as lane-fill's `names` reads it.
+fn words_seat_on(value: &Value, seat: &str) -> bool {
+    let Some(words) = value.as_array() else { return false };
+    words.iter().filter_map(Value::as_str).any(|word| {
+        word.split_once('=')
+            .is_some_and(|(name, flag)| name.trim().eq_ignore_ascii_case(seat.trim()) && flag.trim().eq_ignore_ascii_case("on"))
+    })
 }
 
 /// How `seat` rests, or None when it works: a standing rest record or one that will not read, a standing archive or one
@@ -1098,7 +1151,9 @@ pub fn produce(w: &Width, ctx: &mut Ctx) -> Outcome {
         w.look_at_lanes(now);
         let mut moved = false;
         for seat in &names {
-            let data = w.reader.reading(seat, now, &s, &union).event();
+            let doc = w.reader.reading(seat, now, &s, &union);
+            w.tell_asked(seat, &doc.asked);
+            let data = doc.event();
             if w.news(seat, &data) {
                 ctx.emit(EVENT, seat, data);
                 moved = true;

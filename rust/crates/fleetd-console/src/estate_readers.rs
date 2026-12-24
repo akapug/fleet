@@ -194,10 +194,8 @@ pub(crate) fn read_document_named(store: &BackingStore, name: &str, path: PathBu
 pub(crate) fn read_jsonl_named(store: &BackingStore, name: &str, path: PathBuf) -> PageData {
     match name {
         "whisper fire log" => read_whispers(store, path),
-        "utilization ledger" => read_utilization(store, path),
         "trace index" => read_trace(store, path),
         "land ledger" => read_landed(store, path),
-        "pulse" => read_pulse(store, path),
         _ => rows_or(store, name, path, |p| unknown_fact(name, p, &ReadError::NotFound, "rows")),
     }
 }
@@ -298,7 +296,11 @@ fn lane_worktrees_status(store: &BackingStore, path: &str) -> (Option<u64>, Opti
 /// Every live grant of the custody book, the one `fab work list` reads: `{resource, holder, left_s}`. A book that is
 /// absent or does not read is its why, never an empty list.
 pub(crate) fn live_claims(store: &BackingStore, now: f64) -> Result<Vec<Value>, String> {
-    let (doc, _) = opt_doc(store, &fleetd_infra::claimsbook::path(&store.global_dir())?).map_err(|e| e.to_string())?.ok_or("no claims book yet: the first claim writes it")?;
+    // Its settings through the cached reader: Home asks this on every refill (claimsbook::path reads them afresh).
+    let root = store.global_dir();
+    let settings = opt_doc(store, &root.join("settings.json")).map_err(|e| format!("settings.json: {e}"))?.map(|(v, _)| v);
+    let book = fleetd_infra::claimsbook::path_in(&root, settings.as_ref().and_then(Value::as_object).unwrap_or(&Map::new()))?;
+    let (doc, _) = opt_doc(store, &book).map_err(|e| e.to_string())?.ok_or("no claims book yet: the first claim writes it")?;
     let grants = doc.as_object().ok_or("the claims book is no map of grants")?;
     Ok(grants.iter().filter(|(_, v)| fleetd_infra::claimsbook::live(v, now))
         .map(|(k, v)| json!({"resource": k, "holder": sv(v, "holder"), "left_s": v.get("exp_wall").and_then(Value::as_f64).map(|end| (end - now) as u64)}))
@@ -645,6 +647,7 @@ fn queue_from_capacity(doc: &Value) -> Value {
             "unplaced": n("queued"), "pin_waiting": n("pin_waiting"), "hard_pinned": n("hard_pinned"),
             "placed": p.get("placed").cloned().unwrap_or(Value::Null),
             "oldest_wait_s": p.get("oldest_wait_s").cloned().unwrap_or(Value::Null),
+            "beside_room_min": p.get("beside_room_min").cloned().unwrap_or(Value::Null), "beside_room_h": p.get("beside_room_h").cloned().unwrap_or(Value::Null),
             "scope": "all",
         });
     }
@@ -686,13 +689,15 @@ fn read_drives(store: &BackingStore, primary: PathBuf) -> PageData {
                         (!DRIVES_SKIP_PREFIXES.iter().any(|pref| mount.starts_with(pref))).then(|| (mount.to_owned(), json!({"mount": mount, "fs_type": sv2(dk, "fs_type", "fstype"), "used_pct": dk.get("used_pct").map_or(0, parse_drive_pct), "excluded": dk["excluded"].as_bool().unwrap_or(false), "note": sv(dk, "note")})))
                     }).collect();
                     disks.sort_by(|a, b| (a.0 != "/", &a.0).cmp(&(b.0 != "/", &b.0)));
-                    boxes.push(json!({"host": host, "disks": disks.into_iter().map(|(_, v)| v).collect::<Vec<_>>(), "gpu_cards": n.get("gpu_cards").cloned().unwrap_or_else(|| json!([])), "card_booking": n.get("card_booking").cloned().unwrap_or(Value::Null), "gpu": n.get("gpu").cloned().unwrap_or(Value::Null)}));
+                    boxes.push(json!({"host": host, "drives": n["drives"], "drives_read": n["drives_read"], "drives_said": n["drives_said"], "disks": disks.into_iter().map(|(_, v)| v).collect::<Vec<_>>(), "gpu_cards": n.get("gpu_cards").cloned().unwrap_or_else(|| json!([])), "card_booking": n.get("card_booking").cloned().unwrap_or(Value::Null), "gpu": n.get("gpu").cloned().unwrap_or(Value::Null)}));
                 }
+                // Boxes only the vitals.devices TOML names: what it says they hold, until a pass reads them.
+                for b in doc["declared"].as_array().into_iter().flatten() { boxes.push(json!({"host": sv(b, "host"), "drives_said": b["drives_said"], "disks": []})); }
                 let (mut seen_unread, mut unread_fab) = (BTreeSet::new(), Vec::new());
                 for host in doc["fab_nodes"].as_array().into_iter().flatten().map(|r| sv(r, "host")).filter(|h| !h.is_empty() && !named.contains(*h)) {
                     if seen_unread.insert(host.to_owned()) { unread_fab.push(Value::String(host.to_owned())); }
                 }
-                ready_doc("vitals", &cpath, bytes, json!({"generated": generated, "age_s": age.map_or(Value::Null, |a| json!(a as i64)), "stale": age.map_or(Value::Null, |a| Value::Bool(a > stale_after_s as f64)), "stale_after_s": stale_after_s, "unread_fab": unread_fab, "boxes": boxes}))
+                ready_doc("vitals", &cpath, bytes, json!({"generated": generated, "age_s": age.map_or(Value::Null, |a| json!(a as i64)), "stale": age.map_or(Value::Null, |a| Value::Bool(a > stale_after_s as f64)), "stale_after_s": stale_after_s, "unread_fab": unread_fab, "devices_error": doc["devices_error"], "boxes": boxes}))
             }
             Err(ReadError::NotFound) => missing_doc("vitals", &cpath, "no machine vitals yet — `fleet vitals` writes this once it has read the boxes"),
             Err(e) => unknown_doc("vitals", &cpath, &e),
@@ -779,17 +784,90 @@ fn read_big_asks(store: &BackingStore, primary: PathBuf) -> PageData {
     })
 }
 
+/// The optional parts a person may already have elsewhere, each as the part itself decides it. A row says only "off",
+/// "Fleet's own", the other thing's plain name or "not read": never a value, which may be private. The names `name`,
+/// `state` and `label` keep the table standing for a reader who is not signed in.
+fn optional_parts(value: impl Fn(&str) -> Option<Value>, env: impl Fn(&str) -> Option<String>, on_path: impl Fn(&str) -> bool) -> Vec<Value> {
+    let text = |key: &str| value(key).and_then(|v| v.as_str().map(|s| s.trim().to_owned()));
+    let flag = |key: &str| value(key).and_then(|v| v.as_bool());
+    // fleetd-seats/src/host.rs:813 builds the host this names; fleetd-bones/src/panehost.rs:8 reads empty as Orca.
+    let panes = text("seats.pane_host").and_then(|word| match word.split('@').next().unwrap_or_default() {
+        "" | "orca" => Some("Orca"),
+        "tmux" => Some("tmux"),
+        "herdr" => Some("herdr"),
+        "headless" => Some("off"),
+        _ => None,
+    });
+    // fleetd-console/src/push.rs:336 sends only on `true`; fleetd-actuators/src/notify_cli.rs:458 sends nothing at all
+    // while alive.notifications is off.
+    let notify = value("alive.notifications").is_none_or(|v| v == Value::Bool(true));
+    // fleetd-actuators/src/notify_cli.rs:435,449: the first topic word set, unless it is the opt-out word, which quiets
+    // the web leg too (:463).
+    // The two names are its TOPIC_ENVS; this crate does not link that one.
+    let topic = ["FLEET_NTFY_TOPIC", "MELD_NTFY_TOPIC"].iter().find_map(|name| env(name).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()));
+    let opted_out = topic.is_some() && topic == value("notify.opt_out_word").map_or_else(|| Some("off".to_owned()), |v| v.as_str().map(str::to_owned));
+    let web = flag("console.push_enabled").map(|on| if on && notify && !opted_out { "Fleet's own" } else { "off" });
+    let ntfy = Some(if topic.is_some() && notify && !opted_out { "ntfy" } else { "off" });
+    // fleetd-console/src/chat.rs:1397-1412: "none" is off, the named server is used, anything else is the browser's
+    // own speech, which runs only with console.voice_browser_speech (else the call takes and shows typed words).
+    // chat.rs:1934: a server with no URL answers 503 and the call falls back to the browser.
+    let voice = |key: &str, server: &str, url: &str| text(key).map(|mode| match mode.as_str() {
+        "none" => "off",
+        word if word == server && text(url).is_some_and(|u| !u.is_empty()) => "your server",
+        _ if flag("console.voice_browser_speech") == Some(true) => "your browser",
+        _ => "off",
+    });
+    // fleetd-console/src/voice_front.rs:164: on when the URL is not empty.
+    let front = text("console.voice_front_url").map(|url| if url.is_empty() { "off" } else { "your server" });
+    // The one rule (fleetd_infra::cv): only the bare "cv" is looked for here, a named program is shown as the person's.
+    let cv = text("sessions.cv_exe").map(|exe| {
+        let found = |program: &str| if program != "cv" || on_path("cv") { Ok(program == "cv") } else { Err(fleetd_infra::cv::CV_CLAUSE.to_owned()) };
+        match fleetd_infra::cv::with_cv(&exe, found) {
+            Err(_) => "off",
+            Ok(Ok(true)) => "cv",
+            Ok(_) => "your command",
+        }
+    });
+    // fleetd-hooks/src/editcheck.rs:265-293: runs for a command, or for the clippy command with its own switch on.
+    let check = text("edit_check.command").map(|command| {
+        let clippy = flag("edit_check.clippy") == Some(true) && text("edit_check.clippy_command").is_some_and(|c| !c.is_empty());
+        if command.is_empty() && !clippy { "off" } else { "your command" }
+    });
+    // fleetd-console/src/seat_walk.rs:131: the command's first word names the tool; an empty list names none.
+    let assistant = value("assistant.command").and_then(|v| v.as_array().map(|words| if words.is_empty() { "off" } else { "your command" }));
+    // fleetd-console/src/listen.rs:49: a blank address binds none.
+    let tailnet = text("console.tailnet_bind").map(|bind| if bind.is_empty() { "off" } else { "Tailscale" });
+    [
+        ("Terminal windows", panes, "Seats run with no window to watch", "seats.pane_host"),
+        ("Phone messages, web", web, "Cards wait on the console", "console.push_enabled"),
+        ("Phone messages, ntfy", ntfy, "No message goes through ntfy", "FLEET_NTFY_TOPIC"),
+        ("Voice input", voice("console.voice_stt", "parakeet", "console.voice_stt_url"), "A call takes typed words", "console.voice_stt"),
+        ("Voice output", voice("console.voice_tts", "kokoro", "console.voice_kokoro_url"), "A call shows replies as text", "console.voice_tts"),
+        ("Fast voice answers", front, "No quick model answers first", "console.voice_front_url"),
+        ("Session search (cv)", cv, "No search of past sessions", "sessions.cv_exe"),
+        ("Check after each edit", check, "Nothing checks an edit by itself", "edit_check.command"),
+        ("Assistant tool", assistant, "No tool is suggested to seats", "assistant.command"),
+        ("Private network", tailnet, "The console answers this computer only", "console.tailnet_bind"),
+    ]
+    .into_iter()
+    .map(|(name, now, means, key)| json!({"name": name, "state": now.unwrap_or("not read"), "label": means, "key": key}))
+    .collect()
+}
+
 /// The Switches page: each switch and the review rate as the settings hold them, an unset one at the catalog's own default.
 fn read_actuators(store: &BackingStore) -> PageData {
     let path = store.global_path("settings.json");
-    match read_json_document(&path, store.limits().max_json_document_bytes) {
+    // No settings file is a new install with nothing set, where every default holds; one that does not read stays unknown.
+    match opt_doc(store, &path).map(|found| found.unwrap_or((Value::Null, 0))) {
         Ok((doc, bytes)) => {
             const RATE: &str = "actuators.sampling.rate_pct";
             let settings = doc.as_object().cloned().unwrap_or_default();
             let product = SettingsDuty::new_at(&store.global_dir(), store.root()).fold().get("fleet").cloned();
             let shipped = || product.as_ref().and_then(|p| p.lookup(RATE, None)).map(|(v, _)| val::to_serde(&v));
             let (rate, source) = match settings.get(RATE) { Some(v) => (v.clone(), "set"), None => (shipped().unwrap_or(Value::Null), "the default") };
-            ready_doc("actuators", &path, bytes, json!({"toggles": toggle_rows(&settings, product.as_ref(), &TOGGLES), "sampling": {"rate_pct": rate, "key": RATE, "source": source}}))
+            let value = |key: &str| settings.get(key).cloned().or_else(|| product.as_ref().and_then(|p| p.lookup(key, None)).map(|(v, _)| val::to_serde(&v)));
+            let parts = optional_parts(value, |name| std::env::var(name).ok(), |name| fleetd_seats::recipe::which_on_path(name).is_some());
+            ready_doc("actuators", &path, bytes, json!({"parts": parts, "toggles": toggle_rows(&settings, product.as_ref(), &TOGGLES), "sampling": {"rate_pct": rate, "key": RATE, "source": source}}))
         }
         Err(e) => unknown_doc("actuators", &path, &e),
     }
@@ -944,72 +1022,40 @@ fn pulse_lands(summary: Result<LandSummary, String>) -> Value {
     }
 }
 
-fn read_pulse(store: &BackingStore, primary: PathBuf) -> PageData {
-    match opt_jsonl(store, &primary) {
-        Ok(Some((mut rows, bytes))) => {
-            // Keep the snapshot's other gauges and historical rows. A snapshot-only home
-            // still has a reading, but it must not shadow the current land ledgers.
-            let mut sources = vec![SourceReport::ready("pulse", &primary, true, bytes)];
-            let lands = match land_entries(store, None) {
-                Ok(read) if read.sources.is_empty() => None,
-                Ok(read) => {
-                    sources.extend(read.sources);
-                    let mut summary = summarize_lands(&read.entries);
-                    summary.stopped = read.stopped;
-                    Some(pulse_lands(Ok(summary)))
-                }
-                Err(report) => {
-                    let why = land_failure(report.clone());
-                    sources.push(report);
-                    Some(pulse_lands(Err(why)))
-                }
-            };
-            if let Some(lands) = lands {
-                if let Some(snap) = rows.iter_mut().rev().find(|r| crate::pages_ops_supply::is_pulse_snapshot(r)) {
-                    snap["lands"] = lands;
-                } else {
-                    rows.push(json!({"lands": lands}));
-                }
-            }
-            return PageData::ready(sources, Map::from_iter([("rows".into(), Value::Array(rows))]));
-        }
-        Err(e) => return unknown_doc("pulse", &primary, &e),
-        Ok(None) => {}
+pub(crate) fn read_pulse(store: &BackingStore) -> PageData {
+    let path = store.global_path("capacity.json");
+    let boxes = read_nodes(store, path.clone());
+    let nodes = boxes.facts.get("document").map_or(Value::Null, crate::home_work::node_counts);
+    if boxes.state != "ok" || nodes["total"].as_u64().unwrap_or(0) == 0 {
+        // The boxes' own reason, never "not found": the page hold reads a not-found page again on every visit, and this
+        // read starts a fab command.
+        let why = boxes.sources.iter().find_map(|s| s.why.as_deref()).unwrap_or(NO_MACHINES_YET);
+        return missing_doc("pulse", &path, why);
     }
-    {
-        let boxes = read_nodes(store, store.global_path("capacity.json"));
-        let nodes = boxes.facts.get("document").map_or(Value::Null, crate::home_work::node_counts);
-        if boxes.state != "ok" || nodes["total"].as_u64().unwrap_or(0) == 0 {
-            // The boxes' own reason, never "not found": the page hold reads a not-found page again on every visit, and this
-            // read starts a fab command.
-            let why = boxes.sources.iter().find_map(|s| s.why.as_deref()).unwrap_or(NO_MACHINES_YET);
-            return missing_doc("pulse", &primary, why);
-        }
-        let pace = "live utilization snapshot";
-        let lands = pulse_lands(land_summary(store));
-        let mut sources = boxes.sources.clone();
-        if lands["pending"] == true {
-            sources.push(SourceReport::unknown("landing log", &store.global_path("land"), true, crate::engine_lands::STILL_READING));
-        }
-        let now = now_unix_f64();
-        let (pool_state, pool_why, pool_rows, pool_age_s) = read_quota_pools(store, now, &mut sources);
-        let pools = if pool_state == "ok" && !pool_rows.is_empty() {
-            json!({"rooms": pool_rows})
-        } else {
-            json!({"rooms": null, "why": pool_why.unwrap_or_else(|| "credential rooms unread".to_owned())})
-        };
-        let mut snap = Map::from_iter([
-            ("read_at".into(), json!(now)),
-            ("capacity".into(), json!({"hub": read_hub_capacity(store, boxes.facts.get("document").unwrap_or(&Value::Null)), "pools": pools, "pace": pace})),
-            ("nodes".into(), nodes),
-            ("lands".into(), lands),
-            ("lanes".into(), json!({"state": "UNKNOWN", "why": "capacity is reported per seat"})),
-        ]);
-        if let Some(a) = pool_age_s {
-            snap.insert("age_s".into(), json!(a));
-        }
-        PageData::ready(sources, Map::from_iter([("rows".into(), Value::Array(vec![Value::Object(snap)]))]))
+    let pace = "live utilization snapshot";
+    let lands = pulse_lands(land_summary(store));
+    let mut sources = boxes.sources.clone();
+    if lands["pending"] == true {
+        sources.push(SourceReport::unknown("landing log", &store.global_path("land"), true, crate::engine_lands::STILL_READING));
     }
+    let now = now_unix_f64();
+    let (pool_state, pool_why, pool_rows, pool_age_s) = read_quota_pools(store, now, &mut sources);
+    let pools = if pool_state == "ok" && !pool_rows.is_empty() {
+        json!({"rooms": pool_rows})
+    } else {
+        json!({"rooms": null, "why": pool_why.unwrap_or_else(|| "credential rooms unread".to_owned())})
+    };
+    let mut snap = Map::from_iter([
+        ("read_at".into(), json!(now)),
+        ("capacity".into(), json!({"hub": read_hub_capacity(store, boxes.facts.get("document").unwrap_or(&Value::Null)), "pools": pools, "pace": pace})),
+        ("nodes".into(), nodes),
+        ("lands".into(), lands),
+        ("lanes".into(), json!({"state": "UNKNOWN", "why": "capacity is reported per seat"})),
+    ]);
+    if let Some(a) = pool_age_s {
+        snap.insert("age_s".into(), json!(a));
+    }
+    PageData::ready(sources, Map::from_iter([("rows".into(), Value::Array(vec![Value::Object(snap)]))]))
 }
 
 const WHISPER_CACHE_MAX_FILES: usize = 256;
@@ -1397,18 +1443,6 @@ fn read_whispers(store: &BackingStore, primary: PathBuf) -> PageData {
     if rows.is_empty() { unknown_doc("whisper fire log", &dir, &ReadError::NotFound) } else { ready_whispers(&dir, bytes, rows) }
 }
 
-fn read_utilization(store: &BackingStore, primary: PathBuf) -> PageData {
-    let cands = [primary, store.global_path(".state/lane-capacity.jsonl"), store.global_path(".state/utilization.jsonl")];
-    for p in &cands {
-        match opt_jsonl(store, p) {
-            Ok(Some((rows, bytes))) => return ready_rows("utilization ledger", p, bytes, rows),
-            Ok(None) => continue,
-            Err(e) => return unknown_doc("utilization ledger", p, &e),
-        }
-    }
-    missing_doc("utilization ledger", &cands[0], "no seat has run yet — the meter appends a row once one does")
-}
-
 fn mask_identity(email: &str) -> String {
     match email.split_once('@') {
         Some((local, domain)) if !local.is_empty() && !domain.is_empty() => {
@@ -1567,7 +1601,7 @@ fn project_even_pace_pool(p: &Value, now: f64) -> Value {
         .or_else(|| fnum(p, "next_reset_at").filter(|at| *at >= now).map(|at| ((at - now) / 3600.0).max(0.0)))
         .or_else(|| fnum(p, "next_reset_h").filter(|h| *h >= 0.0));
     let next_reset_left_pct = next_refill_left_ok.then_some(next_refill_left_sum);
-    json!({"name": sv(p, "name"), "family": sv(p, "family"), "scope": sv(p, "scope"), "quota_group": p["quota_group"], "pool_id": p["pool_id"], "state": state, "act": act, "left_pct": left_pct, "left_floor_pct": left_floor_pct, "unread_count": fold_unread_n, "capacity_pct": capacity_pct, "actual_pct_per_h": fnum(p, "actual_pct_per_h"), "next_reset_h": next_reset_h, "next_reset_left_pct": next_reset_left_pct, "says": says, "accounts": p.get("accounts").and_then(Value::as_u64), "draw": rows})
+    json!({"name": sv(p, "name"), "family": sv(p, "family"), "scope": sv(p, "scope"), "quota_group": p["quota_group"], "pool_id": p["pool_id"], "state": state, "act": act, "meter": p["meter"], "left_pct": left_pct, "left_floor_pct": left_floor_pct, "unread_count": fold_unread_n, "capacity_pct": capacity_pct, "actual_pct_per_h": fnum(p, "actual_pct_per_h"), "next_reset_h": next_reset_h, "next_reset_left_pct": next_reset_left_pct, "says": says, "accounts": p.get("accounts").and_then(Value::as_u64), "draw": rows})
 }
 
 fn read_quota_pools(store: &BackingStore, now: f64, sources: &mut Vec<SourceReport>) -> (&'static str, Option<String>, Vec<Value>, Option<i64>) {
@@ -2239,7 +2273,7 @@ pub(crate) fn read_features(store: &BackingStore) -> PageData {
 const CONFIG_DISABLED_SUFFIX: &str = ".disabled";
 const CONFIG_DEFAULT_SKILL_HOMES: &[&str] = &["~/.claude/skills", "~/.claude-homes/*/skills"];
 const CONFIG_DEFAULT_HOOK_HOMES: &[&str] = &[
-    "{fleet_home}/fleet-claude-home", "{fleet_home}/homes/*", "{fleet_home}/_global/seats/*/claude",
+    "{fleet_home}/fleet-demopb-claude-home", "{fleet_home}/homes/*", "{fleet_home}/_global/seats/*/claude",
     "{fleet_home}/_global/seats/*/instances/*/claude",
 ];
 const CONFIG_HOME_FILES: &[(&str, &str)] = &[("settings.json", "settings"), ("CLAUDE.md", "memory"), ("AGENTS.md", "memory")];
@@ -3233,20 +3267,6 @@ pub(crate) fn newest_land_by_repo(store: &BackingStore) -> Result<BTreeMap<Strin
         }
         newest
     })
-}
-
-fn summarize_lands(entries: &[LandEntry]) -> LandSummary {
-    let now = now_unix_f64() as i64;
-    let mut repos = BTreeSet::new();
-    let (mut day, mut newest) = (0, None);
-    for entry in entries {
-        if !entry.repo.is_empty() { repos.insert(&entry.repo); }
-        let Some(at) = entry.at.filter(|at| (0..=now).contains(at)) else { continue };
-        let age = now - at;
-        if age <= 86_400 { day += 1; }
-        if newest.as_ref().is_none_or(|(best, _)| age < *best) { newest = Some((age, entry.repo.clone())); }
-    }
-    LandSummary { day, repos: repos.len(), newest, stopped: None }
 }
 
 /// Each commit's own subject line, in one git read; a bare merge ("Merge remote-tracking branch ..."), which names no

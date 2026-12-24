@@ -585,6 +585,8 @@ where
                 .unwrap_or_else(|| resolve_owner("lead", &lead_seat));
             let tag_raw = settings.text(ORCA_TAG_KEY);
             let tag_path = (!tag_raw.trim().is_empty()).then(|| expand_path(tag_raw.trim(), None));
+            let runtime_raw = settings.text(fleetd_seats::versionlag::RUNTIME_KEY);
+            let runtime_path = (!runtime_raw.trim().is_empty()).then(|| expand_path(runtime_raw.trim(), None));
             let proc_root = Path::new("/proc");
             let uid = {
                 use std::os::unix::fs::MetadataExt as _;
@@ -593,7 +595,7 @@ where
             let look = fleetd_seats::versionlag::OrcaLook {
                 proc_root,
                 uid,
-                runtime_file: None,
+                runtime_file: runtime_path.as_deref(),
                 release_tag_file: tag_path.as_deref(),
             };
             let report = fleetd_seats::versionlag::read_old_daemon_seats(&look, &seat_pids, now_s as f64, lag_days);
@@ -741,11 +743,6 @@ pub fn read_seat_pids_under_proc(fleet_global: &Path, proc_root: &Path) -> Vec<(
     for (seat, pid) in fleetd_seats::versionlag::harness_session_pids(proc_root, &front.join("harness-sessions")) {
         by_seat.entry(seat).or_insert(pid);
     }
-    for (seat, pid) in read_seat_pids(&fleet_global.join("seats")) {
-        if proc_root.join(pid.to_string()).is_dir() {
-            by_seat.entry(seat).or_insert(pid);
-        }
-    }
     by_seat.into_iter().collect()
 }
 
@@ -770,4 +767,24 @@ fn read_seat_pids(seats_dir: &Path) -> Vec<(String, u32)> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod live_register_tests {
+    use super::*;
+
+    #[test]
+    fn a_seat_pid_comes_from_the_live_register_and_no_frozen_record() {
+        let global = std::env::temp_dir().join(format!("frozen-records-upgrades-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&global);
+        let (live, old) = (global.join("fleetd-front/seats"), global.join("seats"));
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::create_dir_all(&old).unwrap();
+        let proc_root = global.join("proc");
+        for pid in ["11", "22"] { std::fs::create_dir_all(proc_root.join(pid)).unwrap(); }
+        std::fs::write(live.join("livealone.json"), r#"{"seat":"livealone","pid":11}"#).unwrap();
+        std::fs::write(old.join("frozenalone.json"), r#"{"seat":"frozenalone","pid":22,"session":"other"}"#).unwrap();
+        assert_eq!(read_seat_pids_under_proc(&global, &proc_root), [("livealone".to_owned(), 11)]);
+        let _ = std::fs::remove_dir_all(&global);
+    }
 }

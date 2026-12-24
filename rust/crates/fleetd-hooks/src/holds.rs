@@ -184,7 +184,9 @@ fn live_children(caller: &Caller) -> Option<i64> {
 
 pub fn nested(settings: &BTreeMap<String, Value>, payload: &Map<String, Value>) -> Option<String> {
     let tool = payload.get("tool_name").and_then(Value::as_str)?;
-    if !DELEGATION_TOOLS.contains(&tool) {
+    // Devin's record says no depth and no parent, so its helper's spawn is refused by the depth line. The published hold does
+    // not name its tool: no Devin payload names an agent, so the client could match none.
+    if !DELEGATION_TOOLS.contains(&tool) && tool != fleetd_seats::seathooks::DEVIN_SPAWN {
         return None;
     }
     if !payload.get("agent_id").and_then(Value::as_str).is_some_and(|a| !blank(a)) {

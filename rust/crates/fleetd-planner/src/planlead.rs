@@ -164,6 +164,8 @@ struct Kept {
     /// The rows this tick moved to a seat with room, and when a lead last heard how many.
     moved: crate::rowmove::Moves,
     moved_told: f64,
+    /// Donor rows the last mover look left with their holder because they waited on settle time or a live lane.
+    move_waited: Vec<crate::rowmove::Waited>,
 }
 
 fn read_state(root: &Path) -> Kept {
@@ -176,7 +178,8 @@ fn read_state(root: &Path) -> Kept {
     };
     Kept { last_sent: doc.get("last_sent").and_then(Value::as_f64).filter(|v| v.is_finite()),
            offered: times("offered"), starved: times("starved"), asked: times("asked"),
-           moved: crate::rowmove::read_moves(&doc), moved_told: doc["moved_told"].as_f64().unwrap_or_default() }
+           moved: crate::rowmove::read_moves(&doc), moved_told: doc["moved_told"].as_f64().unwrap_or_default(),
+           move_waited: crate::rowmove::read_waited(&doc) }
 }
 
 fn write_state(root: &Path, kept: &Kept) {
@@ -185,7 +188,8 @@ fn write_state(root: &Path, kept: &Kept) {
         let _ = std::fs::create_dir_all(dir);
     }
     let doc = json!({"v": 1, "last_sent": kept.last_sent, "offered": kept.offered, "starved": kept.starved, "asked": kept.asked,
-                     "moved": crate::rowmove::moves_doc(&kept.moved), "moved_told": kept.moved_told});
+                     "moved": crate::rowmove::moves_doc(&kept.moved), "moved_told": kept.moved_told,
+                     "move_waited": crate::rowmove::waited_doc(&kept.move_waited)});
     let _ = fleetd_infra::fs::replace_atomic(&path, doc.to_string().as_bytes(), fleetd_infra::fs::ReplaceOptions { mode: 0o600 });
 }
 
@@ -405,7 +409,7 @@ fn places(root: &Path, s: &Settings, seat: &SeatRoom, bounds: &PlaceBounds, now:
     if crate::board::finish_first(seat.running, seat.parked, s).is_some() {
         return 0;
     }
-    let parked_x = crate::ceilings::parked_x(s);
+    let parked_x = crate::ceilings::parked_x(s, Some(&seat.name), seat.family.as_deref());
     let mut room = seat.room.unwrap_or_default().max(0);
     if let Some((lanes, _)) = bounds.published.get(&seat.name) {
         room = bound_room(room, i64::try_from(*lanes).unwrap_or(i64::MAX), seat, parked_x);
@@ -659,6 +663,7 @@ pub struct Tick {
     quiet: bool,
     quiet_why: Option<String>,
     move_unheard: Vec<String>,
+    pub move_waited: Vec<crate::rowmove::Waited>,
     pub last: Option<(bool, String)>,
 }
 
@@ -666,8 +671,10 @@ impl Tick {
     pub fn new(root: &Path, reads: Reads) -> Tick {
         // The saved timestamp guards against duplicate sends in poll. It is not a fire on
         // this mount: keep the first-wait minute cadence until both waits have elapsed.
-        Tick { root: root.to_path_buf(), reads, start: None, sent: false, kept: read_state(root),
-               skipped_unset_said: false, quiet: false, quiet_why: None, move_unheard: Vec::new(), last: None }
+        let kept = read_state(root);
+        let move_waited = kept.move_waited.clone();
+        Tick { root: root.to_path_buf(), reads, start: None, sent: false, kept,
+               skipped_unset_said: false, quiet: false, quiet_why: None, move_unheard: Vec::new(), move_waited, last: None }
     }
 
     pub fn every_s(&self, s: &Settings) -> f64 {
@@ -702,12 +709,14 @@ impl Tick {
             let repeat_s = s.number("runnext.pair_repeat_s").unwrap_or(43_200.0).max(0.0);
             self.kept.offered.retain(|_, when| repeat_s > 0.0 && at - *when < repeat_s);
             let recent: BTreeSet<String> = self.kept.offered.keys().cloned().collect();
-            if !self.move_rows(s, at).is_empty() {
+            let waited_before = self.kept.move_waited.clone();
+            let move_look = self.move_rows(s, at);
+            if !move_look.moved.is_empty() || self.kept.move_waited != waited_before {
                 write_state(&self.root, &self.kept);
             }
             let starved_before = self.kept.starved.clone();
             let mut wrote = false;
-            let polled = match self.compose(s, at, &recent) {
+            let mut polled = match self.compose(s, at, &recent) {
                 Ok(rows) => {
                     self.sent = true;
                     self.quiet = false;
@@ -741,6 +750,12 @@ impl Tick {
                     (false, (false, format!("{why}; the lead's row stays quiet")))
                 }
             };
+            if !self.move_waited.is_empty() {
+                let waited: Vec<String> = self.move_waited.iter()
+                    .map(|w| format!("{} stays with {}: {}", w.id, w.from, w.why))
+                    .collect();
+                polled.1.1.push_str(&format!("; waited: {}", waited.join("; ")));
+            }
             // A quiet fire still keeps since when each seat has been starved.
             if !wrote && self.kept.starved != starved_before {
                 write_state(&self.root, &self.kept);
@@ -767,19 +782,25 @@ impl Tick {
     }
 
     /// Hand ready rows to a seat with room and none of its own ([`crate::rowmove`]); nothing is read while `runnext.move_seats` names no seat.
-    fn move_rows(&mut self, s: &Settings, at: f64) -> Vec<String> {
+    fn move_rows(&mut self, s: &Settings, at: f64) -> crate::rowmove::Look {
         if s.words("runnext.move_seats").is_empty() {
             self.move_unheard.clear();
-            return Vec::new();
+            self.move_waited.clear();
+            self.kept.move_waited.clear();
+            return crate::rowmove::Look::default();
         }
         let (Some(read), Some(fill), Some(hand)) = (&self.reads.rows, &self.reads.fill, &self.reads.hand) else {
             self.move_unheard.clear();
-            return Vec::new();
+            self.move_waited.clear();
+            self.kept.move_waited.clear();
+            return crate::rowmove::Look::default();
         };
         let statuses = s.words("capacity.held_statuses");
         let (Ok((seats, register)), Ok(rows)) = (self.rooms(s, at), read(&|pick| pick(&|r| crate::board::open_status(r, &statuses)))) else {
             self.move_unheard.clear();
-            return Vec::new();
+            self.move_waited.clear();
+            self.kept.move_waited.clear();
+            return crate::rowmove::Look::default();
         };
         let unheard: Vec<String> = s.words("runnext.move_seats").into_iter()
             .filter(|w| !seats.iter().any(|x| x.name == *w) && !register.contains_key(w))
@@ -791,7 +812,10 @@ impl Tick {
             self.move_unheard = unheard;
         }
         let doors = crate::rowmove::Doors { root: &self.root, fill, hand };
-        crate::rowmove::look(&doors, s, &seats, &rows, &mut self.kept.moved, at)
+        let look = crate::rowmove::look_report(&doors, s, &seats, &rows, &mut self.kept.moved, at);
+        self.move_waited = look.waited.clone();
+        self.kept.move_waited = look.waited.clone();
+        look
     }
 
     /// One fire's rows — one per project group — or why it stays quiet: the tick names work only as a (free seat,

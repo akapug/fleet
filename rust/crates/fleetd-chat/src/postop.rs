@@ -26,27 +26,6 @@ pub struct Refused {
     pub rc: i64,
 }
 
-/// Whether `raw` is provably absent from both the live chat roster and the seat register
-/// (`membership == "ABSENT"` on a populated, readable roster). Returns `false` (fail-open) when
-/// the roster is empty or unreadable, or when `raw` (or its DM redirect target) is `JOINED` or
-/// `REGISTERED`.
-pub fn recipient_absent(store: &ChatStore, raw: &str) -> bool {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return true;
-    }
-    let dm = dm_room(trimmed);
-    let target = store
-        .resolve_dm_target(&dm)
-        .ok()
-        .filter(|r| r != &dm)
-        .and_then(|r| r.strip_prefix(DM_PREFIX).map(str::to_owned))
-        .unwrap_or_else(|| trimmed.to_owned());
-    let (rows, failed) = roster::roster_checked_shared(store);
-    let cap = Poster::recipient_capability(store, &target, &rows, failed);
-    cap.get("membership").and_then(Value::as_str) == Some("ABSENT")
-}
-
 use fleetd_infra::time::now_epoch as epoch_now;
 
 fn no(text: impl Into<String>) -> Refused {
@@ -1772,9 +1751,9 @@ impl Poster<'_> {
         let woke = match self.pane {
             Some((beacons, side)) if !id.is_empty() => {
                 let dm = crate::render::truthy(row.get("dm"));
-                let meld = row.get("text").and_then(Value::as_str).is_some_and(|t| t.contains("[MELD "));
-                let offer = crate::beaconpass::Offer { id: id.to_owned(), dm, meld };
-                beacons.wake(side, name, &offer, if dm { None } else { room })
+                let target_room = if dm { None } else { room };
+                let offer = crate::beaconpass::Offer::from_row(self.settings, name, row, target_room);
+                offer.and_then(|offer| beacons.wake(side, name, &offer, target_room))
             }
             _ => None,
         };

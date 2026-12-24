@@ -7,6 +7,7 @@ pub const VERBS: &[&str] = &[
     "land-door",
     "commit-guard",
     "tick",
+    "release-manifest",
     "brief-budget",
     "box-weight",
     "wallfront",
@@ -18,6 +19,7 @@ pub const VERBS: &[&str] = &[
     "twice",
     "fire",
     "interview",
+    "project-setup",
     "watch",
     "desktop-wake",
     "export",
@@ -38,6 +40,8 @@ pub const USAGE: &str = "usage: fleetd                          serve the front:
        fleetd land-door ARGS...        what git asks of a land: merge-file, push-hook, report-fab-home
        fleetd commit-guard VERB ARGS...
                                        the commit doors' native leak guard: its rungs and its installer
+       fleetd release-manifest DIR     write into DIR's artifact-manifest.json the digest of every file of that release (what
+                                       scripts/install runs before the release is live: a plugin loads by its digests)
        fleetd brief-budget ARGS...     the brief budget
        fleetd box-weight ARGS...       weigh agent systemd user units
        fleetd wallfront ARGS...        the wall front
@@ -58,6 +62,9 @@ pub const USAGE: &str = "usage: fleetd                          serve the front:
                                        fleet fire stop|lift)
        fleetd interview --global DIR [--questions] [--redo]
                                        the know-your-user interview in the caller's terminal (exec'd by fleet interview)
+       fleetd project-setup GLOBAL PATH add|forget FOLDER NAME [FLAGS]
+                                       find, try and set what a project's landings ask, or take it back, in the
+                                       caller's terminal (exec'd by fleet projects add|forget)
        fleetd watch --global DIR [--to SEAT] [--dry-run] -- COMMAND [ARGS...] | --pane HANDLE [--host NAME]
                                        run COMMAND (or read a pane) in the caller's terminal and tell SEAT in chat
                                        when it errors, stalls or finishes (exec'd by fleet watch)

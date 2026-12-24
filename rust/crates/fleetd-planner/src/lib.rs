@@ -42,12 +42,10 @@ pub mod facts;
 mod gz;
 mod key429;
 pub mod familyboard;
-pub mod familylanes;
 mod keyspend;
 pub mod keybudget;
 pub mod lanes;
 pub mod localmeter;
-pub mod longtail;
 pub mod meters;
 pub mod modes;
 pub mod moneyread;
@@ -78,7 +76,6 @@ pub mod settings;
 pub mod stated;
 pub mod proxy429;
 pub mod tokencost;
-pub mod tokens;
 pub mod usagefold;
 pub mod usageread;
 pub mod width;
@@ -86,7 +83,6 @@ pub mod vendorread;
 pub mod golimits;
 pub mod goallowance;
 pub mod words;
-pub mod runnext;
 pub mod standby;
 
 use fleetd_infra::duty::{Call, Duty, Refusal, Writes, WORDS_OP};
@@ -140,10 +136,6 @@ pub struct Seams {
     /// One room row for the Codex reset's notices.
     pub notice_post: Option<NoticePost>,
     pub tasks: Option<width::Tasks>,
-    /// The top-ranked open row a split seat holds (duty 8's task fold in the shared rank), for the family-lanes derivation.
-    pub top: Option<familylanes::Top>,
-    /// Duty 2's rest door for the family rest (the live front binds it); unbound, no family-rest job is mounted.
-    pub rest: Option<Arc<dyn familylanes::RestDoor>>,
     /// Duty 8's read for the lead's hourly row: a project's authored lead (the queued rows and the custody receipts it
     /// also reads are the board's sources, `board::Sources::pull` and `digest`, which `fleet plan` reads too).
     pub lead_of: Option<planlead::LeadOf>,
@@ -257,16 +249,13 @@ impl Planner {
     pub fn bodies(&self, seams: Seams) -> Vec<(&'static str, fleetd_bones::clock::Mount)> {
         use fleetd_bones::clock::Mount;
         let root = &self.state_root;
-        let resident = Arc::clone(&self.resident);
-        let minute: familylanes::Minute = Arc::new(move |seats: &[String], now: f64| familylanes::minute_reader(&resident.held(), seats, now));
         let seats_resident = Arc::clone(&self.resident);
-        let seats_root = self.state_root.clone();
         let seats_read: planlead::Seats = Arc::new(move |now: f64| {
             let held = seats_resident.held();
-            crate::reading::shared_read(&held.inputs, &held.room, &seats_root, now)
+            crate::reading::shared_read(&held.inputs, &held.room, now)
                 .get("seats_room").cloned().unwrap_or(Value::Null)
         });
-        let mut out = vec![
+        vec![
             (agentcost::PASS_ID, Mount {
                 inputs: Vec::new(),
                 due_in: Some(agentcost::Pass::first(root)),
@@ -293,7 +282,7 @@ impl Planner {
                 due_in: None,
                 at_start: true,
                 doc: modetell::PASS_DOC.to_owned(),
-                body: Box::new(modetell::Pass::new(root, seams.tell.clone(), seams.top.clone(), Some(minute))),
+                body: Box::new(modetell::Pass::new(root, seams.tell.clone())),
             }),
             (planlead::PASS_ID, Mount {
                 inputs: Vec::new(),
@@ -341,18 +330,7 @@ impl Planner {
                 doc: usagefold::FACTS_PASS_DOC.to_owned(),
                 body: Box::new(usagefold::FactsPass::new(root, self.sources.clone(), Arc::clone(&self.usage_fold), Arc::clone(&self.go_fold), Arc::clone(&self.resident))),
             }),
-        ];
-        // The family rest acts through duty 2's rest door, which the live front binds; with no door there is no rest job.
-        if let Some(door) = seams.rest {
-            out.push((familylanes::PASS_ID, Mount {
-                inputs: Vec::new(),
-                due_in: None,
-                at_start: true,
-                doc: familylanes::PASS_DOC.to_owned(),
-                body: Box::new(familylanes::Rest::new(root, door)),
-            }));
-        }
-        out
+        ]
     }
 
     /// The width sensor, with its producer already running inside duty 8's idle-seat tick. Mounts the remedies, the
@@ -500,17 +478,6 @@ impl Duty for Planner {
                     Some(held.pace.held.clone()),
                     Some(Arc::clone(&self.go_fold)),
                     Some(&self.board_budget),
-                )
-            }
-            Some("capacity") if words.get(1).map(String::as_str) == Some("longtail") => {
-                let held = self.resident.held();
-                longtail::serve_budgeted(
-                    &verb,
-                    if words.len() > 2 { &words[2..] } else { &[] },
-                    Some(Arc::clone(&self.usage_fold)),
-                    Some(held.pace.held.clone()),
-                    Some(Arc::clone(&self.go_fold)),
-                    &self.board_budget,
                 )
             }
             Some("capacity") => capverbs::serve_in(&verb, &words[1..], self.settings.as_deref().map(|s| (s, call))),

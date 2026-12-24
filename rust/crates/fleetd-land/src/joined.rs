@@ -12,13 +12,11 @@ use crate::enter::parts::built;
 use crate::kinds::{Answer, Check, Fault, Landed, Oid, Proof};
 use crate::log::{Entry, Event, LandedRef, Log};
 use crate::seams::Time;
-use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Deref;
 
-/// How long changes go on into a main that does not build. Either bound at 0: not at all.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+/// How long changes go on into a main that does not build. No settings file sets it; a test does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RedFlows {
     /// From the first landing after the newest head that built. Idle time before it does not count.
     pub ms: u64,
@@ -290,6 +288,11 @@ impl Builds {
     /// Whether this head has built as it stands. Always, where nobody checks types.
     pub fn good(&self, commit: &Oid) -> bool {
         !self.on || self.at.get(commit).is_some_and(|n| self.good.contains(n))
+    }
+
+    /// Whether this landed commit and every landed commit before it have settled all owed built parts.
+    pub(crate) fn built_through(&self, commit: &Oid) -> bool {
+        self.at.get(commit).is_some_and(|n| self.good.contains(n))
     }
 
     /// Distinguishes `Good`, `Failed`, and `Unanswered` for landing index `n` in `self.line`.

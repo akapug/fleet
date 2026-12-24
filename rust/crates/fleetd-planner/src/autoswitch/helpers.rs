@@ -10,7 +10,7 @@
 
 use super::{cached_walled_notifs, error_text, own_note, real, rule, Pass, NOT_BOUND};
 use crate::settings::Settings;
-use fleetd_infra::fs::{open_no_follow, read_no_follow, replace_atomic, LockGuard, ReplaceOptions};
+use fleetd_infra::fs::{open_no_follow, replace_atomic, LockGuard, ReplaceOptions};
 use fleetd_infra::time::UtcTimestamp;
 use fleetd_seats::helperdoor;
 use serde_json::{json, Map, Value};
@@ -71,14 +71,46 @@ fn written_since(meta: &std::fs::Metadata, at: f64) -> bool {
     meta.mtime() as f64 + meta.mtime_nsec() as f64 / 1e9 > at
 }
 
+const RUNS_AGAIN_CACHE_MAX: usize = 256;
+type RunsAgainEntry = (fleetd_infra::filecache::FileStamp, Option<(bool, Option<f64>)>);
+
+fn runs_again_cache() -> &'static std::sync::Mutex<BTreeMap<(PathBuf, u64), RunsAgainEntry>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<BTreeMap<(PathBuf, u64), RunsAgainEntry>>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
+}
+
 /// Whether the helper's own transcript went on after it ended: its newest message is later and is no API error.
 fn runs_again(dir: &Path, dead: &Dead, max: u64) -> bool {
     if dead.id.contains(['/', '\\', '\0']) { return false; }
     let path = dir.join(format!("agent-{}.jsonl", dead.id));
-    if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && written_since(&m, dead.at)) { return false; }
+    let Ok(meta) = std::fs::symlink_metadata(&path) else { return false };
+    if !meta.file_type().is_file() || !written_since(&meta, dead.at) { return false; }
+    let (file_stamp, settled) = fleetd_infra::filecache::meta_stamp(&meta);
+    let key = (path.clone(), max);
+    if settled {
+        if let Ok(held) = runs_again_cache().lock() {
+            if let Some((cached_stamp, last)) = held.get(&key) {
+                if *cached_stamp == file_stamp {
+                    return last.is_some_and(|(is_err, at)| !is_err && at.is_some_and(|t| t > dead.at));
+                }
+            }
+        }
+    }
     let Ok((rows, _, _)) = Pass::tail_rows(&path, max, "\"message\"", None) else { return false };
-    rows.iter().rev().find(|r| matches!(r["type"].as_str(), Some("assistant" | "user")) && !own_note(r))
-        .is_some_and(|r| r["isApiErrorMessage"] != true && stamp(r).is_some_and(|at| at > dead.at))
+    let last = rows
+        .iter()
+        .rev()
+        .find(|r| matches!(r["type"].as_str(), Some("assistant" | "user")) && !own_note(r))
+        .map(|r| (r["isApiErrorMessage"] == true, stamp(r)));
+    if settled && fleetd_infra::filecache::settled_file(&path).is_some_and(|(after, ok)| ok && after == file_stamp) {
+        if let Ok(mut held) = runs_again_cache().lock() {
+            if held.len() >= RUNS_AGAIN_CACHE_MAX && !held.contains_key(&key) {
+                held.clear();
+            }
+            held.insert(key, (file_stamp, last));
+        }
+    }
+    last.is_some_and(|(is_err, at)| !is_err && at.is_some_and(|t| t > dead.at))
 }
 
 /// The helpers in `dir` whose first row is later than `since`: (description, when). Only filings written since then are opened.
@@ -88,7 +120,7 @@ fn started_since(dir: &Path, since: f64) -> Vec<(String, f64)> {
         let name = entry.file_name().to_string_lossy().into_owned();
         let Some(stem) = name.strip_suffix(".meta.json") else { continue };
         if !entry.metadata().is_ok_and(|m| m.is_file() && written_since(&m, since)) { continue; }
-        let Ok((bytes, _)) = read_no_follow(&entry.path(), FILING_MAX_BYTES, false) else { continue }; // fail-open-allow: an unread filing proves no replacement, so the dead helper stays named
+        let Ok(bytes) = fleetd_infra::filecache::read_bounded(&entry.path(), FILING_MAX_BYTES) else { continue }; // fail-open-allow: an unread filing proves no replacement, so the dead helper stays named
         let Some(description) = serde_json::from_slice::<Value>(&bytes).ok().and_then(|v| v["description"].as_str().map(str::to_owned)) else { continue }; // fail-open-allow: as above, no description proves no replacement
         let Ok(file) = open_no_follow(&dir.join(format!("{stem}.jsonl")), std::fs::OpenOptions::new().read(true), true) else { continue };
         let mut row = Vec::new();
@@ -106,8 +138,8 @@ fn record_path(root: &Path) -> PathBuf {
 
 /// What was said, by seat. Err when it does not read: nothing is said then, so nothing is said twice.
 fn told(root: &Path) -> Result<Map<String, Value>, String> {
-    match read_no_follow(&record_path(root), FILING_MAX_BYTES, false) {
-        Ok((bytes, _)) => serde_json::from_slice::<Value>(&bytes).ok().and_then(|v| v.as_object().cloned()).ok_or_else(|| format!("{RECORD} does not read")),
+    match fleetd_infra::filecache::read_bounded(&record_path(root), FILING_MAX_BYTES) {
+        Ok(bytes) => serde_json::from_slice::<Value>(&bytes).ok().and_then(|v| v.as_object().cloned()).ok_or_else(|| format!("{RECORD} does not read")),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Map::new()),
         Err(e) => Err(format!("{RECORD} does not read ({e})")),
     }
@@ -214,14 +246,14 @@ pub(super) fn tell(p: &Pass, old: Option<&Path>) -> Vec<String> {
 }
 
 /// The helpers of `session`, whose account question is about to be answered with a copy: those that run
-/// ([`helperdoor::living`]) and those a usage limit ended and nobody brought back ([`ended`]; Claude Code's own file calls such a one
+/// ([`helperdoor::living`], by Claude Code's own files: the copy ends their process) and those a usage limit ended and nobody brought back ([`ended`]; Claude Code's own file calls such a one
 /// finished, so the first reader passes it over). Written down before the first key, as the copy takes few of them along
 /// ([`helperdoor::bring`]). None when the session never had one. A helper silent for `autoswitch.resume_lookback_s` is no running one.
 pub(super) fn before_copy(p: &Pass, rec: &Value, session: &str, lines: &mut Vec<String>) -> Option<Value> {
     let rec = rec.as_object()?;
     let since = rec.get("started_at").and_then(Value::as_f64).unwrap_or(0.0).max(p.now - p.num("autoswitch.resume_lookback_s"));
     let dirs = helperdoor::folders(rec, session, since).filter(|dirs| dirs[0].is_dir())?;
-    let found = helperdoor::living(&dirs, since);
+    let found = helperdoor::living(&dirs, since, None);
     if let Some(why) = found.unknown() { lines.push(format!("helpers of session {session} before its copy: {why}")); }
     let home = Path::new(rec.get("config_home").and_then(Value::as_str).unwrap_or_default());
     let paths = Pass::session_files(&real(home).unwrap_or_else(|| home.to_path_buf()), session, false);
@@ -323,4 +355,42 @@ pub fn for_continue(root: &Path) -> fleetd_seats::duty::HelpersFn {
         let (root, s, seat, ids) = (root.clone(), p.s, seat.to_owned(), ids(&dead));
         Some(fleetd_seats::duty::HelpersOwed { words, told: Box::new(move || { let _ = record(&root, &s, &seat, &ids, Some(now), now); }) })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// danger: stuck: uncached read_json and runs_again re-read settled autoswitch docs and dead helper transcripts every pass
+    #[test]
+    fn runs_again_and_read_json_cache_settled_files() {
+        let dir = std::env::temp_dir().join(format!("g5-asw-helpers-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dead = Dead { id: "h1".into(), name: None, at: 100.0, until: None };
+        let doc_path = dir.join("usage.json");
+        std::fs::write(&doc_path, json!({"ok": true, "pad": "u".repeat(32_000)}).to_string()).unwrap();
+        let body: String = (0..64)
+            .map(|i| {
+                format!(
+                    "{}\n",
+                    json!({"type": "assistant", "isSidechain": true, "timestamp": "2026-12-24T00:00:00Z", "message": {"content": format!("{i}:{}", "x".repeat(900))}})
+                )
+            })
+            .collect();
+        std::fs::write(dir.join("agent-h1.jsonl"), body).unwrap();
+        let _clock = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(5));
+        assert_eq!(super::super::read_json(&doc_path, 1 << 20).unwrap()["ok"], true);
+        assert!(runs_again(&dir, &dead, 1 << 20));
+        let mark = fleetd_infra::proc::thread_read_mark();
+        for _ in 0..20 {
+            assert_eq!(super::super::read_json(&doc_path, 1 << 20).unwrap()["ok"], true);
+        }
+        for _ in 0..10 {
+            assert!(runs_again(&dir, &dead, 1 << 20));
+        }
+        let delta = fleetd_infra::proc::thread_read_delta(mark).expect("/proc/thread-self/io rchar");
+        assert!(delta < 4096, "warm read_json + runs_again on settled files must hit cache (< 4 KiB), read {delta} B");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -33,6 +33,15 @@ fn window_now(global: &Path, smap: &Map<String, Value>, record: &Map<String, Val
     (inherited, source.into())
 }
 
+/// The window words of the settings give `seat` (its own, its environment's, its profile's), and which; None when it only
+/// inherits `seatconfig.auto_compact_window`. For the readers that size a session whose process and record do not say.
+pub fn window_said(global: &Path, record: &Map<String, Value>, seat: &str) -> Option<(i64, String)> {
+    let smap = start_settings_map(global).ok()?; // fail-open-allow: the caller reads seatconfig.auto_compact_window next and reports its fault
+    let cap = smap.get(crate::recipe::WINDOW_CAP_KEY).and_then(Value::as_i64).unwrap_or(crate::recipe::DEFAULT_WINDOW_CAP);
+    let (n, source) = window_now(global, &smap, record, seat, cap);
+    n.filter(|_| source != "seatconfig.auto_compact_window").map(|n| (n, source))
+}
+
 impl SeatsDuty {
     /// What `fleet settings explain KEY --seat S` says: the value S reads for a key a memory profile may set, and which word won.
     pub fn profile_said(&self, seat: Option<&str>, key: &str) -> Vec<String> {
@@ -79,7 +88,9 @@ impl SeatsDuty {
             });
         }
         let table = crate::tiers::load_tier_table(&self.global_dir);
-        let named_other = |name: &str| native == Some(name)
+        // A family the release names itself (zai) is no slip of this host's when it runs none.
+        let shipped = crate::profiles::list(shipped_defaults().get(crate::profiles::OF));
+        let named_other = |name: &str| native == Some(name) || shipped.iter().any(|w| w.split_once('=').is_some_and(|(n, _)| n == name))
             || records.values().any(|r| r.get("family").and_then(Value::as_str) == Some(name))
             || table.iter().any(|m| m.get("tier").and_then(Value::as_str) == Some(name));
         out.extend(crate::profiles::unheard(get, |s| records.contains_key(s), named_other).into_iter().map(|l| format!("  {l}")));

@@ -6,7 +6,6 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-mod keeperlogs;
 mod mount;
 mod pytop;
 mod sources;
@@ -131,10 +130,6 @@ pub struct HealSettings {
     pub answer_text: String,
     pub lead_seat: String,
     pub page_retry_s: f64,
-    /// `heal.log_settle_s`: seconds a keeper judge log must sit unmodified before keeper-logs reads it.
-    pub log_settle_s: f64,
-    pub drift_paths: Vec<String>,
-    pub product_paths: Vec<String>,
     /// `heal.guard_source_paths`: the git pathspecs a refusal's opening words are searched in at the running commit.
     pub guard_source_paths: Vec<String>,
 }
@@ -185,9 +180,6 @@ impl HealSettings {
                 .unwrap_or_default()
                 .to_string(),
             page_retry_s: num("heal.drift_bar.page_retry_s", 300.0),
-            log_settle_s: num("heal.log_settle_s", 120.0),
-            drift_paths: words("heal.drift_paths"),
-            product_paths: words("heal.product_paths"),
             guard_source_paths: words("heal.guard_source_paths"),
         }
     }
@@ -736,7 +728,7 @@ pub fn query(state: &HealState, args: &[String], now: f64, s: &HealSettings, aro
     let faults: Vec<String> = state
         .sources
         .iter()
-        .filter(|r| heal_read(&r.name) || r.name == "keeper-logs")
+        .filter(|r| heal_read(&r.name))
         .filter_map(|r| r.why.as_ref().map(|why| format!("{}: {why}", r.name)))
         .collect();
     let coverage = if faults.is_empty() { String::new() } else { format!("UNKNOWN ({}); observed ", faults.join("; ")) };

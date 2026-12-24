@@ -11,8 +11,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub mod old;
+pub mod unhanded;
 
-const CLAIM_FLAGS: [(&str, bool); 9] = [
+const CLAIM_FLAGS: [(&str, bool); 10] = [
     ("--ttl", true),
     ("--lease", true),
     ("--task", true),
@@ -22,6 +23,7 @@ const CLAIM_FLAGS: [(&str, bool); 9] = [
     ("--repo", true),
     ("--seat", true),
     ("--at", true),
+    ("--because", true),
 ];
 const RELEASE_FLAGS: [(&str, bool); 12] = [
     ("--old", false),
@@ -40,7 +42,7 @@ const RELEASE_FLAGS: [(&str, bool); 12] = [
 const GC_FLAGS: [(&str, bool); 4] = [("--apply", false), ("--room", true), ("--repo", true), ("--seat", true)];
 const GC_USAGE: &str =
     "usage: fab work gc [--apply] [--room PATH] [--repo PATH] | fab work reap [--apply] [--room PATH] [--repo PATH] (--room judges that one room by the same checks; dry without --apply)";
-const CLAIM_DROPPED: [(&str, &str); 4] = [
+const CLAIM_DROPPED: [(&str, &str); 3] = [
     (
         "--adopt",
         "adopting an exact local branch commit needs the BUILD-row join, not in fleet 0.1",
@@ -50,15 +52,11 @@ const CLAIM_DROPPED: [(&str, &str); 4] = [
         "assignment ids need the dispatch fence, not in fleet 0.1",
     ),
     (
-        "--because",
-        "the lever-inversion gate is not in fleet 0.1, so it has no reason to record",
-    ),
-    (
         "--start-anyway",
         "the lever-inversion gate is not in fleet 0.1, so there is nothing to start past",
     ),
 ];
-const CLAIM_USAGE: &str = "usage: fab work claim <lane> [--ttl N|90m|4h|1d] [--lease ID] [--task task/N [--whole|--part]] [--at SHA] [--repo PATH] | fab work claim --path <relpath> [--ttl N|90m|4h|1d] [--repo PATH]";
+const CLAIM_USAGE: &str = "usage: fab work claim <lane> [--ttl N|90m|4h|1d] [--lease ID] [--task task/N [--whole|--part]] [--at SHA] [--because TEXT] [--repo PATH] | fab work claim --path <relpath> [--ttl N|90m|4h|1d] [--repo PATH]";
 /// `release --landed` before the shared checkout's trunk holds the commit (sysexits TEMPFAIL): ask again.
 const LANDED_NOT_HERE: i32 = 75;
 const RELEASE_USAGE: &str = "usage: fab work release [<lane>] [--lease ID] (a lane its own seat holds releases on its name alone; --lease is for another seat's lane) [--park] [--superseded REASON] [--generation N|none] [--repo PATH] | fab work release <lane> --stale [--repo PATH] | fab work release <branch> --superseded REASON --tip SHA --by SHA [--repo PATH] (files the receipt alone: no lease, no room) | fab work release --path <relpath> [--lease ID] [--repo PATH] | fab work release --landed SHA [--repo PATH] (the land asks this for every lane it carried) | fab work release --old [LANE...] (your own lanes that landed or are pushed and that nothing touched for work.old_lane_h)";
@@ -182,6 +180,15 @@ pub fn parse(verb: &str, args: &[String]) -> Result<(Opts, Vec<String>), Stop> {
         if verb == "release" {
             if let Some(reason) = word.strip_prefix("--superseded=") {
                 opts.insert("--superseded", reason.to_owned());
+                continue;
+            }
+        }
+        if verb == "claim" {
+            if let Some(reason) = word.strip_prefix("--because=") {
+                if opts.contains_key("--because") {
+                    return refused("fab work claim: --because given twice; nothing changed", 2);
+                }
+                opts.insert("--because", reason.to_owned());
                 continue;
             }
         }
@@ -407,6 +414,12 @@ fn claim(
     {
         return refused(
             "fab work claim: --path claims a shared-checkout path lease and takes no lane, --task, --whole, --part, or --lease; nothing claimed",
+            2,
+        );
+    }
+    if opts.contains_key("--because") {
+        return refused(
+            "fab work claim: --path claims a shared-checkout path lease and takes no --because; nothing claimed",
             2,
         );
     }
@@ -953,6 +966,21 @@ fn task_shut(tasks: &crate::Tasks, settings: &Settings, id: &str, seat: &str) ->
     Some(format!("{id} was owned by {owner} when {seat} claimed this lane, so the claim opens no file a grant keeps for it. Its owner, its project's lead or the integrator may open them: one of them runs `fab task handoff {id} {seat}`, and {seat} claims the lane again."))
 }
 
+/// The first remote (name, address) whose address is this repository: its folder, its `.git`, a linked room of it,
+/// or a path that resolves to the same common git directory. A fetch from it copies our own branches under a second
+/// name that then stands still. One git call reads every address; the paths are compared from the filesystem.
+fn own_remote(git: &Git, root: &Path) -> Option<(String, String)> {
+    let (_, common) = crate::vcs::common_of(root)?;
+    let read = git.run(root, &["config", "-z", "--get-regexp", r"^remote\..*\.url$"]);
+    read.out.split('\0').find_map(|entry| {
+        let (key, url) = entry.split_once('\n')?;
+        let at = root.join(url.strip_prefix("file://").unwrap_or(url));
+        let theirs = crate::vcs::common_of(&at).map(|(_, common)| common).or_else(|| std::fs::canonicalize(&at).ok())?;
+        let name = key.strip_prefix("remote.")?.strip_suffix(".url")?;
+        (theirs == common).then(|| (name.to_owned(), url.to_owned()))
+    })
+}
+
 #[allow(clippy::too_many_arguments)] // the verb's request (opts, words, cwd, caller, notes) beside the duty it reads
 fn claim_lane(
     tasks: &crate::Tasks,
@@ -986,6 +1014,15 @@ fn claim_lane(
             2,
         );
     }
+    let because = match opts.get("--because") {
+        None => None,
+        Some(reason) => {
+            if !reason.chars().any(char::is_alphanumeric) {
+                return refused("fab work claim: --because needs a reason in words; nothing claimed", 2);
+            }
+            Some(reason.split_whitespace().collect::<Vec<_>>().join(" "))
+        }
+    };
     let root = root_of(opts, cwd)?;
     let seat = actor("claim", opts, caller)?;
     // `--at SHA` cuts the room from a commit that is not the trunk's tip, so a seat standing on another tip needs no
@@ -1067,6 +1104,12 @@ fn claim_lane(
             None => {}
         }
     }
+    if !renewal {
+        if let Some((name, url)) = own_remote(&git, &root) {
+            let at = root.display().to_string();
+            return refused(format!("fab work claim: the remote {name} of {at} is this repository itself ({url}), so {name}/main reads as main and stands still between fetches; nothing claimed. Take it out: {}", crate::vcs::shlex_join(&["git", "-C", &at, "remote", "remove", &name])), 1);
+        }
+    }
     let (path, room) = room_of(&git, &root, lane, renewal)?;
     if let Some(room) = room
         .as_ref()
@@ -1133,6 +1176,50 @@ fn claim_lane(
                 }
                 if g.rows.contains_key(&format!("landing:{res}")) {
                     return refused(format!("fab work: {res} is being landed; nothing claimed"), 1);
+                }
+                let want_tasks = crate::custody::grant_task_ids(lane, task.map(String::as_str));
+                if !want_tasks.is_empty() {
+                    let mut conflicts: Vec<(String, String)> = Vec::new();
+                    for (r, existing) in g.all_live() {
+                        if r == res {
+                            continue;
+                        }
+                        if !existing.get("holder").and_then(Value::as_str).is_some_and(|h| h.eq_ignore_ascii_case(seat)) {
+                            continue;
+                        }
+                        let Some(other_lane) = crate::custody::worktree_lane(r) else { continue };
+                        let other_tasks = crate::custody::grant_task_ids(other_lane, existing.get("task").and_then(Value::as_str));
+                        for tid in &want_tasks {
+                            if other_tasks.iter().any(|t| t == tid) {
+                                let pair = (tid.clone(), other_lane.to_owned());
+                                if !conflicts.contains(&pair) {
+                                    conflicts.push(pair);
+                                }
+                            }
+                        }
+                    }
+                    conflicts.sort();
+                    if !conflicts.is_empty() {
+                        let named: Vec<String> = conflicts.iter().map(|(tid, l)| format!("{tid} on lane {l}")).collect();
+                        match &because {
+                            None => {
+                                return refused(
+                                    format!(
+                                        "fab work claim: {seat} already holds a live lane for {} ({}); nothing claimed. Work in that standing lane, or if this is a separate slice claim again with --because 'REASON'",
+                                        conflicts[0].0,
+                                        named.join(", ")
+                                    ),
+                                    1,
+                                );
+                            }
+                            Some(reason) => {
+                                notes.push(format!(
+                                    "fab work: NOTE {seat} already holds a live lane ({}); claiming {lane} with reason: {reason}",
+                                    named.join(", ")
+                                ));
+                            }
+                        }
+                    }
                 }
                 if let Some(why) = room.as_ref().and_then(|r| r.locked.as_deref()).filter(|w| !w.starts_with("lease:")) {
                     return refused(format!("fab work: room {path} is locked ({why}), not by a lease; nothing claimed"), 1);
@@ -1208,6 +1295,9 @@ fn claim_lane(
         // What a write grant trusts (rules/file_write.ts claimedTask): the branch's fabTask is any `git config`'s to write.
         if let Some(task) = task {
             grant.insert("task".into(), json!(task));
+        }
+        if let Some(reason) = &because {
+            grant.insert("because".into(), json!(reason));
         }
         match &shut {
             Some(why) => grant.insert("task_shut".into(), json!(why)),
@@ -2186,6 +2276,78 @@ mod tests {
         assert_eq!(record(&repo), Vec::<String>::new(), "a lane record stood with no grant");
         assert!(!root.join("chat/.claims.json").exists());
         assert!(!repo.with_file_name("proj-wt").join("lane-x").exists());
+    }
+
+    /// A remote whose address is the repository itself refuses the lane start and names the one command, which cures it;
+    /// a normal origin beside a second real remote passes.
+    #[test]
+    fn a_lane_does_not_start_beside_a_remote_that_is_its_own_repository() {
+        let (root, repo) = estate("own-remote");
+        let at = |name: &str| repo.with_file_name(name).to_str().unwrap().to_owned();
+        for bare in ["origin.git", "backup.git"] {
+            assert!(git_in(&repo, &["clone", "-q", "--bare", ".", &at(bare)]).status.success());
+        }
+        assert!(git_in(&repo, &["remote", "add", "origin", &at("origin.git")]).status.success());
+        assert!(git_in(&repo, &["remote", "add", "backup", &at("backup.git")]).status.success());
+        assert!(git_in(&repo, &["worktree", "add", "-q", "--detach", &at("room")]).status.success());
+        std::os::unix::fs::symlink(&repo, at("link")).unwrap();
+        let own = repo.to_str().unwrap();
+        for url in [own.to_owned(), format!("{own}/.git"), format!("file://{own}"), "../proj".into(), ".".into(), at("link"), at("room")] {
+            assert!(git_in(&repo, &["remote", "add", "local", &url]).status.success());
+            let said = claim(&root, &repo);
+            assert_eq!(said.code, 1, "{url}: {}", said.stderr());
+            let cure = format!("git -C {own} remote remove local");
+            assert!(said.stderr().trim_end().ends_with(&cure), "{url}: {}", said.stderr());
+            assert!(!repo.with_file_name("proj-wt").join("lane-x").exists() && record(&repo).is_empty(), "{url}: nothing is taken");
+            assert!(git_in(&repo, &["remote", "remove", "local"]).status.success());
+        }
+        let said = claim(&root, &repo);
+        assert_eq!(said.code, 0, "origin and a second real remote pass: {}", said.stderr());
+    }
+
+    #[test]
+    fn a_second_lane_for_the_same_seats_standing_task_is_refused_once_and_admitted_with_because() {
+        let (root, repo) = estate("standing-dup");
+        let ask = |seat: &str, verb: &str, extra: &[&str]| {
+            let caller = Caller { principal_id: seat, name: Some(seat), project_id: None, session_id: None };
+            let mut args: Vec<String> = extra.iter().map(|s| (*s).to_owned()).collect();
+            args.extend(["--repo".to_owned(), repo.to_str().unwrap().to_owned()]);
+            work_at(&crate::Tasks::open(&root), verb, &args, repo.to_str().unwrap(), &caller, &|| Ok(Default::default()), std::time::SystemTime::now())
+                .expect("the work door answers")
+        };
+        assert_eq!(ask("fleet-demozb", "claim", &["neon-14583-helper-count-agy-devin-1224"]).code, 0);
+
+        let second = ask("fleet-demozb", "claim", &["helper-fleet-demozb-task-14583"]);
+        assert_ne!(second.code, 0, "second lane without --because must be refused");
+        assert!(second.stderr().contains("neon-14583-helper-count-agy-devin-1224"), "{}", second.stderr());
+        assert!(second.stderr().contains("task/24583"), "{}", second.stderr());
+        assert!(second.stderr().contains("--because"), "{}", second.stderr());
+        assert!(!repo.with_file_name("proj-wt").join("helper-fleet-demozb-task-14583").exists());
+
+        assert_eq!(ask("fleet-demozb", "claim", &["helper-fleet-demozb-task-14583", "--because", "   "]).code, 2);
+
+        let sliced = ask("fleet-demozb", "claim", &["helper-fleet-demozb-task-14583", "--because", "slice 2: docs"]);
+        assert_eq!(sliced.code, 0, "{}", sliced.stderr());
+        assert!(sliced.stderr().contains("neon-14583-helper-count-agy-devin-1224"), "{}", sliced.stderr());
+        assert!(sliced.stderr().contains("slice 2: docs"), "{}", sliced.stderr());
+        let claims: Value = serde_json::from_slice(&std::fs::read(root.join("chat/.claims.json")).unwrap()).unwrap();
+        assert_eq!(claims["worktree:proj:helper-fleet-demozb-task-14583"]["because"], "slice 2: docs");
+
+        assert_eq!(ask("fleet-democc-qwen-2", "claim", &["qwen2-14583-review"]).code, 0, "other seat allowed");
+
+        assert_eq!(ask("fleet-demozb", "claim", &["custom-slice", "--task", "task/24582"]).code, 0);
+        let dup_task = ask("fleet-demozb", "claim", &["helper-fleet-demozb-task-14582"]);
+        assert_ne!(dup_task.code, 0);
+        assert!(dup_task.stderr().contains("custom-slice"), "{}", dup_task.stderr());
+
+        assert_eq!(ask("fleet-democc-qwen-2", "claim", &["helper-fleet-democc-qwen-2-task-14564"]).code, 0);
+        assert_eq!(ask("fleet-democc-qwen-2", "claim", &["helper-fleet-democc-qwen-2-task-14565"]).code, 0);
+        assert_eq!(ask("fleet-demozb", "claim", &["neon-alpha-1224"]).code, 0);
+        assert_eq!(ask("fleet-demozb", "claim", &["neon-beta-1224"]).code, 0);
+
+        assert_eq!(ask("fleet-demozb", "release", &["custom-slice"]).code, 0);
+        assert_eq!(ask("fleet-demozb", "claim", &["helper-fleet-demozb-task-14582"]).code, 0);
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
     #[test]

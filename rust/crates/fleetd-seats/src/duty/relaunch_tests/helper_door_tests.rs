@@ -117,6 +117,166 @@ fn a_busy_lead_restarts_within_its_bounds_and_no_helper_is_lost() {
     assert!(env.tick().is_empty(), "the count is said once");
 }
 
+/// Change the JSON file `name` of the seat records.
+fn redo(env: &Env, name: &str, change: impl FnOnce(&mut Value)) {
+    let path = env.root.join("_global/fleetd-front/seats").join(name);
+    let mut doc: Value = fs::read(&path).map_or(json!({}), |b| serde_json::from_slice(&b).unwrap());
+    change(&mut doc);
+    fs::write(&path, doc.to_string()).unwrap();
+}
+
+fn door_open(env: &Env, seat: &str) -> bool { env.root.join(format!("_global/fleetd-front/seats/{seat}.helpers.json")).exists() }
+
+// danger: stuck: a restart asked before the door was built waits for ever, and the seat never leaves its old version
+#[test]
+fn a_queued_ask_without_a_door_opens_one_at_the_next_look() {
+    let env = lead("door-older", 900.0, 120.0);
+    let (_, plan) = env.relaunch(&["--dry-run"]);
+    assert!(plan.contains("900 s to end by themselves") && plan.contains("120 s to commit") && !door_open(&env, "me"), "{plan}");
+    env.relaunch(&[]);
+    fs::remove_file(env.root.join("_global/fleetd-front/seats/me.helpers.json")).unwrap();
+    env.tick();
+    assert!(door_open(&env, "me") && !typed(&env), "{:?}", env.events());
+    for _ in 0..2 {
+        time_is_up(&env);
+        env.tick();
+    }
+    assert!(typed(&env), "{:?}", env.events());
+}
+
+fn version_ask() -> String { format!("stale binary: it runs 2.1.354. It is asked to relaunch at its idle ({})", crate::harnessver::ENABLED_KEY) }
+
+/// One helper that was briefed and has not ended.
+fn one_helper(env: &Env) {
+    fs::create_dir_all(helpers(env)).unwrap();
+    meta(env, EDITS, "cure the parser", false);
+    add(env, EDITS, &row("user", json!("BRIEF of cure the parser")));
+}
+
+// danger: lost-data: a new Claude Code version cuts a seat's running helpers in the middle of their work
+#[test]
+fn a_version_alone_never_cuts_a_helper_and_says_once_a_day_that_it_waits() {
+    let why = version_ask();
+    let mut env = Env::claude("door-version", &quiet_session());
+    one_helper(&env);
+    let told = told(&mut env);
+    let (rc, text) = env.relaunch(&["--why", why.as_str()]);
+    assert!(rc == 0 && text.contains("seats.version_restart_days"), "{text}");
+    for _ in 0..3 {
+        time_is_up(&env);
+        env.tick();
+    }
+    let (_, status) = env.seat(&["status", "me"]);
+    assert!(env.queued() && !door_open(&env, "me") && !typed(&env) && status.contains("seats.version_restart_days"), "{status} {:?}", env.events());
+    assert_eq!(told.lock().unwrap().iter().map(|(to, _)| to.clone()).collect::<Vec<_>>(), ["me"], "once a day, to the seat");
+    // Past its days nothing is cut either; the lead is told as well.
+    redo(&env, "me.relaunch.queued", |q| (q["queued_at"], q["said_at"]) = (json!(now() - 4.0 * 86_400.0), json!(1.0)));
+    for _ in 0..3 {
+        time_is_up(&env);
+        env.tick();
+    }
+    assert!(!door_open(&env, "me") && !typed(&env), "{:?}", env.events());
+    assert!(told.lock().unwrap().iter().any(|(to, text)| to == "operator" && text.contains("still runs its old version")), "{:?}", told.lock().unwrap());
+    // The first quiet moment: the helper has ended and so has the turn.
+    meta(&env, EDITS, "cure the parser", true);
+    let file = fs::OpenOptions::new().write(true).open(helpers(&env).join(format!("agent-{EDITS}.jsonl"))).unwrap();
+    file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600)).unwrap();
+    turn_ended(&env);
+    let said = env.tick();
+    assert!(typed(&env), "{said:?} {:?}", env.events());
+}
+
+// danger: lost-data: the exit question of a version-only restart is answered Exit over a living helper
+// danger: stuck: a restart whose exit was declined can be neither called off nor asked again
+#[test]
+fn a_version_alone_answers_stay_over_a_helper_and_can_then_be_called_off() {
+    let why = version_ask();
+    let env = Env::claude("door-stay", &quiet_session());
+    assert_eq!(env.relaunch(&["--why", why.as_str()]).0, 0);
+    assert!(typed(&env), "quiet, so it goes at once: {:?}", env.events());
+    let (rc, text) = env.relaunch(&["--call-off", "too soon"]);
+    assert!(rc == 1 && text.contains("too late"), "its exit is on its way: {text}");
+    // A helper began between the look and the exit; the queue even says forced, as one of the old code does.
+    one_helper(&env);
+    redo(&env, "me.relaunch.queued", |q| q["forced"] = json!(true));
+    env.screen(EXIT_DIALOG);
+    let said = env.tick();
+    assert!(said.iter().any(|s| s.contains("Esc backed it out")), "{said:?} {:?}", env.events());
+    let (rc, text) = env.relaunch(&["--call-off", "not now"]);
+    assert!(rc == 0 && !env.queued(), "{text}");
+
+    // Declined by another hand: the look finds no question and a living process, and the ask waits again.
+    let env = Env::claude("door-reverted", &quiet_session());
+    assert_eq!(env.relaunch(&["--why", why.as_str()]).0, 0);
+    env.screen("\u{276f} \n");
+    redo(&env, "me.relaunch.queued", |q| q["typed_at"] = json!(1.0));
+    let said = env.tick();
+    assert!(env.queued() && said.iter().any(|s| s.contains("waits again")), "{said:?}");
+
+    // Answered Stay by another hand: no question stands, and the process lives.
+    let env = Env::claude("door-declined", &quiet_session());
+    assert_eq!(env.relaunch(&["--why", why.as_str()]).0, 0);
+    one_helper(&env);
+    env.screen("\u{276f} \n");
+    redo(&env, "me.relaunch.queued", |q| q["typed_at"] = json!(1.0));
+    let (rc, text) = env.relaunch(&["--call-off", "not now"]);
+    assert!(rc == 0 && !env.queued(), "{text}");
+}
+
+// danger: stuck: a file nobody was ever briefed in counts as a helper that runs, for days
+/// They had no end marker and were written after the process began, so both rules that drop a helper let them
+/// through.
+#[test]
+fn a_transcript_nobody_was_briefed_in_is_no_helper() {
+    let env = Env::claude("door-stub", &quiet_session());
+    fs::create_dir_all(helpers(&env)).unwrap();
+    meta(&env, DONE, "splice", false);
+    let at = crate::record::epoch_ts(now() - 7200.0).unwrap();
+    add(&env, DONE, &(tline(json!({"type": "system", "subtype": "compact_boundary", "timestamp": at})) + &tline(json!({"type": "attachment", "timestamp": at}))));
+    let (rc, text) = env.relaunch(&[]);
+    assert!(rc == 0 && typed(&env), "{text} {:?}", env.events());
+}
+
+// danger: stuck: two leads restart together, or one that never comes back holds every other for ever
+#[test]
+fn leads_and_experts_restart_one_at_a_time_and_a_lost_one_holds_no_other_for_ever() {
+    let held = |tag: &str| {
+        let env = lead(tag, 900.0, 120.0);
+        redo(&env, "me.json", |r| r["role"] = json!("lead"));
+        redo(&env, "boss.json", |r| *r = json!({"seat": "boss", "role": "expert", "harness": "claude-native"}));
+        redo(&env, "boss.relaunch.queued", |q| *q = json!({"seat": "boss"}));
+        boss(&env, "wait", now() + 900.0);
+        let (rc, text) = env.relaunch(&[]);
+        assert!(rc == 0 && text.contains("the restart of boss goes first") && !door_open(&env, "me"), "{text}");
+        env
+    };
+    // The other's queue names a process that runs, or a look drops it as no relaunch of anything.
+    fn boss(env: &Env, phase: &str, until: f64) {
+        redo(env, "boss.helpers.json", |d| *d = json!({"seat": "boss", "session": "b", "by": "x", "phase": phase, "asked_at": now(), "until": until, "since": 0.0, "started_at": null, "work": null, "helpers": []}));
+        let mine = env.root.join("_global/fleetd-front/seats/me.relaunch.queued");
+        let pids = fs::read(&mine).map_or(Value::Null, |b| serde_json::from_slice::<Value>(&b).unwrap()["pids"].clone());
+        redo(env, "boss.relaunch.queued", |q| *q = json!({"seat": "boss", "args": ["boss"], "pids": pids}));
+    }
+    let env = held("door-leads");
+    for (phase, until) in [("wait", now() + 900.0), ("stopped", now()), ("started", now() + 900.0)] {
+        boss(&env, phase, until);
+        env.tick();
+        assert!(!door_open(&env, "me") && !typed(&env), "{phase}: {:?}", env.events());
+    }
+    // It is back and counted: the next one's door opens.
+    boss(&env, "done", now());
+    env.tick();
+    assert!(door_open(&env, "me") && !typed(&env), "{:?}", env.events());
+
+    // One that never comes back holds the others for seats.restart_helpers_back_s (1800 s) past its bound, and no longer.
+    for phase in ["wait", "cut", "stopped", "started"] {
+        let env = held(&format!("door-lost-{phase}"));
+        boss(&env, phase, now() - if phase == "started" { 1.0 } else { 1801.0 });
+        env.tick();
+        assert!(door_open(&env, "me"), "{phase}: {:?}", env.events());
+    }
+}
+
 // danger: stuck: the exit opens a dialog in a pane too narrow to read, and the seat sits at it deaf
 /// The two holds joined: the door's time, or `--force`, ends the wait for helpers, never the check that what the
 /// exit opens can be read. Red with both sides as they stood: the time that was up dropped the narrow pane's hold
@@ -540,4 +700,154 @@ fn a_stop_or_close_over_running_helpers_is_refused_once_with_the_command_that_go
         let (rc, text) = env.words_as(&owner, words, None, Duration::from_secs(60));
         assert!(rc == 0 && !env.old_alive() && text.contains(EDITS), "{text} {:?}", env.events());
     }
+}
+
+/// The seat's process as its own session's and home's, between its turns: what a park and a node's wire bind to.
+fn bound(env: &Env) {
+    let cfg = env.root.join("cfg").to_string_lossy().into_owned();
+    let mut census = env.census.lock().unwrap();
+    census.rows[0].session = Some(SID.to_owned());
+    census.rows[0].home = Some(cfg);
+}
+
+/// DONE ends by itself while the process is being ended, as its own files say.
+fn finishes(dir: &std::path::Path) { fs::write(dir.join(format!("agent-{DONE}.meta.json")), json!({"description": "read the log", "finished": true}).to_string()).unwrap(); }
+
+/// The next start names the two that were cut with their calls, and the one that finished as finished.
+fn names_each(env: &Env) {
+    let line = first_turn(env);
+    for id in [EDITS, WAITS] { assert!(line.contains(&format!("\"to\":\"{id}\"")), "{id}: {line} {:?}", env.events()); }
+    assert!(line.contains(&format!("Finished by themselves before it: read the log ({DONE})")) && !line.contains(&format!("\"to\":\"{DONE}\"")), "{line}");
+}
+
+fn drain_me(env: &Env) -> fleetd_infra::duty::CliAnswer {
+    let caller = json!({"name": "operator", "capabilities": ["seats.manage"]});
+    let request = serde_json::Map::new();
+    let call = Call { op: WORDS_OP, request: &request, caller: Some(&caller), roster: &NoRoster, deadline: Instant::now() + Duration::from_secs(60) };
+    env.duty.fleet(Some(&call), &["drain".to_owned(), "--seat".to_owned(), "me".to_owned()])
+}
+
+// danger: lost-data: a whole-fleet drain cuts a lead's helpers and no start names them
+#[test]
+fn a_fleet_drain_leaves_the_list_the_next_start_carries() {
+    let mut env = lead("door-drain", 900.0, 120.0);
+    closing(&mut env);
+    env.transcript(&quiet_session());
+    let answer = drain_me(&env);
+    finishes(&helpers(&env));
+    assert!(typed(&env) && !env.old_alive(), "{:?} {:?} {:?}", answer.lines, answer.notes, env.events());
+    env.exit();
+    assert_eq!(env.seat(&["rest", "me", "--end"]).0, 0);
+    let (rc, text) = env.seat(&["resume", "me"]);
+    assert_eq!(rc, 0, "{text}");
+    names_each(&env);
+}
+
+// danger: stuck: a whole-fleet drain types /exit into a seat with background work and sits at the exit dialog until exit UNVERIFIED
+#[test]
+fn a_fleet_drain_answers_the_exit_dialog_within_its_bound_with_helpers_listed() {
+    let env = lead("door-drain-dialog", 900.0, 120.0);
+    env.transcript(&quiet_session());
+    let path = env.root.join("_global/settings.json");
+    let mut settings: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    settings["fleet_drain.exit_wait_s"] = json!(0.3);
+    settings["fleet_drain.poll_s"] = json!(0.1);
+    fs::write(&path, settings.to_string()).unwrap();
+    let (dir, census) = (helpers(&env), Arc::clone(&env.census));
+    {
+        let mut seen = env.host.seen.lock().unwrap();
+        seen.dialog_on_exit = Some(EXIT_DIALOG.to_owned());
+        seen.at_end = Some(Box::new(move || {
+            finishes(&dir);
+            *census.lock().unwrap() = Census::default();
+        }));
+    }
+    let answer = drain_me(&env);
+    assert_eq!(answer.rc, 0, "{:?} {:?} {:?}", answer.lines, answer.notes, env.events());
+    assert!(typed(&env) && env.events().iter().any(|e| e == "send \"\\r\" enter=false") && !env.old_alive(), "{:?}", env.events());
+    assert_eq!(env.seat(&["rest", "me", "--end"]).0, 0);
+    let (rc, text) = env.seat(&["resume", "me"]);
+    assert_eq!(rc, 0, "{text}");
+    names_each(&env);
+}
+
+const WALLED: &str = "\u{23bf} You've hit your session limit \u{b7} resets 11:59pm (UTC)\n\u{276f} ";
+
+// danger: lost-data: a wall park stops a lead's pane and its wake names no helper
+#[test]
+fn a_wall_park_that_stops_the_pane_leaves_the_list_the_wake_carries() {
+    let mut env = lead("door-park", 900.0, 120.0);
+    closing(&mut env);
+    env.transcript(&quiet_session());
+    bound(&env);
+    // A park stops the pane only of a seat proven between turns: its helpers have written nothing for a while.
+    let quiet = std::time::SystemTime::now() - Duration::from_secs(3600);
+    for entry in fs::read_dir(helpers(&env)).unwrap() {
+        fs::File::options().write(true).open(entry.unwrap().path()).unwrap().set_modified(quiet).unwrap();
+    }
+    // Its hooks saw its turn end, which alone lets a park stop its pane.
+    let hooks = env.root.join("_global/.state/reflex-state").join(SID);
+    fs::create_dir_all(&hooks).unwrap();
+    fs::write(hooks.join("counters.json"), json!({"call-at": now() - 3600.0, "turn-opened-at": now() - 3605.0, "turn-ended-at": now() - 3590.0}).to_string()).unwrap();
+    // The park's own facts read the pane through the headless host, which proves it alive against a real process.
+    let panes = env.root.join("_global/fleetd-front/panes");
+    fs::create_dir_all(&panes).unwrap();
+    let stat = fs::read_to_string("/proc/self/stat").unwrap();
+    let start: u64 = stat.rsplit_once(") ").unwrap().1.split(' ').nth(19).unwrap().parse().unwrap();
+    fs::write(panes.join("pane-1.log"), WALLED).unwrap();
+    fs::write(panes.join("pane-1.json"), json!({"handle": "pane-1", "pid": std::process::id(), "start": start, "log": panes.join("pane-1.log")}).to_string()).unwrap();
+    let record = env.root.join("_global/fleetd-front/seats/me.json");
+    let mut doc: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    doc["pane_host"] = json!("headless");
+    fs::write(&record, doc.to_string()).unwrap();
+    env.panes.lock().unwrap().push(PaneInfo { handle: "pane-1".to_owned(), alive: true, leader: Some(LEADER), title: None });
+    let path = env.root.join("_global/settings.json");
+    let mut settings: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    settings["seats.pane_list_max_age_s"] = json!(0);
+    settings["seats.wall_park_enabled"] = json!(true);
+    settings["seats.integrator_seat"] = json!("operator");
+    settings["seats.wall_regex_by_harness"] = json!(["claude-native=(?i)you(?:'|’)?ve hit your [\\w-]+ limit\\b"]);
+    fs::write(&path, settings.to_string()).unwrap();
+    let chat = env.root.join("chat");
+    fs::create_dir_all(&chat).unwrap();
+    env.duty.chat_dir = Some(chat);
+    env.screen(WALLED);
+    let (dir, census) = (helpers(&env), Arc::clone(&env.census));
+    env.host.seen.lock().unwrap().at_end = Some(Box::new(move || {
+        finishes(&dir);
+        *census.lock().unwrap() = Census::default();
+    }));
+    let (rc, text) = env.seat(&["park", "me"]);
+    assert!(rc == 0 && !env.old_alive(), "{text} {:?}", env.events());
+    env.exit();
+    let (rc, text) = env.relaunch(&[]);
+    assert_eq!(rc, 0, "{text}");
+    names_each(&env);
+}
+
+// danger: lost-data: a node's own relaunch cuts its seat's helpers and names none
+#[test]
+fn a_nodes_own_relaunch_names_each_helper_and_never_says_none_over_what_does_not_read() {
+    let wire = |env: &Env| {
+        let cwd = env.root.join("repo").to_string_lossy().into_owned();
+        env.words(&["seat", "relaunch", "me", "--node-local", "--node", "n1", "--node-session", SID, "--node-cwd", &cwd, "--no-drain"])
+    };
+    let node = |tag: &str| {
+        let mut env = lead(tag, 900.0, 120.0);
+        closing(&mut env);
+        env.transcript(&quiet_session());
+        bound(&env);
+        env
+    };
+    let env = node("door-node");
+    let dir = helpers(&env);
+    env.host.seen.lock().unwrap().at_end = Some(Box::new(move || finishes(&dir)));
+    let (_, text) = wire(&env);
+    assert!(!env.old_alive(), "{text} {:?}", env.events());
+    names_each(&env);
+
+    let env = node("door-node-unread");
+    torn(&env, EDITS);
+    let (rc, text) = wire(&env);
+    assert!(rc == 1 && text.contains(EDITS) && text.contains("did not read") && env.old_alive(), "{text} {:?}", env.events());
 }

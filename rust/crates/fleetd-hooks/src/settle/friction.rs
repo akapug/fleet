@@ -1,8 +1,10 @@
 
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use fleetd_infra::fs::{open_no_follow, LockGuard};
@@ -147,8 +149,27 @@ struct Row<'a> {
     session: Option<&'a str>,
     seat: Option<&'a str>,
     kind: Option<&'a str>,
+    /// How many calls the row stands for; only a counted rewrite is more than one.
+    n: i64,
     facts: Vec<(String, PyJson)>,
     caught: Option<String>,
+}
+
+/// The least seconds between two rows of one rewriting rung.
+const REWRITE_ROW_S: f64 = 300.0;
+
+/// Count one rewrite: Some(n) when a row is due, n the calls since the last one. The first is written at once; what a
+/// stopped resident still held (under [`REWRITE_ROW_S`] of them) is lost.
+fn count_rewrite(global_dir: &Path, reason: &str, at: f64) -> Option<i64> {
+    static HELD: Mutex<BTreeMap<(PathBuf, String), (i64, f64)>> = Mutex::new(BTreeMap::new());
+    let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    let (n, wrote) = held.entry((global_dir.to_path_buf(), reason.to_owned())).or_insert((0, f64::NEG_INFINITY));
+    *n += 1;
+    if (at - *wrote).abs() < REWRITE_ROW_S {
+        return None;
+    }
+    *wrote = at;
+    Some(std::mem::take(n))
 }
 
 fn try_append(global_dir: &Path, row: Row<'_>, at: f64) -> Result<(), String> {
@@ -166,6 +187,9 @@ fn try_append(global_dir: &Path, row: Row<'_>, at: f64) -> Result<(), String> {
     ]);
     if let Some(kind) = row.kind {
         doc.set("kind", PyJson::str(kind));
+    }
+    if row.n > 1 {
+        doc.set("n", PyJson::Int(row.n.to_string()));
     }
     if !row.facts.is_empty() {
         doc.set("facts", PyJson::Object(row.facts));
@@ -238,6 +262,7 @@ fn row_from_effect<'a>(effect: &'a ValidatedEffect, seat: Option<&'a str>) -> Op
         session: arg("session").filter(|v| !v.is_empty()),
         seat,
         kind: None,
+        n: 1,
         facts: safe_facts(effect.args.get("facts").and_then(Value::as_object)),
         caught: None,
     })
@@ -329,7 +354,7 @@ pub fn committed(global_dir: &Path, s: &Settlement, why_max_chars: usize) {
     let seat = t.seat.as_deref();
     for name in &t.through {
         let reason = format!("{}cant-tell.{name}", t.prefix);
-        append(global_dir, Row { guard, reason: Some(&reason), session, seat, kind: None, facts: Vec::new(), caught: None }, s.at);
+        append(global_dir, Row { guard, reason: Some(&reason), session, seat, kind: None, n: 1, facts: Vec::new(), caught: None }, s.at);
     }
     match (&t.rung, s.event) {
         (Some(rung), Event::PreToolUse | Event::Stop) => {
@@ -357,13 +382,16 @@ pub fn committed(global_dir: &Path, s: &Settlement, why_max_chars: usize) {
                 }
             }
             let caught = CAUGHT.iter().find(|(r, _)| r == rung).and_then(|(_, c)| screened(c, why_max_chars));
-            append(global_dir, Row { guard, reason: Some(&reason), session, seat, kind: None, facts, caught }, s.at);
+            append(global_dir, Row { guard, reason: Some(&reason), session, seat, kind: None, n: 1, facts, caught }, s.at);
         }
         (None, Event::PreToolUse) if !t.rewrites.is_empty() => {
             for name in &t.rewrites {
                 let reason = format!("{}rewrite.{name}", t.prefix);
-                let row = Row { guard, reason: Some(&reason), session, seat, kind: Some("rewrite"), facts: Vec::new(), caught: None };
-                append(global_dir, row, s.at);
+                if let Some(n) = count_rewrite(global_dir, &reason, s.at) {
+                    // A counted row is no one seat's: it stands for every seat's calls.
+                    let row = Row { guard, reason: Some(&reason), session: None, seat: None, kind: Some("rewrite"), n, facts: Vec::new(), caught: None };
+                    append(global_dir, row, s.at);
+                }
             }
         }
         _ => {}
@@ -580,6 +608,15 @@ mod hardening_tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn rewrites_are_counted_in_few_rows_and_none_is_lost() {
+        let dir = fresh_dir("rewrites");
+        let rows: Vec<i64> = (0..700).filter_map(|s| count_rewrite(&dir, "bypass:rewrite.hub-cost", 1000.0 + f64::from(s))).collect();
+        assert_eq!(rows, [1, 300, 300], "one row at once, then one each {REWRITE_ROW_S} s, with its count");
+        assert_eq!(count_rewrite(&dir, "bypass:rewrite.other", 1000.0), Some(1), "another rung has its own count");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

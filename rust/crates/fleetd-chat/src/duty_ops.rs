@@ -528,7 +528,7 @@ impl ChatDuty {
             seat, session, primary, ambient, follow, kind, token, release, hold_ms,
             pid, start, rings_max: self.settings.usize("chat.wait_rings_max").max(1),
         };
-        if let Some(why) = crate::look::rest_refusal(&self.store, &req.seat, crate::readop::now_epoch_f64(), req.hold_ms as f64 / 1000.0) {
+        if let Some(why) = crate::look::rest_refusal(&self.store, &req.seat, crate::readop::now_epoch_f64()) {
             return Err(Refusal::with("resting", why));
         }
         // The client saw that nothing reads its own stdout (a dead pipe fleetd cannot see from /proc): the refusal is rendered

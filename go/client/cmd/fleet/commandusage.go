@@ -91,8 +91,8 @@ func localUsage(verb string) (usage string) {
 		usage = "usage: fleet loop [SEAT] [--session ID] [--W N] [--F N] [--G N] [--M N] [--json]\n" +
 			"One seat's context loop from its own transcript: requests, compactions, what every request re-sends, the inject budgets and a replay at another window. No SEAT lists the seats. Help reads nothing."
 	case "fleet land meter":
-		usage = "usage: fleet land meter [--json] [--days N]\n" +
-			"The land outcomes from records that already exist: commit-to-main latency per land, pre-push proof minutes and modules per job, main red minutes a day and pre-push CPU, against land.target.*; the red cap (land.red_minutes_cap_per_day). Help reads nothing."
+		usage = "usage: fleet land meter [--json]\n" +
+			"The land pass: task rows named by new commits on main, rows of gone seats, and the release lag against its own band (land.meter.history_*). Landings are counted by `fleet q lands`. Help reads nothing."
 	case "fleet land lease":
 		usage = "usage: fleet land lease pass SEAT [--fix TEXT] [--because TEXT]\n" +
 			"       fleet land lease release [--because TEXT]\n" +

@@ -68,7 +68,7 @@ pub(crate) fn search(args: &[String]) -> CliAnswer {
 }
 
 pub(crate) fn slice_limits(args: &[String]) -> CliAnswer {
-    let next = "Use fab settings get fabunits.cpu_quota_percent to inspect the CPU policy; this front cannot apply or verify systemd limits.";
+    let next = "This front cannot apply or verify systemd limits.";
     if fleetd_infra::argv::asks_help(args) {
         return CliAnswer::out(0, vec!["usage: fab slice-limits [--seats] [--json]".into(), next.into()]);
     }

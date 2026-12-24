@@ -20,13 +20,6 @@ pub(crate) enum Line {
     Torn,
 }
 
-/// Look up the most recent `ChatRow` in `room` whose `id` matches any of `ids`, via the
-/// incremental in-memory span index. Follows DM rename redirects.
-pub fn find_latest_by_ids(store: &ChatStore, room: &str, ids: &[String]) -> Result<Option<ChatRow>> {
-    let resolved = store.resolve_dm_target(room)?;
-    crate::span_index::find_latest_by_ids_path(&store.room_path(&resolved), ids)
-}
-
 /// Each non-blank line of the room file at `path`, in order, read one at a time through `fleetd_infra::lines`.
 fn each_row(path: &std::path::Path, mut each: impl FnMut(Line)) -> Result<bool> {
     let Some(file) = open_room(path)? else { return Ok(false) };

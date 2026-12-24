@@ -18,8 +18,6 @@ pub mod console_follow;
 pub mod decisions;
 pub mod door;
 mod engine_lands;
-pub(crate) mod dropped_sections;
-pub mod goal;
 pub(crate) mod door_pages;
 pub(crate) mod due_truth;
 pub(crate) mod activity_lanes;
@@ -35,8 +33,9 @@ mod press;
 mod seat_refusal;
 mod work_page;
 pub(crate) mod estate_readers;
-pub mod console_board;
+pub(crate) mod ops_readings;
 pub(crate) mod console_board_g10;
+pub mod unanswered;
 pub mod health;
 pub mod health_page;
 pub(crate) mod home_work;
@@ -88,9 +87,7 @@ pub use chat::{ChatPage, UnreadSummary};
 pub use voice_front::LiveBriefing as VoiceBriefing;
 pub use home_work::TaskRows;
 pub use decisions::{ConsoleDoorBackend, DecisionStore};
-/// The board's host file under the estate's global dir (crate::console_board::CONFIG_FILE), for callers that plant one.
-pub use console_board::{ConsoleBoard, ConsoleSources, CONFIG_FILE as BOARD_HOST_FILE, PAGE as BOARD_PAGE};
-pub use activity_page::{enrich as activity_enrich, PAGE as ACTIVITY_PAGE, PATH as ACTIVITY_PATH};
+pub use activity_page::{read as activity_read, PAGE as ACTIVITY_PAGE, PATH as ACTIVITY_PATH};
 pub use health::{FrontGaugesSnapshot, FrontHealth, UnansweredCall};
 pub use sessions::SessionStore;
 pub use cache::{
@@ -137,7 +134,7 @@ pub struct ConsoleDuty {
 pub type BoardReader = std::sync::Arc<dyn Fn(&str) -> Result<serde_json::Value, String> + Send + Sync>;
 
 /// The verbs this duty answers.
-pub const VERBS: [&str; 2] = ["q goal", "q board"];
+pub const VERBS: [&str; 3] = ["q goal", "q board", "q dead-parts"];
 
 impl ConsoleDuty {
     pub fn new(global: &std::path::Path, state_root: &std::path::Path, chat_dir: &std::path::Path) -> Self {
@@ -164,30 +161,59 @@ impl ConsoleDuty {
     /// The answer to one of [`VERBS`].
     fn answer(&self, words: &[String]) -> fleetd_infra::duty::CliAnswer {
         let words: Vec<&str> = words.iter().map(String::as_str).collect();
-        match words.iter().position(|w| matches!(*w, "goal" | "board")) {
+        match words.iter().position(|w| matches!(*w, "goal" | "board" | "dead-parts")) {
             Some(at) if words[at] == "board" => self.board_answer(&words[at + 1..]),
+            Some(at) if words[at] == "dead-parts" => self.dead_parts_answer(&words[at + 1..]),
             at => self.goal_answer(&words[at.map_or(words.len(), |at| at + 1)..]),
         }
     }
 
-    /// `fleet q goal [--json]`: the card as one JSON line, or its text.
+    /// `fleet q dead-parts [--json]`: the reach check's dead-parts count and its largest five, as one JSON line.
+    fn dead_parts_answer(&self, args: &[&str]) -> fleetd_infra::duty::CliAnswer {
+        if let Some(bad) = args.iter().find(|a| **a != "--json") {
+            return fleetd_infra::duty::CliAnswer::refuse(2, format!("fleet q dead-parts: unknown argument {bad}; usage: fleet q dead-parts [--json]"));
+        }
+        let path = self.decisions.global_dir().join("dead-parts.json");
+        let bytes = match fleetd_infra::fs::read_no_follow(&path, 1 << 20, false) {
+            Ok((b, _)) => b,
+            Err(e) => return fleetd_infra::duty::CliAnswer::refuse(1, format!("fleet q dead-parts: {} did not read ({e}), so no count was measured", path.display())),
+        };
+        let doc: serde_json::Value = match serde_json::from_slice(&bytes) {
+            Ok(v) => v,
+            Err(e) => return fleetd_infra::duty::CliAnswer::refuse(1, format!("fleet q dead-parts: {} is not JSON ({e})", path.display())),
+        };
+        let count = doc.get("count").and_then(serde_json::Value::as_u64);
+        let largest = doc.get("largest").and_then(serde_json::Value::as_array);
+        match (count, largest) {
+            (Some(count), Some(largest)) => {
+                let line = serde_json::json!({"count": count, "largest": largest.iter().take(5).cloned().collect::<Vec<_>>()});
+                fleetd_infra::duty::CliAnswer::out(0, vec![line.to_string()])
+            }
+            _ => fleetd_infra::duty::CliAnswer::refuse(1, format!("fleet q dead-parts: {} holds no count or largest", path.display())),
+        }
+    }
+
     fn goal_answer(&self, args: &[&str]) -> fleetd_infra::duty::CliAnswer {
         if let Some(bad) = args.iter().find(|a| **a != "--json") {
             return fleetd_infra::duty::CliAnswer::refuse(2, format!("fleet q goal: unknown argument {bad}; usage: fleet q goal [--json]"));
         }
-        let card = match self.board("progress") {
-            Ok(board) => board["data"]["card"].clone(),
-            Err(why) => return fleetd_infra::duty::CliAnswer::refuse(1, format!("fleet q goal: {why}, so no gate was graded")),
-        };
-        let lines = if args.contains(&"--json") { vec![card.to_string()] } else { goal::lines(&card) };
-        fleetd_infra::duty::CliAnswer::out(0, lines)
+        fleetd_infra::duty::CliAnswer::refuse(
+            1,
+            "fleet q goal: the 0.1 rollout gate board is retired; live readings live on /health, /health?tab=release, /landed, /nodes, and `fleet q stack`".into(),
+        )
     }
 
-    /// `fleet q board progress|health`: the page's JSON, whole, on one line; `opens`: which pages a signed-in person opened.
+    /// `fleet q board health`: the page's JSON, whole, on one line; `opens`: which pages a signed-in person opened.
     fn board_answer(&self, args: &[&str]) -> fleetd_infra::duty::CliAnswer {
-        const USAGE: &str = "usage: fleet q board progress|health (its JSON on one line) | opens (pages opened, as lines)";
+        const USAGE: &str = "usage: fleet q board health (its JSON on one line) | opens (pages opened, as lines)";
         let name = match args {
-            [name] | [name, "--json"] | ["--json", name] if ["progress", "health", "opens"].contains(name) => name,
+            [name] | [name, "--json"] | ["--json", name] if ["health", "opens"].contains(name) => name,
+            ["progress"] | ["progress", "--json"] | ["--json", "progress"] => {
+                return fleetd_infra::duty::CliAnswer::refuse(
+                    1,
+                    "fleet q board progress: the 0.1 rollout gate board is retired; use `fleet q board health`, `/health?tab=release`, `/landed`, `/nodes`, or `/activity`".into(),
+                );
+            }
             _ => return fleetd_infra::duty::CliAnswer::refuse(2, format!("fleet q board: {USAGE}")),
         };
         match self.board(name) {

@@ -10,6 +10,7 @@ use fleetd_chat::store::ChatStore;
 use fleetd_infra::crypto::{hex_encode, sha256};
 use fleetd_infra::fs::configwrite;
 use fleetd_infra::time::UtcTimestamp;
+use fleetd_store::secret_names::is_secret_filename;
 use fleetd_store::settings::{products::Product, rungs::RUNGS_KEY, val};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -50,7 +51,7 @@ pub(crate) struct ToggleSpec {
     producers: &'static [&'static str],
 }
 
-pub(crate) const TOGGLES: [ToggleSpec; 14] = [
+pub(crate) const TOGGLES: [ToggleSpec; 13] = [
     ToggleSpec { name: "headline", key: "away.ending_mode", on_str: Some("headline"), default_bool: false, default_str: Some("headline"), producers: &["hooks:away"] },
     ToggleSpec { name: "stop_ending", key: "away.ending_enforced", on_str: None, default_bool: true, default_str: None, producers: &["hooks:away"] },
     ToggleSpec { name: "notifications", key: "alive.notifications", on_str: None, default_bool: false, default_str: None, producers: &["owner-notify"] },
@@ -64,7 +65,6 @@ pub(crate) const TOGGLES: [ToggleSpec; 14] = [
     ToggleSpec { name: "actuators.repeat_ask", key: "actuators.repeat_ask.enabled", on_str: None, default_bool: true, default_str: None, producers: &["actuators:learn"] },
     ToggleSpec { name: "actuators.friction", key: "actuators.friction.enabled", on_str: None, default_bool: true, default_str: None, producers: &["actuators:learn"] },
     ToggleSpec { name: "actuators.compaction", key: "actuators.compaction.enabled", on_str: None, default_bool: true, default_str: None, producers: &["hooks:compaction"] },
-    ToggleSpec { name: "actuators.recovery", key: "actuators.recovery.enabled", on_str: None, default_bool: true, default_str: None, producers: &["bones:lane-end"] },
 ];
 
 pub(crate) const STORE_SUBDIRS: [&str; 6] = ["premises", "heuristics", "lexicon", "references", "priors", "constraints"];
@@ -352,13 +352,6 @@ pub(crate) fn config_kind(path: &Path) -> Option<&'static str> {
         Some("txt") => Some("text"),
         _ => None,
     }
-}
-
-pub(crate) fn is_secret_filename(path: &Path) -> bool {
-    let lower = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
-    lower.ends_with(".key") || lower.ends_with(".pem") || lower.starts_with(".env")
-        || lower.contains("secret") || lower.contains("token") || lower.contains("credentials")
-        || matches!(lower.as_str(), "auth.json" | "ownerweb.json" | "ownerweb.token" | "owner-sessions.json")
 }
 
 fn is_under_run_dir(root: &Path, path: &Path) -> bool {

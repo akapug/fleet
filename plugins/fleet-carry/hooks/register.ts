@@ -7,7 +7,8 @@
 //   2. the messages it was about to drop, newest first, kept by their engine handle (whole, tool calls and results
 //      included), until the kept tail holds FLEET_CARRY_TAIL_PCT of that threshold.
 // The carry file opens with the owner's STANDING GRANTS card and his standing rules when he set any (fleetd powercompact
-// standing_head), so a cut, which takes the oldest words, leaves them. The message ends with the fleet facts card.
+// standing_head), so a cut, which takes the oldest words, leaves them. The message ends with the fleet facts card, except a
+// headless helper's.
 // `precompute` and a subagent's compaction pass through. A configured carry that fails leaves core's compaction
 // intact except for old synthetic messages carrying potentially withdrawn grants or rules.
 import type { On, Register, SessionCompactInput, SessionCompactResult, SessionMessage } from 'claude-code'
@@ -160,7 +161,7 @@ export const factsCard = (facts: SeatFacts | undefined, self: string | undefined
   return [...lines, ...tail].join('\n')
 }
 
-type Plan = { dir: string; tailPct: number; maxPct: number; facts: string; self?: string; scope: FactsScope }
+type Plan = { dir: string; tailPct: number; maxPct: number; facts: string; self?: string; scope: FactsScope; helper: boolean }
 /** The \`$\` a session.compact hook is handed. */
 type Host = Parameters<Parameters<On>[1]>[0]
 
@@ -342,6 +343,7 @@ export const register: Register = (on) => {
         facts: (await $.env.get('FLEET_FACTS_FILE')) || `${dir.replace(/\/+$/, '').replace(/\/powercompact$/, '')}/rulehost/seat-facts.json`,
         self: (await $.env.get('FLEET_CHAT_NAME')) || undefined,
         scope: factsScope(await $.env.get('FLEET_FACTS_SCOPE')),
+        helper: Boolean((await $.env.get('FLEET_HELPER_AGENT'))?.trim()),
       }
       return await carried($, e, result, plan)
     } catch (err) {
@@ -414,7 +416,9 @@ async function carried(
   } catch (err) {
     factsWhy = `seat.facts not published: ${notPublished(err)}`
   }
-  const card = factsCard(facts, plan.self, plan.facts, factsWhy, plan.scope)
+  // A headless helper works on one row and leads nobody: fleet's SessionStart answer gives it its order and that row back
+  // (fleetd-hooks history.rs order_again), and the table of seats stays away.
+  const card = plan.helper ? '' : factsCard(facts, plan.self, plan.facts, factsWhy, plan.scope)
   const noCarryIntro = `${TAG} The owner carry was not read inline; its existing pointer stands.`
   const carryIntro = `${TAG} Below are the provenance-qualified owner words published for this seat, newest first. `
   const whole = 'The carry is inline: do not Read it again.'

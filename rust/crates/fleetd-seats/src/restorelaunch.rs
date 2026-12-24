@@ -21,7 +21,7 @@
 //! Read-only: the register's own records, one census walk, the rest record and the settings the start reads.
 
 use super::{build_relaunch_start, account_at_start, paid_start_refusal, project_mcp, SeatsDuty, StartAsker};
-use crate::wake::relaunch::{process_gone, ProcessGone};
+use crate::wake::relaunch::{process_gone, unknown_why, ProcessGone};
 use fleetd_infra::duty::{CliAnswer, Refusal};
 use fleetd_infra::time::UtcTimestamp;
 use serde_json::{Map, Value};
@@ -272,7 +272,7 @@ fn running(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, session: &
     match process_gone(seat, record, &census, &duty.proc_root) {
         ProcessGone::Gone => None,
         ProcessGone::Live => Some(format!("the process census finds {seat} live")),
-        ProcessGone::Unknown => Some("whether it runs is UNKNOWN: the process census did not read whole".into()),
+        ProcessGone::Unknown => Some(format!("whether it runs is UNKNOWN: {}", unknown_why(seat, record, &census, &duty.proc_root))),
     }
 }
 

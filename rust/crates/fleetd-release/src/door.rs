@@ -689,7 +689,9 @@ pub fn write_staged_manifest(
         signature_hex: None,
         extra,
     };
-    let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
+    // On one line, as scripts/stage-fleetd writes it: sh reads it too (scripts/install version_of, the push hook's grep).
+    let mut manifest_bytes = serde_json::to_vec(&manifest)?;
+    manifest_bytes.push(b'\n');
     atomic_write_file(&release_dir.join(&settings.manifest_filename), &manifest_bytes)?;
     Ok(manifest)
 }
@@ -1343,20 +1345,8 @@ fn finish_selection_pointers(
 /// - Open `flip-intent` where no pointer names `to_sha`: the flip never landed; append `flip-orphaned` (`recovered: true`).
 /// - Open `restart-pending` / `units-removing` -> reported.
 ///
-/// `atomic_flip` and every mutating door verb call this while holding the estate lock. A caller that reaches here without
-/// the lock (`follow`, `nightly`) still runs it under `estate_lock` below.
+/// `atomic_flip` and every mutating door verb call this while holding the estate lock; it takes none itself.
 pub fn recover_journal(
-    estate_root: &Path,
-    settings: &DoorSettings,
-    now_secs: u64,
-) -> Result<RecoveryReport, ReleaseError> {
-    let _lock = EstateLockGuard::acquire(estate_root, settings)?;
-    recover_journal_locked(estate_root, settings, now_secs)
-}
-
-/// `recover_journal`'s body, for a caller that already holds the estate lock (a door verb must not take the flock twice:
-/// the second take would wait on the first and time out).
-fn recover_journal_locked(
     estate_root: &Path,
     settings: &DoorSettings,
     now_secs: u64,
@@ -1692,7 +1682,7 @@ fn flip_locked(
     now_secs: u64,
 ) -> Result<FlipOutcome, ReleaseError> {
     require_expected_front(estate_root, channel, expected_front, settings)?;
-    let recovery = recover_journal_locked(estate_root, &settings.door, now_secs)?;
+    let recovery = recover_journal(estate_root, &settings.door, now_secs)?;
     require_expected_front(estate_root, channel, expected_front, settings)?;
 
     if !bypass_hold {
@@ -1960,7 +1950,7 @@ pub fn hand_rollback(
         return Err(ReleaseError::Usage("hand-rollback requires non-empty --actor and --reason".to_owned()));
     }
     let _lock = EstateLockGuard::acquire(estate_root, &settings.door)?;
-    let _ = recover_journal_locked(estate_root, &settings.door, now_secs)?;
+    let _ = recover_journal(estate_root, &settings.door, now_secs)?;
     let entries = read_journal(&estate_root.join(&settings.door.journal_filename))?;
     match journal_positions(&entries, channel).1 {
         None => return Err(ReleaseError::Blocked("hand rollback refused: no kept rollback release recorded in journal".to_owned())),

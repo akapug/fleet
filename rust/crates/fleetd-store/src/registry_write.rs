@@ -1,12 +1,12 @@
 
 use crate::registry_read::{
-    apply_bindings, authority_record, bindings, checked_value, forgotten, merge_in_place, name_is_malformed,
-    proven_legacy_stamps, same_location, stamped_key, Resolutions, ARCHIVED_AUTHORED_KEY,
-    AUTHORED_FIELDS, LEGACY_STAMP_SEP, NEVER_MIGRATED, STAMP_SEP,
+    apply_bindings, authority_record, bindings, empty_registry, forgotten, merge_in_place,
+    name_is_malformed, proven_legacy_stamps, same_location, stamped_key, Resolutions,
+    ARCHIVED_AUTHORED_KEY, AUTHORED_FIELDS, LEGACY_STAMP_SEP, NEVER_MIGRATED, STAMP_SEP,
 };
 use fleetd_infra::child::bounded;
 use fleetd_infra::crypto::sha256_hex;
-use fleetd_infra::fs::{create_private_dirs, read_regular, replace_atomic, LockGuard, ReplaceOptions};
+use fleetd_infra::fs::{create_private_dirs, replace_atomic, LockGuard, ReplaceOptions};
 use fleetd_infra::pyjson::{self, PyJson};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -14,9 +14,6 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 const GLOBAL: &str = "_global";
-fn empty_registry() -> PyJson {
-    PyJson::obj([("version", PyJson::int(1)), ("projects", PyJson::Object(Vec::new()))])
-}
 const LOCK: &str = "registry.lock";
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
 /// `gitident.GIT_DISCOVERY_BOUNDS`: the variables `scrub_git_env` keeps.
@@ -213,21 +210,11 @@ fn lock(projection: &Path, wait: Duration) -> Result<LockGuard, Refusal> {
     })
 }
 
-/// `lay.projection_raw()` / `lay.authored_raw()`: `_checked_value(pk.read_json(path, EMPTY, strict=True))`. A missing
-/// file is the EMPTY layer; a failed read or an invalid population is a refusal.
+/// `lay.projection_raw()` / `lay.authored_raw()`: `_checked_value(pk.read_json(path, EMPTY, strict=True))`. The strict
+/// layer read is shared (`registry_read::read_layer`); a missing file is the EMPTY layer there, and every failure is a
+/// refusal here, mapped to this door's own `Refusal` sentence.
 fn read_layer(path: &Path) -> Result<PyJson, Refusal> {
-    let bytes = match read_regular(path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(empty_registry()),
-        Err(e) => return Err(Refusal::ValueError(format!("{}: {e}", fleetd_infra::unit_census::io_class(&e)))),
-    };
-    let text = std::str::from_utf8(&bytes)
-        .map_err(|e| Refusal::ValueError(format!("UnicodeDecodeError: {e}")))?;
-    let doc = pyjson::loads_strict(text).ok_or_else(|| {
-        Refusal::ValueError("ValueError: registry JSON is invalid or has duplicate keys".into())
-    })?;
-    checked_value(&doc).map_err(|e| Refusal::ValueError(format!("ValueError: {e}")))?;
-    Ok(doc)
+    crate::registry_read::read_layer(path).map_err(|e| Refusal::ValueError(e.0))
 }
 
 /// `pk.write_json`: `json.dumps(obj, indent=2, ensure_ascii=False, sort_keys=False) + "\n"`, one atomic rename. The mode
@@ -760,6 +747,16 @@ pub fn repoint(projection: &Path, authored: &Path, req: &RepointRequest<'_>, loc
 }
 
 pub fn forget(projection: &Path, authored: &Path, name: &str, apply: bool, lock_wait: Duration) -> Result<String, Refusal> {
+    archive(projection, authored, name, apply, lock_wait, false)
+}
+
+/// The same for a project whose folder still stands: a person takes back what `fleet projects add` wrote. A sweep that
+/// looks for gone folders asks [`forget`].
+pub fn forget_standing(projection: &Path, authored: &Path, name: &str, apply: bool, lock_wait: Duration) -> Result<String, Refusal> {
+    archive(projection, authored, name, apply, lock_wait, true)
+}
+
+fn archive(projection: &Path, authored: &Path, name: &str, apply: bool, lock_wait: Duration, standing: bool) -> Result<String, Refusal> {
     let unknown = |e: String| Refusal::ValueError(format!("registry UNKNOWN: {e}"));
     let _guard = if apply { Some(lock(projection, lock_wait)?) } else { None };
     let (reg, mut auth) = read_merged(projection, authored)?;
@@ -787,6 +784,7 @@ pub fn forget(projection: &Path, authored: &Path, name: &str, apply: bool, lock_
         return Err(Refusal::ValueError("project path is not an absolute identity".into()));
     };
     match std::fs::canonicalize(&path) {
+        Ok(_) if standing => {}
         Ok(_) => return Err(Refusal::ValueError("project path still exists; forget only accepts a gone entry".into())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(Refusal::ValueError(format!("project path is UNKNOWN, not gone: {e}"))),

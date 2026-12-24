@@ -5,8 +5,6 @@
 //! compile cleanly on non-Linux hosts via `#[cfg(target_os = "linux")]` stubs.
 
 use crate::settings::FileStamp;
-use fleetd_infra::duties::seat_word;
-use fleetd_infra::text::board_owner_slug;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
@@ -118,40 +116,6 @@ static ACTIVE_SEAT_RECORDS_CACHE: OnceLock<Mutex<Vec<CachedSeatRecords>>> = Once
 
 fn active_seat_records_cache() -> &'static Mutex<Vec<CachedSeatRecords>> {
     crate::settings::file_cache(&ACTIVE_SEAT_RECORDS_CACHE, ["housekeeping.incidents.active_seat_records_cache", "incidents_probes.rs:ACTIVE_SEAT_RECORDS_CACHE", "stat-keyed active seat records cache for incidents probes"], INCIDENT_CACHE_MAX_ENTRIES)
-}
-
-struct CachedBudgetsDuties {
-    path: PathBuf,
-    stamp: Option<FileStamp>,
-    duties: Option<Vec<Value>>,
-}
-
-static BUDGETS_DUTIES_CACHE: OnceLock<Mutex<Vec<CachedBudgetsDuties>>> = OnceLock::new();
-
-fn budgets_duties_cache() -> &'static Mutex<Vec<CachedBudgetsDuties>> {
-    crate::settings::file_cache(&BUDGETS_DUTIES_CACHE, ["housekeeping.incidents.budgets_duties_cache", "incidents_probes.rs:BUDGETS_DUTIES_CACHE", "stat-keyed checks/budgets.json duties cache"], INCIDENT_CACHE_MAX_ENTRIES)
-}
-
-fn load_budgets_duties_cached(repo: &Path) -> Option<Vec<Value>> {
-    let path = repo.join("checks/budgets.json");
-    let stamp = path_stamp(&path);
-    if let Ok(held) = budgets_duties_cache().lock() {
-        if let Some(hit) = held.iter().find(|e| e.path == path && e.stamp == stamp) {
-            return hit.duties.clone();
-        }
-    }
-    let duties = read_no_follow(&path, 256 * 1024, false)
-        .ok()
-        .and_then(|(bytes, _)| serde_json::from_slice::<Value>(&bytes).ok())
-        .and_then(|doc| doc.get("duties").and_then(Value::as_array).cloned());
-    if let Ok(mut held) = budgets_duties_cache().lock() {
-        fleetd_infra::filecache::hold_newest(&mut held, INCIDENT_CACHE_MAX_ENTRIES, CachedBudgetsDuties {
-            path,
-            stamp,
-            duties: duties.clone(),
-        }, |a, b| a.path == b.path);
-    }
-    duties
 }
 
 use fleetd_infra::fs::{read_no_follow, read_regular};
@@ -1383,72 +1347,65 @@ pub fn probe_start_history(ledger: &Path, window_s: f64, min_starts: usize, now:
     let (recent, recent_told, _) = count(now - window_s);
     let watched = cut || rows.iter().map(at).fold(f64::INFINITY, f64::min) <= now - window_s;
     let hours = window_s / 3600.0;
+    let last = rows.iter().rev().find(|r| r["event"] == "started");
+    if last.is_some_and(|r| r["no_cv"] == true) {
+        return ProbeReading::green(format!("off: {}. {day}", fleetd_infra::cv::NO_CV_HERE));
+    }
     if watched && recent >= min_starts && recent_told == 0 {
-        let off = rows.iter().rev().find(|r| r["event"] == "started").is_some_and(|r| r["on"] == false);
+        let off = last.is_some_and(|r| r["on"] == false);
         let why = if off { "assistant.start_history is off" } else { "tools/start-history and tools/start-history --nothing say why" };
         return ProbeReading::red(format!("silent: {recent} started in {hours} h and none was told of earlier work: {why}. {day}"));
     }
     ProbeReading::green(day)
 }
 
-/// `edit-clippy-blind` over the record fleetd-hooks `editcheck.rs` keeps: RED when `min_runs` or more Clippy runs after
-/// an edit ended inside `window_s` and not one gave a verdict on its crate. A check that is on, runs and answers
-/// nothing looks healthy by its run counts alone.
+/// `edit-clippy-blind` over the record fleetd-hooks `editcheck.rs` keeps, for EITHER check that runs after an edit:
+/// Clippy (`clippy`) and the seat's own command (`command`, `edit_check.command`). RED when `min_runs` or more runs of
+/// one kind ended inside `window_s` and not one of them gave a verdict. A check that is on, runs and answers nothing
+/// looks healthy by its run counts alone, so both kinds are read: an edit check that answers nothing pages within the
+/// hour whichever of them is blind.
 pub fn probe_edit_clippy(counters: &Path, window_s: f64, min_runs: usize, now: f64) -> ProbeReading {
     let doc: Value = match fleetd_infra::fs::read_regular(counters).map_err(|e| e.to_string()).and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string())) {
         Ok(doc) => doc,
         Err(e) => return ProbeReading::unknown(format!("not read: {}: {e}", counters.display())),
     };
-    let row = &doc["clippy"];
     let since = now - window_s;
-    let runs = row["unsettled"].as_array().map_or(0, |at| at.iter().filter_map(Value::as_f64).filter(|t| *t >= since).count());
-    if runs >= min_runs && row["settled_at"].as_f64().is_none_or(|t| t < since) {
-        let first = row["first"].as_str().unwrap_or("not recorded");
-        let hours = window_s / 3600.0;
-        return ProbeReading::red(format!("edit-check Clippy (edit_check.clippy) is blind: {runs} runs in {hours} h and none gave a verdict on its crate. First: {first}"));
+    let hours = window_s / 3600.0;
+    let mut green = 0;
+    for (kind, said) in [("clippy", "edit_check.clippy"), ("command", "edit_check.command")] {
+        let row = &doc[kind];
+        let runs = row["unsettled"].as_array().map_or(0, |at| at.iter().filter_map(Value::as_f64).filter(|t| *t >= since).count());
+        if runs >= min_runs && row["settled_at"].as_f64().is_none_or(|t| t < since) {
+            let first = row["first"].as_str().unwrap_or("not recorded");
+            return ProbeReading::red(format!("edit-check {said} is blind: {runs} runs in {hours} h and none gave a verdict. First: {first}"));
+        }
+        green += runs;
     }
-    ProbeReading::green(format!("{runs} Clippy runs since the last verdict, inside the window"))
+    ProbeReading::green(format!("{green} edit-check runs since the last verdict, inside the window"))
 }
 
-/// Probe `dead-lead` 3-arm check over lead seats:
-/// (a) trailing failed deliveries >= `failed_bar`,
-/// (b) newest turn is an API error / StopFailure,
-/// (c) context % > `ctx_pct_bar`.
-/// A running lead whose transcript did not read leaves the probe UNKNOWN when no other lead is dead.
-pub fn probe_dead_lead(leads: &[LeadSample], failed_bar: usize, ctx_pct_bar: f64) -> ProbeReading {
+/// Probe `dead-lead`: the lead seats that do not answer. It judges none itself; seat-health's last look says each one's why.
+/// A lead that look did not read leaves the probe UNKNOWN when no other lead is dead.
+pub fn probe_dead_lead(leads: &[LeadSample]) -> ProbeReading {
     if leads.is_empty() {
         return ProbeReading::unknown("not read: no lead seats registered");
     }
-    let mut findings = Vec::new();
-    for lead in leads {
-        let mut arms = Vec::new();
-        if lead.trailing_failed_deliveries >= failed_bar {
-            arms.push(format!("{} failed deliveries", lead.trailing_failed_deliveries));
-        }
-        if lead.newest_api_error {
-            arms.push("newest turn API error".into());
-        }
-        if let Some(pct) = lead.context_pct {
-            if pct > ctx_pct_bar {
-                arms.push(format!("context {:.0}% > {:.0}%", pct, ctx_pct_bar));
-            }
-        }
-        if !arms.is_empty() {
-            let action = match &lead.rewind_path {
-                Some(p) => format!("fold relaunch from {}", p.display()),
-                None => format!("fleet seat eclo {} --dry-run", lead.seat),
-            };
-            findings.push(format!("{} ({}) -> {action}", lead.seat, arms.join(", ")));
-        }
-    }
+    let findings: Vec<String> = leads.iter().filter_map(|lead| {
+        let why = lead.why_no_answer.as_ref().filter(|why| !why.is_empty())?;
+        let action = match &lead.rewind_path {
+            Some(p) => format!("fold relaunch from {}", p.display()),
+            None => format!("fleet seat eclo {} --dry-run", lead.seat),
+        };
+        Some(format!("{} ({}) -> {action}", lead.seat, why.join(", ")))
+    }).collect();
     if !findings.is_empty() {
         return ProbeReading::red(findings.join("; "));
     }
-    let unread: Vec<String> = leads.iter().filter_map(|l| Some(format!("{}: {}", l.seat, l.unread.as_deref()?))).collect();
+    let unread: Vec<&str> = leads.iter().filter(|l| l.why_no_answer.is_none()).map(|l| l.seat.as_str()).collect();
     if unread.is_empty() {
         ProbeReading::green(format!("{} lead seat(s) healthy", leads.len()))
     } else {
-        ProbeReading::unknown(format!("not read: {}", unread.join("; ")))
+        ProbeReading::unknown(format!("not read by seat-health yet: {}", unread.join(", ")))
     }
 }
 
@@ -1928,8 +1885,6 @@ fn load_seat_record_map(
         candidates.push(sr.join("seats").join(format!("{seat}.json")));
     }
     candidates.push(global.join("fleetd-front").join("seats").join(format!("{seat}.json")));
-    candidates.push(global.join("seats").join(format!("{seat}.json")));
-    candidates.push(global.join("seats").join(seat).join("record.json"));
     for p in candidates {
         if let Ok(bytes) = read_regular(&p) {
             if let Ok(Value::Object(rec)) = serde_json::from_slice::<Value>(&bytes) {
@@ -1986,6 +1941,8 @@ pub(crate) fn filter_active_hook_homes_with_records(
     out
 }
 
+/// Discover active seat records in the live register (`<state_root>/seats/*.json`,
+/// `<global>/fleetd-front/seats/*.json`), validated through a bounded stat-keyed cache (zero JSON file reads when unchanged).
 pub(crate) fn discover_active_seat_records(
     fleet_global: &Path,
     front_state_root: Option<&Path>,
@@ -1998,7 +1955,6 @@ pub(crate) fn discover_active_seat_records(
     if !flat_dirs.contains(&default_front_seats) {
         flat_dirs.push(default_front_seats);
     }
-    flat_dirs.push(fleet_global.join("seats"));
     let archive_dir = fleet_global.join(".state").join("seat-archive");
 
     let mut dir_stamps: Vec<(PathBuf, Option<FileStamp>)> =
@@ -2042,17 +1998,12 @@ pub(crate) fn discover_active_seat_records(
                     continue;
                 }
                 items.push((stem.to_string(), path));
-            } else if path.is_dir() {
-                items.push((entry.file_name().to_string_lossy().into_owned(), path.join("record.json")));
             }
         }
-        // Match load_seat_record_map: try flat records before nested fallbacks.
-        items.sort_by_key(|(_, path)| path.parent() != Some(dir.as_path()));
         for (seat, rec_path) in items {
             if seen_seats.contains(&seat) {
                 continue;
             }
-            // Creating a nested record does not change the flat directory stamp.
             let stamp = path_stamp(&rec_path);
             file_stamps.push((rec_path.clone(), stamp));
             if stamp.is_none() {
@@ -2515,739 +2466,6 @@ pub fn restart_residents_systemd(_timeout: Duration) -> Result<String, String> {
     Err("no repair connected: systemd user restart unsupported on this OS".into())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BoardFinding {
-    pub id: String,
-    pub kind: String,
-    pub owner: Option<String>,
-    pub owner_rested: bool,
-    pub owner_recorded: bool,
-    pub summary: String,
-}
-
-pub const BOARD_OWNERS_SETTING: &str = fleetd_infra::duties::SETTING;
-
-fn merge_board_owners(board: &Value, setting_owners: &BTreeMap<String, String>) -> BTreeMap<String, String> {
-    let mut out = fleetd_infra::duties::parse(board.get("board_owners").and_then(|v| v.get("owners")));
-    for (k, v) in setting_owners {
-        out.insert(k.clone(), v.clone());
-    }
-    out
-}
-
-fn section_linked_gate(section: &str) -> Option<&'static str> {
-    match section {
-        "resident" => Some("3"),
-        "ledger_check" => Some("4"),
-        "console_pass" => Some("8"),
-        "export" | "naive_review" => Some("9"),
-        "reboot_acceptance" | "vm_boot" | "node_drain" | "seat_culture" => Some("10"),
-        _ => None,
-    }
-}
-
-fn lookup_owner_candidates(owners: &BTreeMap<String, String>, candidates: &[String]) -> Option<String> {
-    for key in candidates {
-        if let Some(seat) = owners.get(&key.to_ascii_lowercase()) {
-            return Some(seat.clone());
-        }
-    }
-    None
-}
-
-fn lookup_gate_setting_owner(owners: &BTreeMap<String, String>, gate_num: &str) -> Option<String> {
-    let g = gate_num.trim().to_ascii_lowercase();
-    lookup_owner_candidates(owners, &[format!("gate:{g}"), format!("gate {g}"), g])
-}
-
-fn lookup_tip_setting_owner(owners: &BTreeMap<String, String>, gate_num: &str, tid: &str) -> Option<String> {
-    let g = gate_num.trim().to_ascii_lowercase();
-    let tip_lc = tid.trim().to_ascii_lowercase();
-    if !tip_lc.is_empty() {
-        if let Some(seat) = lookup_owner_candidates(
-            owners,
-            &[format!("gate:{g}:tip:{tip_lc}:rested-owner"), format!("gate:{g}:tip:{tip_lc}")],
-        ) {
-            return Some(seat);
-        }
-        let prefix = format!("gate:{g}:tip:");
-        for (k, seat) in owners {
-            let Some(rest) = k.strip_prefix(&prefix) else { continue };
-            let cand = rest.strip_suffix(":rested-owner").unwrap_or(rest);
-            if cand.len() >= 7 && (tip_lc.starts_with(cand) || cand.starts_with(&tip_lc)) {
-                return Some(seat.clone());
-            }
-        }
-    }
-    lookup_gate_setting_owner(owners, gate_num)
-}
-
-fn item_owner_is_recorded(v: &Value) -> bool {
-    v.get("owner_source").and_then(Value::as_str) == Some(BOARD_OWNERS_SETTING)
-}
-
-fn resolve_finding_owner(
-    item: &Value,
-    setting_owner: Option<String>,
-    inherited: Option<(&str, bool, bool)>,
-    is_rested: &dyn Fn(&str) -> Option<bool>,
-) -> (Option<String>, bool, bool) {
-    let item_owner = opt_board_owner(item);
-    if let Some(seat) = setting_owner {
-        let same = item_owner.as_deref() == Some(seat.as_str());
-        let rested = (same && is_marked_rested(item)) || is_rested(&seat) == Some(true);
-        return (Some(seat), rested, true);
-    }
-    if let Some(seat) = item_owner {
-        let recorded = item_owner_is_recorded(item);
-        let rested = is_marked_rested(item) || is_rested(&seat) == Some(true);
-        return (Some(seat), rested, recorded);
-    }
-    if let Some((inh_owner, inh_rested, inh_recorded)) = inherited {
-        let rested = inh_rested || is_marked_rested(item) || is_rested(inh_owner) == Some(true);
-        return (Some(inh_owner.to_string()), rested, inh_recorded);
-    }
-    (None, false, false)
-}
-
-fn opt_board_owner(v: &Value) -> Option<String> {
-    seat_word(v.get("owner")?.as_str()?)
-}
-
-fn is_marked_rested(v: &Value) -> bool {
-    if v.get("rested").and_then(Value::as_bool) == Some(true)
-        || v.get("owner_rested").and_then(Value::as_bool) == Some(true)
-    {
-        return true;
-    }
-    for key in ["state", "status", "verdict"] {
-        if let Some(s) = v.get(key).and_then(Value::as_str) {
-            if s.eq_ignore_ascii_case("rested") || s.eq_ignore_ascii_case("rested-owner") {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn bad_verdict_of(v: &Value) -> Option<&'static str> {
-    for key in ["verdict", "status", "state"] {
-        if let Some(s) = v.get(key).and_then(Value::as_str) {
-            let up = s.trim().to_ascii_uppercase();
-            if up == "FAIL" {
-                return Some("FAIL");
-            }
-            if up == "DISAGREE" {
-                return Some("DISAGREE");
-            }
-            if up == "UNKNOWN" {
-                return Some("UNKNOWN");
-            }
-        }
-    }
-    None
-}
-
-fn board_why_snippet(v: &Value) -> String {
-    for key in ["why", "detail", "summary", "reason"] {
-        if let Some(s) = v.get(key).and_then(Value::as_str) {
-            let t = s.trim();
-            if !t.is_empty() {
-                return t.chars().take(160).collect();
-            }
-        }
-    }
-    String::new()
-}
-
-fn push_finding(out: &mut Vec<BoardFinding>, seen: &mut BTreeSet<String>, f: BoardFinding) {
-    if seen.insert(f.id.clone()) {
-        out.push(f);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn push_generic_lines(
-    items: &[Value],
-    prefix: &str,
-    default_owner: Option<&str>,
-    default_owner_rested: bool,
-    default_owner_recorded: bool,
-    owners: &BTreeMap<String, String>,
-    is_rested: &dyn Fn(&str) -> Option<bool>,
-    out: &mut Vec<BoardFinding>,
-    seen: &mut BTreeSet<String>,
-) {
-    for (idx, item) in items.iter().enumerate() {
-        let Some(obj) = item.as_object() else { continue };
-        let label = obj
-            .get("id")
-            .or_else(|| obj.get("name"))
-            .or_else(|| obj.get("label"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("line-{idx}"));
-        let slug = board_owner_slug(&label);
-        let why = board_why_snippet(item);
-        let inherited = default_owner.map(|o| (o, default_owner_rested, default_owner_recorded));
-        if let Some(kind) = bad_verdict_of(item) {
-            let finding_id = format!("{prefix}:{label}:{kind}");
-            let setting_owner = lookup_owner_candidates(
-                owners,
-                &[
-                    finding_id.clone(),
-                    format!("{prefix}:{label}"),
-                    format!("{prefix}:{slug}"),
-                    label.clone(),
-                    slug,
-                ],
-            );
-            let (owner, owner_rested, owner_recorded) =
-                resolve_finding_owner(item, setting_owner, inherited, is_rested);
-            let summary = if why.is_empty() {
-                format!("{prefix} {label} {kind}")
-            } else {
-                format!("{prefix} {label} {kind}: {why}")
-            };
-            push_finding(
-                out,
-                seen,
-                BoardFinding {
-                    id: finding_id,
-                    kind: kind.to_string(),
-                    owner,
-                    owner_rested,
-                    owner_recorded,
-                    summary,
-                },
-            );
-        } else {
-            let finding_id = format!("{prefix}:{label}:rested-owner");
-            let setting_owner = lookup_owner_candidates(
-                owners,
-                &[
-                    finding_id.clone(),
-                    format!("{prefix}:{label}"),
-                    format!("{prefix}:{slug}"),
-                    label.clone(),
-                    slug,
-                ],
-            );
-            let (owner, owner_rested, owner_recorded) =
-                resolve_finding_owner(item, setting_owner, inherited, is_rested);
-            if owner_rested {
-                if let Some(own) = owner {
-                    push_finding(
-                        out,
-                        seen,
-                        BoardFinding {
-                            id: finding_id,
-                            kind: "RESTED-OWNER".into(),
-                            owner: Some(own.clone()),
-                            owner_rested: true,
-                            owner_recorded,
-                            summary: format!("{prefix} {label} owner {own} is rested"),
-                        },
-                    );
-                }
-            }
-        }
-    }
-}
-
-/// Each gate reading that says ok or not ok outright, as `(gate:<n>:reading:<label>, ok)`; an UNKNOWN reading says neither.
-pub fn board_reading_oks(raw_doc: &Value) -> Vec<(String, bool)> {
-    let board = raw_doc.get("data").filter(|v| v.is_object()).unwrap_or(raw_doc);
-    let rows = board.pointer("/gates/rows").and_then(Value::as_array);
-    rows.into_iter().flatten().flat_map(|row| {
-        let gate = row.get("gate").and_then(|v| v.as_u64().map(|n| n.to_string()).or_else(|| v.as_str().map(str::to_owned)));
-        row.get("readings").and_then(Value::as_array).into_iter().flatten().filter_map(move |rd| {
-            let label = rd.get("label").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?;
-            Some((format!("gate:{}:reading:{label}", gate.as_deref()?), rd.get("ok").and_then(Value::as_bool)?))
-        })
-    }).collect()
-}
-
-/// Extract all `FAIL`, `DISAGREE`, `UNKNOWN`, and rested-owner findings from the board digest
-/// (accepts either the `/progress?format=json` `{data: ...}` envelope or the unwrapped board object),
-/// applying recorded board-line owners from `incidents.board_owners` (and any `board_owners.owners`
-/// table carried by `/progress?format=json`).
-pub fn extract_board_findings(
-    raw_doc: &Value,
-    is_rested: &dyn Fn(&str) -> Option<bool>,
-    setting_owners: &BTreeMap<String, String>,
-) -> Vec<BoardFinding> {
-    let board = raw_doc.get("data").filter(|v| v.is_object()).unwrap_or(raw_doc);
-    let mut out = Vec::new();
-    let mut seen = BTreeSet::new();
-    let Some(root) = board.as_object() else {
-        return out;
-    };
-    let owners = merge_board_owners(board, setting_owners);
-
-    // 1. Instrument section (row-count DISAGREE, per-duty DISAGREE, manifest UNKNOWN, archive_parity, lines).
-    if let Some(inst) = root.get("instrument") {
-        let inst_setting = lookup_owner_candidates(&owners, &["section:instrument".into(), "instrument".into()]);
-        let (inst_owner, inst_rested, inst_recorded) =
-            resolve_finding_owner(inst, inst_setting, None, is_rested);
-        let inst_inh = inst_owner.as_deref().map(|o| (o, inst_rested, inst_recorded));
-        if let Some(kind) = bad_verdict_of(inst) {
-            let fid = format!("instrument:{kind}");
-            let spec_setting = lookup_owner_candidates(&owners, std::slice::from_ref(&fid));
-            let (owner, owner_rested, owner_recorded) = if spec_setting.is_some() {
-                resolve_finding_owner(inst, spec_setting, inst_inh, is_rested)
-            } else {
-                (inst_owner.clone(), inst_rested, inst_recorded)
-            };
-            let why = board_why_snippet(inst);
-            let summary = if why.is_empty() {
-                format!("instrument {kind}")
-            } else {
-                format!("instrument {kind}: {why}")
-            };
-            push_finding(
-                &mut out,
-                &mut seen,
-                BoardFinding {
-                    id: fid,
-                    kind: kind.to_string(),
-                    owner,
-                    owner_rested,
-                    owner_recorded,
-                    summary,
-                },
-            );
-        } else if let Some(obj) = inst.as_object() {
-            if obj.get("agree").and_then(Value::as_bool) == Some(false) {
-                let fid = "instrument:row-count-disagree".to_string();
-                let spec_setting = lookup_owner_candidates(&owners, std::slice::from_ref(&fid));
-                let (owner, owner_rested, owner_recorded) = if spec_setting.is_some() {
-                    resolve_finding_owner(inst, spec_setting, inst_inh, is_rested)
-                } else {
-                    (inst_owner.clone(), inst_rested, inst_recorded)
-                };
-                let parsed = obj.get("rows_parsed").and_then(Value::as_u64);
-                let total = obj.get("manifest_total_rows").and_then(Value::as_u64);
-                let summary = match (parsed, total) {
-                    (Some(p), Some(t)) => {
-                        format!("instrument row count DISAGREE (rows_parsed={p}, manifest_total_rows={t})")
-                    }
-                    _ => "instrument row count DISAGREE".to_string(),
-                };
-                push_finding(
-                    &mut out,
-                    &mut seen,
-                    BoardFinding {
-                        id: fid,
-                        kind: "DISAGREE".into(),
-                        owner,
-                        owner_rested,
-                        owner_recorded,
-                        summary,
-                    },
-                );
-            }
-            if obj.get("per_duty_agree").and_then(Value::as_bool) == Some(false) {
-                let fid = "instrument:per-duty-disagree".to_string();
-                let spec_setting = lookup_owner_candidates(&owners, std::slice::from_ref(&fid));
-                let (owner, owner_rested, owner_recorded) = if spec_setting.is_some() {
-                    resolve_finding_owner(inst, spec_setting, inst_inh, is_rested)
-                } else {
-                    (inst_owner.clone(), inst_rested, inst_recorded)
-                };
-                push_finding(
-                    &mut out,
-                    &mut seen,
-                    BoardFinding {
-                        id: fid,
-                        kind: "DISAGREE".into(),
-                        owner,
-                        owner_rested,
-                        owner_recorded,
-                        summary: "instrument per-duty counts DISAGREE".into(),
-                    },
-                );
-            }
-            if let Some(why) = obj
-                .get("manifest_why")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let fid = "instrument:manifest-unknown".to_string();
-                let spec_setting = lookup_owner_candidates(&owners, std::slice::from_ref(&fid));
-                let (owner, owner_rested, owner_recorded) = if spec_setting.is_some() {
-                    resolve_finding_owner(inst, spec_setting, inst_inh, is_rested)
-                } else {
-                    (inst_owner.clone(), inst_rested, inst_recorded)
-                };
-                push_finding(
-                    &mut out,
-                    &mut seen,
-                    BoardFinding {
-                        id: fid,
-                        kind: "UNKNOWN".into(),
-                        owner,
-                        owner_rested,
-                        owner_recorded,
-                        summary: format!("instrument manifest UNKNOWN: {}", why.chars().take(160).collect::<String>()),
-                    },
-                );
-            }
-            if let Some(ap) = obj.get("archive_parity").and_then(Value::as_object) {
-                for (k, entry) in ap {
-                    if let Some(kind) = bad_verdict_of(entry) {
-                        let fid = format!("instrument:archive_parity:{k}:{kind}");
-                        let spec_setting = lookup_owner_candidates(
-                            &owners,
-                            &[fid.clone(), format!("instrument:archive_parity:{k}")],
-                        );
-                        let (e_owner, e_rested, e_recorded) =
-                            resolve_finding_owner(entry, spec_setting, inst_inh, is_rested);
-                        let why = board_why_snippet(entry);
-                        let summary = if why.is_empty() {
-                            format!("instrument archive_parity.{k} {kind}")
-                        } else {
-                            format!("instrument archive_parity.{k} {kind}: {why}")
-                        };
-                        push_finding(
-                            &mut out,
-                            &mut seen,
-                            BoardFinding {
-                                id: fid,
-                                kind: kind.to_string(),
-                                owner: e_owner,
-                                owner_rested: e_rested,
-                                owner_recorded: e_recorded,
-                                summary,
-                            },
-                        );
-                    }
-                }
-            }
-            for arr_key in ["lines", "checks"] {
-                if let Some(arr) = obj.get(arr_key).and_then(Value::as_array) {
-                    push_generic_lines(
-                        arr,
-                        "instrument",
-                        inst_owner.as_deref(),
-                        inst_rested,
-                        inst_recorded,
-                        &owners,
-                        is_rested,
-                        &mut out,
-                        &mut seen,
-                    );
-                }
-            }
-        }
-    }
-
-    // 2. Gates section: gate verdicts, failing/UNKNOWN-verdict readings, and rested tip owners.
-    if let Some(gates) = root.get("gates") {
-        if let Some(kind) = bad_verdict_of(gates) {
-            let why = board_why_snippet(gates);
-            let fid = format!("gates:{kind}");
-            let setting_owner = lookup_owner_candidates(&owners, &[fid.clone(), "gates".into()]);
-            let (owner, owner_rested, owner_recorded) =
-                resolve_finding_owner(gates, setting_owner, None, is_rested);
-            push_finding(
-                &mut out,
-                &mut seen,
-                BoardFinding {
-                    id: fid,
-                    kind: kind.to_string(),
-                    owner,
-                    owner_rested,
-                    owner_recorded,
-                    summary: if why.is_empty() {
-                        format!("gates {kind}")
-                    } else {
-                        format!("gates {kind}: {why}")
-                    },
-                },
-            );
-        } else if let Some(rows) = gates.get("rows").and_then(Value::as_array) {
-            for (idx, row) in rows.iter().enumerate() {
-                let gate_num = row
-                    .get("gate")
-                    .and_then(|v| v.as_u64().map(|n| n.to_string()).or_else(|| v.as_str().map(str::to_owned)))
-                    .unwrap_or_else(|| format!("{idx}"));
-                let gate_name = row.get("name").and_then(Value::as_str).unwrap_or("gate");
-                let gate_setting = lookup_gate_setting_owner(&owners, &gate_num);
-                let (gate_owner, gate_owner_rested, gate_owner_recorded) =
-                    resolve_finding_owner(row, gate_setting, None, is_rested);
-                let gate_inh = gate_owner
-                    .as_deref()
-                    .map(|o| (o, gate_owner_rested, gate_owner_recorded));
-                if let Some(kind) = bad_verdict_of(row) {
-                    let fid = format!("gate:{gate_num}:{kind}");
-                    let spec_setting = lookup_owner_candidates(&owners, std::slice::from_ref(&fid));
-                    let (owner, owner_rested, owner_recorded) = if spec_setting.is_some() {
-                        resolve_finding_owner(row, spec_setting, gate_inh, is_rested)
-                    } else {
-                        (gate_owner.clone(), gate_owner_rested, gate_owner_recorded)
-                    };
-                    let why = board_why_snippet(row);
-                    let summary = if why.is_empty() {
-                        format!("gate {gate_num} ({gate_name}) {kind}")
-                    } else {
-                        format!("gate {gate_num} ({gate_name}) {kind}: {why}")
-                    };
-                    push_finding(
-                        &mut out,
-                        &mut seen,
-                        BoardFinding {
-                            id: fid,
-                            kind: kind.to_string(),
-                            owner,
-                            owner_rested,
-                            owner_recorded,
-                            summary,
-                        },
-                    );
-                }
-                if let Some(readings) = row.get("readings").and_then(Value::as_array) {
-                    for (ridx, rd) in readings.iter().enumerate() {
-                        let rd_kind = if rd.get("ok").and_then(Value::as_bool) == Some(false) {
-                            Some("FAIL")
-                        } else {
-                            bad_verdict_of(rd)
-                        };
-                        let Some(kind) = rd_kind else { continue };
-                        let label = rd
-                            .get("label")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| format!("reading-{ridx}"));
-                        let slug = board_owner_slug(&label);
-                        let fid = format!("gate:{gate_num}:reading:{label}:{kind}");
-                        let rd_setting = lookup_owner_candidates(
-                            &owners,
-                            &[
-                                fid.clone(),
-                                format!("gate:{gate_num}:reading:{label}"),
-                                format!("gate:{gate_num}:reading:{slug}"),
-                                format!("gate:{gate_num}:{slug}"),
-                            ],
-                        );
-                        let (owner, owner_rested, owner_recorded) =
-                            resolve_finding_owner(rd, rd_setting, gate_inh, is_rested);
-                        let why = board_why_snippet(rd);
-                        let val = rd
-                            .get("value")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(|s| s.chars().take(120).collect::<String>());
-                        let detail = if !why.is_empty() {
-                            why
-                        } else {
-                            val.unwrap_or_default()
-                        };
-                        let summary = if detail.is_empty() {
-                            format!("gate {gate_num} reading {label} {kind}")
-                        } else {
-                            format!("gate {gate_num} reading {label} {kind}: {detail}")
-                        };
-                        push_finding(
-                            &mut out,
-                            &mut seen,
-                            BoardFinding {
-                                id: fid,
-                                kind: kind.to_string(),
-                                owner,
-                                owner_rested,
-                                owner_recorded,
-                                summary,
-                            },
-                        );
-                    }
-                }
-                if let Some(tips) = row.get("tips").and_then(Value::as_object) {
-                    for bucket in ["on_lane", "unread"] {
-                        for (tidx, tip) in tips
-                            .get(bucket)
-                            .and_then(Value::as_array)
-                            .into_iter()
-                            .flatten()
-                            .enumerate()
-                        {
-                            let tip_ref = tip
-                                .get("tip")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .trim();
-                            let tid = if tip_ref.is_empty() {
-                                format!("{bucket}-{tidx}")
-                            } else {
-                                tip_ref.to_string()
-                            };
-                            let tip_setting = lookup_tip_setting_owner(&owners, &gate_num, &tid);
-                            let (owner_opt, rested, owner_recorded) =
-                                resolve_finding_owner(tip, tip_setting, gate_inh, is_rested);
-                            let Some(owner) = owner_opt else { continue };
-                            if rested {
-                                push_finding(
-                                    &mut out,
-                                    &mut seen,
-                                    BoardFinding {
-                                        id: format!("gate:{gate_num}:tip:{tid}:rested-owner"),
-                                        kind: "RESTED-OWNER".into(),
-                                        owner: Some(owner.clone()),
-                                        owner_rested: true,
-                                        owner_recorded,
-                                        summary: format!(
-                                            "gate {gate_num} tip {tid} owner {owner} is rested"
-                                        ),
-                                    },
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // 3. Duties section (either inline `board.duties` or `<board.config.repo>/checks/budgets.json`).
-    let budgets_duties: Option<Vec<Value>> = if root.get("duties").and_then(Value::as_array).is_some() {
-        None
-    } else {
-        root.get("config")
-            .and_then(|c| c.get("repo"))
-            .and_then(Value::as_str)
-            .map(Path::new)
-            .filter(|p| !p.as_os_str().is_empty())
-            .and_then(load_budgets_duties_cached)
-    };
-    let duties_slice: &[Value] = root
-        .get("duties")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .or(budgets_duties.as_deref())
-        .unwrap_or(&[]);
-    for (idx, duty) in duties_slice.iter().enumerate() {
-        let num = duty
-            .get("duty")
-            .and_then(|v| v.as_u64().map(|n| n.to_string()).or_else(|| v.as_str().map(str::to_owned)))
-            .unwrap_or_else(|| format!("{idx}"));
-        let duty_setting = lookup_owner_candidates(
-            &owners,
-            &[format!("duty:{num}:rested-owner"), format!("duty:{num}")],
-        );
-        let (owner_opt, base_rested, owner_recorded) =
-            resolve_finding_owner(duty, duty_setting.clone(), None, is_rested);
-        let Some(owner) = owner_opt else { continue };
-        let same_as_duty = opt_board_owner(duty).as_deref() == Some(owner.as_str());
-        let rested = base_rested || (same_as_duty && duty.get("seat").is_some_and(is_marked_rested));
-        if rested {
-            let krate = duty.get("crate").and_then(Value::as_str).unwrap_or("duty");
-            push_finding(
-                &mut out,
-                &mut seen,
-                BoardFinding {
-                    id: format!("duty:{num}:rested-owner"),
-                    kind: "RESTED-OWNER".into(),
-                    owner: Some(owner.clone()),
-                    owner_rested: true,
-                    owner_recorded,
-                    summary: format!("duty {num} ({krate}) owner {owner} is rested"),
-                },
-            );
-        }
-    }
-
-    // 4. Other top-level sections with FAIL / DISAGREE / UNKNOWN verdict/state/status.
-    const HANDLED_OR_META: &[&str] = &[
-        "at",
-        "at_epoch",
-        "board_owners",
-        "config",
-        "duties",
-        "findings",
-        "gates",
-        "git",
-        "instrument",
-        "lines",
-        "main",
-        "other_duties",
-        "schema",
-    ];
-    for (key, val) in root {
-        if HANDLED_OR_META.contains(&key.as_str()) || !val.is_object() {
-            continue;
-        }
-        let slug = board_owner_slug(key);
-        let sec_setting = lookup_owner_candidates(
-            &owners,
-            &[
-                format!("section:{key}"),
-                key.clone(),
-                format!("section:{slug}"),
-                slug,
-            ],
-        )
-        .or_else(|| section_linked_gate(key).and_then(|gn| lookup_gate_setting_owner(&owners, gn)));
-        if let Some(kind) = bad_verdict_of(val) {
-            let fid = format!("section:{key}:{kind}");
-            let full_setting = lookup_owner_candidates(&owners, std::slice::from_ref(&fid)).or(sec_setting);
-            let (owner, owner_rested, owner_recorded) =
-                resolve_finding_owner(val, full_setting, None, is_rested);
-            let why = board_why_snippet(val);
-            let summary = if why.is_empty() {
-                format!("{key} {kind}")
-            } else {
-                format!("{key} {kind}: {why}")
-            };
-            push_finding(
-                &mut out,
-                &mut seen,
-                BoardFinding {
-                    id: fid,
-                    kind: kind.to_string(),
-                    owner,
-                    owner_rested,
-                    owner_recorded,
-                    summary,
-                },
-            );
-        } else {
-            let (owner, owner_rested, owner_recorded) =
-                resolve_finding_owner(val, sec_setting, None, is_rested);
-            if owner_rested {
-                if let Some(own) = owner {
-                    push_finding(
-                        &mut out,
-                        &mut seen,
-                        BoardFinding {
-                            id: format!("section:{key}:rested-owner"),
-                            kind: "RESTED-OWNER".into(),
-                            owner: Some(own.clone()),
-                            owner_rested: true,
-                            owner_recorded,
-                            summary: format!("{key} owner {own} is rested"),
-                        },
-                    );
-                }
-            }
-        }
-    }
-
-    // 5. Optional generic `lines` / `findings` arrays on the board root.
-    for arr_key in ["lines", "findings"] {
-        if let Some(arr) = root.get(arr_key).and_then(Value::as_array) {
-            push_generic_lines(arr, "board", None, false, false, &owners, is_rested, &mut out, &mut seen);
-        }
-    }
-
-    out
-}
-
 #[cfg(test)]
 mod timer_census_limit_tests {
     use super::*;
@@ -3371,14 +2589,7 @@ mod timer_census_limit_tests {
         let (t2, _) = load_release_units_cached(&rel);
         assert_eq!(t2, vec!["fleet-b.timer"], "updated routes.json must invalidate cache");
 
-        let repo = root.join("repo");
-        fs::create_dir_all(repo.join("checks")).unwrap();
-        fs::write(repo.join("checks/budgets.json"), r#"{"duties":[{"duty":1}]}"#).unwrap();
-        assert_eq!(load_budgets_duties_cached(&repo).unwrap().len(), 1);
-        fs::write(repo.join("checks/budgets.json"), r#"{"duties":[{"duty":1},{"duty":2}]}"#).unwrap();
-        assert_eq!(load_budgets_duties_cached(&repo).unwrap().len(), 2);
-
-        // Verify all three bounded incident caches are registered with fleetd_infra::heap.
+        // Verify both bounded incident caches are registered with fleetd_infra::heap.
         let names: Vec<String> = fleetd_infra::heap::registered()
             .into_iter()
             .map(|r| r.owner.to_string())
@@ -3386,7 +2597,6 @@ mod timer_census_limit_tests {
         for want in [
             "housekeeping.incidents.active_seat_records_cache",
             "housekeeping.incidents.release_units_cache",
-            "housekeeping.incidents.budgets_duties_cache",
         ] {
             assert!(
                 names.iter().any(|n| n == want),
@@ -3398,3 +2608,23 @@ mod timer_census_limit_tests {
     }
 }
 
+
+#[cfg(test)]
+mod live_register_tests {
+    use super::*;
+
+    #[test]
+    fn active_seat_records_are_the_live_register_and_no_frozen_record() {
+        let global = std::env::temp_dir().join(format!("frozen-records-incidents-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&global);
+        let (live, old) = (global.join("fleetd-front/seats"), global.join("seats"));
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(live.join("livealone.json"), r#"{"seat":"livealone"}"#).unwrap();
+        std::fs::write(old.join("frozenalone.json"), r#"{"seat":"frozenalone","session":"other"}"#).unwrap();
+        let records = discover_active_seat_records(&global, None).unwrap();
+        assert_eq!(records.keys().collect::<Vec<_>>(), ["livealone"]);
+        assert!(load_seat_record_map(&global, None, "frozenalone").is_none());
+        let _ = std::fs::remove_dir_all(&global);
+    }
+}

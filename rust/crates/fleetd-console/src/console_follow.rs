@@ -806,6 +806,7 @@ fn spawn_headless_chromium(bin: &Path, extra: &[&str]) -> Result<(BrowserGuard, 
     .stdin(Stdio::null())
     .stdout(Stdio::null())
     .stderr(Stdio::piped());
+    fleetd_infra::nofile::restore_in_child(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| {
         let _ = std::fs::remove_dir_all(&profile_dir);
         format!("spawn browser {}: {e}", bin.display())
@@ -814,15 +815,17 @@ fn spawn_headless_chromium(bin: &Path, extra: &[&str]) -> Result<(BrowserGuard, 
     let (tx, rx) = std::sync::mpsc::channel::<Option<u16>>();
     if let Some(err_stream) = stderr {
         std::thread::spawn(move || {
-            let mut found = None;
-            let reader = BufReader::new(err_stream);
-            for line in reader.lines().map_while(Result::ok) {
-                if let Some(p) = parse_ws_port_from_line(&line) {
-                    found = Some(p);
-                    break;
+            fleetd_infra::dutyio::fold("console-follow-browser", move || {
+                let mut found = None;
+                let reader = BufReader::new(err_stream);
+                for line in reader.lines().map_while(Result::ok) {
+                    if let Some(p) = parse_ws_port_from_line(&line) {
+                        found = Some(p);
+                        break;
+                    }
                 }
-            }
-            let _ = tx.send(found);
+                let _ = tx.send(found);
+            });
         });
     } else {
         let _ = tx.send(None);
@@ -859,6 +862,8 @@ struct CdpClient {
     buf: Vec<u8>,
     next_id: u64,
     mask_seq: u32,
+    /// Requests that would have written, stopped in the browser. None until `presses::hold_writes` holds them.
+    stopped: Option<BTreeMap<String, u64>>,
 }
 
 impl CdpClient {
@@ -898,7 +903,7 @@ impl CdpClient {
             return Err(format!("cdp websocket upgrade refused: {status_line}"));
         }
         buf.drain(..head_end);
-        Ok(Self { stream, buf, next_id: 1, mask_seq: 1 })
+        Ok(Self { stream, buf, next_id: 1, mask_seq: 1, stopped: None })
     }
 
     fn write_frame(&mut self, opcode: u8, payload: &[u8]) -> Result<(), String> {
@@ -1022,6 +1027,7 @@ impl CdpClient {
         let deadline = Instant::now() + timeout;
         while let Some(text) = self.recv_text(deadline)? {
             let val: Value = serde_json::from_str(&text).map_err(|e| format!("decode cdp response: {e}"))?;
+            self.answer_held(&val)?;
             if val.get("id").and_then(Value::as_u64) == Some(id) {
                 if let Some(err) = val.get("error") {
                     return Err(format!("cdp {method} error: {err}"));
@@ -1149,7 +1155,7 @@ fn open_page_with_timeout(cdp: &mut CdpClient, url: &str, timeout: Duration) -> 
     while !st.loaded && Instant::now() < deadline {
         match cdp.recv_text(deadline) {
             Ok(Some(text)) => {
-                if let Some(ev) = serde_json::from_str::<Value>(&text).ok().filter(|ev| ev.get("method").is_some()) { st.observe(&ev); }
+                if let Some(ev) = serde_json::from_str::<Value>(&text).ok().filter(|ev| ev.get("method").is_some()) { cdp.answer_held(&ev)?; st.observe(&ev); }
             }
             Ok(None) => return Err(format!("cdp closed waiting for page load ({url})")),
             Err(_) => break,
@@ -1360,7 +1366,10 @@ pub fn walk_local_with_browser(
             .ok_or_else(|| format!("no headless browser binary found for build {:?}", opts.browser_build))?;
         let (_guard, cdp_port) = spawn_headless_chromium(&bin, &[])?;
         let pages: Vec<&crate::registry::Page> = crate::registry::PAGES.iter().collect();
-        Some(cdp_walk_pages(cdp_port, port, &widths, &engine, &pages, &mut findings)?)
+        let mut walked = cdp_walk_pages(cdp_port, port, &widths, &engine, &pages, &mut findings)?;
+        let paths: Vec<&str> = pages.iter().map(|p| p.path).collect();
+        walked["presses"] = presses::press_pages(spawn_headless_chromium(&bin, &[]), port, widths.iter().copied().max().unwrap_or(1440), &paths, presses::Bound::default(), &mut findings);
+        Some(walked)
     } else {
         None
     };
@@ -1382,6 +1391,8 @@ pub fn walk_local_with_browser(
     replace_atomic(&out_dir.join("walk.json"), text.as_bytes(), ReplaceOptions { mode: 0o644 }).map_err(|e| format!("write walk.json: {e}"))?;
     Ok(doc)
 }
+
+mod presses;
 
 #[cfg(test)]
 mod browser_tests;

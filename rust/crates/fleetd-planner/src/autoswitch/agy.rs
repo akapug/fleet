@@ -620,6 +620,7 @@ impl<'a> Orca<'a> {
 
 /// A fresh usage read can take long enough for another turn to start. Do not rely on the earlier idle verdict.
 fn hold_after_proof(p: &Pass, seat: &str) -> Option<String> {
+    p.invalidate_pass_reads();
     let why = match p.seams.working(seat) {
         Ok(reason) => reason?,
         Err(e) => format!("seat activity UNKNOWN ({e})"),

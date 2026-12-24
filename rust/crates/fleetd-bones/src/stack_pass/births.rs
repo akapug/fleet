@@ -692,7 +692,7 @@ fn status(proc: &Path, pid: u64) -> Option<(String, u64, u64)> {
     Some((name, tgid, ppid))
 }
 
-fn seat_argv(proc: &Path, pid: u64) -> Option<String> {
+pub(super) fn seat_argv(proc: &Path, pid: u64) -> Option<String> {
     let raw = head(&proc.join(pid.to_string()).join("cmdline"), ARGV_MAX as u64 + 1)?;
     let line = raw
         .split('\0')

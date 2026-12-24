@@ -206,6 +206,13 @@ impl Before for Passed<'_> {
         Pass::Again
     }
 
+    /// A no that came since: then each goes alone, and this one is refused there.
+    fn expired(&self, _: &Merged) -> Result<bool, String> {
+        self.door.read_log().map_err(|e| e.0)?;
+        let Some((tip, author, family)) = self.door.book().handed.get(self.change).cloned() else { return Ok(false) };
+        Ok(self.door.noes(&tip, &author, &family).map_err(|e| e.0)?.iter().any(|held| held.counts))
+    }
+
     fn apart(&self, merged: &Merged, theirs: &BTreeSet<String>) -> bool {
         let Ok((touched, parts)) = self.seen(merged) else { return false };
         if !merged.stale.is_empty() || touched != self.made.touched || !parts.touched(theirs).is_disjoint(&touched.parts) {
@@ -786,12 +793,19 @@ impl Way<'_> {
     /// Its pass, checked with those that wait too. Alone, as before: a danger, what is no one's part, and where main is red.
     pub(super) fn pass_together(&self, merged: &Merged) -> Result<Pass, Fault> {
         let door = self.door;
-        if held(&self.place).is_some() || std::mem::take(&mut held(&self.at).alone) {
+        self.back(&merged.place, Some(&merged.paths));
+        // One with a judge of its own is asked beside its own checks.
+        if !door.project.judge.is_empty() || held(&self.place).is_some() || std::mem::take(&mut held(&self.at).alone) || self.owes_proof() {
             return Ok(self.pass_alone(merged));
         }
         let (touched, _) = self.touched(merged)?;
         let plain = touched.dangers.is_empty() && merged.stale.is_empty() && super::parts::built(&touched.parts) && !door.project.types.is_empty() && door.project.publish_after != PublishAfter::ChosenTests;
-        let Some(change) = self.change.filter(|_| door.at_once().is_some() && door.limits.together > 1 && plain && !door.book().builds.red_in(&touched.parts)) else {
+        // One that a no was said of is checked alone, where it is heard.
+        let no = match self.change {
+            Some(c) => !door.noes(&c.tip, &c.author, &c.author_family)?.is_empty(),
+            None => false,
+        };
+        let Some(change) = self.change.filter(|_| door.at_once().is_some() && door.limits.together > 1 && plain && !no && !door.book().builds.red_in(&touched.parts)) else {
             return Ok(self.pass_alone(merged));
         };
         if let Some((old, _)) = held(&self.at).passed.take() {

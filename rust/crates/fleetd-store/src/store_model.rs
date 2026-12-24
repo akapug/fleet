@@ -46,7 +46,6 @@ pub const STATUS_CANDIDATE: &str = "candidate";
 pub const STATUS_RETIRED: &str = "retired";
 pub const STATUS_RETRACTED: &str = "retracted";
 pub const STATUS_DELETE_ELIGIBLE: &str = "delete_eligible";
-pub const STATUS_SUPERSEDED: &str = "superseded";
 
 /// Built-in English generic keywords that alone cannot trigger a specific probe hit.
 pub const ENGLISH_GENERIC_KEYWORDS: [&str; 174] = [

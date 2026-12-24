@@ -188,22 +188,7 @@ pub fn push(
         Err(e) => return failed(format!("git push did not run: {e}")),
     };
     let (tx, rx) = mpsc::channel::<String>();
-    std::thread::spawn(move || {
-        let mut stream = BufReader::new(reader);
-        let mut buf = Vec::new();
-        loop {
-            buf.clear();
-            match stream.read_until(b'\n', &mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    let line = String::from_utf8_lossy(&buf);
-                    if tx.send(line.strip_suffix('\n').unwrap_or(&line).to_owned()).is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-    });
+    spawn_line_reader(reader, tx, "land-push-read");
     let mut deadline = Instant::now() + queue.max(wall);
     let mut placed = false;
     let mut replaced = false;
@@ -256,6 +241,27 @@ pub fn push(
         let _ = child.wait();
     }
     Pushed { code, lines, expired }
+}
+
+pub(crate) fn spawn_line_reader(reader: std::io::PipeReader, tx: mpsc::Sender<String>, name: &'static str) {
+    std::thread::spawn(move || {
+        fleetd_infra::dutyio::fold(name, move || {
+            let mut stream = BufReader::new(reader);
+            let mut buf = Vec::new();
+            loop {
+                buf.clear();
+                match stream.read_until(b'\n', &mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let line = String::from_utf8_lossy(&buf);
+                        if tx.send(line.strip_suffix('\n').unwrap_or(&line).to_owned()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    });
 }
 
 /// A long-lived git process answering one request per line on its stdin.

@@ -37,6 +37,28 @@ pub struct Offer {
     pub id: String,
     pub dm: bool,
     pub meld: bool,
+    pub owner_line: Option<String>,
+}
+
+impl Offer {
+    /// Build an offer from a chat row; for the owner's own proven console row, carry its whole rendered delivery line.
+    pub(crate) fn from_row(settings: &crate::settings::Settings, seat: &str, row: &Map<String, Value>, room: Option<&str>) -> Option<Self> {
+        let id = row.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())?.to_owned();
+        let dm = room.is_none() || truthy(row.get("dm"));
+        let meld = !dm && (truthy(row.get("meld")) || row.get("text").and_then(Value::as_str).is_some_and(|t| t.contains("[MELD ")));
+        let owner_line = crate::wake::speaker_header(row, settings)
+            .starts_with(crate::names::OWNER_HEADER)
+            .then(|| {
+                let where_ = match room {
+                    None => " dm".to_owned(),
+                    Some("main") => String::new(),
+                    Some(r) if r.starts_with(crate::store::DM_PREFIX) => " dm".to_owned(),
+                    Some(r) => format!(" #{r}"),
+                };
+                crate::wake::delivery_line(row, &where_, seat, &[seat.to_owned()], settings)
+            });
+        Some(Self { id, dm, meld, owner_line })
+    }
 }
 
 /// What the pass asks of duty 2 to hand a seat its way back; fleetd's front binds it over the seats duty. Unbound
@@ -177,10 +199,10 @@ fn pane_offer(evidence: &Value) -> Option<(Offer, Option<String>)> {
     let row = evidence.get("newest_row").filter(|r| r.is_object())?;
     let id = row.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())?.to_owned();
     if truthy(row.get("dm")) {
-        return Some((Offer { id, dm: true, meld: false }, None));
+        return Some((Offer { id, dm: true, meld: false, owner_line: None }, None));
     }
     let room = row.get("room").and_then(Value::as_str).filter(|s| !s.is_empty())?.to_owned();
-    Some((Offer { id, dm: false, meld: truthy(row.get("meld")) }, Some(room)))
+    Some((Offer { id, dm: false, meld: truthy(row.get("meld")), owner_line: None }, Some(room)))
 }
 
 fn owed_stamps(row: &Value) -> Vec<f64> {
@@ -341,6 +363,16 @@ pub(crate) fn former_sessions(row: &Map<String, Value>, bound: &str) -> BTreeSet
         .collect()
 }
 
+fn offer_wake_line(seat: &str, row: &Offer, room: Option<&str>, arm: Option<&str>, say_read: bool) -> Option<String> {
+    match row.owner_line.as_deref() {
+        Some(whole) => Some(match arm {
+            Some(arm) => format!("{whole}; then re-arm your waiter: {arm}"),
+            None => whole.to_owned(),
+        }),
+        None => wake_line(seat, Some(&row_of(row)), room, arm, say_read),
+    }
+}
+
 impl Beacons {
     pub(crate) fn reap(&self) -> Vec<(String, Option<String>, u64)> {
         let Some(plane) = self.plane.as_deref() else {
@@ -457,7 +489,7 @@ impl Beacons {
         let record = side.record(seat)?;
         let rearm = !self.seats.guest(seat) && !self.seats.hookless(&record);
         let arm = rearm.then(|| own_arm(&self.settings, &record, seat).said());
-        let line = wake_line(seat, Some(&row_of(row)), room, arm.as_deref(), true)?;
+        let line = offer_wake_line(seat, row, room, arm.as_deref(), true)?;
         if rearm && !side.setting("chat.wake_beaconless").as_bool().unwrap_or(true) {
             return Some(("skipped", "wake disabled by chat.wake_beaconless".to_owned()));
         }
@@ -487,7 +519,7 @@ impl Beacons {
             return Some(("skipped", "only its pane wakes it, so there is no wait to re-arm".to_owned()));
         }
         let arm = own_arm(&self.settings, &record, seat).said();
-        let from_row = ask.row.and_then(|row| wake_line(seat, Some(&row_of(row)), ask.room, Some(&arm), !row.dm).map(|l| (l, Some(row.id.as_str()))));
+        let from_row = ask.row.and_then(|row| offer_wake_line(seat, row, ask.room, Some(&arm), !row.dm).map(|l| (l, Some(row.id.as_str()))));
         let (line, row_id) = from_row.unwrap_or_else(|| (ask.line.clone(), None));
         if let Some(why) = (!ask.in_turn).then(|| side.mid_turn(seat, &record)).flatten() {
             return Some(("busy", why));
@@ -761,11 +793,8 @@ impl Beacons {
         if at <= self.seen(seat).unwrap_or(0.0) {
             return None;
         }
-        let id = row.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())?.to_owned();
-        Some(match room {
-            None => ((Offer { id, dm: true, meld: false }, None), at),
-            Some(room) => ((Offer { id, dm: false, meld: truthy(row.get("meld")) }, Some(room)), at),
-        })
+        let offer = Offer::from_row(&self.settings, seat, &row, room.as_deref())?;
+        Some(((offer, room), at))
     }
 
     fn owed_offer(&self, seat: &str, row: &Value) -> Option<((Offer, Option<String>), f64)> {
@@ -773,7 +802,23 @@ impl Beacons {
         if newest <= self.seen(seat).unwrap_or(0.0) {
             return None;
         }
-        Some((pane_offer(row.get("undrained_evidence")?)?, newest))
+        let (mut offer, room) = pane_offer(row.get("undrained_evidence")?)?;
+        let room_key = room.as_deref().map(crate::store::slug).unwrap_or_else(|| crate::store::dm_room(seat));
+        let path = self.store.room_key_path(&room_key);
+        let full = match crate::span_index::read_single_row_for_display_path(&path, &offer.id) {
+            Ok(Some(Some(view))) => Some(view.row),
+            _ => crate::rows::read_checked_path(&self.store, &path)
+                .rows
+                .iter()
+                .find(|m| m.get("id").and_then(Value::as_str) == Some(offer.id.as_str()))
+                .cloned(),
+        };
+        if let Some(full) = full {
+            if let Some(rich) = Offer::from_row(&self.settings, seat, &full, room.as_deref()) {
+                offer.owner_line = rich.owner_line;
+            }
+        }
+        Some(((offer, room), newest))
     }
 
     fn rearm_pass(&self, side: &dyn PaneSide, rep: &Map<String, Value>, attendance: &Attendance, images: &BTreeMap<String, Value>) -> Vec<String> {
@@ -979,5 +1024,22 @@ pub fn py_dumps(v: &Value) -> String {
             if f.fract() == 0.0 && f.abs() < 1e16 { format!("{f:.1}") } else { format!("{f}") }
         }
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod nag_owner_tests {
+    use super::*;
+
+    // danger: login: pane wake/nag could drop proven owner console words or expand a peer row past the read pointer
+    #[test]
+    fn offer_wake_line_carries_proven_owner_whole_and_keeps_peer_pointer() {
+        let whole = format!("[fleet chat dm \u{2192} seat-a @2026-12-24T17:00:00Z] robin: {}12345678) {}NAG_2000_TAIL", crate::names::OWNER_HEADER, "n".repeat(1980));
+        let owner = Offer { id: "row1".into(), dm: true, meld: false, owner_line: Some(whole) };
+        let got = offer_wake_line("seat-a", &owner, None, Some("fleet chat wait --seat seat-a"), false).unwrap();
+        assert!(got.contains("NAG_2000_TAIL") && got.ends_with("then re-arm your waiter: fleet chat wait --seat seat-a"), "{got}");
+        let peer = Offer { id: "row2".into(), dm: true, meld: false, owner_line: None };
+        let peer_got = offer_wake_line("seat-a", &peer, None, Some("fleet chat wait --seat seat-a"), false).unwrap();
+        assert!(peer_got.contains("fleet chat read --dm") && !peer_got.contains("NAG_2000_TAIL"), "{peer_got}");
     }
 }

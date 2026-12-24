@@ -8,8 +8,7 @@ use std::process::Command;
 
 /// catalog.py `CV_ABSENT`: the sentinel `rows`/`resolve` carry when cv is not on PATH.
 pub const CV_ABSENT: &str = "cv-absent";
-/// catalog.py `CV_CLAUSE`: the one clause every cv-absent line carries.
-pub const CV_CLAUSE: &str = "cv is not installed — it installs from github.com/emberian/cv";
+pub use crate::sessions::CV_CLAUSE;
 /// defaults.d/sessions.json shipped defaults, used only if a read ever answers None.
 const DEFAULT_CV_EXE: &str = "cv";
 const DEFAULT_CV_TIMEOUT_S: f64 = 30.0;
@@ -134,6 +133,12 @@ fn cv_rows(settings: &dyn Settings, global: &Path, whole: bool) -> Rows {
     let exe = match setting_str(settings, "sessions.cv_exe", DEFAULT_CV_EXE) {
         Ok(exe) => exe,
         Err(why) => return Rows::Defer(why),
+    };
+    let exe = match crate::sessions::cv_here(&exe) {
+        Ok(Ok(program)) => program,
+        Ok(Err(why)) => return Rows::Why(why),
+        Err(crate::sessions::CvOff::Chosen) => return Rows::Why(crate::sessions::NO_CV_HERE.to_owned()),
+        Err(crate::sessions::CvOff::Absent) => return Rows::Why(CV_ABSENT.to_string()),
     };
     let bound = match setting_f64(settings, "sessions.cv_timeout_s", DEFAULT_CV_TIMEOUT_S) {
         Ok(bound) if bound.is_finite() && bound >= 0.0 => bound,

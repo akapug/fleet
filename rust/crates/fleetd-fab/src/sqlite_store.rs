@@ -15,6 +15,7 @@ use crate::store::{
     PrincipalKey, PrincipalToken, Project, Receipt, Repo, RoomDelivery, RoomGrant, StateLease, StoreSnapshot, WallSample, ATTEMPT_SEQ_KEY, REVOKED_KEY,
 };
 use crate::rows::{Before, Rows};
+use crate::run_history::RunHistory;
 use crate::{now_ms, ErrorCode, FabConfig, FabError, DEFAULT_LOCK_FILE_NAME};
 use fleetd_infra::crypto::{hex_decode_lower, hex_encode, random_bytes, sha256_hex};
 use fleetd_infra::fs::LockGuard;
@@ -63,6 +64,8 @@ pub fn prior_effect_key_for(domain_id: &str, job_id: &str) -> String {
 }
 const SCHEMA_SQL: &str = include_str!("schema16.sql");
 
+/// The `record_extras` kind of a node's tool readings (probe::kept_tools): a restarted fabd does not ask them all again.
+const NODE_TOOLS: &str = "node_tools";
 /// An additive table (see the module doc): one document per record, by kind and id, in the order they were first written.
 const RECORD_EXTRAS_SQL: &str = "CREATE TABLE IF NOT EXISTS record_extras (
     kind TEXT NOT NULL, id TEXT NOT NULL, doc TEXT NOT NULL,
@@ -155,6 +158,47 @@ impl ReceiptBounds {
     }
 }
 
+/// Settings keys for the three growing snapshot parts: witness_history, room_ops, room_deliveries.
+pub const WITNESS_HISTORY_KEEP_DAYS: &str = "store.witness_history_keep_days";
+pub const DEFAULT_WITNESS_HISTORY_KEEP_DAYS: u64 = 7;
+pub const WITNESS_HISTORY_MAX: &str = "store.witness_history_max";
+pub const DEFAULT_WITNESS_HISTORY_MAX: u64 = 1_000;
+
+pub const ROOM_OPS_KEEP_DAYS: &str = "store.room_ops_keep_days";
+pub const DEFAULT_ROOM_OPS_KEEP_DAYS: u64 = 7;
+pub const ROOM_OPS_MAX: &str = "store.room_ops_max";
+pub const DEFAULT_ROOM_OPS_MAX: u64 = 10_000;
+
+pub const ROOM_DELIVERIES_KEEP_DAYS: &str = "store.room_deliveries_keep_days";
+pub const DEFAULT_ROOM_DELIVERIES_KEEP_DAYS: u64 = 7;
+pub const ROOM_DELIVERIES_MAX: &str = "store.room_deliveries_max";
+pub const DEFAULT_ROOM_DELIVERIES_MAX: u64 = 10_000;
+
+/// The bounds on the three growing parts: witness_history, room_ops, room_deliveries.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SnapshotBounds {
+    pub witness_history_keep_ms: u64,
+    pub witness_history_max: u64,
+    pub room_ops_keep_ms: u64,
+    pub room_ops_max: u64,
+    pub room_deliveries_keep_ms: u64,
+    pub room_deliveries_max: u64,
+}
+
+impl SnapshotBounds {
+    pub fn of(config: &FabConfig) -> Self {
+        let read = |key: &str, default: u64| config.extra.get(key).and_then(Value::as_u64).unwrap_or(default);
+        Self {
+            witness_history_keep_ms: read(WITNESS_HISTORY_KEEP_DAYS, DEFAULT_WITNESS_HISTORY_KEEP_DAYS).saturating_mul(86_400_000),
+            witness_history_max: read(WITNESS_HISTORY_MAX, DEFAULT_WITNESS_HISTORY_MAX),
+            room_ops_keep_ms: read(ROOM_OPS_KEEP_DAYS, DEFAULT_ROOM_OPS_KEEP_DAYS).saturating_mul(86_400_000),
+            room_ops_max: read(ROOM_OPS_MAX, DEFAULT_ROOM_OPS_MAX),
+            room_deliveries_keep_ms: read(ROOM_DELIVERIES_KEEP_DAYS, DEFAULT_ROOM_DELIVERIES_KEEP_DAYS).saturating_mul(86_400_000),
+            room_deliveries_max: read(ROOM_DELIVERIES_MAX, DEFAULT_ROOM_DELIVERIES_MAX),
+        }
+    }
+}
+
 fn add_wall_columns(conn: &Connection) -> rusqlite::Result<()> {
     let have: Vec<String> = conn.prepare("SELECT name FROM pragma_table_info('current_wall_samples')")?
         .query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
@@ -244,8 +288,6 @@ struct Written {
     /// How many of the snapshot's room operations are written; there are only ever more.
     room_ops: usize,
     pending_ends: PendingEnds,
-    /// The wall samples as current_wall_samples holds them, oldest first.
-    walls: Vec<WallSample>,
 }
 
 impl Written {
@@ -256,7 +298,6 @@ impl Written {
             nodes: snap.nodes.clone(), state_leases: snap.state_leases.clone(), holds: snap.node_holds.clone(), red_holds: snap.red_holds.clone(), under_holds: snap.under_holds.clone(),
             bookings: snap.bookings.clone(), displaced: snap.displaced_bookings.clone(), ends: snap.booking_ends.len(), pending_ends,
             room_grants: snap.room_grants.clone(), room_ops: snap.room_ops.len(),
-            walls: snap.wall_samples.clone(),
         }
     }
 }
@@ -268,6 +309,14 @@ const EPHEMERAL_JOB_EXTRA_KEYS: &[&str] = &[
     crate::engine::PLACEMENT_MEMORY_KEY,
     "disk_reading",
     "disk_hw",
+];
+
+/// Probe-only keys on `AttemptRecord.extra` updated by write_rate::Policy::observe on every sweep; changes to these alone
+/// never rewrite the `attempts` row or its `executor_report` blob.
+const EPHEMERAL_ATTEMPT_EXTRA_KEYS: &[&str] = &[
+    crate::write_rate::CLAIM,   // "write_reserved_bps"
+    crate::write_rate::SAMPLE,  // "write_sample"
+    "write_io",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -331,6 +380,26 @@ fn job_write_plan(old: &JobRecord, new: &JobRecord) -> JobWritePlan {
     JobWritePlan::Full
 }
 
+fn attempt_non_extra_eq(a: &AttemptRecord, b: &AttemptRecord) -> bool {
+    let AttemptRecord {
+        attempt_id, job_id, attempt_num, host, cores, state, exit_code, reason,
+        log_path, started_ms, finished_ms, extra: _,
+    } = a;
+    attempt_id == &b.attempt_id && job_id == &b.job_id && attempt_num == &b.attempt_num && host == &b.host
+        && cores == &b.cores && state == &b.state && exit_code == &b.exit_code && reason == &b.reason
+        && log_path == &b.log_path && started_ms == &b.started_ms && finished_ms == &b.finished_ms
+}
+
+fn attempt_write_plan(old: &AttemptRecord, new: &AttemptRecord) -> JobWritePlan {
+    if !attempt_non_extra_eq(old, new) {
+        return JobWritePlan::Full;
+    }
+    if extra_eq_ignoring(&old.extra, &new.extra, EPHEMERAL_ATTEMPT_EXTRA_KEYS) {
+        return JobWritePlan::Skip;
+    }
+    JobWritePlan::Full
+}
+
 fn node_persisted_row(n: &NodeRecord, now: i64) -> (String, String, String, i64, i64, i64) {
     let executor = n.executor.clone().unwrap_or_else(|| "local".to_owned());
     let boot = n.extra.get("boot_id").and_then(Value::as_str).unwrap_or("").to_owned();
@@ -343,13 +412,15 @@ fn node_persisted_row(n: &NodeRecord, now: i64) -> (String, String, String, i64,
     (executor, n.host.clone(), boot, fence, secs(n.last_seen_ms), down)
 }
 
+fn tools_asked_since(p: &NodeRecord, n: &NodeRecord) -> bool { p.extra.get(crate::probe::TOOLS_READ) != n.extra.get(crate::probe::TOOLS_READ) }
+
 fn node_write_needed(change: &Change<'_, NodeRecord>, now: i64) -> bool {
     match change {
         Change::Gone(_) => true,
         Change::Put(prev, n) => {
             let cur = node_persisted_row(n, now);
             !prev.is_some_and(|p| {
-                if crate::probe::unreachable(p) != crate::probe::unreachable(n) { return false; }
+                if crate::probe::unreachable(p) != crate::probe::unreachable(n) || tools_asked_since(p, n) { return false; }
                 let p = node_persisted_row(p, now);
                 (&p.0, &p.1, &p.2, p.3, p.5) == (&cur.0, &cur.1, &cur.2, cur.3, cur.5)
             })
@@ -489,6 +560,8 @@ pub struct SqliteStore {
     receipts_held: u64,
     receipt_due: Option<String>,
     finished: FinishedWindow,
+    /// The three growing parts: witness_history, room_ops, room_deliveries.
+    snapshot_bounds: SnapshotBounds,
 }
 
 fn connect(path: &Path, create: bool) -> Result<Connection, FabError> {
@@ -606,7 +679,8 @@ impl SqliteStore {
         load_walls(&conn, &mut snapshot).map_err(|e| refused(format!("the {CURRENT_WALL_SAMPLES_TABLE} rows of {} do not read: {e}", db_path.display())))?;
         let written = Written::of(&snapshot, pending_ends);
         let (jobs_written, attempts_written) = (Digests::of(&mut snapshot.jobs)?, Digests::of(&mut snapshot.attempts)?);
-        Ok(Self { conn, _lock: lock, held_epoch, held_instance, snapshot, written, jobs_written, attempts_written, root: root.clone(), receipt_bounds, receipts_held, receipt_due: None, finished })
+        let snapshot_bounds = SnapshotBounds::of(config);
+        Ok(Self { conn, _lock: lock, held_epoch, held_instance, snapshot, written, jobs_written, attempts_written, root: root.clone(), receipt_bounds, receipts_held, receipt_due: None, finished, snapshot_bounds })
     }
 
     fn check_fence(conn: &Connection, epoch: u64, instance: &str) -> Result<(), FabError> {
@@ -677,7 +751,7 @@ impl SqliteStore {
             if let Some(last) = attempt { s.extra.insert(attempt_key(i), last.clone()); }
             else { s.extra.remove(&attempt_key(i)); }
         }
-        s.wall_samples = w.walls.clone();
+        s.wall_samples.put_back();
     }
 }
 
@@ -820,6 +894,7 @@ fn load_extras(conn: &Connection, snap: &mut StoreSnapshot) -> Result<(), String
             "project" => if let Some(p) = snap.projects.get_mut(&id) { (p.description, p.created_ms) = (text("description"), created_ms); },
             "repo" => if let Some(r) = snap.repos.get_mut(&id) { (r.default_branch, r.created_ms) = (text("default_branch"), created_ms); },
             "grant" => if let Some(g) = grants.get_mut(&id) { (g.shared, g.granted_by, g.created_ms) = (doc["shared"] == true, text("granted_by"), created_ms); },
+            NODE_TOOLS => if let Some(n) = snap.nodes.get_mut(&id) { crate::probe::restore_tools(n, doc); },
             "room_grant" => snap.room_grants.push(serde_json::from_value(doc).map_err(bad)?),
             "room_op" => snap.room_ops.push(serde_json::from_value(doc).map_err(bad)?),
             "room_post" => { posts.insert(id.clone(), serde_json::from_value(doc).map_err(bad)?); }
@@ -835,26 +910,19 @@ const PRIOR_VERBATIM_HOLDS: [&str; 3] = [PRIOR_MAINT_PREFIX, "node-reboot:", "no
 const PRIOR_HOLD_NO_END: i64 = 253_402_300_799;
 
 fn load_walls(conn: &Connection, snap: &mut StoreSnapshot) -> rusqlite::Result<()> {
-    let mut st = conn.prepare("SELECT host, project, repo, kind, actual_ms, expected_ms, finished_ms, family, cores, used_cores, memory_bytes FROM current_wall_samples ORDER BY seq")?;
+    let mut st = conn.prepare("SELECT host, project, repo, kind, actual_ms, expected_ms, finished_ms, family, cores, used_cores, memory_bytes, seq FROM current_wall_samples ORDER BY seq")?;
     let rows = st.query_map([], |r| {
         let unsigned = |v: i64| u64::try_from(v).unwrap_or(0);
-        Ok(WallSample {
+        Ok((unsigned(r.get(11)?), WallSample {
             host: r.get(0)?, project: r.get(1)?, repo: r.get(2)?, kind: r.get(3)?,
             actual_ms: unsigned(r.get(4)?), expected_ms: r.get::<_, Option<i64>>(5)?.map(unsigned), finished_ms: unsigned(r.get(6)?),
             family: r.get(7)?, cores: r.get::<_, Option<i64>>(8)?.and_then(|c| u32::try_from(c).ok()).filter(|&c| c > 0),
             used_cores: r.get::<_, Option<f64>>(9)?.filter(|u| u.is_finite() && *u >= 0.0),
             memory_bytes: r.get::<_, Option<i64>>(10)?.and_then(|b| u64::try_from(b).ok()).filter(|&b| b > 0),
-        })
+        }))
     })?;
-    snap.wall_samples = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    snap.wall_samples = RunHistory::stored(rows.collect::<rusqlite::Result<Vec<_>>>()?);
     Ok(())
-}
-
-/// How the snapshot's walls follow the rows: (the oldest rows gone, the walls to append). The snapshot only appends
-/// and drops its oldest (JobEngine::record_wall_sample), so this is the rows' tail and the new walls; any other change
-/// reads as every row gone and every wall new.
-fn wall_delta<'a>(was: &[WallSample], now: &'a [WallSample]) -> (usize, &'a [WallSample]) {
-    (0..was.len()).find_map(|gone| now.starts_with(&was[gone..]).then(|| (gone, &now[was.len() - gone..]))).unwrap_or((was.len(), now))
 }
 
 fn executor_of(host: &str, snap: &StoreSnapshot, w: &Written) -> String {
@@ -1760,8 +1828,12 @@ impl Tx<'_> {
             Change::Gone(n) => {
                 let (executor, host, ..) = node_persisted_row(n, self.now);
                 self.exec("DELETE FROM nodes WHERE executor_id=? AND node_id=?", params![executor, host])?;
+                self.exec("DELETE FROM record_extras WHERE kind=? AND id=?", params![NODE_TOOLS, n.host])?;
             }
             Change::Put(prev, n) => {
+                if prev.map_or(n.extra.contains_key(crate::probe::TOOLS_READ), |p| tools_asked_since(p, n)) {
+                    self.keep(NODE_TOOLS, &n.host, &crate::probe::kept_tools(n))?;
+                }
                 let now = node_persisted_row(n, self.now);
                 let refused = crate::probe::unreachable(n);
                 if let Some(old) = prev.filter(|p| crate::probe::unreachable(p) && (!refused || p.executor != n.executor)) {
@@ -1871,14 +1943,12 @@ impl Tx<'_> {
         Ok(())
     }
 
-    fn walls(&self, gone: usize, new: &[WallSample]) -> Result<(), FabError> {
+    fn walls(&self, gone: &[u64], new: &[(u64, &WallSample)]) -> Result<(), FabError> {
         let int = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
-        if gone > 0 {
-            self.exec("DELETE FROM current_wall_samples WHERE seq IN (SELECT seq FROM current_wall_samples ORDER BY seq LIMIT ?)", params![int(gone as u64)])?;
-        }
-        for s in new {
-            self.exec("INSERT INTO current_wall_samples (host, project, repo, kind, actual_ms, expected_ms, finished_ms, family, cores, used_cores, memory_bytes) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                params![s.host, s.project, s.repo, s.kind, int(s.actual_ms.max(1)), s.expected_ms.filter(|&e| e > 0).map(int), int(s.finished_ms),
+        for seq in gone { self.exec("DELETE FROM current_wall_samples WHERE seq=?", params![int(*seq)])?; }
+        for (seq, s) in new {
+            self.exec("INSERT INTO current_wall_samples (seq, host, project, repo, kind, actual_ms, expected_ms, finished_ms, family, cores, used_cores, memory_bytes) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                params![int(*seq), s.host, s.project, s.repo, s.kind, int(s.actual_ms.max(1)), s.expected_ms.filter(|&e| e > 0).map(int), int(s.finished_ms),
                     s.family, s.cores.filter(|&c| c > 0).map(i64::from), s.used_cores.filter(|u| u.is_finite() && *u >= 0.0),
                     s.memory_bytes.filter(|&b| b > 0).map(int)])?;
         }
@@ -2433,6 +2503,11 @@ impl FabStore for SqliteStore {
         }
         let posts_before = self.snapshot.room_deliveries.take_before();
         let (jobs_before, attempts_before) = (self.snapshot.jobs.take_before(), self.snapshot.attempts.take_before());
+        // Prune the three growing parts: witness_history, room_ops, room_deliveries.
+        let bounds = self.snapshot_bounds;
+        self.snapshot.prune_witness_history(bounds.witness_history_keep_ms, bounds.witness_history_max);
+        self.snapshot.prune_room_ops(bounds.room_ops_keep_ms, bounds.room_ops_max);
+        self.snapshot.prune_room_deliveries(bounds.room_deliveries_keep_ms, bounds.room_deliveries_max);
         let same_grants = self.snapshot.grants.len() == self.written.grants.len() && self.snapshot.grants.iter().all(|g| self.written.grants.get(&g.id) == Some(g));
         let grants: Option<BTreeMap<String, Grant>> = (!same_grants).then(|| self.snapshot.grants.iter().map(|g| (g.id.clone(), g.clone())).collect());
         let (snap, w) = (&self.snapshot, &self.written);
@@ -2459,6 +2534,10 @@ impl FabStore for SqliteStore {
             Change::Put(Some(old), new) => job_write_plan(old, new) != JobWritePlan::Skip,
             _ => true,
         }).collect();
+        let db_attempts: Vec<_> = attempts.into_iter().filter(|(_, c)| match c {
+            Change::Put(Some(old), new) => attempt_write_plan(old, new) != JobWritePlan::Skip,
+            _ => true,
+        }).collect();
         let db_nodes: Vec<_> = nodes.into_iter().filter(|(_, c)| node_write_needed(c, now)).collect();
         let ends: Vec<BookingEndRecord> = snap.booking_ends.get(w.ends..).map(<[_]>::to_vec).unwrap_or_default();
         let mut new_pending = PendingEnds::new();
@@ -2467,7 +2546,7 @@ impl FabStore for SqliteStore {
             (last.as_ref() != Some(attempt) || snap.booking_ends[i].notice != "pending")
                 .then(|| (i, *seq, attempt.clone(), snap.booking_ends[i].notice.clone()))
         }).collect();
-        let (walls_gone, walls_new) = wall_delta(&w.walls, &snap.wall_samples);
+        let (walls_gone, walls_new) = snap.wall_samples.unwritten();
         let room_grants: Vec<&RoomGrant> = snap.room_grants.iter().enumerate().filter(|&(i, g)| w.room_grants.get(i) != Some(g)).map(|(_, g)| g).collect();
         let room_ops = snap.room_ops.get(w.room_ops..).unwrap_or_default();
         let posts = changes_among(&posts_before, &snap.room_deliveries);
@@ -2479,7 +2558,7 @@ impl FabStore for SqliteStore {
             && repos.is_empty()
             && grant_changes.is_empty()
             && db_jobs.is_empty()
-            && attempts.is_empty()
+            && db_attempts.is_empty()
             && db_nodes.is_empty()
             && leases.is_empty()
             && hold_hosts.is_empty()
@@ -2487,7 +2566,7 @@ impl FabStore for SqliteStore {
             && under_hosts.is_empty()
             && ends.is_empty()
             && notices.is_empty()
-            && walls_gone == 0
+            && walls_gone.is_empty()
             && walls_new.is_empty()
             && room_grants.is_empty()
             && room_ops.is_empty()
@@ -2509,7 +2588,7 @@ impl FabStore for SqliteStore {
             grant_changes.into_iter().try_for_each(|(_, c)| tx.grant(c))?;
             db_nodes.into_iter().try_for_each(|(_, c)| tx.node(c))?;
             db_jobs.into_iter().try_for_each(|(_, c)| tx.job(c, &mut cancelled))?;
-            attempts.into_iter().try_for_each(|(_, c)| tx.attempt(c))?;
+            db_attempts.into_iter().try_for_each(|(_, c)| tx.attempt(c))?;
             leases.into_iter().try_for_each(|(_, c)| tx.lease(c))?;
             for host in &hold_hosts {
                 let executor = executor_of(host, snap, w);
@@ -2531,7 +2610,7 @@ impl FabStore for SqliteStore {
                     params![state, attempt["notice_at"].as_i64(), attempt["notice_note"].as_str(), seq])?;
                 if n != 1 { return Err(FabError::internal("booking end notice no longer pending")); }
             }
-            tx.walls(walls_gone, walls_new)?;
+            tx.walls(&walls_gone, &walls_new)?;
             for g in room_grants { tx.keep("room_grant", &g.grant_id, &json!(g))?; }
             for op in room_ops { tx.keep("room_op", &op.op_id, &json!(op))?; }
             for (op_id, change) in posts {
@@ -2576,7 +2655,7 @@ impl FabStore for SqliteStore {
             else { self.written.pending_ends.remove(&i); }
         }
         self.written.pending_ends.append(&mut new_pending);
-        self.written.walls.clone_from(&self.snapshot.wall_samples);
+        self.snapshot.wall_samples.written();
         self.receipts_held = receipts_held;
         let gone = self.finished.past(&self.snapshot.jobs, now_ms());
         if !gone.is_empty() {
@@ -3400,6 +3479,45 @@ mod perf_cure_tests {
             "attempt_project must search jobs by PK: {proj_plan:?}");
         assert!(!proj_plan.iter().any(|p| p.contains("SCAN jobs") || p.contains("SCAN j")),
             "attempt_project must not scan jobs: {proj_plan:?}");
+    }
+
+    /// An attempt whose executor_report differs only in probe-only fields writes no row: EPHEMERAL_ATTEMPT_EXTRA_KEYS
+    /// filters write_reserved_bps, write_sample and write_io at attempt_write_plan; the executor_report blob carries extra.
+    #[test]
+    fn attempt_differing_only_in_probe_fields_writes_no_row() {
+        let root = temp_root("probe-only-attempt");
+        let mut store = seed_store(&root.0);
+        let reader = Connection::open_with_flags(
+            root.0.join("fabd.sqlite3"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ).unwrap();
+        let mut job = sample_job("job_run");
+        job.state = JobState::Running;
+        job.assigned_host = Some("box-a".to_owned());
+        store.snapshot_mut().jobs.insert("job_run".to_owned(), job);
+        store.snapshot_mut().attempts.insert("att_1".to_owned(), AttemptRecord {
+            attempt_id: "att_1".to_owned(), job_id: "job_run".to_owned(), attempt_num: 1, host: "box-a".to_owned(),
+            cores: 2, state: JobState::Running, exit_code: None, reason: None, log_path: None,
+            started_ms: 10_000, finished_ms: None, extra: BTreeMap::from([("project".to_owned(), json!("prj_demo"))]),
+        });
+        store.commit().unwrap();
+        let v0 = data_version(&reader);
+
+        // write_rate::Policy::observe updates these three on every sweep; changing them alone writes no row.
+        for (key, val) in [
+            (crate::write_rate::CLAIM.to_owned(), json!(4_000_000)),
+            (crate::write_rate::SAMPLE.to_owned(), json!({"at_ms": 11_000, "bps": 1000})),
+            ("write_io".to_owned(), json!({"device": "nvme0n1", "boot": "boot-1", "time_ms": 11_000, "bytes": 4096})),
+        ] {
+            store.snapshot_mut().attempts.get_mut("att_1").unwrap().extra.insert(key, val);
+            store.commit().unwrap();
+            assert_eq!(data_version(&reader), v0, "a probe-only commit wrote to SQLite");
+        }
+
+        // A non-probe field must still write: the filter is probe-only, not a blanket skip.
+        store.snapshot_mut().attempts.get_mut("att_1").unwrap().extra.insert("placed_cores".to_owned(), json!(4));
+        store.commit().unwrap();
+        assert!(data_version(&reader) > v0, "a non-probe-only change must commit");
     }
 }
 

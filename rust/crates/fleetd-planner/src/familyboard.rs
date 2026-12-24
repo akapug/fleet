@@ -1,6 +1,5 @@
 
-use crate::capacity::{Inputs, Limit};
-use crate::familylanes::{ago, Fam};
+use crate::capacity::{Fam, Inputs, Limit};
 use crate::proxy429::Last;
 use crate::settings::Settings;
 use crate::words::State;
@@ -9,8 +8,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 const REFUSING: [u16; 2] = [401, 403];
-const HEAD: &str = "budget = fleet-wide subagent lanes, derived from its pool's pace every subagent_cap.family_lanes_derive_s \
-(override= keeps a typed N), split per project seat";
+const HEAD: &str = "budget = fleet-wide subagent lanes, split per project seat";
 
 #[derive(Clone, Debug, Default)]
 pub struct SeatFact {
@@ -45,40 +43,11 @@ fn walled(seats: &[Value]) -> Option<String> {
         "its key refuses: the last answer of {} was 401/403 (key disabled, revoked or out of credential)", refused.join(", ")))
 }
 
-fn display_family(fam: &Fam) -> String {
-    let entry = fam.derived.as_ref();
-    let provider = entry.and_then(|e| e.get("provider")).and_then(Value::as_str).filter(|p| !p.is_empty());
-    match provider {
-        Some(p) if entry.and_then(|e| e.get("pool")).and_then(Value::as_str) == Some("per-minute key") => format!("{}@{p}", fam.family),
-        _ => fam.family.clone(),
-    }
-}
-
+/// `source_text`: OVERRIDE when an active word carries `override=<who>`, else None (basis prints beside it).
 fn source_text(fam: &Fam) -> Option<String> {
-    let entry = fam.derived.clone().unwrap_or_default();
-    let e = |k: &str| entry.get(k).cloned().unwrap_or(Value::Null);
-    match fam.source {
-        "override" => Some(format!("OVERRIDE by {} (typed N wins over the derived {})", fam.override_by.as_deref().unwrap_or("None"),
-                                   if e("lanes").is_null() { "UNKNOWN".into() } else { py(&e("lanes")) })),
-        "derived" => Some(format!("derived {}", py(&e("basis")))),
-        "plan" => Some(format!("plan constant {}", py(&e("basis")))),
-        "kept" => Some(format!("kept {} from {}: UNKNOWN now ({})", py(&e("lanes")), ago(e("derived_at").as_f64(), e("at").as_f64()), py(&e("why")))),
-        _ if !entry.is_empty() => Some(format!("typed N, no derivation yet: UNKNOWN ({})", py(&e("why")))),
-        _ => None,
-    }
-}
-
-fn priority_clause(fam: &Fam) -> String {
-    let pr = &fam.priority;
-    if fam.derived.as_ref().is_none_or(Map::is_empty) || pr.mode.is_empty() { return String::new(); }
-    let top = pr.seat.as_deref().map_or_else(|| "top problem held by no split seat".into(), |s| format!("top problem {} held by {s}", pr.row.as_deref().unwrap_or("None")));
-    if pr.mode == "priority" {
-        let rest = if pr.rest.is_empty() { "none".into() } else { pr.rest.join(", ") };
-        let tail = if !pr.fresh { " (pace UNKNOWN now: no rest written or ended)" }
-            else if !pr.paced { " (no pool pace measured: their lanes are withheld, no seat is rested)" } else { "" };
-        return format!("; PRIORITY ({}): {top} first; rest owed: {rest}{tail}", pr.why);
-    }
-    format!("; even split ({}); {top}", pr.why)
+    fam.override_by.as_deref().map(|who| {
+        format!("OVERRIDE by {who} (typed N wins over the derived UNKNOWN)")
+    })
 }
 
 fn pool_of(family: &str, rooms: &[crate::pools::Pool], s: &Settings) -> Option<Value> {
@@ -139,13 +108,21 @@ pub fn rows(b: &Board) -> Vec<Value> {
             Ok(by) => (None, by.get(family).into_iter().flatten().filter(|s| !fam.weights.iter().any(|(w, _)| w == *s)).cloned().collect::<Vec<_>>()),
         };
         let register_why = live.then(|| b.inputs.register.as_ref().err().cloned()).flatten();
+        let source = if fam.state == State::Active && fam.override_by.is_some() { "override" } else { "word" };
+        let priority_why = if fam.state != State::Active {
+            format!("the budget is {}", fam.state.word())
+        } else if fam.override_by.is_some() {
+            "OVERRIDE: the typed N stands, and its split with it".to_owned()
+        } else {
+            "pace UNKNOWN: priority needs a measured pace".to_owned()
+        };
         let mut row = json!({"family": family, "word": word.map(|w| w.word.clone()), "budget": fam.budget, "basis": fam.basis,
-            "state": fam.state.word(), "source": fam.source, "source_text": source_text(fam), "word_budget": fam.word_budget,
-            "derived": fam.derived, "why": word.and_then(|w| w.why.clone()), "valid_until": word.and_then(|w| w.valid_until.clone()),
+            "state": fam.state.word(), "source": source, "source_text": source_text(fam), "word_budget": fam.budget,
+            "derived": Value::Null, "why": word.and_then(|w| w.why.clone()), "valid_until": word.and_then(|w| w.valid_until.clone()),
             "premise": null, "members": members, "members_why": if live { members_why } else { None },
             "outside": if live { outside } else { Vec::new() },
             "excluded": if live { excluded(b.inputs, fam) } else { Map::new() }, "register_why": register_why,
-            "priority": {"mode": fam.priority.mode, "why": fam.priority.why, "seat": fam.priority.seat, "row": fam.priority.row}});
+            "priority": {"mode": "even", "why": priority_why, "seat": null, "row": null}});
         let (mut running, mut queued) = (Some(0i64), Some(0i64));
         let mut seats = Vec::new();
         let shared = fam.state == State::Active && !fam.shares.is_empty();
@@ -168,9 +145,9 @@ pub fn rows(b: &Board) -> Vec<Value> {
                 "last_why": last_why}));
         }
         if !shared { (running, queued) = (None, None); }
-        let (wall, name) = (walled(&seats), display_family(fam));
+        let (wall, name) = (walled(&seats), fam.family.clone());
         let pool = match b.rooms {
-            Some(rooms) if name == *family => pool_of(family, rooms, b.settings).unwrap_or(Value::Null),
+            Some(rooms) => pool_of(family, rooms, b.settings).unwrap_or(Value::Null),
             _ => Value::Null,
         };
         let lanes = if wall.is_some() { json!(0) } else if fam.state == State::Active { json!(fam.budget) } else { Value::Null };
@@ -179,7 +156,7 @@ pub fn rows(b: &Board) -> Vec<Value> {
                 ("running", json!(running)), ("queued", json!(queued)), ("seats", json!(seats)), ("lanes", lanes),
                 ("walled", json!(wall)), ("pool", pool), ("pools_read", json!(b.rooms.is_some())),
                 ("reserve_pct", json!(crate::modes::hard_reserve(family, b.settings))), ("name", json!(name)),
-                ("priority_clause", json!(priority_clause(fam))),
+                ("priority_clause", json!("")),
             ].into_iter().map(|(k, v)| (k.into(), v)));
         }
         out.push(row);

@@ -3,6 +3,7 @@ use fleetd_chat::ackop::AskStateChange;
 use fleetd_chat::askedbefore::{self, Asker, Found};
 use fleetd_chat::owner_cards::{asker_of, canonical, first_chars, parse_body};
 use fleetd_chat::pasted::{Reader, PUNCT, RIGHT_WAY};
+use fleetd_infra::owner_wait::card_line_note;
 use super::{
     new_id, now_ts, pop_valued, py, s, say_line, sorted_rows, tail, truthy, Chat, Halt, Queues,
     OwnerNotifier, ASKS_USAGE, INBOX_POINTER, NO_CHAT,
@@ -90,6 +91,10 @@ pub(crate) fn command(
             }
             if let Err(why) = held(hold.as_deref()) {
                 return say.fail(2, &format!("fleet asks: REFUSED — {why}"));
+            }
+            // The card is headed by --do; an ask without one is drawn as its own words.
+            if let Some(note) = card_line_note(if plain[0].1.is_empty() { &text } else { &plain[0].1 }) {
+                say.err(&format!("fleet asks: {note}"));
             }
             // What he already said is read here, by the fleet, so no seat has to think of it. A match never holds the ask.
             let mut before = None;

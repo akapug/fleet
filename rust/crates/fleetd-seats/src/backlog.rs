@@ -82,6 +82,8 @@ pub struct Owed {
     pub id: Value,
     pub ts: Value,
     pub from: Value,
+    /// The row's text, so the census can ask the one classifier (`needs_act`) whether it asks an act.
+    pub text: Option<String>,
     pub dm: bool,
     pub meld: bool,
     /// Room routes are durable on this very row, in the addressees' `routed_from` caps.
@@ -96,7 +98,8 @@ impl Owed {
         let routed_to = row.get("routed_to").and_then(Value::as_str).filter(|t| !t.trim().is_empty()).map(str::to_owned);
         let caps = row.get("addressees").and_then(Value::as_array).into_iter().flatten()
             .filter_map(|c| c.get("routed_from").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(str::to_owned));
-        Owed { id: get("id"), ts: get("ts"), from: get("from"), dm: row.get("dm").is_some_and(truthy), meld: py_str(row.get("text")).contains("[MELD "),
+        Owed { id: get("id"), ts: get("ts"), from: get("from"), text: row.get("text").and_then(Value::as_str).map(str::to_owned),
+               dm: row.get("dm").is_some_and(truthy), meld: py_str(row.get("text")).contains("[MELD "),
                routed: caps.collect(), routed_to }
     }
 
@@ -348,7 +351,7 @@ impl<R: Rooms> Backlog<R> {
             };
             let (id, from, ts) = (id_str(&c.row.id), or_q(&c.row.from), or_q(&c.row.ts));
             ev.owed_at.push(at);
-            let mut owed = json!({"room": room, "id": id, "from": from, "ts": ts, "routed": c.row.routed_for(seat)});
+            let mut owed = json!({"room": room, "id": id, "from": from, "ts": ts, "text": c.row.text, "routed": c.row.routed_for(seat)});
             if let Some(to) = &c.row.routed_to {
                 owed["routed_to"] = json!(to);
             }

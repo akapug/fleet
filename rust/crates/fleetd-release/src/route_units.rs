@@ -320,9 +320,7 @@ pub fn render_route_units(
                 body,
             });
         }
-        let resident_owns_calibrate = (id == "calibrate" || row.unit == "fleet-calibrate")
-            && matches!(settings(CALIBRATE_ENABLED)?, Some(Value::Bool(true)));
-        if resident_owns_calibrate {
+        if row.unit == "fleet-calibrate" && matches!(settings(CALIBRATE_ENABLED)?, Some(Value::Bool(false))) {
             continue;
         }
         files.push(RouteUnitFile {
@@ -860,21 +858,17 @@ mod tests {
                 .find_map(|p| p["keys"].get(key)?.get("default").cloned()))
         })
         .unwrap();
-        // calibrate.enabled defaults true, so the resident clock owns fleet-calibrate (1 fewer service/timer bundle).
         assert_eq!(
             plan.files
                 .iter()
                 .filter(|f| f.kind == RouteUnitKind::Service)
                 .count(),
-            routes["timers"].as_object().unwrap().len() - 1
+            routes["timers"].as_object().unwrap().len()
         );
         assert!(text(&plan, "fleet-autoswitch.path")
             .contains("\nPathChanged=/private/user/.config/orca/claude-profiles/selected-host\n"));
         assert!(text(&plan, "fleet-upstream-watch.service")
             .contains("\nEnvironment=FLEETD_SCHEDULED=fleet-upstream-watch\n"));
-        // calibrate.enabled defaults true: fleet-calibrate bundle is yielded to the resident clock.
-        assert!(!plan.files.iter().any(|f| f.name == "fleet-calibrate.service"));
-        assert!(!plan.files.iter().any(|f| f.name == "fleet-calibrate.timer"));
     }
 
     #[test]
@@ -904,24 +898,24 @@ mod tests {
                 "corpus.timeout_s": 2400
             })
         };
-        let off_map = settings(false);
-        let plan_off = render_route_units(&routes, live(RELEASE), Path::new(HOME), |_, k| {
-            Ok(off_map.get(k).cloned())
-        }).unwrap();
-        assert!(text(&plan_off, "fleet-burndown.timer").contains("OnCalendar=*-*-* 23:45:00"));
-        assert!(text(&plan_off, "fleet-burndown.service").contains("TimeoutStartSec=500"));
-        assert!(text(&plan_off, "fleet-calibrate.timer").contains("OnUnitActiveSec=2h"));
-        assert!(text(&plan_off, "fleet-calibrate.service").contains("TimeoutStartSec=1200"));
-        assert!(text(&plan_off, "fab-console-follow.timer").contains("OnUnitActiveSec=90s"));
-        assert!(text(&plan_off, "fleet-corpus-backup.timer").contains("OnCalendar=*-*-* 01:15:00"));
-        assert!(text(&plan_off, "fleet-corpus-backup.service").contains("TimeoutStartSec=2400"));
-
         let on_map = settings(true);
         let plan_on = render_route_units(&routes, live(RELEASE), Path::new(HOME), |_, k| {
             Ok(on_map.get(k).cloned())
         }).unwrap();
-        assert!(!plan_on.files.iter().any(|f| f.name == "fleet-calibrate.service"));
-        assert!(!plan_on.files.iter().any(|f| f.name == "fleet-calibrate.timer"));
+        assert!(text(&plan_on, "fleet-burndown.timer").contains("OnCalendar=*-*-* 23:45:00"));
+        assert!(text(&plan_on, "fleet-burndown.service").contains("TimeoutStartSec=500"));
+        assert!(text(&plan_on, "fleet-calibrate.timer").contains("OnUnitActiveSec=2h"));
+        assert!(text(&plan_on, "fleet-calibrate.service").contains("TimeoutStartSec=1200"));
+        assert!(text(&plan_on, "fab-console-follow.timer").contains("OnUnitActiveSec=90s"));
+        assert!(text(&plan_on, "fleet-corpus-backup.timer").contains("OnCalendar=*-*-* 01:15:00"));
+        assert!(text(&plan_on, "fleet-corpus-backup.service").contains("TimeoutStartSec=2400"));
+
+        let off_map = settings(false);
+        let plan_off = render_route_units(&routes, live(RELEASE), Path::new(HOME), |_, k| {
+            Ok(off_map.get(k).cloned())
+        }).unwrap();
+        assert!(!plan_off.files.iter().any(|f| f.name == "fleet-calibrate.service"));
+        assert!(!plan_off.files.iter().any(|f| f.name == "fleet-calibrate.timer"));
     }
 
     #[test]

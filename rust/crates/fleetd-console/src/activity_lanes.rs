@@ -270,11 +270,11 @@ fn lanes(global: &Path, buckets: &[i64], bucket_s: i64, now: f64, colors: &BTree
 
 /// A seat's project from its register record, for a seat the ledger does not carry (stat-cached via
 /// `read_cached_bounded_bytes` so settled seat records cost 0 rchar on warm `/activity` and `/progress` refills).
-fn registered(global: &Path, state_root: &Path, seat: &str) -> Option<String> {
+fn registered(state_root: &Path, seat: &str) -> Option<String> {
     if seat.contains(['/', '\\']) || seat.starts_with('.') {
         return None;
     }
-    let bytes = read_cached_bounded_bytes(&fleetd_seats::record::record_file(global, state_root, seat), 1 << 20).ok()?;
+    let bytes = read_cached_bounded_bytes(&fleetd_seats::record::record_path(state_root, seat), 1 << 20).ok()?;
     let doc: Value = serde_json::from_slice(&bytes).ok()?;
     doc.get("project").and_then(Value::as_str).filter(|p| !p.is_empty()).map(project_name)
 }
@@ -369,7 +369,7 @@ pub(crate) fn enrich(data: &mut PageData, global: &Path, state_root: &Path) {
     for seat in doc.get("grid").and_then(Value::as_object).into_iter().flat_map(|g| g.keys()) {
         if !project_of.contains_key(seat) {
             // A seat nothing records: fleet's own if its name says so, else said to have no project.
-            let p = registered(global, state_root, seat).unwrap_or_else(|| project_name(if seat.starts_with("fleet-") { seat } else { "" }));
+            let p = registered(state_root, seat).unwrap_or_else(|| project_name(if seat.starts_with("fleet-") { seat } else { "" }));
             project_of.insert(seat.clone(), p);
         }
     }

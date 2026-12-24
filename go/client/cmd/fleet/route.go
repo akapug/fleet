@@ -490,7 +490,7 @@ var fabVerbs = map[string]bool{"fab test": true, "fab build": true, "fab run": t
 	"fab ci": true, "fab ci show": true, "fab cell status": true, "fab derive": true,
 	"fab cell": true, "fab modules": true, "fab testset": true, "fab compose": true,
 	"fab trunk": true, "fleet pr": true,
-	"fab config": true, "fab catalog": true, "fab mirror": true, "fab src": true, "fab whoami": true, "fab maint": true, "fab maint ask": true, "fab maint deny": true, "fab maint share": true, "fab maint sync": true, "fab node": true, "fab node drain": true, "fab node maintain": true, "fab node return": true, "fab node status": true, "fab node remove": true, "fab storage-matrix": true, "fab book": true, "fab gc": true, "fab disk": true, "fab wake": true, "fab want": true,
+	"fab config": true, "fab catalog": true, "fab mirror": true, "fab src": true, "fab whoami": true, "fab maint": true, "fab maint ask": true, "fab maint deny": true, "fab maint share": true, "fab maint sync": true, "fab node": true, "fab node drain": true, "fab node maintain": true, "fab node return": true, "fab node status": true, "fab node remove": true, "fab storage-matrix": true, "fab book": true, "fab gc": true, "fab wake": true, "fab want": true,
 	"fab sleep": true, "fab down": true, "fab up": true,
 	"fab scratch small": true, "fab scratch big": true, "fab scratch durable": true, "fab scratch restore": true, "fab scratch evicted": true,
 	"fab release": true, "fab release nightly run": true, "fab work peek": true,
@@ -1382,7 +1382,7 @@ func fabBound() bool {
 
 var bindHops = map[string]bool{"fab trunk": true, "fleet pr": true,
 	"fab sleep": true, "fab down": true, "fab up": true, "fab whoami": true,
-	"fab gc": true, "fab disk": true, "fab book": true, "fab wake": true, "fab want": true, "fab config": true,
+	"fab gc": true, "fab book": true, "fab wake": true, "fab want": true, "fab config": true,
 	"fab maint": true, "fab maint ask": true, "fab maint deny": true, "fab maint share": true, "fab maint sync": true,
 	"fab node": true, "fab node drain": true, "fab node maintain": true, "fab node return": true, "fab node status": true, "fab node remove": true}
 

@@ -17,6 +17,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/akapug/fleet/client/internal/envhome"
@@ -30,8 +32,8 @@ const (
 	guardUnknown  guardState = "unknown"
 )
 
-// guardHook is one door as git will run it: the file git execs, the clone's own hook it chains to ("" when it is the guard
-// itself), and the guard release that hook names.
+// guardHook is one door as git will run it: the file git execs, the first file its chain delegates to ("" when it is the
+// guard itself), and the guard release that hook names.
 type guardHook struct {
 	Door, Runs, Chained, Release string
 }
@@ -65,6 +67,12 @@ const (
 	guardBin       = "/bin/fleetd"
 	guardReleases  = "releases"
 	landDoorHeader = "# scripts/land-door-hook: the client half of fleet's land door."
+	// guardChainedVenue is the directory under the common dir a repository that owns its hooks chains the guard at
+	// (fleetd-gates commitguard install.rs CHAINED_VENUE, hookchain.py VENUE): <common>/fab-hooks.
+	guardChainedVenue = "fab-hooks"
+	// guardChainHops bounds the files one door's chain may pass through: real chains are one hop (the tracked hook to
+	// the venue guard), and a circle or a longer delegation is not a guard this verifier can name.
+	guardChainHops = 8
 )
 
 // landDoorChains are the land door hook's lines that hand every door to the clone's own hook; without both it is a hook that
@@ -150,16 +158,17 @@ func verifyGuardChain(repo string) guardVerdict {
 	if profile == "rail" {
 		doors, mark = guardRailDoors, guardRailMark
 	}
-	own := filepath.Join(common, "hooks")
-	verdict := verifyGuardDoors(doors, hooksDir, own, releases, mark)
+	verdict := verifyGuardDoors(doors, hooksDir, common, releases, mark)
 	if profile == "rail" {
-		note := verifyGuardDoors([]string{"post-commit"}, hooksDir, own, releases, mark)
+		note := verifyGuardDoors([]string{"post-commit"}, hooksDir, common, releases, mark)
 		verdict.NoteState, verdict.NoteReason = note.State, note.Reason
 	}
 	return verdict
 }
 
-func verifyGuardDoors(doors []string, hooksDir, own, releases, mark string) guardVerdict {
+func verifyGuardDoors(doors []string, hooksDir, common, releases, mark string) guardVerdict {
+	own := filepath.Join(common, "hooks")
+	chained := filepath.Join(common, guardChainedVenue)
 	var hooks []guardHook
 	for _, door := range doors {
 		hook := guardHook{Door: door, Runs: filepath.Join(hooksDir, door)}
@@ -167,29 +176,169 @@ func verifyGuardDoors(doors []string, hooksDir, own, releases, mark string) guar
 		if state != guardArmed {
 			return guardVerdict{State: state, Reason: door + ": " + why, Hooks: append(hooks, hook)}
 		}
-		if isLandDoorHook(text) {
-			hook.Chained = filepath.Join(own, door)
-			if same, err := guardSameFile(hook.Runs, hook.Chained); err != nil || same {
-				if err != nil {
-					return guardUnread(door+": "+err.Error(), append(hooks, hook))
+		// THE CHAIN is followed to the file git ends on. The land door hook hands the door to the clone's own
+		// <common>/hooks/<door>; a hook that owns its doors chains the guard where the install wrote it —
+		// <common>/fab-hooks/<door>, or the legacy <common>/hooks/<door> a chain still reads first. Each hop must reach
+		// a different runnable file, and the file the chain first reaches that runs is the one sealedGuard judges.
+		via, current := "", hook.Runs
+		for hops := 0; ; hops++ {
+			if hops == guardChainHops {
+				return guardNot(door+via+": its chain does not end within "+strconv.Itoa(guardChainHops)+" hops", append(hooks, hook))
+			}
+			var next, hopVia, self string
+			if isLandDoorHook(text) {
+				next = filepath.Join(own, door)
+				hopVia = " (chained from the land door hook)"
+				self = ": the land door hook at " + current + " chains to itself, so no guard runs"
+			} else {
+				release, sealedWhy, sealedUnknown := sealedGuard(text, door, releases, mark)
+				if sealedWhy == "" {
+					hook.Release = release
+					break
 				}
-				return guardNot(door+": the land door hook at "+hook.Runs+" chains to itself, so no guard runs", append(hooks, hook))
+				target, dead, err := guardChainTarget(text, door, own, chained, current)
+				if err != nil {
+					return guardUnread(door+via+": "+err.Error(), append(hooks, hook))
+				}
+				if target != "" {
+					next = target
+					hopVia = " (chained to " + filepath.Base(filepath.Dir(next)) + "/" + door + ")"
+					self = ": the hook at " + current + " chains to itself, so no guard runs"
+				} else if dead != "" {
+					return guardNot(door+via+": "+dead, append(hooks, hook))
+				} else {
+					hook.Release = release
+					hooks = append(hooks, hook)
+					if sealedUnknown {
+						return guardUnread(door+via+": "+sealedWhy, hooks)
+					}
+					return guardNot(door+via+": "+sealedWhy, hooks)
+				}
 			}
-			if text, state, why = readRunnableHook(hook.Chained); state != guardArmed {
-				return guardVerdict{State: state, Reason: door + " (chained from the land door hook): " + why, Hooks: append(hooks, hook)}
+			same, err := guardSameFile(current, next)
+			if err != nil {
+				return guardUnread(door+via+": "+err.Error(), append(hooks, hook))
 			}
+			if same {
+				return guardNot(door+via+self, append(hooks, hook))
+			}
+			if hook.Chained == "" {
+				hook.Chained = next
+			}
+			text, state, why = readRunnableHook(next)
+			if state != guardArmed {
+				return guardVerdict{State: state, Reason: door + via + hopVia + ": " + why, Hooks: append(hooks, hook)}
+			}
+			via += hopVia
+			current = next
 		}
-		release, why, unknown := sealedGuard(text, door, releases, mark)
-		hook.Release = release
 		hooks = append(hooks, hook)
-		if why != "" {
-			if unknown {
-				return guardUnread(door+": "+why, hooks)
-			}
-			return guardNot(door+": "+why, hooks)
-		}
 	}
 	return guardVerdict{State: guardArmed, Hooks: hooks}
+}
+
+// guardChainTarget is the venue file a hook's chain lines run for door: the first, in the order the hook names them,
+// that exists and carries an execute bit — the `[ -x "$hook" ] ||` fallback's winner (hookchain.py, install.rs
+// chains). dead names why when the hook names venues for door but none of them can run; both "" when the hook chains
+// nothing this verifier can name, so the caller reports the file's own sealedGuard reason.
+func guardChainTarget(text, door, own, chained, current string) (target, dead string, err error) {
+	cands := guardChainCandidates(text, door, own, chained)
+	others := false
+	for _, cand := range cands {
+		same, serr := guardSameFile(current, cand)
+		if serr != nil {
+			return "", "", serr
+		}
+		if same {
+			continue
+		}
+		others = true
+		info, statErr := os.Stat(cand)
+		if statErr != nil || info.Mode().Perm()&0o111 == 0 {
+			continue
+		}
+		return cand, "", nil
+	}
+	if !others {
+		return "", "", nil
+	}
+	return "", "its chain reaches no runnable guard file", nil
+}
+
+// guardChainCandidates are the venue files a hook's code lines name for door, in the order the hook names them:
+// <own>/<door> (the legacy <common>/hooks venue) and <chained>/<door> (<common>/fab-hooks). A comment names nothing
+// (hookchain.chains); a venue tail that is a shell word ($name, $(basename "$0")) is this door's own file when the
+// hook derives its name from $0 (scripts/githooks/chain).
+func guardChainCandidates(text, door, own, chained string) []string {
+	dynamic := strings.Contains(text, "$0") && strings.Contains(text, "basename")
+	type mention struct {
+		line int
+		pos  int
+		path string
+	}
+	var ms []mention
+	for ln, line := range strings.Split(text, "\n") {
+		t := strings.TrimLeft(line, " \t\r")
+		if t == "" || strings.HasPrefix(t, "#") {
+			continue
+		}
+		for i := 0; ; {
+			j := strings.Index(line[i:], "/"+guardChainedVenue+"/")
+			if j < 0 {
+				break
+			}
+			pos := i + j
+			if p, ok := guardChainTail(line[pos+len("/"+guardChainedVenue+"/"):], door, chained, dynamic); ok {
+				ms = append(ms, mention{ln, pos, p})
+			}
+			i = pos + 1
+		}
+		for i := 0; ; {
+			j := strings.Index(line[i:], "hooks/")
+			if j < 0 {
+				break
+			}
+			pos := i + j
+			// "hooks/" is a venue only as a path segment: the byte before it is no word byte and no "-", so
+			// "fab-hooks/" and "myhooks/" do not count (install.rs legacy_venue_at).
+			if pos == 0 || !guardWordByte(line[pos-1]) && line[pos-1] != '-' {
+				if p, ok := guardChainTail(line[pos+len("hooks/"):], door, own, dynamic); ok {
+					ms = append(ms, mention{ln, pos, p})
+				}
+			}
+			i = pos + 1
+		}
+	}
+	sort.SliceStable(ms, func(i, j int) bool {
+		return ms[i].line < ms[j].line || ms[i].line == ms[j].line && ms[i].pos < ms[j].pos
+	})
+	var cands []string
+	seen := map[string]bool{}
+	for _, m := range ms {
+		if !seen[m.path] {
+			seen[m.path] = true
+			cands = append(cands, m.path)
+		}
+	}
+	return cands
+}
+
+// guardChainTail is the venue file a chain line's tail names for door: the literal door with a word boundary after it
+// (hookchain.chains' \b — "-" ends a word too), or, when the hook derives its name from $0, the shell word standing
+// for it.
+func guardChainTail(tail, door, dir string, dynamic bool) (string, bool) {
+	if strings.HasPrefix(tail, door) && (len(tail) == len(door) || !guardWordByte(tail[len(door)])) {
+		return filepath.Join(dir, door), true
+	}
+	if dynamic && strings.HasPrefix(strings.TrimLeft(tail, "\"'"), "$") {
+		return filepath.Join(dir, door), true
+	}
+	return "", false
+}
+
+// guardWordByte is a byte a shell word continues on, the set hookchain.chains' \b and install.rs's venue search exclude.
+func guardWordByte(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_'
 }
 
 func guardProfile(repo string, env []string) (string, error) {

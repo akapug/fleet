@@ -61,9 +61,9 @@ pub(crate) fn row_words(text: &str) -> Option<String> {
     for header in [fleetd_chat::names::PEER_HEADER, fleetd_chat::names::SERVICE_HEADER] {
         text = text.replace(header, "");
     }
-    for open in ["[fleet chat read --id ", "[fab chat read --id "] {
+    for (open, close) in [("[fleet chat read --id ", ']'), ("[fab chat read --id ", ']'), (fleetd_chat::names::OWNER_HEADER, ')')] {
         while let Some(at) = text.find(open) {
-            let end = text[at..].find(']').map_or(text.len(), |n| at + n + 1);
+            let end = text[at..].find(close).map_or(text.len(), |n| at + n + 1);
             text.replace_range(at..end, "");
         }
     }

@@ -27,7 +27,7 @@ pub const ROWS: &[Row] = &[
     Row { label: "Work", page: "work", views: crate::work_page::TABS, tabs: &[("projects", "Projects"), ("lanes", "Lanes"), ("burndown", "Burndown"), ("rainbow-compact", "Rainbow Compact")] },
     Row { label: "Agents", page: "seats", views: &crate::pages_people_trace::TABS, tabs: &[("sessions", "Sessions"), ("experts", "Experts")] },
     Row { label: "Machines", page: "nodes", views: &crate::nodes_page::TABS, tabs: &[("drives", "Disks")] },
-    Row { label: "Capacity", page: "capacity", views: crate::capacity_page::TABS, tabs: &[("utilization", "Last 24 hours")] },
+    Row { label: "Capacity", page: "capacity", views: crate::capacity_page::TABS, tabs: &[] },
     Row { label: "Settings", page: "settings", views: &[], tabs: &[("models", "Models"), ("configs", "Skills"), ("features", "Features"), ("actuators", "Switches")] },
     Row {
         label: EXPERIMENTAL,
@@ -97,9 +97,9 @@ fn view_links(here: Here<'_>, views: &'static [(&'static str, &'static str)]) ->
 }
 
 impl Row {
-    /// Whether `key` is the page this row opens, under any route that page answers.
+    /// Whether `key` is the page this row opens.
     fn opens(&self, key: &str) -> bool {
-        !self.page.is_empty() && (self.page == key || (self.page == crate::activity_page::PAGE.key && crate::activity_page::is_board(key)))
+        !self.page.is_empty() && self.page == key
     }
 
     pub fn holds(&self, key: &str) -> bool {
@@ -111,11 +111,11 @@ impl Row {
         std::iter::once(self.page).chain(self.tabs.iter().map(|(key, _)| *key)).filter_map(page_by_key)
     }
 
-    /// The row's own page's address, when that page answers: Activity does only while the board's host file is there.
-    fn own_path(&self, board: bool) -> Option<&'static str> {
+    /// The row's own page's address: Activity always answers (the seat activity graph).
+    fn own_path(&self, _board: bool) -> Option<&'static str> {
         match page_by_key(self.page) {
             Some(page) => Some(page.path),
-            None => (board && self.page == crate::activity_page::PAGE.key).then_some(crate::activity_page::PATH),
+            None => (self.page == crate::activity_page::PAGE.key).then_some(crate::activity_page::PATH),
         }
     }
 

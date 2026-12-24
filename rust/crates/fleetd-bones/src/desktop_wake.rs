@@ -72,6 +72,8 @@ pub struct DesktopWakeSettings {
     /// Wait for the throwaway pane's program to say ready (the pane's start), apart from the per-key bar.
     pub echo_ready_s: f64,
     pub orca_runtime_file: String,
+    /// The folder the throwaway pane is opened in: the one Orca files fleet's own panes under.
+    pub orca_pane_folder: String,
     pub max_runs_kept: usize,
     pub stall_receipt_file: String,
 }
@@ -82,12 +84,15 @@ impl DesktopWakeSettings {
         let cnt = |k: &str| value(values, k).map(|v| v.as_u64().unwrap_or_default());
         let flag = |k: &str| value(values, k).map(|v| v.as_bool().unwrap_or_default());
         let text = |k: &str| value(values, k).map(|v| v.as_str().unwrap_or_default().to_owned());
+        // The default comes from the SPEC, never a literal here: a hardcoded copy silently disagreed with the reader's
+        // default and wrote the receipt under a repo-relative path a deploy replaces.
         let stall_receipt_file = match values.get("bones.goal.stall_receipt_file") {
-            None => "staging/desktop-stall-1108-full.json".to_owned(),
             Some(Value::String(s)) => s.clone(),
             Some(other) => {
                 return Err(format!("setting bones.goal.stall_receipt_file: a text (got {other})"));
             }
+            None => crate::settings::default_text("bones.goal.stall_receipt_file")
+                .ok_or_else(|| "bones.goal.stall_receipt_file has no spec default".to_owned())?,
         };
         Ok(Self {
             enabled: flag("bones.desktop_wake.enabled")?,
@@ -99,6 +104,7 @@ impl DesktopWakeSettings {
             echo_timeout_s: num("bones.desktop_wake.echo_timeout_s")?,
             echo_ready_s: num("bones.desktop_wake.echo_ready_s")?,
             orca_runtime_file: text("bones.desktop_wake.orca_runtime_file")?,
+            orca_pane_folder: values.get("seats.orca_pane_folder").and_then(Value::as_str).unwrap_or("~/.fleet/orca-panes").to_owned(),
             max_runs_kept: cnt("bones.desktop_wake.max_runs_kept")? as usize,
             stall_receipt_file,
         })
@@ -930,14 +936,23 @@ fn measure_echo(
         resolve_configured_path(&s.orca_runtime_file, state_root, None).and_then(|meta_path| {
             let mut client = OrcaRuntimeClient::connect(&meta_path, timeout)?;
             let created_at = Instant::now();
-            let created = client.call(
-                "terminal.create",
-                json!({
-                    "title": format!("hub-usable echo probe {} (throwaway)", std::process::id()),
-                    "command": ECHO_PANE_CMD,
-                }),
-                timeout,
-            )?;
+            let ask = json!({
+                "title": format!("hub-usable echo probe {} (throwaway)", std::process::id()),
+                "command": ECHO_PANE_CMD,
+            });
+            // With no folder named, Orca's window opens the pane itself in the folder on screen, and the handle it answers can
+            // go stale at the first read: no reading, and the pane stays open. With one named, Orca holds the handle before
+            // the pane starts, and "background" keeps the pane off the owner's screen.
+            let mut named = ask.clone();
+            if let Ok(folder) = resolve_configured_path(&s.orca_pane_folder, state_root, None) {
+                named["worktree"] = json!(format!("path:{}", folder.display()));
+                named["presentation"] = json!("background");
+            }
+            let created = match client.call("terminal.create", named, timeout) {
+                // A box whose Orca does not list the folder yet: as before.
+                Err(why) if why.contains("selector_not_found") => client.call("terminal.create", ask, timeout)?,
+                other => other?,
+            };
             let handle = created
                 .get("terminal")
                 .and_then(|t| t.get("handle"))
@@ -1483,7 +1498,7 @@ impl Body for Tick {
             }
         };
         ctx.wake_in(safe_duration_secs(s.every_s));
-        if !s.enabled {
+        if !s.enabled || !crate::panehost::orca_used(&self.state_root) {
             return Outcome::Unchanged;
         }
         if self
@@ -1574,4 +1589,22 @@ pub fn mount_with_launcher(
         },
     )?;
     Ok(held)
+}
+
+#[cfg(test)]
+mod default_path_tests {
+    use super::*;
+    use serde_json::Map;
+
+    /// The WRITER and the READER must agree on the receipt's default, and it must be a state path.
+    #[test]
+    fn the_probe_writes_where_the_hub_reads_and_never_a_release_relative_path() {
+        let writer = DesktopWakeSettings::read(&Map::new()).expect("the named defaults").stall_receipt_file;
+        let reader = crate::settings::default_text("bones.goal.stall_receipt_file").expect("the spec's default");
+        assert_eq!(writer, reader, "the probe's default is the spec's default, not a second copy");
+        assert!(writer.contains("{global}"), "the receipt default is a state path, not repo-relative: {writer}");
+        let base = std::path::PathBuf::from("/state");
+        let resolved = resolve_configured_path(&writer, &base, None).expect("resolves");
+        assert!(resolved.starts_with(&base), "it lands under the state root: {resolved:?}");
+    }
 }

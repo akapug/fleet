@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use super::shared_ff;
 mod batch;
 mod check;
 mod check_guards;
@@ -24,12 +25,9 @@ mod lead;
 pub mod meter;
 mod onmain;
 pub mod readycost;
-pub mod cureproof;
 pub(crate) mod repogate;
 pub(crate) mod revert;
-mod revert_books;
 mod room;
-mod shared_ff;
 mod width;
 mod withdraw;
 #[cfg(debug_assertions)]
@@ -53,6 +51,7 @@ pub use check::GUARDS as CHECK_GUARDS;
 pub use conflict::{Tell, LATCH};
 pub use onmain::OnMain;
 pub use lead::land_lead;
+pub(in crate::land) use lead::room_of;
 pub use revert::Revert;
 pub use withdraw::Withdraw;
 
@@ -1231,7 +1230,7 @@ impl Lander {
         let missing = runs_tests(where_).filter(|_| !status_proves && gate_policy.is_none());
         if req.apply && repo_gate.is_none() {
             if let Some(missing) = &missing {
-                return Err(no_test_rung(missing, root));
+                return Err(self.untested(missing, &top, root));
             }
             self.gate_receipt_missing(where_, &repo, &remote, &branch, &base, &tip)?;
         }
@@ -2372,6 +2371,25 @@ struct NoRung {
     leak: bool,
 }
 
+impl Lander {
+    /// The refusal of a push that would run no test.
+    fn untested(&self, missing: &NoRung, top: &Path, root: &Path) -> Stop {
+        let known = repogate::registered_settings(top, &self.fleet_home, &self.fab_home, &[]).unwrap_or_default();
+        let Some((project, _)) = known.first() else { return no_test_rung(missing, root) };
+        let cure = format!("fab settings set land.gate_cmd 'YOUR TEST COMMAND' --project {} --because 'our test command'", shell_quote(project));
+        let mut why = format!(
+            "{}, so the push would run no test; name this project's test: `{cure}`, then land.gate_trusted_paths and land.gate_tools_sha the same way (docs/landing.md, Set it up once, step 2)",
+            missing.why
+        );
+        if missing.leak {
+            why.push_str(&format!("; a project whose hook is to run it installs that one: `fab work install-guard --apply --profile rail --repo {}`", shell_quote(&root.to_string_lossy())));
+        }
+        let accepted = json!({"land.gate_cmd": "the project's test command"});
+        let witness = refusal("lane", &why, &["land.gate_cmd".into()], Some(accepted), Some(cure), &[]);
+        Stop::with("lane", why, witness)
+    }
+}
+
 fn no_test_rung(missing: &NoRung, root: &Path) -> Stop {
     let quoted = shell_quote(&root.to_string_lossy());
     let (why, cure) = if missing.leak {
@@ -3022,18 +3040,27 @@ fn branch_ok(b: &str) -> bool {
         && !b.chars().any(|c| c.is_control() || " ~^:?*[\\".contains(c))
 }
 
-pub fn canonical_trunk_ref(top: &Path, bound: Duration) -> Result<String, String> {
-    revert::trunk_ref(top, bound)
-}
-
 pub fn trunk_of(where_: &Path) -> Result<(String, String), String> {
     let (remote, destination) = trunk_declaration(where_)?;
     if remote == "." {
-        return Err(format!(
-            "this repository declares its trunk local (fab.trunkRemote is .); `fleet land` lands by a push to the trunk's remote, so land on local {destination} by a plain merge there"
-        ));
+        return Err(local_trunk(where_, &destination));
     }
     Ok((remote, destination))
+}
+
+/// Why nothing lands here, and the command after which it does, where the repository has a remote to land on.
+fn local_trunk(where_: &Path, destination: &str) -> String {
+    let why = "this repository declares its trunk local (fab.trunkRemote is .)";
+    let listed = git::run(where_, &["remote"], Duration::from_secs(10), &[]);
+    let remotes: Vec<&str> = listed.out.split_whitespace().filter(|_| listed.ok()).collect();
+    let cure = |remote: &str| format!("git -C {} config --local fab.trunkRemote {remote}", fleetd_infra::shell::quote(&where_.to_string_lossy()));
+    let to = match remotes.as_slice() {
+        [] => return format!("{why} and has no remote, and `fleet land` lands by a push to one. Next: land on local {destination} by a plain merge there"),
+        [one] => one,
+        many if many.contains(&"origin") => "origin",
+        many => return format!("{why}, and `fleet land` lands by a push to a remote. It has {}. Next: {}", many.join(", "), cure("ONE_OF_THEM")),
+    };
+    format!("{why}, and `fleet land` lands by a push to a remote, such as this one's {to}. Next, if {destination} belongs on {to}: {}", cure(to))
 }
 
 /// The trunk's remote and branch as declared, the remote "." for a trunk the repository keeps local (a revert moves that

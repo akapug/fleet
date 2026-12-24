@@ -23,7 +23,7 @@ use crate::host::{alias_argv, alias_command, AliasRefused, AliasRun};
 
 pub(super) const WIRE: [&str; 2] = ["--node-session", "--node-cwd"];
 
-const TIMEOUT_KEYS: [(&str, f64); 4] = [("seats.node_census_timeout_s", 2.0), ("seats.relaunch_drain_s", 600.0), ("seats.relaunch_now_exit_s", 60.0), ("seats.start_confirm_s", 20.0)];
+const TIMEOUT_KEYS: [&str; 4] = ["seats.node_census_timeout_s", "seats.relaunch_drain_s", "seats.relaunch_now_exit_s", "seats.start_confirm_s"];
 
 pub(super) fn session_id(word: &str) -> bool {
     let parts: Vec<&str> = word.split('-').collect();
@@ -149,12 +149,12 @@ impl Forward {
         let mut words: Vec<String> = [cli.as_str(), "seat", "relaunch", &self.seat, "--node-local", "--node", &self.node, "--node-session", &self.session, "--node-cwd", &self.cwd]
             .iter().map(|w| (*w).to_owned()).collect();
         words.extend(self.extra.iter().cloned());
-        let timeout: f64 = TIMEOUT_KEYS.iter().map(|(key, default)| hs.number(key).unwrap_or(*default)).sum();
-        let limit = hs.count("seats.node_census_bytes_max").map(|n| n.max(0) as usize).unwrap_or(4_194_304);
+        let timeout: f64 = TIMEOUT_KEYS.iter().map(|key| hs.number(key).unwrap_or_else(|_| super::settings::shipped_num(key))).sum();
+        let limit = hs.count("seats.node_census_bytes_max").map(|n| n.max(0) as usize).unwrap_or_else(|_| super::settings::shipped_num("seats.node_census_bytes_max") as usize);
         let argv = alias_argv(&ssh, &self.node, &words, false).map_err(|e| NodeErr::Failed(match e { AliasRefused::Unavailable(_) => "FileNotFoundError", AliasRefused::Invalid(_) => "ValueError" }))?;
         let (code, out) = alias_command(&argv, timeout, limit).map_err(|e| NodeErr::Failed(match e { AliasRun::TimedOut => "ConnectionError", AliasRun::Os(_) => "OSError", AliasRun::Oversize => "ValueError" }))?;
         if code != Some(0) {
-            let chars = hs.count("seats.node_refusal_chars_max").map(|n| n.max(0) as usize).unwrap_or(300);
+            let chars = hs.count("seats.node_refusal_chars_max").map(|n| n.max(0) as usize).unwrap_or_else(|_| super::settings::shipped_num("seats.node_refusal_chars_max") as usize);
             return Err(node_refusal(&out, chars).map_or(NodeErr::Failed("ConnectionError"), NodeErr::Refused));
         }
         let doc = fleetd_infra::json::decode_strict(&out).map_err(|_| NodeErr::Failed("ValueError"))?;
@@ -219,7 +219,7 @@ fn local(duty: &SeatsDuty, seat: &str, bound: &(String, String)) -> Result<Optio
     }
     let pids = census.by_seat.get(seat).cloned().unwrap_or_default();
     let named: Vec<&crate::census::Row> = census.rows.iter().filter(|r| pids.contains(&r.pid) || (r.headless && r.seat.as_deref() == Some(seat))).collect();
-    if named.is_empty() && pids.is_empty() { return Ok(None); }
+    if named.is_empty() && pids.is_empty() { return census.absence(seat).map(|()| None).map_err(|why| format!("destination local census UNKNOWN: {why}")); }
     let mains: Vec<&&crate::census::Row> = named.iter().filter(|r| !r.child && !r.headless).collect();
     if mains.is_empty() {
         let all: Vec<String> = pids.iter().map(i32::to_string).chain(named.iter().filter(|r| !pids.contains(&r.pid)).map(|r| r.pid.to_string())).collect();
@@ -236,8 +236,8 @@ fn local(duty: &SeatsDuty, seat: &str, bound: &(String, String)) -> Result<Optio
 fn drained(duty: &SeatsDuty, seat: &str) -> bool {
     use crate::host::Settings;
     let hs = DutyHostSettings { global: &duty.global_dir, state_root: &duty.state_root };
-    let cap = fleetd_infra::time::safe_duration_secs(hs.number("seats.relaunch_drain_s").unwrap_or(600.0).clamp(0.0, 86_400.0));
-    let poll = fleetd_infra::time::safe_duration_secs(hs.number("seats.node_drain_poll_s").unwrap_or(0.5).clamp(0.05, 10.0));
+    let cap = fleetd_infra::time::safe_duration_secs(hs.number("seats.relaunch_drain_s").unwrap_or_else(|_| super::settings::shipped_num("seats.relaunch_drain_s")).clamp(0.0, 86_400.0));
+    let poll = fleetd_infra::time::safe_duration_secs(hs.number("seats.node_drain_poll_s").unwrap_or_else(|_| super::settings::shipped_num("seats.node_drain_poll_s")).clamp(0.05, 10.0));
     let until = std::time::Instant::now() + cap;
     loop {
         let turn = duty.verdict(seat).ok().and_then(|(_, facts)| facts.turn.as_word().map(str::to_owned));

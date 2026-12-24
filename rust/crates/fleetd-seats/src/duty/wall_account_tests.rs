@@ -75,7 +75,7 @@ impl Estate {
             census.by_seat.insert(SEAT.into(), vec![4242]);
             census
         }), Arc::new(|| Ok(vec![])));
-        let home = if pinned { root.join(OLD) } else { root.join("fleet-claude-home") };
+        let home = if pinned { root.join(OLD) } else { root.join("fleet-demopb-claude-home") };
         let mut rec = json!({"v": 2, "seat": SEAT, "worktree": "/w", "harness": crate::recipe::CLAUDE_NATIVE, "session": "s-1", "config_home": home.display().to_string()})
             .as_object().unwrap().clone();
         record::put_map(&duty.register(), SEAT, &mut rec).unwrap();
@@ -93,7 +93,7 @@ impl Estate {
 
     /// The host points the fleet home at `account` at `when`, as autoswitch's retarget does: a new link.
     fn home_on(&self, account: &str, when: f64) {
-        let link = self.root.join("fleet-claude-home");
+        let link = self.root.join("fleet-demopb-claude-home");
         let _ = fs::remove_file(&link);
         std::os::unix::fs::symlink(self.root.join(account), &link).unwrap();
         assert!(std::process::Command::new("touch").args(["-h", "-d", &format!("@{when}")]).arg(&link).status().unwrap().success());

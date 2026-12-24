@@ -18,12 +18,11 @@
 //!
 //! OFF: `tasks.owner_wait.page` false (the rollback), or `tasks.owner_wait.grace_s` and the rows' own words.
 
-use super::{secs, values, Rows, Tell};
-use fleetd_bones::clock::{Body, Ctx, Mount, Outcome};
+use super::{mount_row_watch, row_ended, stamp_minute, tell_once, values_arc, Rows, Tell};
+use fleetd_bones::clock::Outcome;
 use fleetd_bones::Bones;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
 use std::sync::Arc;
 
 pub const TICK: &str = "timer:kernel:tick:owner-wait";
@@ -35,9 +34,6 @@ pub const LOOK_S_DEFAULT: f64 = 300.0;
 /// The console keys the page and this pass both read, so the two never disagree on what an owner's ask is.
 const LABEL: &str = "console.owner_ask_label";
 pub(super) const PHRASES: &str = "console.owner_wait_phrases";
-
-/// A row ended by its `state`.
-const ENDED: [&str; 4] = ["closed", "done", "archived", "abandoned"];
 
 /// The project's lead seat, or why none (`Tasks::project_lead`).
 pub type LeadOf = super::rowclock::LeadOf;
@@ -101,8 +97,8 @@ pub fn is_owner_ask(row: &Map<String, Value>, label: &str) -> bool {
 pub fn late_waiting(rows: &BTreeMap<String, Arc<Map<String, Value>>>, k: &Knobs, now: f64) -> Vec<Late> {
     let mut out = Vec::new();
     for (id, row) in rows {
+        if row_ended(row) { continue; }
         let text = |f: &str| row.get(f).and_then(Value::as_str).map(str::trim).unwrap_or("");
-        if ENDED.contains(&text("state")) || ENDED.contains(&text("status")) { continue; }
         let Some(due) = row.get("due").and_then(Value::as_f64).filter(|d| d.is_finite() && *d > 0.0) else { continue };
         let val = Value::Object((**row).clone());
         if (!is_owner_ask(row, &k.label) && !fleetd_infra::owner_wait::marked_waits_on_owner(&val)) || now - due < k.grace_s { continue; }
@@ -110,11 +106,6 @@ pub fn late_waiting(rows: &BTreeMap<String, Arc<Map<String, Value>>>, k: &Knobs,
         out.push(Late { id: id.clone(), project: text("project").to_owned(), title: text("title").to_owned(), due });
     }
     out
-}
-
-fn stamp(epoch: f64) -> String {
-    fleetd_infra::time::UtcTimestamp::from_unix_parts(epoch as i64, 0)
-        .map_or_else(|| "?".into(), |t| format!("{}Z", &t.format_utc_seconds()[..16]))
 }
 
 /// One pass: page the lead of each late waiting row not yet paged. `told` holds the keys already sent by this process and
@@ -132,64 +123,48 @@ pub fn pass(late: &[Late], owner: &str, told: &mut BTreeSet<String>, lead_of: &L
         let text = format!(
             "[ACT] @{lead} {} row {} ({}) waits on {owner} and was due {}: it sits late on his On You page as waiting on him. \
              Tell him it is late, or move its date with the reason, or close it. fab task show {}",
-            if l.project.is_empty() { "a" } else { l.project.as_str() }, l.id, l.title, stamp(l.due), l.id);
-        match tell(&lead, &text, &l.key()) {
-            Ok(()) => { told.insert(l.key()); sent.push(l.key()); }
-            // The key is already a row written with these words: it was delivered before a restart.
-            Err(why) if why.starts_with(fleetd_bones::bnw::REUSED) => { told.insert(l.key()); }
-            Err(why) => failed.push(format!("{}: page undelivered ({why})", l.id)),
+            if l.project.is_empty() { "a" } else { l.project.as_str() }, l.id, l.title, stamp_minute(l.due), l.id);
+        match tell_once(tell, told, &lead, &text, l.key(), &l.id) {
+            Ok(Some(key)) => sent.push(key),
+            Ok(None) => {}
+            Err(why) => failed.push(why),
         }
     }
     if failed.is_empty() { Ok(sent) } else { Err(failed.join("; ")) }
 }
 
-struct Look {
-    rows: Rows,
-    root: PathBuf,
-    lead: LeadOf,
-    tell: Tell,
-    told: BTreeSet<String>,
-}
-
-impl Body for Look {
-    fn run(&mut self, ctx: &mut Ctx) -> Outcome {
-        let k = Knobs::of(&values(&self.root));
-        ctx.wake_in(super::safe_duration(k.look_s));
-        if !k.page { self.told.clear(); return Outcome::Unchanged; }
-        let rows = match (self.rows)() {
-            Ok(r) => r,
-            Err(why) => return Outcome::Failed(format!("the task rows did not read ({why})")),
-        };
-        let late = late_waiting(&rows, &k, secs(ctx.now));
-        match pass(&late, &k.owner, &mut self.told, &self.lead, &self.tell) {
-            Ok(sent) if sent.is_empty() => Outcome::Unchanged,
-            Ok(_) => Outcome::Changed,
-            Err(why) => Outcome::Failed(why),
-        }
-    }
-}
-
 /// Mount the tick.
 pub fn mount(bones: &Bones, binds: Binds) -> Result<(), String> {
-    let root = bones.state_root().to_path_buf();
-    let k = Knobs::of(&values(&root));
-    bones.mount(
+    let k = Knobs::of(&values_arc(bones.state_root()));
+    let Binds { rows, lead, tell } = binds;
+    mount_row_watch(
+        bones,
         TICK,
-        Mount {
-            inputs: Vec::new(),
-            due_in: Some(super::safe_duration(k.look_s)),
-            at_start: false,
-            doc: "each open owner-ask task row whose own words say the owner must act and that is past its due by tasks.owner_wait.grace_s pages its project's lead once per lateness".into(),
-            body: Box::new(Look { rows: binds.rows, root, lead: binds.lead, tell: binds.tell, told: BTreeSet::new() }),
+        "each open owner-ask task row whose own words say the owner must act and that is past its due by tasks.owner_wait.grace_s pages its project's lead once per lateness",
+        k.look_s,
+        move |root, now, told| {
+            let k = Knobs::of(&values_arc(root));
+            if !k.page { told.clear(); return (k.look_s, Outcome::Unchanged); }
+            let rows = match rows() {
+                Ok(r) => r,
+                Err(why) => return (k.look_s, Outcome::Failed(format!("the task rows did not read ({why})"))),
+            };
+            let late = late_waiting(&rows, &k, now);
+            let outcome = match pass(&late, &k.owner, told, &lead, &tell) {
+                Ok(sent) if sent.is_empty() => Outcome::Unchanged,
+                Ok(_) => Outcome::Changed,
+                Err(why) => Outcome::Failed(why),
+            };
+            (k.look_s, outcome)
         },
     )
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::watch_test_support::{lead, sink};
     use super::*;
     use serde_json::json;
-    use std::sync::Mutex;
 
     fn row(id: &str, due: f64, label: &str, because: &str) -> (String, Arc<Map<String, Value>>) {
         let Value::Object(m) = json!({"id": id, "state": "active", "project": "proj-a", "title": format!("the {id} ask"),
@@ -200,16 +175,6 @@ mod tests {
     fn knobs() -> Knobs {
         Knobs { page: true, grace_s: 600.0, look_s: 300.0, label: "test-ask".into(), owner: "quinn".into(),
                 phrases: fleetd_infra::owner_wait::DEFAULT_PHRASES.iter().map(|s| (*s).to_owned()).collect() }
-    }
-
-    fn lead() -> LeadOf { Arc::new(|p: &str| Ok(format!("{p}-lead"))) }
-
-    type Said = Arc<Mutex<Vec<(String, String, String)>>>;
-
-    fn sink() -> (Tell, Said) {
-        let said: Said = Arc::default();
-        let log = Arc::clone(&said);
-        (Arc::new(move |to: &str, text: &str, key: &str| { log.lock().unwrap().push((to.into(), text.into(), key.into())); Ok(()) }), said)
     }
 
     #[test]

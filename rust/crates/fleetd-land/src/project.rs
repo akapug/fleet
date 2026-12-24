@@ -5,6 +5,7 @@
 
 use crate::kinds::{Answer, Check, Fault, Place, Project};
 use crate::right::Entry;
+use fleetd_infra::routeread::normalize_remote;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -13,7 +14,7 @@ use std::sync::Arc;
 pub const PROJECTS: &str = "land.next.projects";
 pub const ON: &str = "land.next.on";
 
-const SHAPE: &str = r#"'NAME={"url":"..","trunk":"main","secrets":[..],"types":[..],"test":[..],"proof":"..","tests":[..],"parts":[..],"dangers":{..},"door_core_ms":N,"chosen_core_ms":N,"joined":"behind","readers":"fleet"}'"#;
+const SHAPE: &str = r#"'NAME={"url":"..","trunk":"main","secrets":[..],"types":[..],"test":[..],"proof":"..","tests":[..],"parts":[..],"dangers":{..},"door_core_ms":N,"chosen_core_ms":N,"joined":"behind","readers":"fleet","families":{"AUTHOR":"FAMILY"}}'"#;
 
 /// The project as its settings have it now, for whoever sends its commands.
 pub type Now = Arc<dyn Fn() -> Arc<Project> + Send + Sync>;
@@ -37,13 +38,19 @@ pub fn named(name: &str, rows: &[String]) -> Result<Project, Fault> {
     if project.url.is_empty() || project.trunk.is_empty() || name.contains('/') || name.starts_with('.') {
         return Err(unread("url and trunk must be named, and the name must be one word a file can have".into()));
     }
+    if let Some((who, family)) = project.families.iter().find(|(who, family)| who.trim().is_empty() || !fleetd_infra::seatfamily::names_a_family(who.trim(), family.trim())) {
+        return Err(unread(format!("families names {family:?} for {who:?}, which is no model family. Leave an author out whose family nobody knows: then two readers of two families read his changes")));
+    }
     Ok(project)
 }
 
 /// A change is published only where the right to publish was judged: the address and branch of the registered checkout. When
 /// the settings name another place, neither is chosen.
 pub fn goes_where(project: &Project, judged: &Entry) -> Result<(), Fault> {
-    if (&project.url, &project.trunk) == (&judged.url, &judged.branch) {
+    // One repository has several addresses: a checkout on https, the engine's row on SSH.
+    let here = normalize_remote(&project.url);
+    // An address that names nothing is no other's equal.
+    if !here.is_empty() && here == normalize_remote(&judged.url) && project.trunk == judged.branch {
         return Ok(());
     }
     Err(Fault(format!(
@@ -127,6 +134,10 @@ pub fn rows<T: DeserializeOwned>(by: &str, printed: &str) -> Result<Vec<T>, Faul
 /// How the reason begins of a job that ran no such test: it is not there any more, or it skips itself.
 pub(crate) const RAN_NOTHING: &str = "ran nothing: it ended without an error";
 
+/// Why a test has no answer that is not there any more, deleted or renamed: that is an answer of its own. Older runners
+/// wrote it; the engine still reads it off their proofs.
+pub(crate) const NO_SUCH_TEST: &str = "no such test there";
+
 /// The answer of a check whose command ended without an error and printed this. A test passed only where the project's own
 /// words for a pass of it stand in its output (`Project::proof`); any other check has passed.
 pub fn passed(project: &Project, check: &Check, place: &Place, printed: &str) -> Answer {
@@ -172,15 +183,6 @@ pub struct Kept {
     pub log: PathBuf,
     #[serde(default)]
     pub engine: Numbers,
-    #[serde(default)]
-    pub door: DoorNumbers,
-}
-
-/// What a reader wants of the door's numbers.
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct DoorNumbers {
-    #[serde(default)]
-    pub red_flows: crate::joined::RedFlows,
 }
 
 /// What a reader wants of the engine's numbers.

@@ -39,6 +39,7 @@ pub mod experts;
 pub mod facemirror;
 pub mod facts;
 pub mod fold;
+pub mod foldaudit;
 pub mod foldresume;
 pub mod foldnotice;
 pub mod foldchild;

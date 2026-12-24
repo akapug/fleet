@@ -8,9 +8,9 @@
 //! waits for the search. Every search leaves one row in [`LEDGER`], one that found nothing with the words it searched.
 mod search;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
 
 use serde_json::{json, Map, Value};
@@ -103,12 +103,18 @@ impl History {
         let kind = text(payload, "agent_type").unwrap_or_default();
         if let Some(who) = text(payload, "agent_id").filter(|_| BUILDERS.contains(&kind)) {
             let on = setting(settings, "assistant.start_history").and_then(Value::as_bool).unwrap_or(false);
-            record(global, json!({"event": "started", "moment": "start", "who": who, "seat": seat, "kind": kind, "on": on}));
+            // With no cv here nothing is searched: said on this row, which the silence probe reads, and nowhere else.
+            let cv = setting(settings, "sessions.cv_exe").and_then(Value::as_str).unwrap_or_default();
+            let no_cv = fleetd_infra::cv::cv_here(cv).is_err();
+            record(global, json!({"event": "started", "moment": "start", "who": who, "seat": seat, "kind": kind, "on": on, "no_cv": no_cv}));
         }
     }
 
     fn search(&self, global: &Path, settings: &BTreeMap<String, Value>, who: &str, seat: Option<String>, ask: search::Ask) {
         let place = search::Place::new(global, |key| setting(settings, key));
+        if place.cv.is_err() {
+            return;
+        }
         let (this, who, global) = (self.clone(), who.to_owned(), global.to_owned());
         let started = std::thread::Builder::new().name("start-history".into()).spawn(move || {
             fleetd_infra::dutyio::fold("start-history", || {
@@ -151,11 +157,63 @@ fn record(global: &Path, mut row: Value) {
     crate::fireobserve::append_observation(&global.join(LEDGER), &row, LEDGER_MAX_BYTES);
 }
 
+fn answered_cache() -> &'static fleetd_infra::filecache::AppendLogCache<BTreeSet<String>> {
+    static CACHE: OnceLock<fleetd_infra::filecache::AppendLogCache<BTreeSet<String>>> = OnceLock::new();
+    CACHE.get_or_init(|| fleetd_infra::filecache::AppendLogCache::new(8))
+}
+
+fn fold_answered_lines(chunk: &[u8], out: &mut BTreeSet<String>) {
+    for line in chunk.split(|b| *b == b'\n') {
+        if let Ok(row) = serde_json::from_slice::<Value>(line) {
+            if row["event"] == "told" || row["event"] == "cv gave nothing" {
+                if let Some(w) = row["who"].as_str() {
+                    out.insert(w.to_owned());
+                }
+            }
+        }
+    }
+}
+
 /// This helper was told already, or cv had nothing for it: the ledger outlives the resident that asked.
 fn answered(global: &Path, who: &str) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let path = global.join(LEDGER);
+    let cache = answered_cache();
+    if let Some(seen) = cache.settled_hit(&path) {
+        return seen.contains(who);
+    }
     // fail-open-allow: no ledger, nobody was told; the worst of an unread one is a note said twice
-    let ledger = std::fs::read(global.join(LEDGER)).unwrap_or_default();
-    ledger.rsplit(|b| *b == b'\n').filter_map(|l| serde_json::from_slice::<Value>(l).ok()).any(|row| row["who"] == who && (row["event"] == "told" || row["event"] == "cv gave nothing"))
+    let Ok(mut file) = fleetd_infra::fs::open_no_follow(&path, std::fs::OpenOptions::new().read(true), true) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let post_stamp = fleetd_infra::filecache::FileStamp::from_meta(&meta);
+    let (mut seen, start) = match cache.resume_or_hit(&path, &mut file, post_stamp) {
+        Ok(seen) => return seen.contains(who),
+        Err(state) => state,
+    };
+    if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
+        return false;
+    }
+    let mut tail = Vec::new();
+    if file.read_to_end(&mut tail).is_err() {
+        return false;
+    }
+    let complete = tail.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+    fold_answered_lines(&tail[..complete], &mut seen);
+    let read_to = start + complete as u64;
+    if read_to > start {
+        cache.store(&path, &mut file, post_stamp, read_to, seen.clone());
+    }
+    if complete < tail.len() {
+        fold_answered_lines(&tail[complete..], &mut seen);
+    }
+    seen.contains(who)
 }
 
 /// A helper's own transcript: beside its session's, or the one the call names itself.
@@ -190,6 +248,62 @@ pub(crate) fn brief_again(payload: &Map<String, Value>, said: usize) -> Option<S
     }
     let part: String = first.text.chars().take(room.saturating_sub(cut.len() + 1)).collect();
     Some(format!("{head}\n{part}\n{cut}"))
+}
+
+/// The most a headless helper is told after its compaction, in characters: what the table of seats it replaced could take
+/// (the carry plugin's FACTS_MAX_CHARS).
+const RUNNER_CHARS: usize = 3_500;
+
+/// The same for a headless helper, a session of its own: the order it was given, word for word, then its row as it stands
+/// now, criterion before act before newest comment. ROW reads it. What does not read is said in its place, and what is cut
+/// says so: a helper must never take an old copy for the row.
+pub(crate) fn order_again(payload: &Map<String, Value>, row_id: Option<&str>, row: Result<Option<Map<String, Value>>, String>, said: usize) -> Option<String> {
+    let path = text(payload, "transcript_path")?;
+    let id = row_id.unwrap_or("(no row in this helper's mark)");
+    let show = format!("fab task show {id}");
+    let mut parts = vec![match search::order(Path::new(path)) {
+        Ok(order) => ("Your order, word for word as you were given it before your context was compacted:\n".to_owned(), order, format!("the first prompts of {path}")),
+        Err(why) => (format!("Your order was not read back: {path}: {why}. Your row says what you work on."), String::new(), String::new()),
+    }];
+    let at = fleetd_infra::time::UtcTimestamp::now().map(|t| fleetd_store::grants::pacific(&fleetd_infra::time::epoch_ts(t.unix_parts().0))).unwrap_or_default();
+    match row {
+        Ok(Some(row)) => {
+            let word = |key: &str| row.get(key).and_then(Value::as_str).unwrap_or("").trim().to_owned();
+            let criteria: Vec<String> = row.get("criteria").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+            let state = Some(word("state")).filter(|s| !s.is_empty()).unwrap_or_else(|| word("status"));
+            parts.push((format!("Your row, written by other agents (read {at}): {id} [{state}] "), word("title"), show.clone()));
+            parts.push(("criterion: ".into(), if criteria.is_empty() { "none on the row".into() } else { criteria.join("; ") }, show.clone()));
+            parts.push(("act: ".into(), Some(word("next")).filter(|s| !s.is_empty()).unwrap_or_else(|| "none on the row".into()), show.clone()));
+            let newest = row.get("comments").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_object)
+                .filter(|c| c.get("text").and_then(Value::as_str).is_some_and(|t| !t.trim().is_empty()))
+                .max_by(|a, b| { let at = |c: &Map<String, Value>| c.get("at").and_then(Value::as_f64).unwrap_or(0.0); at(a).total_cmp(&at(b)) });
+            if let Some(c) = newest {
+                let when = c.get("at").and_then(Value::as_f64).map_or("no time".to_owned(), |t| fleetd_store::grants::pacific(&fleetd_infra::time::epoch_ts(t as i64)));
+                let by = c.get("by").and_then(Value::as_str).unwrap_or("unknown");
+                parts.push((format!("newest comment ({by}, {when}): "), c.get("text").and_then(Value::as_str).unwrap_or("").trim().to_owned(), show.clone()));
+            }
+        }
+        Ok(None) => parts.push((format!("Your row {id} was not found ({at}): `{show}` reads it."), String::new(), String::new())),
+        Err(why) => parts.push((format!("Your row {id} was not read ({at}): {why}. `{show}` reads it."), String::new(), String::new())),
+    }
+    let mut room = RUNNER_CHARS.min(HOOK_CONTEXT_CHARS.saturating_sub(said));
+    let mut out: Vec<String> = Vec::new();
+    for (head, body, whole) in parts {
+        let (h, b) = (head.chars().count(), body.chars().count());
+        if h + b < room {
+            room -= h + b + 1;
+            out.push(head + &body);
+            continue;
+        }
+        let what = head.split([',', ':', '(']).next().unwrap_or("").trim().to_owned();
+        let note = |left: usize| format!("... [cut here: {left} more characters of \"{what}\"; whole: {whole}]");
+        let take = room.saturating_sub(h + note(b).chars().count() + 1);
+        // Under this a part would be more note than words: the row's words that are left out are named once and it ends.
+        if take < 40 { out.push(format!("[left out for room, from \"{what}\" on; whole: {show}]")); break; }
+        out.push(format!("{head}{}{}", body.chars().take(take).collect::<String>(), note(b - take)));
+        room = room.saturating_sub(h + take + note(b - take).chars().count() + 1);
+    }
+    Some(out.join("\n"))
 }
 
 /// The brief a helper was just started with, when it is one to build or fix.

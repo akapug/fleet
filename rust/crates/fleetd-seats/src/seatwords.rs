@@ -122,33 +122,7 @@ pub fn scrub_library_path(environ: &mut Map<String, Value>) -> Option<String> {
 ///
 /// `fleet seat list` and the Seats page both answer through [`five_words`], so no page carries a second copy of a
 /// seat's words.
-pub const UNKNOWN_WORD: &str = "unknown";
-
-pub(crate) fn family_word(word: &str) -> bool {
-    let b = word.as_bytes();
-    !b.is_empty() && b.len() <= 32 && b[0].is_ascii_lowercase() && b[1..].iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'-'))
-}
-
-/// Seat identity comes from the register, not a program, provider, model or a slice of the seat name.
-pub fn registered_family<'a>(seat: &str, record: &'a Map<String, Value>) -> Option<&'a str> {
-    let family = record.get("family")?.as_str()?;
-    names_a_family(seat, family).then_some(family)
-}
-
-/// The family whose eyes a seat reads with, for a cross-family read: `claude` when the register names a Claude model as the one that answers (`upstream_model`, else `model`), whatever program or key serves it, else its [`registered_family`].
-pub fn reading_family<'a>(seat: &str, record: &'a Map<String, Value>) -> Option<&'a str> {
-    let model = ["upstream_model", "model"].iter().find_map(|k| record.get(*k)?.as_str().map(str::trim).filter(|m| !m.is_empty()));
-    if model.is_some_and(|m| m.to_ascii_lowercase().rsplit('/').next().is_some_and(|m| m.starts_with("claude"))) {
-        return Some("claude");
-    }
-    registered_family(seat, record)
-}
-
-/// A word that names a family for `seat`: a family word, not `unknown`, and not the seat's own name. The one rule
-/// [`registered_family`] reads a record by and `fleet seat add --family` admits a word by.
-pub(crate) fn names_a_family(seat: &str, family: &str) -> bool {
-    family_word(family) && family != UNKNOWN_WORD && !family.eq_ignore_ascii_case(seat)
-}
+pub use fleetd_infra::seatfamily::{family_word, names_a_family, reading_family, registered_family, UNKNOWN_WORD};
 
 /// Whether a seat of state `state` can hold work now: what a standing rest says, else the state itself.
 pub struct Availability {

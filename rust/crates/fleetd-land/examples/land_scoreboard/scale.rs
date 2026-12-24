@@ -160,7 +160,7 @@ fn seed_scale_repo(repo: &Path, seed_val: u64) -> ScaleRepo {
 fn seed_entries(ws: &ScaleRepo, base_w: &[String], at: u64) -> Vec<Entry> {
     let (mut rows, mut seq) = (Vec::with_capacity(ws.tests.len() + 8), 0u64);
     let mut push = |ev: Event| { seq += 1; rows.push(Entry::new(seq, at, ev)); };
-    push(landed_ev("seed".into(), &ws.seed, Touched { paths: BTreeSet::new(), parts: ws.all_parts.clone(), dangers: BTreeSet::new() }, vec![], at));
+    push(landed_ev("seed".into(), &ws.seed, Touched { paths: BTreeSet::new(), parts: ws.all_parts.clone(), dangers: BTreeSet::new(), unnamed: 0 }, vec![], at));
     push(Event::Answered(proof(Check::Types(ws.all_parts.clone()), &ws.seed, None, at, 1000)));
     push(Event::Listed { place: ws.seed.clone(), reads: ws.tests.iter().map(|t| (t.id.clone(), Some(base_w[t.crate_idx].clone()))).collect(), guards: ws.tests.iter().filter(|t| t.danger).map(|t| (t.id.clone(), true)).collect(), gone: vec![] });
     for t in &ws.tests { push(Event::Answered(proof(Check::Test(t.id.clone()), &ws.seed, Some(base_w[t.crate_idx].clone()), at, t.core_ms))); }
@@ -287,7 +287,7 @@ fn case_log(ws: &ScaleRepo, work: &Path, fs_ty: &str, base_w: &[String], nc_w: &
     let t_open = Instant::now();
     let rows = Rows::open(&path).expect("Rows::open");
     let open_ms = r2(t_open.elapsed().as_secs_f64() * 1000.0);
-    let touched = Touched { paths: [ws.crate_files[4][1].clone(), ws.non_crate[5].clone()].into(), parts: ["rust/crates/fleetd-seats".into(), ".".into()].into(), dangers: BTreeSet::new() };
+    let touched = Touched { paths: [ws.crate_files[4][1].clone(), ws.non_crate[5].clone()].into(), parts: ["rust/crates/fleetd-seats".into(), ".".into()].into(), dangers: BTreeSet::new(), unnamed: 0 };
     let mut land_ms: Vec<f64> = (0..80).map(|i| { let t0 = Instant::now(); rows.append(1_700_000_000_000 + i, landed_ev(format!("c{i:04}"), &ws.seed, touched.clone(), ws.tests.iter().take(10).map(|t| t.id.clone()).collect(), 1_700_000_000_000)).unwrap(); t0.elapsed().as_secs_f64() * 1000.0 }).collect();
     let mut ans_ms: Vec<f64> = (0..160).map(|i| { let t = &ws.tests[i % ws.tests.len()]; let t0 = Instant::now(); rows.append(1_700_000_000_200 + i as u64, Event::Answered(proof(Check::Test(t.id.clone()), &ws.seed, Some(base_w[t.crate_idx].clone()), 1, t.core_ms))).unwrap(); t0.elapsed().as_secs_f64() * 1000.0 }).collect();
     let append_listed = |count: usize, base_at: u64| -> (Vec<f64>, f64) {
@@ -319,7 +319,7 @@ fn case_choose(ws: &ScaleRepo) -> Value {
     let known: Vec<ChooseKnown> = ws.tests.iter().map(|t| ChooseKnown { test: t.id.clone(), read: t.reads.clone() }).collect();
     let reds: Vec<PastRed> = (0..200).map(|i| { let t = &ws.tests[(i * 83) % ws.tests.len()]; PastRed { test: t.id.clone(), paths: t.reads.iter().cloned().collect() } }).collect();
     let chooser = Chooser::new(ChooseRules::default(), &known, &reds);
-    let touched = Touched { paths: [ws.crate_files[4][1].clone(), ws.non_crate[5].clone()].into(), parts: ["rust/crates/fleetd-seats".into(), "rust/crates/fleetd-store".into(), ".".into()].into(), dangers: BTreeSet::new() };
+    let touched = Touched { paths: [ws.crate_files[4][1].clone(), ws.non_crate[5].clone()].into(), parts: ["rust/crates/fleetd-seats".into(), "rust/crates/fleetd-store".into(), ".".into()].into(), dangers: BTreeSet::new(), unnamed: 0 };
     let mut curve = Map::new();
     for &past in &[1_000usize, 17_407, 50_000, 100_000] {
         let proofs: Vec<Proof> = (0..past).map(|i| { let t = &ws.tests[i % ws.tests.len()]; proof(Check::Test(t.id.clone()), &ws.seed, None, 0, t.core_ms) }).collect();

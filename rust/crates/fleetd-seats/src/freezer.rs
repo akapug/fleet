@@ -210,8 +210,9 @@ pub fn freeze(k: &Knobs, seat: &str, until: f64, reason: &str, by: Option<&str>,
     let reason = reason.trim();
     if reason.is_empty() { return Err("a freeze records WHY: --because \"<the words>\" is required".into()); }
     let root = k.root();
+    let (Target::Slice { foreign } | Target::Pane { foreign, .. }) = target;
     let targets = match target {
-        Target::Slice => {
+        Target::Slice { .. } => {
             let Some(slice) = find_slice_dir(&root, seat) else {
                 return Ok(Froze::NoTarget(format!("no agents-{}.slice cgroup on this box (its home is not a seat home here, or the slice exited)", fold_seat(seat))));
             };
@@ -219,11 +220,18 @@ pub fn freeze(k: &Knobs, seat: &str, until: f64, reason: &str, by: Option<&str>,
             if found.is_empty() { return Ok(Froze::NoTarget(format!("no live unit in {} holds the seat's processes", slice.display()))); }
             found
         }
-        Target::Pane { pids, handle, proc_root } => match pane_targets(&root, seat, pids, handle, proc_root) {
+        Target::Pane { pids, handle, proc_root, .. } => match pane_targets(&root, seat, pids, handle, proc_root) {
             Ok(found) => found,
             Err(why) => return Ok(Froze::NoTarget(why)),
         },
     };
+    for (_, cg) in &targets {
+        let members = cgroup_procs(cg);
+        let held: Vec<String> = foreign.iter().filter(|pid| u32::try_from(**pid).is_ok_and(|p| members.contains(&p))).map(i32::to_string).collect();
+        if !held.is_empty() {
+            return Err(format!("{} holds process {} that is not proven this fleet home's, so nothing was frozen", cg.display(), held.join(", ")));
+        }
+    }
     let old = match read_freeze(&k.global, &k.freeze_dir, seat) { (rec, None) => rec, (_, Some(why)) => return Err(why) };
     let units: Vec<String> = targets.iter().map(|(u, _)| u.clone()).collect();
     let cgs: Vec<PathBuf> = targets.iter().map(|(_, p)| p.clone()).collect();
@@ -257,11 +265,12 @@ pub fn freeze(k: &Knobs, seat: &str, until: f64, reason: &str, by: Option<&str>,
 
 /// Where a freeze looks for the seat's units (freezeverb.py `freeze`'s `pids` switch).
 pub enum Target<'a> {
-    /// The leaf units of the seat's own `agents-<fold>.slice`.
-    Slice,
+    /// The leaf units of the seat's own `agents-<fold>.slice`. Every fleet home of one user shares that slice's name, so
+    /// `foreign` ([`crate::census::Census::untouchable`]) names the processes no freeze of this home may hold.
+    Slice { foreign: &'a [i32] },
     /// A pane-host seat (a vendor CLI in an Orca pane) owns no slice: the pane host's per-pty `.scope` its live pids sit in,
     /// every process there carrying `handle` as its `ORCA_TERMINAL_HANDLE` (`proc_root` is `/proc` live).
-    Pane { pids: &'a [i32], handle: &'a str, proc_root: &'a Path },
+    Pane { pids: &'a [i32], handle: &'a str, proc_root: &'a Path, foreign: &'a [i32] },
 }
 
 /// Whether the seat has its own `agents-<fold>.slice` here (the slice path of [`freeze`]).

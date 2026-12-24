@@ -470,9 +470,6 @@ pub(crate) enum Command {
     Changed(String),
     /// A look clock job retired: its inputs are dropped.
     Retire(String),
-    /// A mounted job gained inputs after its mount (a deferred source bound its path on a later pass): each is
-    /// subscribed as at mount, deduped against the job's declared inputs, and the job runs once with trigger `inputs`.
-    Inputs { id: String, inputs: Vec<Input> },
     /// The front serves: a held clock runs what came due while it was held, and runs as usual from now on.
     Open,
     Stop,
@@ -773,11 +770,6 @@ impl Clock {
                     }
                     Command::Ask(id) => dirty.push((id, "asked".into())),
                     Command::Heard(events) => self.hear(events, &mut dirty),
-                    Command::Inputs { id, inputs } => {
-                        if self.add_inputs(&id, inputs) {
-                            dirty.push((id, "inputs".into()));
-                        }
-                    }
                 }
             }
             for s in signals {
@@ -874,47 +866,6 @@ impl Clock {
             .ok_or_else(|| format!("{id}: no such job"))?;
         job.inputs = ids;
         Ok(())
-    }
-
-    fn add_inputs(&mut self, id: &str, inputs: Vec<Input>) -> bool {
-        if !hold(&self.shared.book).jobs.contains_key(id) {
-            return false;
-        }
-        let mut seen: HashSet<String> = self
-            .inputs_of
-            .get(id)
-            .map(|have| have.iter().map(Input::id).collect())
-            .unwrap_or_default();
-        let mut added = Vec::new();
-        for input in inputs {
-            let iid = input.id();
-            if !seen.insert(iid.clone()) {
-                continue;
-            }
-            self.by_input.entry(iid.clone()).or_default().push(id.to_string());
-            hold(&self.shared.book)
-                .inputs
-                .entry(iid.clone())
-                .or_default()
-                .jobs
-                .push(id.to_string());
-            if let Err(why) = self.subscribe(&input, id) {
-                self.say(&iid, Some(why));
-            }
-            added.push((iid, input));
-        }
-        if added.is_empty() {
-            return false;
-        }
-        let ids: Vec<String> = added.iter().map(|(i, _)| i.clone()).collect();
-        self.inputs_of
-            .entry(id.to_string())
-            .or_default()
-            .extend(added.into_iter().map(|(_, i)| i));
-        if let Some(job) = hold(&self.shared.book).jobs.get_mut(id) {
-            job.inputs.extend(ids);
-        }
-        true
     }
 
     /// Subscribe one input of `job` with the kernel. An input that cannot be watched answers why; it is listed so.

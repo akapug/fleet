@@ -702,7 +702,7 @@ mod cache_tests {
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&cwd).unwrap();
 
-        // Realistic ~320 KB .claude.json + ~32 KB settings.json (matching live fleet-claude-home).
+        // Realistic ~320 KB .claude.json + ~32 KB settings.json (matching live fleet-demopb-claude-home).
         let claude_path = home.join(".claude.json");
         let settings_path = home.join("settings.json");
         let pad_claude = "p".repeat(320_000);

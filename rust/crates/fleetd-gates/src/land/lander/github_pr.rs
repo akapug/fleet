@@ -647,11 +647,13 @@ impl Lander {
         }
 
         // 2. The pull request: the open one for this head, else a new one with the lane's log as its body.
-        let title = [log_text(where_, &["log", "-1", "--no-merges", "--format=%s", &format!("{base}..{}", p.tip)], s.git_timeout), log_text(where_, &["log", "-1", "--format=%s", p.tip], s.git_timeout)]
-            .into_iter()
-            .find(|t| !t.is_empty())
-            .unwrap_or_else(|| lane.to_owned());
-        let body_path = self.pr_body(where_, &base, p.tip, lane, &head, s.git_timeout).map_err(|why| Stop::new("push", why))?;
+        // Title and body are read by other people, and are the squash commit's message: the lane's newest own subject,
+        // never a merge's (git names the branch in it) and never the lane's name.
+        let mut title = log_text(where_, &["log", "-1", "--no-merges", "--format=%s", &format!("{base}..{}", p.tip)], s.git_timeout);
+        if title.is_empty() {
+            title = format!("Update {branch}");
+        }
+        let body_path = self.pr_body(where_, &base, p.tip, lane, s.git_timeout).map_err(|why| Stop::new("push", why))?;
         let t = Instant::now();
         let (number, url, reused) = gh.open_or_reuse(lane, branch, &title, &body_path).map_err(|why| Stop::new("push", why))?;
         row.insert("pr".into(), json!(number));
@@ -733,8 +735,9 @@ impl Lander {
         Ok(None)
     }
 
-    /// The body file a pull request opens and squashes with: the lane's own commits since the trunk, then where it came from.
-    fn pr_body(&self, where_: &Path, base: &str, tip: &str, lane: &str, head: &str, bound: Duration) -> Result<PathBuf, String> {
+    /// The body file a pull request opens and squashes with: the lane's own commits since the trunk, their `Fleet-*`
+    /// trailers stripped, and nothing of fleet's own. `lane` only names the local file.
+    fn pr_body(&self, where_: &Path, base: &str, tip: &str, lane: &str, bound: Duration) -> Result<PathBuf, String> {
         let dir = self.state_dir(&project_root(where_)).join("github");
         std::fs::create_dir_all(&dir).map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
         let name: String = lane.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect();
@@ -749,9 +752,8 @@ impl Lander {
             log.truncate(cut);
             log.push_str("\n...");
         }
-        let body = format!("{log}\n\nLanded through `fleet land` ({KIND_KEY} {GITHUB_PR}) from {lane} at {tip}; the pull request's head is {head}.\n");
         let path = dir.join(format!("pr-{name}.md"));
-        std::fs::write(&path, body).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        std::fs::write(&path, format!("{log}\n")).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
         Ok(path)
     }
 

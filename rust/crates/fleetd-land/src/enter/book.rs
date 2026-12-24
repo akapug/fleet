@@ -2,8 +2,8 @@
 
 use crate::joined::Builds;
 use crate::desk::branch_of;
-use crate::kinds::{Answer, ChangeId, Check, Landed, Oid, Place, Proof, TestId};
-use crate::log::{Entry, Event, LandedRef};
+use crate::kinds::{Answer, Because, ChangeId, Check, Landed, Oid, Place, Proof, Refusal, TestId};
+use crate::log::{Ending, Entry, Event, LandedRef};
 use crate::seams::{Lack, Past};
 use crate::words;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -48,6 +48,10 @@ pub struct Book {
     past_seq: u64,
     /// Newest `(past_seq, passed)` for each unique test on a landed commit (`green_without`).
     last_landed: HashMap<TestId, (u64, bool)>,
+    /// The newest landing on which each test failed.
+    red_at: HashMap<TestId, usize>,
+    /// The tests that a hunt found a change guilty of that stayed on main.
+    guilty: HashMap<ChangeId, BTreeSet<TestId>>,
     /// Bounded buffer of pre-land test proofs keyed by candidate commit, promoted on `Event::Landed`.
     pending_landed: HashMap<Oid, Vec<(TestId, u64, bool)>>,
     pending_order: VecDeque<Oid>,
@@ -65,9 +69,19 @@ pub struct Book {
     /// How often the commit that a change was asked with has lost its pass.
     lost_passes: HashMap<ChangeId, u32>,
     /// Every commit that was read before it landed, by whom and of which family, in the order of the log.
-    pub reads: Vec<(Oid, String, String)>,
+    pub reads: Vec<(Oid, String, String, u64)>,
+    /// Every no said of a commit, with its row's number.
+    pub nos: Vec<(u64, words::No)>,
+    /// The refusals for a no that an author has had: the number of the row, and its words.
+    pub told_no: Vec<(u64, String)>,
+    /// What each change was handed in with: the commit, the author and the family.
+    pub handed: HashMap<ChangeId, (Oid, String, String)>,
     /// The families that handed each commit in.
     asked_by: HashMap<Oid, BTreeSet<String>>,
+    /// Why each commit that took something out did.
+    because: HashMap<Oid, Because>,
+    /// The tests that each such commit was wanted for, though a person took it out.
+    reds: HashMap<Oid, Vec<TestId>>,
     /// Something went out, ever.
     pub any_out: bool,
 }
@@ -94,6 +108,7 @@ impl Book {
                 }
                 Event::Asked(c) => {
                     self.asked_by.entry(c.tip.clone()).or_default().insert(c.author_family.clone());
+                    self.handed.insert(c.id.clone(), (c.tip.clone(), c.author.clone(), c.author_family.clone()));
                     match &c.through {
                         Some(t) => {
                             self.is_in(&c.id);
@@ -105,10 +120,14 @@ impl Book {
                         self.lost_passes.remove(&c.id);
                     }
                 }
-                Event::TakenOut { change, commit, because } => {
+                Event::TakenOut { change, commit, because, reds } => {
                     // The one the commit takes out is told last, so its row says that all are.
                     if self.untold.get(commit) == Some(change) {
                         self.untold.remove(commit);
+                        self.because.insert(commit.clone(), because.clone());
+                        if !reds.is_empty() {
+                            self.reds.insert(commit.clone(), reds.clone());
+                        }
                     }
                     let through = self.through.remove(change).is_some();
                     self.is_out(
@@ -119,15 +138,28 @@ impl Book {
                     );
                 }
                 Event::Answered(p) => self.answered(p),
+                Event::Hunted { test, end: Ending::Held, guilty: Some(change), why, .. }
+                    if crate::take_out::proved_held(Ending::Held, why.as_deref()) =>
+                {
+                    self.guilty.entry(change.clone()).or_default().insert(test.clone());
+                }
                 Event::PassedBatch(b) => {
                     for item in &b.tests {
                         let core_ms = item.core_ms.unwrap_or(b.core_ms);
                         self.record_test_proof(&item.test, &b.place.commit, &Answer::Passed, core_ms);
                     }
                 }
-                Event::Read { tip, by, family } => self.reads.push((tip.clone(), by.clone(), family.clone())),
-                Event::Refused { change, .. } => drop(self.lost_passes.remove(change)),
+                Event::Read { tip, by, family } => self.reads.push((tip.clone(), by.clone(), family.clone(), e.seq)),
+                Event::Refused { change, why, .. } => {
+                    self.lost_passes.remove(change);
+                    if let Some(said) = if let Refusal::NotAllowed(said) = why { words::is_no(why).then_some(said) } else { None } {
+                        self.told_no.push((e.seq, said.clone()));
+                    }
+                }
                 Event::Beat { did, .. } => {
+                    if let Some(no) = words::no(did) {
+                        self.nos.push((e.seq, no));
+                    }
                     if let Some(change) = words::whose_pass(did) {
                         *self.lost_passes.entry(change).or_default() += 1;
                     }
@@ -219,7 +251,11 @@ impl Book {
         self.past_seq += 1;
         let seq = self.past_seq;
         let passed = *answer == Answer::Passed;
-        if self.at.contains_key(commit) {
+        if let Some(at) = self.at.get(commit) {
+            if *answer == Answer::Failed {
+                let red = self.red_at.entry(test.clone()).or_default();
+                *red = (*red).max(*at);
+            }
             self.last_landed.insert(test.clone(), (seq, passed));
             return;
         }
@@ -277,6 +313,43 @@ impl Book {
     pub fn went_with(&self, gone: &ChangeId, by: &Oid) -> Vec<ChangeId> {
         let stay = self.stays(gone).find(|s| s.out.as_ref().is_some_and(|o| o.place.commit == *by));
         self.through.iter().filter(|(_, at)| stay.is_some_and(|s| s.landed.place.commit == **at)).map(|(c, _)| c.clone()).collect()
+    }
+
+    /// The tests that this one, which is out, was red with: by a proof, or as a person took it out.
+    pub fn proved(&self, stay: &Stay) -> BTreeSet<TestId> {
+        let mut all = self.guilty.get(&stay.landed.change).cloned().unwrap_or_default();
+        let Some(out) = stay.out.as_ref().map(|out| &out.place.commit) else { return all };
+        if let Some(Because::Test(test)) = self.because(out) {
+            all.insert(test.clone());
+        }
+        all.extend(self.reds.get(out).into_iter().flatten().cloned());
+        all
+    }
+
+    /// Of those, the ones that no proof laid on it: they were red when a person took it out, and main may be red by them without it.
+    pub fn suspected(&self, stay: &Stay) -> BTreeSet<TestId> {
+        let Some(out) = stay.out.as_ref().map(|out| &out.place.commit) else { return BTreeSet::new() };
+        let mut all: BTreeSet<TestId> = self.reds.get(out).into_iter().flatten().cloned().collect();
+        if let Some(Because::Test(test)) = self.because(out) {
+            all.remove(test);
+        }
+        all.retain(|test| !self.guilty.get(&stay.landed.change).is_some_and(|proven| proven.contains(test)));
+        all
+    }
+
+    /// Whether this test failed on main at this landing or after it, and has not passed there since.
+    pub fn red_since(&self, test: &TestId, from: &Oid) -> bool {
+        let red = self.at.get(from).is_some_and(|from| self.red_at.get(test).is_some_and(|red| red >= from));
+        red && !self.last_landed.get(test).is_some_and(|&(_, passed)| passed)
+    }
+
+    /// The landings that are out, the newest first.
+    pub fn outs(&self) -> impl Iterator<Item = &Stay> {
+        self.stays.iter().rev().filter(|s| s.out.is_some() && s.landed.undoes.is_none())
+    }
+
+    pub fn because(&self, out: &Oid) -> Option<&Because> {
+        self.because.get(out)
     }
 
     pub fn at(&self, commit: &Oid) -> Option<&Stay> {

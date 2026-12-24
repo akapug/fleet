@@ -9,7 +9,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 use fleetd_infra::json::truthy as py_truthy;
 use crate::fire::{FireHome, ScopePolicy};
@@ -927,8 +927,8 @@ fn reds_in(open: Vec<OpenRed>, log: &[Entry], seat_of: &mut dyn FnMut(&str, &str
             Event::Asked(c) => drop(asked.insert(&c.id, c)),
             Event::Landed(l) => {
                 landed.insert(&l.change, l);
-                // It is in again: its author waits for no cure any more.
-                reds.retain(|r| r.lane.strip_prefix(OUT) != Some(l.change.0.as_str()));
+                // It is in, or in again: its author waits for no cure any more.
+                reds.retain(|r| r.lane.strip_prefix(OUT).unwrap_or(&r.lane) != l.change.0);
             }
             Event::Answered(Proof { check: Check::Test(t), answer: Answer::Failed, place, job, .. }) => drop(failed.insert((t, &place.commit), job)),
             Event::Refused { change, author, why: Refusal::Red(proof) } => {
@@ -960,6 +960,9 @@ struct RedLog {
     tail: Tail,
     reds: Reds,
     rows: Vec<Entry>,
+    /// Monotonic revision bumped on every `look` that saw new rows or a reset, so multiple readers sharing
+    /// one [`RedLog`] (`LandRedSubBody` and `red_over`) never miss updates pulled by another reader.
+    rev: u64,
     /// Who is behind a commit, by the commit and the name it entered under: each is asked of git once.
     seats: HashMap<(String, String), String>,
 }
@@ -973,6 +976,9 @@ impl RedLog {
         }
         self.reds.read(&rows);
         let news = anew || !rows.is_empty();
+        if news {
+            self.rev = self.rev.wrapping_add(1);
+        }
         self.rows.extend(rows.into_iter().filter(|e| matches!(&e.event,
             Event::Asked(_) | Event::Landed(_) | Event::Refused { .. } | Event::TakenOut { .. } | Event::Answered(Proof { answer: Answer::Failed, .. }))));
         Ok(news)
@@ -985,6 +991,38 @@ impl RedLog {
     }
 }
 
+/// Bounded shared incremental `RedLog` cache across `LandRedSubBody` (`fire-cure-red-land`) and
+/// `red_over` (`fire-cure-red`) so checking whether a red is over reads only newly appended bytes
+/// instead of re-reading the entire multi-hundred-MB landing log from byte 0 on every check.
+const SHARED_RED_LOGS_MAX: usize = 32;
+
+#[derive(Default)]
+struct RedLogCache {
+    seq: u64,
+    entries: HashMap<PathBuf, (u64, Arc<Mutex<RedLog>>)>,
+}
+
+static SHARED_RED_LOGS: OnceLock<Mutex<RedLogCache>> = OnceLock::new();
+
+fn shared_red_log(path: &Path) -> Arc<Mutex<RedLog>> {
+    let cache = SHARED_RED_LOGS.get_or_init(Default::default);
+    let mut guard = hold(cache);
+    guard.seq = guard.seq.wrapping_add(1);
+    let seq = guard.seq;
+    if let Some((last_seq, log)) = guard.entries.get_mut(path) {
+        *last_seq = seq;
+        return Arc::clone(log);
+    }
+    if guard.entries.len() >= SHARED_RED_LOGS_MAX {
+        if let Some(oldest) = guard.entries.iter().min_by_key(|(_, (s, _))| *s).map(|(p, _)| p.clone()) {
+            guard.entries.remove(&oldest);
+        }
+    }
+    let log = Arc::new(Mutex::new(RedLog::default()));
+    guard.entries.insert(path.to_path_buf(), (seq, Arc::clone(&log)));
+    log
+}
+
 /// How a red row names a test.
 fn id_of(test: &fleetd_land::kinds::TestId) -> String {
     let [part, program, name]: [String; 3] = test.clone().into();
@@ -992,23 +1030,28 @@ fn id_of(test: &fleetd_land::kinds::TestId) -> String {
     format!("{program}:{file}::{name}")
 }
 
-/// Whether none of this red's tests is red on main any more, or the change that went out for one is in again. How a hunt ended is no such word: "green once" ends a hunt, and the
+/// Whether none of this red's tests is red on main any more, or the change that went out for one, or did not compile, is in. How a hunt ended is no such word: "green once" ends a hunt, and the
 /// red stays open. A log that does not read, or none, is no such word either.
-fn main_red_over(red: &LandRed, home: &FireHome, setting: &Setting) -> bool {
+fn red_over(red: &LandRed, home: &FireHome, setting: &Setting) -> bool {
     let repo = PathBuf::from(text_setting(setting, "fire.repo"));
     let Some(fleet_home) = home.root().parent().and_then(Path::parent) else { return false };
     let logs = engine_logs(fleet_home, setting, &repo);
-    let (mut open, mut out) = (Vec::new(), false);
+    let (mut open, mut out, mut inside) = (Vec::new(), false, false);
     for path in &logs {
-        let mut log = RedLog::default();
+        let cell = shared_red_log(path);
+        let mut log = hold(&cell);
         if log.look(path).is_err() {
             return false;
         }
         open.extend(log.reds.open().iter().map(|r| id_of(&r.test)));
+        inside |= log.rows.iter().any(|e| (e.at_ms / 1000) as i64 >= red.at && matches!(&e.event, Event::Landed(l) if l.change.0 == red.lane));
         out |= reds_in(Vec::new(), &log.rows, &mut |_, _| String::new()).iter().any(|r| r.lane == red.lane);
     }
     if red.lane.starts_with(OUT) {
         return !logs.is_empty() && !out;
+    }
+    if !red.lane.starts_with(MAIN) {
+        return inside;
     }
     !logs.is_empty() && !red.ids.iter().any(|id| open.contains(id))
 }
@@ -1174,6 +1217,34 @@ pub fn start_cure_record(red: &LandRed, id: &str, home: &FireHome, setting: &Set
     }
 }
 
+/// How long the word on a refused tip is kept.
+const WORD_KEPT: Duration = Duration::from_secs(7 * 86_400);
+
+/// One line on a refused tip's cure, where the landing engine reads it: <engine>/PROJECT.cures/TIP.txt, which it
+/// shows as the last line of the refusal each time that tip is asked again. The seat or helper that works on the
+/// lane reads that, while our row goes to its lead. The last word stands; old ones go. A red of main has no refused
+/// tip, so it leaves none.
+// writes: fleet's own
+fn leave_word(red: &LandRed, id: &str, home: &FireHome, setting: &Setting, word: &str) {
+    if red.lane.starts_with(MAIN) || red.tip.len() != 40 || !red.tip.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return;
+    }
+    let Some(fleet_home) = home.root().parent().and_then(Path::parent) else { return };
+    let line: String = word.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(400).collect();
+    for log in engine_logs(fleet_home, setting, &PathBuf::from(text_setting(setting, "fire.repo"))) {
+        let cures = log.with_extension("cures");
+        if let Err(e) = crate::atomic_write(&cures.join(format!("{}.txt", red.tip)), format!("{line}\n").as_bytes(), false) {
+            let _ = home.record_event(id, "word_unwritten", json!({"at": cures.display().to_string(), "error": e.to_string()}), crate::now_secs());
+        }
+        for old in std::fs::read_dir(&cures).into_iter().flatten().flatten() {
+            let aged = old.metadata().and_then(|m| m.modified()).is_ok_and(|at| at.elapsed().is_ok_and(|age| age > WORD_KEPT));
+            if aged && old.path().extension().is_some_and(|x| x == "txt") {
+                let _ = std::fs::remove_file(old.path());
+            }
+        }
+    }
+}
+
 pub fn cure_and_tell(red: &LandRed, id: &str, home: &FireHome, setting: &Setting, fab: &dyn Fab, tell: &Tell) -> Option<Result<String, String>> {
     match home.active_stops(Some(id)) {
         Ok(stops) if stops.is_empty() => {}
@@ -1195,16 +1266,18 @@ pub fn cure_and_tell(red: &LandRed, id: &str, home: &FireHome, setting: &Setting
         "cure_no" => Some(crate::fire_cure::Verdict::No(e.payload["why"].as_str().unwrap_or_default().to_owned())),
         _ => None,
     });
-    let over = || red.lane.starts_with(MAIN) && main_red_over(red, home, setting);
+    let over = || red_over(red, home, setting);
     // The word given to the author once, before the model is asked: a restart keeps it, a stop that was lifted gives a new one.
     let no = |why: &str| crate::fire_cure::verdict_text(red, &crate::fire_cure::Verdict::No(why.to_owned()), Path::new("")).unwrap_or_default();
     let promised = || {
         let events = home.log_ledger(id).verify_and_read().unwrap_or_default();
         events.iter().rev().find(|e| e.kind == BEGUN || e.kind == crate::fire_cure::HELD).filter(|e| e.kind == BEGUN).and_then(|e| e.payload["by"].as_u64())
     };
+    let promised_once = || home.log_ledger(id).verify_and_read().unwrap_or_default().iter().any(|e| e.kind == BEGUN);
     let begin = || promised().unwrap_or_else(|| {
         let now = crate::now_secs();
         let by = now + crate::fire_cure::ANSWER_S;
+        leave_word(red, id, home, setting, &format!("a cure is being tried, answer by {}", crate::fire_cure::clock_of(by)));
         let told = if red.seat.is_empty() { Err("the red's row names no seat to tell".to_owned()) } else { tell(&red.seat, &crate::fire_cure::begun_text(red, by), &format!("{id}-begun-{now}")) };
         let _ = home.record_event(id, BEGUN, json!({"by": by, "seat": red.seat, "ok": told.is_ok(), "error": told.err()}), now);
         by
@@ -1234,7 +1307,10 @@ pub fn cure_and_tell(red: &LandRed, id: &str, home: &FireHome, setting: &Setting
             }
             // Held is no end: the red is due again once the stop is lifted. An author who was promised an answer is told of it.
             if matches!(verdict, crate::fire_cure::Verdict::Held(_)) {
-                if !red.seat.is_empty() && home.log_ledger(id).verify_and_read().unwrap_or_default().iter().any(|e| e.kind == BEGUN) {
+                if promised_once() {
+                    leave_word(red, id, home, setting, "no patch for this red: a person stopped its cure");
+                }
+                if !red.seat.is_empty() && promised_once() {
                     let _ = tell(&red.seat, &no("a person stopped it; do not wait for it"), &format!("{id}-held-{}", crate::now_secs()));
                 }
                 return None;
@@ -1257,12 +1333,21 @@ pub fn cure_and_tell(red: &LandRed, id: &str, home: &FireHome, setting: &Setting
     };
     if let crate::fire_cure::Verdict::Unready(why) = &verdict {
         // A box's fault says nothing about the red and is told to nobody, but to an author who was promised an answer.
-        if promised().is_some() && !red.seat.is_empty() {
-            let _ = tell(&red.seat, &no(why), id);
+        if promised().is_some() {
+            leave_word(red, id, home, setting, &format!("no patch for this red: {why}"));
+            if !red.seat.is_empty() {
+                let _ = tell(&red.seat, &no(why), id);
+            }
         }
         return Some(Err(format!("{id}: {why}")));
     }
-    let mut text = crate::fire_cure::verdict_text(red, &verdict, &home.traj_dir(id).join("files/patch.diff")).unwrap_or_default();
+    let patch_path = home.traj_dir(id).join("files/patch.diff");
+    match &verdict {
+        crate::fire_cure::Verdict::Patch { job, .. } => leave_word(red, id, home, setting, &format!("a proven patch for this red: {}, proof {job}", patch_path.display())),
+        crate::fire_cure::Verdict::No(why) => leave_word(red, id, home, setting, &format!("no patch for this red: {why}")),
+        _ => {}
+    }
+    let mut text = crate::fire_cure::verdict_text(red, &verdict, &patch_path).unwrap_or_default();
     let mut read_first = None;
     if let crate::fire_cure::Verdict::Patch { patch, .. } = &verdict {
         let repo = PathBuf::from(text_setting(setting, "fire.repo"));
@@ -1292,9 +1377,9 @@ struct LandRedSubBody {
     tell: Tell,
     /// The reds whose cure runs now: a pass starts none of these again.
     inflight: Arc<Mutex<HashSet<String>>>,
-    /// The engine's reds as last read, the logs they are from, and when those were looked at.
+    /// The engine's reds as last read, the last seen `RedLog::rev` per log path, and when those were looked at.
     reds: Vec<LandRed>,
-    logs: BTreeMap<PathBuf, RedLog>,
+    seen_revs: BTreeMap<PathBuf, u64>,
     looked: Option<std::time::Instant>,
     /// The logs held rows of a newer engine then.
     strange: bool,
@@ -1308,14 +1393,18 @@ impl LandRedSubBody {
         }
         self.looked = Some(std::time::Instant::now());
         let paths = engine_logs(&self.fleet_home, &self.setting, &repo);
-        let had = self.logs.len();
-        self.logs.retain(|path, _| paths.contains(path));
-        let mut news = self.logs.len() < had;
+        let had = self.seen_revs.len();
+        self.seen_revs.retain(|path, _| paths.contains(path));
+        let mut news = self.seen_revs.len() < had;
         let (mut strange, mut unread) = (false, None);
-        for path in paths {
-            let log = self.logs.entry(path.clone()).or_default();
-            match log.look(&path) {
-                Ok(new) => news |= new,
+        for path in &paths {
+            let cell = shared_red_log(path);
+            let mut log = hold(&cell);
+            match log.look(path) {
+                Ok(new) => {
+                    let prev_rev = self.seen_revs.insert(path.clone(), log.rev);
+                    news |= new || prev_rev != Some(log.rev);
+                }
                 Err(why) => unread = Some(why),
             }
             // Said when the first one comes, not again with every row after it.
@@ -1325,7 +1414,13 @@ impl LandRedSubBody {
         }
         self.strange = strange;
         if news {
-            self.reds = self.logs.values_mut().flat_map(|log| log.owed(&repo)).collect();
+            let mut owed = Vec::new();
+            for path in &paths {
+                let cell = shared_red_log(path);
+                let mut log = hold(&cell);
+                owed.extend(log.owed(&repo));
+            }
+            self.reds = owed;
         }
         unread.map_or(Ok(()), Err)
     }
@@ -1939,7 +2034,7 @@ pub fn mount(bones: &fleetd_bones::Bones, r: &Resident) -> Result<(), String> {
             tell: Arc::clone(&r.tell),
             inflight: Arc::new(Mutex::new(HashSet::new())),
             reds: Vec::new(),
-            logs: BTreeMap::new(),
+            seen_revs: BTreeMap::new(),
             looked: None,
             strange: false,
         }),
@@ -1960,5 +2055,121 @@ pub fn mount(bones: &fleetd_bones::Bones, r: &Resident) -> Result<(), String> {
     )?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod red_over_cache_tests {
+    use super::*;
+
+    /// danger: stuck: red_over re-reading the entire 218 MB landing log on every cure check burns >450 MB per red cure; shared incremental RedLog must read only appended deltas and still surface new rows immediately.
+    #[test]
+    fn red_over_reuses_incremental_red_log_and_sees_appended_land() {
+        let root = std::env::temp_dir().join(format!("fleet-red-over-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let fleet_home = root.join("fleet");
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(repo.join(".git/config"), "[remote \"origin\"]\n\turl = https://example.com/org/proj.git\n").unwrap();
+        let home = FireHome::open(fleet_home.join("experts/fire")).unwrap();
+        let log_path = fleetd_land::desk::log_of(&fleet_home, "proj");
+        std::fs::create_dir_all(log_path.parent().unwrap()).unwrap();
+
+        let mut buf = String::with_capacity(4_500_000);
+        let pad_msg = "x".repeat(80);
+        for seq in 1..=30_000u64 {
+            let entry = Entry::new(
+                seq,
+                1_700_000_000_000 + seq,
+                Event::Beat { part: "engine".into(), round: seq, did: pad_msg.clone(), ended: None },
+            );
+            buf.push_str(&serde_json::to_string(&entry).unwrap());
+            buf.push('\n');
+        }
+        assert!(buf.len() > 4 * 1024 * 1024, "seeded land log must exceed 4 MiB, got {}", buf.len());
+        std::fs::write(&log_path, &buf).unwrap();
+
+        let repo_str = repo.to_string_lossy().into_owned();
+        let proj_row = r#"proj={"url":"https://example.com/org/proj.git","trunk":"main","secrets":[],"types":[],"test":[],"parts":[],"door_core_ms":1,"chosen_core_ms":1}"#;
+        fleetd_land::project::named("proj", &[proj_row.to_string()]).expect("seeded proj row must parse");
+        let setting: Setting = Arc::new(move |key: &str| match key {
+            "fire.repo" => json!(repo_str),
+            k if k == fleetd_land::project::PROJECTS => json!([proj_row]),
+            _ => Value::Null,
+        });
+        assert!(!engine_logs(&fleet_home, &setting, &repo).is_empty(), "engine_logs must resolve seeded proj log");
+        let red = LandRed {
+            lane: "lane/example-fix".into(),
+            tip: "a".repeat(40),
+            job: "job_1".into(),
+            seat: "fleet-demozb".into(),
+            guilty: String::new(),
+            base: "b".repeat(40),
+            ids: vec!["lib:src/lib.rs::t".into()],
+            at: 1_700_000_050,
+            there: true,
+            judged: String::new(),
+        };
+
+        // Cold call populates the incremental cache.
+        assert!(!red_over(&red, &home, &setting));
+
+        #[cfg(target_os = "linux")]
+        {
+            let rchar = || {
+                std::fs::read_to_string("/proc/thread-self/io")
+                    .unwrap()
+                    .lines()
+                    .find_map(|l| l.strip_prefix("rchar: ")?.parse::<u64>().ok())
+                    .unwrap()
+            };
+            let before = rchar();
+            assert!(!red_over(&red, &home, &setting));
+            assert!(!red_over(&red, &home, &setting));
+            let warm_delta = rchar().saturating_sub(before);
+            assert!(
+                warm_delta < 32_768,
+                "warm red_over calls must not re-read the entire 4+ MiB land log; read {warm_delta} B"
+            );
+
+            // Append a Landed event for the lane: red_over must flip to true reading only the delta.
+            let landed = Entry::new(
+                30_001,
+                1_700_000_060_000,
+                Event::Landed(Landed {
+                    change: ChangeId("lane/example-fix".into()),
+                    author: "fleet-demozb".into(),
+                    place: fleetd_land::kinds::Place {
+                        commit: Oid::try_from("a".repeat(40)).unwrap(),
+                        tree: Oid::try_from("b".repeat(40)).unwrap(),
+                        parent: Oid::try_from("c".repeat(40)).unwrap(),
+                    },
+                    touched: fleetd_land::kinds::Touched {
+                        paths: Default::default(),
+                        parts: Default::default(),
+                        dangers: Default::default(),
+                        unnamed: 0,
+                    },
+                    chosen: Vec::new(),
+                    asked_at_ms: 1_700_000_055_000,
+                    waited: Vec::new(),
+                    undoes: None,
+                }),
+            );
+            let mut f = std::fs::OpenOptions::new().append(true).open(&log_path).unwrap();
+            writeln!(f, "{}", serde_json::to_string(&landed).unwrap()).unwrap();
+            drop(f);
+
+            let before_land = rchar();
+            assert!(red_over(&red, &home, &setting), "appended Landed row must mark red_over true");
+            let append_delta = rchar().saturating_sub(before_land);
+            assert!(
+                append_delta < 32_768,
+                "incremental red_over after append must read only delta; read {append_delta} B"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 

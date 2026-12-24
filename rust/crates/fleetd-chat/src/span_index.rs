@@ -750,32 +750,6 @@ pub(crate) fn recent_objs_after(
     Ok(rows)
 }
 
-/// Look up the most recent `ChatRow` in `path` whose `id` matches any of `ids`, via the
-/// incremental in-memory span index (O(1) hash lookup per candidate ID, no full-file scan).
-pub(crate) fn find_latest_by_ids_path(path: &Path, ids: &[String]) -> Result<Option<ChatRow>> {
-    if ids.is_empty() {
-        return Ok(None);
-    }
-    let Some(res) = with_synced(path, |file, h, tail| {
-        let mut best: Option<RowSpan> = None;
-        for id in ids {
-            if let Some(span) = last_span_by_id(h, tail, id) {
-                if best.is_none_or(|b| span.at > b.at) {
-                    best = Some(span);
-                }
-            }
-        }
-        match best {
-            Some(span) => Ok(Some(read_chat_row_at(file, span)?)),
-            None => Ok(None),
-        }
-    })?
-    else {
-        return Ok(None);
-    };
-    Ok(res)
-}
-
 /// Look up any prior `ChatRow` matching `wanted_id` (for `row_key`) or `idem_key` in one pass.
 pub(crate) fn find_prior_for_commit_path(
     path: &Path,

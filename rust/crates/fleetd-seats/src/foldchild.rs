@@ -131,6 +131,7 @@ pub fn answer_for(job: serde_json::Value) -> serde_json::Value {
                 "threshold": made.size.threshold, "bound": made.size.bound, "violation_count": 0, "written": made.records,
                 "new_session": new_id, "out": out, "withheld": made.withheld,
                 "withdrawn": {"count": made.withdrawn.len(), "ids": made.withdrawn.keys().collect::<Vec<_>>()},
+                "audit": made.audit.to_json(),
             });
             if let Some(w) = &made.window {
                 report["source_tail_bytes"] = json!(w.tail_bytes);

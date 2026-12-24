@@ -501,6 +501,7 @@ fn saiddone_turn_avoids_double_parsing_claude_tool_results_and_prior_agy_turns()
 
 #[test]
 fn file_write_dedups_per_call_ffi_facts_on_multipath_bash_and_edit() {
+    use crate::call::Decode as _;
     use crate::host::Engine;
     use crate::quickjs::{QuickJsConfig, QuickJsEngine, QuickJsLimits};
     use crate::{Call, RuleVerdict, ScriptOutcome};

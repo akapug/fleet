@@ -129,6 +129,8 @@ struct Row {
     at: String,
     seat: Option<String>,
     session: Option<String>,
+    /// The seat he sent it to from his console (`fleetd_infra::ownerwords::sent_to`).
+    to: Option<String>,
     /// Who typed it, as the record names them, and his own words in it: pasted and quoted text left out.
     speakers: Vec<String>,
     own: Option<String>,
@@ -428,7 +430,8 @@ impl Index {
                 *self.df.entry(w.clone()).or_default() += 1;
             }
         }
-        self.every.push(Row { id: id.to_string(), at, seat, session, speakers: fleetd_chat::askedbefore::speakers(row), own, flat, low, body_no_paste, seen, private: fleetd_infra::ownerwords::private(row), proven });
+        let to = fleetd_infra::ownerwords::sent_to(row).map(str::to_owned);
+        self.every.push(Row { id: id.to_string(), at, seat, session, to, speakers: fleetd_chat::askedbefore::speakers(row), own, flat, low, body_no_paste, seen, private: fleetd_infra::ownerwords::private(row), proven });
         true
     }
 
@@ -630,7 +633,7 @@ impl Index {
     }
 }
 
-fleetd_infra::heap_size!(Row; id, at, seat, session, speakers, own, flat, low, body_no_paste, seen);
+fleetd_infra::heap_size!(Row; id, at, seat, session, to, speakers, own, flat, low, body_no_paste, seen);
 fleetd_infra::heap_size!(Withdrawals; path, ids, why);
 fleetd_infra::heap_size!(Index; path, head, every, rows, held, ids, df, why, active, gone);
 
@@ -803,8 +806,12 @@ struct DirectivesActs {
 }
 
 impl DirectivesActs {
-    /// He wrote it to this seat: the row names it, its session is bound to it, or nobody's session is this one.
+    /// He wrote it to this seat: the row names it, he sent it there from his console, its session is bound to it, or nobody's
+    /// session is this one.
     fn typed_here(&self, row: &Row, seat: Option<&str>, session: Option<&str>) -> bool {
+        if let Some(to) = &row.to {
+            return seat.is_some_and(|seat| to.eq_ignore_ascii_case(seat));
+        }
         let owner = row.seat.as_deref().or_else(|| row.session.as_deref().and_then(|s| self.sessions.get(s).map(String::as_str)));
         (seat.is_some() && owner == seat) || (owner.is_none() && session.is_some() && row.session.as_deref() == session)
     }
@@ -1516,6 +1523,19 @@ mod hardening_tests {
         assert!(idx.nearest("which quetzal ledger", &HashSet::new(), &whose).is_none(), "another seat was shown a private message");
         assert!(idx.add(&row("bbbbbbbb", "general", "open the quetzal ledger")));
         assert_eq!(idx.nearest("which quetzal ledger", &HashSet::new(), &whose).unwrap().0.shown(0, 300), "open the quetzal ledger");
+    }
+
+    // danger: login: words sent to one seat, or from a device he never listed, would stand as typed at another
+    #[test]
+    fn a_console_message_is_typed_here_at_the_seat_he_sent_it_to_alone() {
+        let mut idx = Index::new(PathBuf::from("/nonexistent/owner-words.jsonl"));
+        for (id, device, to) in [("dm", "listed", Some("Seat-A")), ("login", "login", Some("seat-a")), ("room", "listed", None)] {
+            assert!(idx.add(json!({"id": id, "at": "2026-12-24T20:00:00Z", "seat": null, "session": null, "to": to, "speaker_by": "console", "device": device,
+                "place": {"room": "x", "record": id}, "text": "water the beds"}).as_object().unwrap()));
+        }
+        let acts = DirectivesActs::new(PathBuf::from("/nonexistent/acts.jsonl"));
+        let here = |seat: &str| -> Vec<&str> { idx.every.iter().filter(|r| acts.typed_here(r, Some(seat), Some("s-1"))).map(|r| r.id.as_str()).collect() };
+        assert_eq!((here("seat-a"), here("seat-b")), (vec!["dm"], vec![]));
     }
 
     #[test]

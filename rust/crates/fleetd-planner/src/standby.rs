@@ -248,8 +248,8 @@ pub fn serve(call: &Verb, rest: &[String]) -> CliAnswer {
 
 /// A record file read whole, its error carried out with its path.
 fn read_text(path: &Path) -> Result<String, String> {
-    let bytes = fleetd_infra::fs::read_regular(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    String::from_utf8(bytes).map_err(|e| format!("{}: {e}", path.display()))
+    let bytes = fleetd_infra::filecache::read_bounded(path, 16 << 20).map_err(|e| format!("{}: {e}", path.display()))?;
+    String::from_utf8(bytes.to_vec()).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Every batch's windows a root's record holds, joined to the drain rows under it.

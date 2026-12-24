@@ -183,7 +183,7 @@ impl OwnerDoor {
             let mut tables = lock_unpoison(&auth);
             if !tables.published { break; }
             if tables.bootstrap_until <= Instant::now() {
-                rotate_tables(&settings, &mut tables);
+                fleetd_infra::dutyio::fold("console-door-bootstrap", || rotate_tables(&settings, &mut tables));
             }
         });
     }

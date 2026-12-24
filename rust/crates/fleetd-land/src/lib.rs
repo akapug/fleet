@@ -1,26 +1,26 @@
 //! The landing system: a change enters main at once, single tests run behind it, and a guilty change goes out alone.
 //!
-//! Four parts meet here and nowhere else, each behind one trait of `seams`:
+//! `engine` runs these in one process:
 //!   enter    (A) merges a change onto the head in memory, type-checks the merged tree, publishes it by compare-and-swap
 //!   choose   (B) names the few tests a change gets, inside a budget of core time
 //!   behind   (C) spends a fixed number of cores on the tests with the most risk and age, on the newest head
-//!   take_out (D) finds the one change behind a red test and takes it out
+//!   take_out (D) finds what is behind a red test and takes it out
 //!
-//! They share one append-only `log` and keep no other state: a part that dies is started again and reads the log. `clocks`
-//! is the reading of that log per test: last seen green at, first seen red at.
+//! They meet in one append-only `log`: a part that dies is started again and reads it. `clocks` is the reading of that log
+//! per test: last seen green at, first seen red at.
 //!
-//! There is no step that runs a suite, and no way to write one down: a `Check` is a merge, a secret scan, a type check of
-//! named parts, the lints of a head already on main, or ONE test. And nothing here knows a language or a project: a `Project` brings its own commands.
+//! No step runs a suite: a `Check` is a secret scan, a type check of named parts, the lints of a head already on main, or
+//! ONE test. And nothing here knows a language or a project: a `Project` brings its own commands.
 
 // The one wait for an event (rust/testsupport/wait.rs).
 #[cfg(test)]
 #[path = "../../../testsupport/wait.rs"]
 mod testwait;
 
+pub mod answered;
 pub mod areas;
 pub mod bad;
 pub mod behind;
-pub mod behind_shop;
 pub mod choose;
 pub mod clocks;
 pub mod danger;
@@ -33,6 +33,7 @@ mod fold;
 pub mod hands;
 pub mod heads;
 pub mod joined;
+mod judge;
 pub mod kinds;
 pub mod lands;
 pub mod lints;
@@ -40,10 +41,13 @@ pub mod log;
 pub mod names;
 pub mod pace;
 pub mod project;
+pub mod readers;
 mod reds;
 pub mod right;
 mod said;
+pub use said::spoken;
 pub mod rollup;
+pub mod scans;
 pub mod seams;
 pub mod take_out;
 pub mod trees;

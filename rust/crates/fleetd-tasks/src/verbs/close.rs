@@ -155,7 +155,7 @@ fn flag_words(got: &Map<String, Value>) -> Vec<Value> {
 
 /// What ends a pending proposal on `row`, for every answer that leaves one pending: the project's authored lead and the
 /// close command with the proposal's flags and whole reason, or why nobody can confirm it and the command that cures that.
-fn way_out(row: &Row, project: Option<&str>, team: &Result<Option<Team>, String>, proposal: &Value) -> String {
+pub(crate) fn way_out(row: &Row, project: Option<&str>, team: &Result<Option<Team>, String>, proposal: &Value) -> String {
     let id = s(row, "id");
     let Some(project) = project else {
         return format!("this row names no registered project, so it has no lead to confirm it; name one: fab task update {id} --project NAME --because TEXT");

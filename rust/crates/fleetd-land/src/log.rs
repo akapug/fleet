@@ -3,7 +3,7 @@
 //! Main itself stays the truth about what is on main. A part that swaps the head and dies before it appends finds, at its
 //! next start, a commit on main that the log does not name, and appends it then.
 
-use crate::kinds::{Answer, Because, Change, ChangeId, Check, Fault, Landed, Oid, Place, Proof, Refusal, TestId, Through, Touched, Waited};
+use crate::kinds::{Answer, Because, Change, ChangeId, Check, Fault, Landed, NAMED_CHOSEN, Oid, Place, Proof, Refusal, TestId, Through, Touched, Waited};
 use fleetd_infra::fs::LockGuard;
 use ruzstd::decoding::StreamingDecoder;
 use serde::{Deserialize, Serialize};
@@ -50,7 +50,15 @@ pub enum Event {
         gone: Vec<TestId>,
     },
     /// The change is out of main by `commit`. The author is told from this row.
-    TakenOut { change: ChangeId, commit: Oid, because: Because },
+    /// `reds` are the tests that were red then and had it among their suspects, where a person took it out: they are asked of
+    /// what brings it back.
+    TakenOut {
+        change: ChangeId,
+        commit: Oid,
+        because: Because,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        reds: Vec<TestId>,
+    },
     /// One area was read as a whole at `commit`, by whom. What it removed and joined landed as changes of its own.
     Reread { area: String, commit: Oid, by: String },
     /// A test proves this change, that landed as this commit, guilty. Whether that is right a seat says.
@@ -90,7 +98,7 @@ pub enum Event {
     Stays { change: ChangeId, by: String, since_ms: u64, why: String },
 }
 
-fn is_zero(n: &u64) -> bool {
+pub(crate) fn is_zero(n: &u64) -> bool {
     *n == 0
 }
 
@@ -362,7 +370,7 @@ struct Held {
     rows: Vec<Entry>,
     file: Option<File>,
     path: PathBuf,
-    /// Held, never read.
+    /// Good for the file it was taken on, whatever has the name now: see [Held::stands].
     _lock: Option<LockGuard>,
     /// Bytes of whole lines in the file.
     len: u64,
@@ -952,6 +960,10 @@ impl<S: Default + Send + 'static> IncrementalCache<S> {
         Self { inner, value_bytes }
     }
 
+    pub(crate) fn entries_len(&self) -> usize {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).entries.len()
+    }
+
     /// Refreshes `path`'s cached state (0-parse on unchanged stat + probes, delta-only on append, full rebuild on
     /// shrink/inode-swap/probe-mismatch) and returns `render(&state)`. Per-path locking prevents concurrent readers
     /// from evicting a live entry and rescanning the whole log from byte 0. Errors clear the slot and fail closed.
@@ -1035,12 +1047,22 @@ pub(crate) fn whole(line: &[u8], catalog: &Catalog, strange: &mut dyn FnMut(&str
         event: serde_json::Value,
     }
     let e = match serde_json::from_slice::<Entry>(line) {
-        Ok(entry) => return Ok((entry.seq, Some(entry))),
+        // An older row names all that was chosen; what is held of it is what a row keeps now.
+        Ok(entry) => {
+            let long = match &entry.event {
+                Event::Landed(l) if l.chosen.len() > NAMED_CHOSEN => Some(Entry::new(entry.seq, entry.at_ms, Event::Landed(l.clone().kept()))),
+                _ => None,
+            };
+            return Ok((entry.seq, Some(long.unwrap_or(entry))));
+        }
         Err(e) => e,
     };
     if let Ok(decoded) = serde_json::from_slice::<DecodeEntry>(line) {
-        let resolved = if let Some(w) = decoded.event.landed {
-            let chosen = w.chosen.into_iter().map(|r| catalog.decode_ref(r)).collect::<Result<Vec<_>, _>>()?;
+        let resolved = if let Some(mut w) = decoded.event.landed {
+            w.touched.unnamed += w.chosen.len().saturating_sub(NAMED_CHOSEN) as u64;
+            // Collected in place: without this it keeps the room of the whole list.
+            let mut chosen = w.chosen.into_iter().take(NAMED_CHOSEN).map(|r| catalog.decode_ref(r)).collect::<Result<Vec<_>, _>>()?;
+            chosen.shrink_to_fit();
             Some(Event::Landed(Landed {
                 change: w.change,
                 author: w.author,
@@ -1364,6 +1386,12 @@ impl Rows {
         Self::open_with(path, true)
     }
 
+    /// Whether the file of this name is still the one this process holds. Its lock keeps nobody from another file of that name:
+    /// with the folder made anew beside a living process, two would write for one project.
+    pub fn stands(&self) -> Result<(), Fault> {
+        self.lock().stands()
+    }
+
     /// Whether no writer currently holds the log's exclusive lock, without reading or parsing the log.
     /// Mirrors `Rows::open`'s create-and-lock probe, returning `false` if another writer holds the
     /// exclusive lock or the path cannot be opened/locked.
@@ -1490,6 +1518,15 @@ impl Held {
         self.rows.last().map_or(0, |e| e.seq)
     }
 
+    fn stands(&self) -> Result<(), Fault> {
+        let why = match self._lock.as_ref().map(|lock| lock.names(&self.path)) {
+            None | Some(Ok(true)) => return Ok(()),
+            Some(Ok(false)) => "another file has its name".to_owned(),
+            Some(Err(e)) => e.to_string(),
+        };
+        Err(Fault(format!("{} is not the log this process holds: {why}", self.path.display())))
+    }
+
     /// Leaves out what no reader asks for any more. Whoever has the old file open reads it to its end; a crash leaves the old
     /// one or the new one, each whole.
     fn fold(&mut self, now_ms: u64) -> Result<(), Fault> {
@@ -1540,6 +1577,10 @@ impl Held {
     fn write_now(&mut self, at_ms: u64, events: Vec<Event>, clear_waiting: bool) -> Result<(), Fault> {
         let events = if self.compact_write { compact_events(events) } else { events };
         let entries: Vec<Entry> = (self.last() + 1..).zip(events).map(|(seq, event)| Entry::new(seq, at_ms, event)).collect();
+        if !entries.is_empty() {
+            // What nobody will read is not written: a change without a row does not go to main.
+            self.stands()?;
+        }
         if let Some(file) = self.file.as_mut().filter(|_| !entries.is_empty()) {
             if self.torn {
                 return Err(Fault("the log ends in half a line and takes no more. Next: free its disk and start its process again".into()));
@@ -1889,7 +1930,7 @@ mod tests {
 
         // 1. Seed a legacy prefix (as an older engine wrote before upgrade).
         let legacy_log = Rows::open_legacy(&path).unwrap();
-        let touched_other = Touched { paths: ["other/unique_trigger.rs".into()].into(), parts: ["other-crate".into()].into(), dangers: Default::default() };
+        let touched_other = Touched { paths: ["other/unique_trigger.rs".into()].into(), parts: ["other-crate".into()].into(), dangers: Default::default(), unnamed: 0 };
         legacy_log
             .append_all(
                 100,
@@ -1978,7 +2019,6 @@ mod tests {
         let mut clocks = Clocks::default();
         clocks.read(&disk_rows);
         assert_eq!(clocks.of(&t3).and_then(|c| c.last_green.as_ref()).map(|m| &m.commit), Some(&p3.commit));
-        assert!(crate::choose::reds_of(&disk_rows).is_empty(), "PassedBatch on p2 must clear t3 red in reds_of");
         let from_log = crate::choose::FromLog::new(crate::choose::Rules::default(), std::sync::Arc::new(reopened_default));
         assert!(
             from_log.choose(&p3, &touched_other, &crate::seams::Past::default(), 10_000).tests.is_empty(),
@@ -2066,12 +2106,13 @@ mod tests {
         let chosen: Vec<TestId> = (0..733).map(|i| test((i * 17 + 3) % 998)).collect();
         let land2 = Landed {
             change: ChangeId("lane/rung3d-bench-1223".into()),
-            author: "fleet-demoxb".into(),
+            author: "fleet-demozb".into(),
             place: h2.clone(),
             touched: Touched {
                 paths: ["rust/crates/fleetd-land/src/log.rs".into()].into(),
                 parts: ["rust/crates/fleetd-land".into()].into(),
                 dangers: Default::default(),
+                unnamed: 0,
             },
             chosen: chosen.clone(),
             asked_at_ms: 200,
@@ -2197,9 +2238,10 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        assert_eq!(landed2.chosen, chosen);
+        assert_eq!(landed2.chosen, chosen[..NAMED_CHOSEN]);
+        assert_eq!(landed2.chosen_count(), 733);
 
-        // Verify Clocks + open_reds + reds_of match uncompacted oracle identically.
+        // Verify Clocks + open_reds match uncompacted oracle identically.
         let mut c_oracle = Clocks::default();
         c_oracle.read(&oracle);
         let mut c_disk = Clocks::default();
@@ -2213,8 +2255,6 @@ mod tests {
         let reds_disk: Vec<_> = crate::heads::open_reds(&disk_rows).into_iter().map(|r| (r.test, r.first_red, r.last_green, r.suspects, r.job)).collect();
         assert_eq!(reds_disk, reds_oracle);
         assert_eq!(reds_disk.len(), 2);
-
-        assert_eq!(crate::choose::reds_of(&disk_rows), crate::choose::reds_of(&oracle));
 
         // Verify sparse overrides (inputs and core_ms) round-tripped identically.
         let mut disk_proofs: Vec<Proof> = Vec::new();
@@ -2711,5 +2751,29 @@ mod tests {
         assert_eq!(t1.join().unwrap(), payload.len() as u64);
         assert_eq!(scans.load(Ordering::SeqCst), 1, "concurrent reader rescanned from byte 0");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_long_list_of_an_older_row_reads_as_its_first_names_and_a_count() {
+        let names: Vec<[String; 3]> = (0..NAMED_CHOSEN + 3).map(|n| ["app".into(), "suite".into(), format!("t{n}")]).collect();
+        let oid = |c: char| c.to_string().repeat(40);
+        let row = |chosen: serde_json::Value| {
+            serde_json::to_vec(&serde_json::json!({"seq": 1, "at_ms": 1, "event": {"landed": {"change": "c", "author": "a",
+                "place": {"commit": oid('1'), "tree": oid('2'), "parent": oid('3')}, "touched": {"paths": [], "parts": []}, "chosen": chosen, "asked_at_ms": 1}}}))
+            .unwrap()
+        };
+        let mut catalog = Catalog::default();
+        catalog.observe_listed(&names.iter().map(|n| (TestId::try_from(n.clone()).unwrap(), None)).collect::<Vec<_>>(), &[]);
+        for chosen in [serde_json::json!(names), serde_json::json!((0..names.len()).collect::<Vec<_>>())] {
+            let entry = whole(&row(chosen), &catalog, &mut |_| Ok(())).unwrap().1.unwrap();
+            let Event::Landed(l) = &entry.event else { panic!("{entry:?}") };
+            assert_eq!((l.chosen.len(), l.chosen_count()), (NAMED_CHOSEN, NAMED_CHOSEN as u64 + 3));
+            assert_eq!(l.chosen.last().unwrap(), &TestId::try_from(names[NAMED_CHOSEN - 1].clone()).unwrap());
+            // Every follower of a log holds its landings: room for the names it dropped was 40 MB in each of them.
+            assert_eq!(l.chosen.capacity(), NAMED_CHOSEN);
+            // Written again it says the same.
+            let text = lines(1, std::slice::from_ref(&entry), &mut catalog.clone(), true).unwrap();
+            assert_eq!(whole(&text[..text.len() - 1], &catalog, &mut |_| Ok(())).unwrap().1.unwrap(), entry);
+        }
     }
 }

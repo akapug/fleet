@@ -1194,7 +1194,7 @@ mod tests {
                         tree: Oid::try_from("2222222222222222222222222222222222222222".to_owned()).unwrap(),
                         parent: Oid::try_from(parent.to_owned()).unwrap(),
                     },
-                    touched: Touched { paths: Default::default(), parts: ["rust".into()].into_iter().collect(), dangers: Default::default() },
+                    touched: Touched { paths: Default::default(), parts: ["rust".into()].into_iter().collect(), dangers: Default::default(), unnamed: 0 },
                     chosen: Vec::new(),
                     asked_at_ms: at_ms - 1000,
                     waited: Vec::new(),

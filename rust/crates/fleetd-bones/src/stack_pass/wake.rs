@@ -730,6 +730,13 @@ fn wake(
     if let Some(kind) = b.args["births_rise"].as_str() {
         return births_rise_page(state_root, tell, kind, b);
     }
+    // A tool call at its memory line (toolcall.rs): the look worded it for the call's own seat.
+    if let Some(text) = b.args["tool_call"].as_str() {
+        return match tell_once(tell, b.owner, text, b.id) {
+            Ok(()) => Answer::Done(format!("told @{}: {}", b.owner, b.why)),
+            Err(why) => undelivered(state_root, &why),
+        };
+    }
     if b.args["land_clear"].as_bool() == Some(true) {
         let episode = b.id.split("/clear/").next().unwrap_or(b.id);
         let text = format!("@{} {episode} cleared: {}. fleet q stack", b.owner, b.why);

@@ -86,6 +86,12 @@ pub(super) fn seat_fold(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
         return CliAnswer::refuse(1, format!("fleet seat fold: {seat} names no session{carry}"));
     };
     let settings = DutyHostSettings { global: &duty.global_dir, state_root: &duty.state_root };
+    // cv places the fold. Without it the seat keeps its session, asked before its transcript is touched or anything typed:
+    // never a fresh session in the fold's place.
+    let cv_exe = match (!dry).then(|| seat_cv(&settings, "fleet seat fold")).transpose() {
+        Ok(found) => found.unwrap_or_default(),
+        Err(refusal) => return refusal,
+    };
     let placement = if dry {
         None
     } else {
@@ -233,7 +239,6 @@ pub(super) fn seat_fold(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
         job["knobs"]["source_tail_bytes"] = json!(bytes);
     }
     if let Some((target, stamp)) = &placement {
-        let cv_exe = crate::host::Settings::text(&settings, "sessions.cv_exe").unwrap_or_default();
         job["place"] = json!(true);
         job["place_dir"] = json!(target.project);
         let cap = match crate::host::Settings::count(&settings, "compaction.fold_handoff_max_bytes") {
@@ -279,6 +284,16 @@ pub(super) fn seat_fold(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
     });
     let kind = if switch { "switch" } else if dry { "dry" } else { "fold" };
     fold_job(duty, seat, kind, &limits, work, as_json)
+}
+
+/// The cv a fold, a carry or a recover starts, or the refusal: none here, or a set path that does not run.
+fn seat_cv(settings: &DutyHostSettings<'_>, verb: &str) -> Result<String, CliAnswer> {
+    let set = crate::host::Settings::text(settings, "sessions.cv_exe").unwrap_or_default();
+    match crate::sessions::cv_here(&set) {
+        Ok(Ok(program)) => Ok(program),
+        Ok(Err(why)) => Err(CliAnswer::refuse(1, format!("{verb}: {why}; nothing ran"))),
+        Err(_) => Err(CliAnswer::refuse(1, format!("{verb}: {}, the seat stays on its session", crate::sessions::NO_CV_HERE))),
+    }
 }
 
 /// Start one fold job for `seat` and answer as the fold verb does: its report when it ends inside
@@ -332,7 +347,10 @@ fn seat_carry(duty: &SeatsDuty, seat: &str, named: Option<String>, dry: bool, as
         Ok(limits) => limits,
         Err(err) => return CliAnswer::refuse(1, format!("{verb}: {err}; nothing ran")),
     };
-    let cv_exe = crate::host::Settings::text(&settings, "sessions.cv_exe").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "cv".to_owned());
+    let cv_exe = match seat_cv(&settings, verb) {
+        Ok(program) => program,
+        Err(refusal) => return refusal,
+    };
     let located = crate::foldcarry::locate(&record, &source, &crate::foldcarry::homes(&record));
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let work_dir = duty.faces_state_dir().join("folds").join(&source)
@@ -506,7 +524,6 @@ fn fold_placed(global: &Path, seat: &str, target: &crate::foldresume::Target, st
     if let Err(why) = crate::foldplace::certify(global, seat, target, stamp, report) {
         return CliAnswer::refuse(1, format!("fleet seat fold: {why}; the fold was not certified for recovery"));
     }
-    crate::seed::clear_queue(&identity::state_dir_of(global), seat);
     if as_json {
         return CliAnswer::out(0, vec![report.to_string()]);
     }
@@ -518,6 +535,7 @@ fn fold_placed(global: &Path, seat: &str, target: &crate::foldresume::Target, st
     let withdrawn_line = (withdrawn > 0).then(|| {
         format!("  withdrawn: {withdrawn} statement(s) the withdrawal ledger names stand as [WITHDRAWN] tombstones; the source keeps the originals")
     });
+    let audit_out = audit_lines(report.get("audit"));
     CliAnswer::out(0, [
         format!("fleet seat fold: PLACED from {}", s("source")),
         format!("  new session: {}", s("new_session")),
@@ -529,7 +547,29 @@ fn fold_placed(global: &Path, seat: &str, target: &crate::foldresume::Target, st
         format!("  placed: {}", s("placed")),
         format!("  switch: fleet seat relaunch <seat> --session {} --why \"fold\"", s("new_session")),
         format!("  rollback: {}", s("rollback")),
-    ].into_iter().chain(window).chain(withdrawn_line).collect())
+    ].into_iter().chain(window).chain(withdrawn_line).chain(audit_out).collect())
+}
+
+/// The `audit.unverified` lines a fold report carries (crate::foldaudit), as display lines:
+/// a count head then each `UNVERIFIED: <claim>` indented. Empty when the audit found none.
+fn audit_lines(audit: Option<&Value>) -> Vec<String> {
+    let unverified: Vec<&str> = audit
+        .and_then(|a| a.get("unverified"))
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    if unverified.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec![format!(
+        "  audit: {} said-vs-done claim(s) in the source's last turn went unverified (an observation, not a block):",
+        unverified.len()
+    )];
+    out.extend(unverified.iter().take(8).map(|l| format!("    {l}")));
+    if unverified.len() > 8 {
+        out.push(format!("    … and {} more (the report's audit.unverified names them all)", unverified.len() - 8));
+    }
+    out
 }
 
 fn fold_report(seat: &str, new_id: &str, made_at: &str, carried: Option<&str>, answer: &Value, as_json: bool) -> CliAnswer {
@@ -552,6 +592,7 @@ fn fold_report(seat: &str, new_id: &str, made_at: &str, carried: Option<&str>, a
             "seat": seat, "new_session": new_id, "out": out, "made_at": made_at, "placed": false,
             "records": written.len(), "carried": carried, "notice": notice,
             "withdrawn": {"count": withdrawn, "ids": answer.pointer("/report/withdrawn/ids").cloned().unwrap_or(json!([]))},
+            "audit": answer.pointer("/report/audit").cloned().unwrap_or(Value::Null),
         });
         if let Some(w) = &window {
             doc["source_tail_bytes"] = json!(w.tail_bytes);
@@ -568,6 +609,7 @@ fn fold_report(seat: &str, new_id: &str, made_at: &str, carried: Option<&str>, a
     if withdrawn > 0 {
         lines.push(format!("  withdrawn: {withdrawn} statement(s) the withdrawal ledger names stand as [WITHDRAWN] tombstones; the source keeps the originals"));
     }
+    lines.extend(audit_lines(answer.pointer("/report/audit")));
     lines.extend(out.map(|out| format!("  fold file: {out}")));
     CliAnswer::out(0, lines)
 }
@@ -744,20 +786,9 @@ pub(super) fn seat_autocompact(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
             Err(err) => return CliAnswer::refuse(1, format!("fleet seat autocompact: the seat register did not read: {err}")),
         }
     };
-    let census = duty.walk_census();
+    let census = duty.walk_census_cached();
     let verbs = FoldVerbs::gauge(duty, census.clone());
     crate::autocompact::gauge(&ask, &verbs, &names, &census)
-}
-
-impl SeatsDuty {
-    /// Whether `seat` still answers, from its transcript tail: the dead-lead probe's two transcript arms.
-    pub fn answering(&self, seat: &str, census: &crate::census::Census) -> crate::autocompact::Answering {
-        let verbs = FoldVerbs::gauge(self, census.clone());
-        match crate::host::Settings::number(&verbs.settings, "seats.transcript_tail_bytes") {
-            Ok(tail) if tail > 0.0 => crate::autocompact::answering(&verbs, census, seat, tail as u64),
-            _ => crate::autocompact::Answering { unread: Some("seats.transcript_tail_bytes is no byte count".to_owned()), ..Default::default() },
-        }
-    }
 }
 
 /// `%Y-%m-%dT%H:%M:%SZ` in UTC, the clock a fold notice prints.
@@ -851,11 +882,10 @@ pub(super) fn handoff_recover(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
         return CliAnswer::refuse(2, super::HANDOFF_USAGE.to_owned());
     };
     let settings = DutyHostSettings { global: &duty.global_dir, state_root: &duty.state_root };
-    let cv_exe = crate::host::Settings::text(&settings, "sessions.cv_exe")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "cv".to_owned());
+    let cv_exe = match seat_cv(&settings, "fleet handoff recover") {
+        Ok(program) => program,
+        Err(refusal) => return refusal,
+    };
     let tmpdir = crate::host::Settings::text(&settings, "sessions.cv_tmpdir")
         .ok()
         .map(|s| s.trim().to_owned())

@@ -191,7 +191,7 @@ impl Default for FactCaps {
             ("owedasks.reviews", 256 << 10), ("owedasks.invites", 256 << 10), ("chatdelivery.entry", 16 << 10), ("chatdelivery.heads", 1 << 10),
             ("chatdelivery.rest", 1 << 10), ("saecho.pending", 1 << 10), ("door.store_routes", 64 << 10), ("door.store_entries", 64 << 10),
             ("door.said", 4 << 10), ("door.unread_routes", 4 << 10), ("door.sensor_admit", 4 << 10), ("fab.node", 1 << 10),
-            ("subagents.resumes", 1 << 10), ("subagents.live", 8 << 10), ("subagent_cap.qualification", 16 << 10), ("subagent_cap.limit", 4 << 10),
+            ("subagents.resumes", 1 << 10), ("subagents.full", 1 << 10), ("subagents.live", 8 << 10), ("subagent_cap.qualification", 16 << 10), ("subagent_cap.limit", 4 << 10),
             ("familylanes.share", 4 << 10), ("friction.bypass_prefix", 1 << 10), ("friction.passes", 4 << 10), ("clock.owner_tomorrow", 1 << 10), ("clock.time", 64),
             ("saiddone.turn", 8 << 20), ("saiddone.state", 1 << 20), ("saiddone.clock_due_at", 64), ("planpace.pace", 16 << 10), ("proxy.qualified_width_bound", 64),
             ("planpace.reading", 256 << 10), ("planpace.line", 8 << 10), ("planpace.summary", 16 << 10), ("planpace.tokens", 8 << 10),
@@ -229,7 +229,7 @@ pub struct LiveFactContext {
     pub global_dir: PathBuf,
     pub state_root: PathBuf,
     pub scalars: Scalars,
-    pub payload: Object,
+    pub payload: crate::payload::Payload,
     pub environ: BTreeMap<String, String>,
     pub settings: Arc<BTreeMap<String, Value>>,
     pub caps: Arc<FactCaps>,
@@ -272,15 +272,30 @@ pub struct LiveFactContext {
     /// The credit `git.scan_commits` read in this call, which a later scan that cannot run answers with.
     pub(crate) credit_read: git_attribution::CreditRead,
     shell_cache: OnceLock<Result<ShellRead, String>>,
+    handed: OnceLock<crate::payload::Payload>,
 }
 
 impl LiveFactContext {
+    /// The payload another duty's facts are handed: the call's own, and the seat it speaks for (`_fleet_seat`), whose lanes
+    /// the census counts past the calling session's. Made at the first such fact and shared by the rest.
+    pub(crate) fn handed_payload(&self) -> &Value {
+        self.handed
+            .get_or_init(|| {
+                let mut payload = self.payload.clone();
+                if let Some(seat) = &self.scalars.seat {
+                    payload.insert("_fleet_seat".into(), Value::String(seat.clone()));
+                }
+                payload
+            })
+            .value()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         global_dir: PathBuf,
         state_root: PathBuf,
         scalars: Scalars,
-        payload: Object,
+        payload: impl Into<crate::payload::Payload>,
         environ: BTreeMap<String, String>,
         settings: impl Into<Arc<BTreeMap<String, Value>>>,
         caps: impl Into<Arc<FactCaps>>,
@@ -293,7 +308,7 @@ impl LiveFactContext {
             global_dir,
             state_root,
             scalars,
-            payload,
+            payload: payload.into(),
             environ,
             settings: settings.into(),
             caps: caps.into(),
@@ -317,6 +332,7 @@ impl LiveFactContext {
             waiter_cache: std::sync::Mutex::new(HashMap::new()),
             credit_read: git_attribution::CreditRead::default(),
             shell_cache: OnceLock::new(),
+            handed: OnceLock::new(),
         }
     }
 
@@ -876,14 +892,6 @@ impl std::fmt::Display for AskError {
     }
 }
 
-/// One recorded fact ask in a call's fact log.
-#[derive(Debug, Clone, PartialEq)]
-pub struct FactEntry {
-    pub name: String,
-    pub args: Value,
-    pub result: Result<Value, String>,
-}
-
 /// Custom fact reader callback.
 pub type FactReader = Box<dyn Fn(&Value) -> Result<Value, String> + Send + Sync>;
 
@@ -932,15 +940,6 @@ pub(crate) struct FactBase {
     pub(crate) git_bin: Option<PathBuf>,
 }
 
-/// The payload another duty's fact is handed: the call's own, and the seat it speaks for (`_fleet_seat`), whose lanes the
-/// census counts past the calling session's.
-pub(crate) fn external_payload(mut payload: Object, seat: Option<&str>) -> Value {
-    if let Some(seat) = seat {
-        payload.insert("_fleet_seat".into(), Value::String(seat.to_owned()));
-    }
-    Value::Object(payload)
-}
-
 impl FactBase {
     /// The fact host of one hook call, made once per call and read by every rule and settle pack it runs.
     pub(crate) fn host_for(&self, call: &crate::Call) -> CallFactHost {
@@ -976,7 +975,7 @@ impl FactBase {
             let cap_fact = matches!(name.as_str(), "subagent_cap.qualification" | "subagent_cap.limit" | "familylanes.share")
                 .then(|| name.clone());
             host.register_reader(name.as_str(), Box::new(move |args: &Value| {
-                let out = read(args, &external_payload(ctx.payload.clone(), ctx.scalars.seat.as_deref()))?;
+                let out = read(args, ctx.handed_payload())?;
                 if let Some(fact) = &cap_fact {
                     let now = fleetd_infra::time::UtcTimestamp::now().map(fleetd_infra::time::UtcTimestamp::as_unix_f64).unwrap_or(0.0);
                     capacity_hubcost::record_cap_fact(&ctx.global_dir, &ctx.settings, fact, args, &out, now);
@@ -997,13 +996,12 @@ pub struct CallFactHost {
     live: bool,
     custom: BTreeMap<String, FactReader>,
     memo: HashMap<(String, String), Result<Value, String>>,
-    log: Vec<FactEntry>,
 }
 
 impl CallFactHost {
     pub fn new(
         scalars: Scalars,
-        payload: Object,
+        payload: impl Into<crate::payload::Payload>,
         environ: BTreeMap<String, String>,
         settings: impl Into<Arc<BTreeMap<String, Value>>>,
         caps: impl Into<Arc<FactCaps>>,
@@ -1023,7 +1021,6 @@ impl CallFactHost {
             live,
             custom: BTreeMap::new(),
             memo: HashMap::new(),
-            log: Vec::new(),
         }
     }
 
@@ -1040,10 +1037,6 @@ impl CallFactHost {
 
     pub fn scalars(&self) -> &Scalars {
         &self.ctx.scalars
-    }
-
-    pub fn log(&self) -> &[FactEntry] {
-        &self.log
     }
 
     /// Check whether `declared` permits asking `(name, args)`.
@@ -1077,9 +1070,9 @@ impl CallFactHost {
 
     /// The trees this call's `hubcost.tree` reads named; None when it asked none.
     fn trees_asked(&self) -> Option<Vec<String>> {
-        let asked = || self.log.iter().filter(|e| e.name == "hubcost.tree");
+        let asked = || self.memo.iter().filter(|((name, _), _)| name == "hubcost.tree");
         asked().next()?;
-        Some(asked().filter_map(|e| e.result.as_ref().ok()?.get("repo")?.as_str().map(str::to_owned)).collect())
+        Some(asked().filter_map(|(_, read)| read.as_ref().ok()?.get("repo")?.as_str().map(str::to_owned)).collect())
     }
 
     fn read_uncached(&self, name: &str, args: &Value) -> Result<Value, String> {
@@ -1099,12 +1092,12 @@ impl CallFactHost {
                 let key = args
                     .as_str()
                     .ok_or_else(|| "payload fact wants a string key".to_string())?;
-                let field = ctx.payload.get(key).cloned().unwrap_or(Value::Null);
+                let field = ctx.payload.get(key).unwrap_or(&Value::Null);
                 Ok(match ctx.payload.get("tool_name").and_then(Value::as_str) {
                     Some(tool) if key == "tool_input" && crate::hosted::EDIT_TOOLS.contains(&tool) => {
                         write_input_fact(tool, field, ctx.caps.cap_for("payload"))
                     }
-                    _ => field,
+                    _ => field.clone(),
                 })
             }
             "env" => {
@@ -1237,8 +1230,7 @@ impl FactHost for CallFactHost {
         }
         let result = self.read_uncached(name, args).and_then(|value| {
             let cap = self.ctx.caps.cap_for(name);
-            // `<Value as Display>::fmt` stays compiled in `serde_json` (opt-level 3 even in dev/test builds).
-            let encoded_len = value.to_string().len();
+            let encoded_len = value_len(&value);
             if encoded_len > cap {
                 if name == "path.read" {
                     return Ok(serde_json::json!({ "error": "too_large" }));
@@ -1250,12 +1242,10 @@ impl FactHost for CallFactHost {
             }
             Ok(value)
         });
-        self.memo.insert(cache_key, result.clone());
-        self.log.push(FactEntry {
-            name: name.to_string(),
-            args: args.clone(),
-            result: result.clone(),
-        });
+        // The payload is in memory already: a copy kept beside it would cost every big call its text once more.
+        if name != "payload" {
+            self.memo.insert(cache_key, result.clone());
+        }
         result
     }
 }
@@ -1275,32 +1265,33 @@ const EDIT_ROWS: usize = 2048;
 /// no write may go unanswered because it is big. Under the cap (and [`EDIT_ROWS`]) it is the input as given, less the
 /// names below that belong to the host. Past it, the tool's own fields stay (any other is dropped) and its texts are cut
 /// to heads of [`CUT_HEAD_BYTES`] in all:
-fn write_input_fact(tool: &str, value: Value, cap: usize) -> Value {
-    let Value::Object(mut tin) = value else { return value };
+fn write_input_fact(tool: &str, value: &Value, cap: usize) -> Value {
+    let Value::Object(tin) = value else { return value.clone() };
     let text = match tool {
         "Write" => Some("content"),
         "NotebookEdit" => Some("new_source"),
         _ => None,
     };
     let [cut, bytes, lines] = ["cut", "bytes", "lines"].map(|mark| format!("{}_{mark}", text.unwrap_or("edits")));
-    for name in [&cut, &bytes, &lines] {
-        tin.remove(name);
+    if [&cut, &bytes, &lines].into_iter().any(|name| tin.contains_key(name)) {
+        let own = tin.iter().filter(|(k, _)| ![&cut, &bytes, &lines].contains(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
+        return write_input_fact(tool, &Value::Object(own), cap);
     }
     let many = tin.get("edits").and_then(Value::as_array).is_some_and(|rows| rows.len() > EDIT_ROWS);
-    if json_len(&tin) <= cap && !many {
-        return Value::Object(tin);
+    if !many && value_len(value) <= cap {
+        return value.clone();
     }
     let mut room = CUT_HEAD_BYTES.min(cap / 4);
-    let mut out = plain_fields(&mut tin, &["file_path", "notebook_path"]);
+    let mut out = plain_fields(tin, &["file_path", "notebook_path"]);
     if let Some(name) = text {
-        let whole = match tin.remove(name) {
+        let whole = match tin.get(name) {
             Some(Value::String(whole)) => whole,
             other => {
                 out.extend(other.map(|other| (name.to_string(), plain_field(other))));
                 return Value::Object(out);
             }
         };
-        let head = text_head(&whole, &mut room);
+        let head = text_head(whole, &mut room);
         if head.len() < whole.len() {
             let count = whole.matches('\n').count() + usize::from(!whole.ends_with('\n'));
             out.insert(bytes, serde_json::json!(whole.len()));
@@ -1310,11 +1301,11 @@ fn write_input_fact(tool: &str, value: Value, cap: usize) -> Value {
         out.insert(name.into(), Value::String(head.to_string()));
         return Value::Object(out);
     }
-    let rows = match tin.remove("edits") {
+    let rows: &[Value] = match tin.get("edits") {
         Some(Value::Array(rows)) if tool == "MultiEdit" => rows,
         other => {
             out.extend(other.filter(|_| tool == "MultiEdit").map(|other| ("edits".to_string(), plain_field(other))));
-            Vec::new()
+            &[]
         }
     };
     let (mut whole, mut is_cut) = (0usize, false);
@@ -1328,7 +1319,7 @@ fn write_input_fact(tool: &str, value: Value, cap: usize) -> Value {
                 Value::Object(row) => Value::Object(edit_head(row, &mut room, &mut whole, &mut is_cut)),
                 other => plain_field(other),
             };
-            let size = json_len(&row);
+            let size = value_len(&row);
             if size > left || kept.len() == EDIT_ROWS {
                 // No row after one left out is kept: the rows that stand are the call's first.
                 (left, is_cut) = (0, true);
@@ -1350,12 +1341,12 @@ fn write_input_fact(tool: &str, value: Value, cap: usize) -> Value {
 
 /// One edit of a `tool_input` past the cap: its flag, and its two texts cut to what `room` has left. Their whole size is
 /// added to `whole`.
-fn edit_head(mut row: Map<String, Value>, room: &mut usize, whole: &mut usize, is_cut: &mut bool) -> Map<String, Value> {
-    let mut out = plain_fields(&mut row, &["replace_all"]);
+fn edit_head(row: &Map<String, Value>, room: &mut usize, whole: &mut usize, is_cut: &mut bool) -> Map<String, Value> {
+    let mut out = plain_fields(row, &["replace_all"]);
     for name in ["old_string", "new_string"] {
-        let kept = match row.remove(name) {
+        let kept = match row.get(name) {
             Some(Value::String(text)) => {
-                let head = text_head(&text, room);
+                let head = text_head(text, room);
                 *whole += text.len();
                 *is_cut |= head.len() < text.len();
                 Value::String(head.to_string())
@@ -1368,18 +1359,18 @@ fn edit_head(mut row: Map<String, Value>, room: &mut usize, whole: &mut usize, i
     out
 }
 
-fn plain_fields(tin: &mut Map<String, Value>, names: &[&str]) -> Map<String, Value> {
-    names.iter().filter_map(|name| Some(((*name).to_string(), plain_field(tin.remove(*name)?)))).collect()
+fn plain_fields(tin: &Map<String, Value>, names: &[&str]) -> Map<String, Value> {
+    names.iter().filter_map(|name| Some(((*name).to_string(), plain_field(tin.get(*name)?)))).collect()
 }
 
 /// A field no rule reads as a text. One past [`PLAIN_FIELD_BYTES`] is no path and no flag: what is left of it is as true
 /// as it was.
-fn plain_field(value: Value) -> Value {
-    if json_len(&value) <= PLAIN_FIELD_BYTES {
-        return value;
+fn plain_field(value: &Value) -> Value {
+    if value_len(value) <= PLAIN_FIELD_BYTES {
+        return value.clone();
     }
     match value {
-        Value::String(text) => Value::String(text_head(&text, &mut { PLAIN_FIELD_BYTES }).to_string()),
+        Value::String(text) => Value::String(text_head(text, &mut { PLAIN_FIELD_BYTES }).to_string()),
         _ => Value::Bool(true),
     }
 }
@@ -1387,24 +1378,38 @@ fn plain_field(value: Value) -> Value {
 /// The head of `text` that `room` has space for, taken from it.
 fn text_head<'t>(text: &'t str, room: &mut usize) -> &'t str {
     let head = &text[..json_head(text, *room)];
-    *room -= json_len(head).saturating_sub(2).min(*room);
+    *room -= head.chars().map(escaped_len).sum::<usize>().min(*room);
     head
 }
 
-/// The bytes of `value` as JSON; past every cap when it has none.
-fn json_len(value: &(impl serde::Serialize + ?Sized)) -> usize {
-    serde_json::to_string(value).map_or(usize::MAX, |json| json.len())
+/// The bytes of `value` as JSON, counted as it is written and kept nowhere. `<Value as Display>::fmt` stays compiled in
+/// `serde_json` (opt-level 3 even in dev/test builds).
+fn value_len(value: &Value) -> usize {
+    struct Count(usize);
+    impl std::fmt::Write for Count {
+        fn write_str(&mut self, part: &str) -> std::fmt::Result {
+            self.0 += part.len();
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    std::fmt::Write::write_fmt(&mut count, format_args!("{value}")).map_or(usize::MAX, |()| count.0)
+}
+
+/// The bytes serde_json's string escape writes for `c`.
+fn escaped_len(c: char) -> usize {
+    match c {
+        '"' | '\\' | '\u{8}' | '\u{c}' | '\n' | '\r' | '\t' => 2,
+        c if (c as u32) < 0x20 => 6,
+        c => c.len_utf8(),
+    }
 }
 
 /// The byte length of the longest head of `text` whose JSON string escape (serde_json's) is at most `budget` bytes.
 fn json_head(text: &str, budget: usize) -> usize {
     let mut used = 0usize;
     for (at, c) in text.char_indices() {
-        let n = match c {
-            '"' | '\\' | '\u{8}' | '\u{c}' | '\n' | '\r' | '\t' => 2,
-            c if (c as u32) < 0x20 => 6,
-            c => c.len_utf8(),
-        };
+        let n = escaped_len(c);
         if used + n > budget {
             return at;
         }

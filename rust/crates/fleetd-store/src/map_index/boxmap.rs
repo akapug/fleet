@@ -14,7 +14,7 @@ use fleetd_infra::time::UtcTimestamp;
 use serde::de::{Deserialize, Deserializer, Error as _, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
-use super::{RegionEntry, SourceRecord};
+use super::render::{RegionEntry, SourceRecord};
 
 /// The four `map.box_map.*` settings, read by the caller.
 pub(super) struct Policy {
@@ -659,7 +659,8 @@ mod tests {
     use fleetd_infra::time::UtcTimestamp;
     use serde_json::{json, Value};
 
-    use crate::map_index::{MapIndex, RegionsResult};
+    use crate::map_index::render::RegionsResult;
+    use crate::map_index::MapIndex;
 
     struct Home(PathBuf);
 

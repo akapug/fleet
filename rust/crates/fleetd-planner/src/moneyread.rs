@@ -1,5 +1,5 @@
 
-use crate::capacity::{read_register, read_register_with_front, Seat};
+use crate::capacity::{read_register_with_front, Seat};
 use crate::gz;
 use crate::orcaread::{append_lines, write_record};
 use crate::settings::Settings;
@@ -917,14 +917,6 @@ fn read_snapshot_carried(path: &Path) -> Vec<Value> {
         .cloned().collect()
 }
 
-fn load_register(root: &Path, s: &Settings, seats_root: &Path) -> BTreeMap<String, Seat> {
-    let mut reg = read_register_with_front(root, s).unwrap_or_default();
-    if seats_root != s.path(root, "planner.seats_dir") {
-        if let Ok(extra) = read_register(seats_root, s) { reg.extend(extra); }
-    }
-    reg
-}
-
 struct DevinDiscovered {
     record: Value,
     identity: String,
@@ -933,7 +925,7 @@ struct DevinDiscovered {
 }
 
 fn collect(root: &Path, s: &Settings, seats_root: &Path, now: f64, send: &SendFn) -> Vec<Value> {
-    let register = load_register(root, s, seats_root);
+    let register = read_register_with_front(root, s).unwrap_or_default();
     let free_words = s.words("evenpace.devin_free_families");
     let day = UtcTimestamp::from_unix_parts(now.floor() as i64, 0).map(UtcTimestamp::format_utc_date).unwrap_or_default();
     let free = |family: &str, model: Option<&str>| devin_free_seat(&free_words, family, model, &day);

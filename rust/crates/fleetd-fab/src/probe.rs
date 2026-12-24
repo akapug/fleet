@@ -11,6 +11,12 @@ pub const PROBE_CAPABILITIES: [&str; 12] = [RUST_TARGET, RUST_TOOLCHAIN_TARGET, 
 /// A node record's kinds of PROBE_CAPABILITIES whose last reading stands though a later probe did not read them: each with
 /// the first such probe's time in ms. One missed answer never empties what a node was measured to hold.
 pub const CAPABILITIES_UNREAD: &str = "capabilities_unread";
+/// When a node's slow facts (PROBE_CAPABILITIES but its browser folder) were last asked and how that went (`ToolsRead`). Kept
+/// with the readings over a restart of fabd (sqlite_store); gone, the next probe asks them.
+pub(crate) const TOOLS_READ: &str = "tools_read";
+/// How long those readings stand before a probe asks them again, in seconds; 0 asks at every probe.
+pub(crate) const TOOLS_EVERY_S: &str = "placement.probe_tools_every_s";
+const DEFAULT_TOOLS_EVERY_S: u64 = 600;
 use crate::store::{FabStore, NodeRecord};
 use crate::{now_ms, ErrorCode, FabConfig, FabError};
 use serde::{Deserialize, Serialize};
@@ -774,18 +780,26 @@ pub struct RustTargetInventory {
     pub host_facts: serde_json::Value,
     pub lean_toolchains: serde_json::Value,
     pub job_asks: [serde_json::Value; JOB_ASK_KINDS.len()],
+    /// Only `browsers` was read: the slow facts were not asked, and their last readings stand (`ToolsPace`).
+    pub kept: bool,
+    /// Every slow question was answered, a box without rustup included.
+    pub whole: bool,
+    /// `ToolsPace::asks` when it was asked.
+    pub asks: String,
 }
 
 impl RustTargetInventory {
+    /// Whether the job asks came whole, and rustup's records did or OUTPUT says there is no rustup.
+    fn answered_whole(&self, output: &str) -> bool {
+        self.job_asks.iter().all(|r| !r.is_null())
+            && (output.lines().any(|l| l == "rustup absent") || !(self.default_targets.is_null() || self.toolchain_targets.is_null()))
+    }
+
     fn parse(output: &str) -> Self {
         Self {
             default_targets: json!(target_record(output, RUST_TARGET, false)),
             toolchain_targets: json!(target_record(output, RUST_TOOLCHAIN_TARGET, true)),
-            browsers: Value::Null,
-            probes: Value::Null,
-            host_facts: Value::Null,
-            lean_toolchains: Value::Null,
-            job_asks: Default::default(),
+            ..Self::default()
         }
     }
 
@@ -885,6 +899,7 @@ impl NodeProber for LocalHostProber {
                 inv.host_facts = json!(parse_host_facts(&head));
                 inv.lean_toolchains = json!(parse_lean_toolchains(&head));
                 inv.job_asks = parse_job_asks(&head);
+                inv.whole = inv.answered_whole(text);
                 inv
             }).unwrap_or_default(),
             _ => RustTargetInventory::default(),
@@ -910,6 +925,7 @@ fn remote_target_inventory(reply: &SshOutput) -> RustTargetInventory {
     inv.host_facts = json!(parse_host_facts(&lines));
     inv.lean_toolchains = json!(parse_lean_toolchains(&lines));
     inv.job_asks = parse_job_asks(&lines);
+    inv.whole = inv.answered_whole(&reply.stdout);
     inv
 }
 
@@ -1448,6 +1464,68 @@ fn timely_probe(started: Instant, answered_at: Instant, deadline: Duration) -> O
     answered_at.checked_duration_since(started).filter(|&elapsed| elapsed <= deadline)
 }
 
+/// Tools, versions, kernel modules and what the login may do change with a person's act, so a probe does not ask them each
+/// time: only on a new boot, after a silence, when placement or a failed job wants them (`ask_tools_again`), and every
+/// TOOLS_EVERY_S. An asking that brought no whole answer is repeated at the probe's own pace doubled each time.
+#[derive(Clone)]
+struct ToolsPace { every_ms: u64, interval_ms: u64, asks: String }
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct ToolsRead {
+    at_ms: u64,
+    boot: String,
+    /// Askings in a row that brought no whole answer; at least 1 after a silence.
+    missed: u32,
+    /// The questions as asked (`ToolsPace::asks`): another program or setting asks anew.
+    asks: String,
+}
+
+fn tools_read(node: &NodeRecord) -> Option<ToolsRead> { serde_json::from_value(node.extra.get(TOOLS_READ)?.clone()).ok() }
+
+impl ToolsPace {
+    fn of(config: &FabConfig) -> Self {
+        let every_s = config.extra.get(TOOLS_EVERY_S).and_then(Value::as_u64).unwrap_or(DEFAULT_TOOLS_EVERY_S);
+        let asks = requirements::capability_probes_sh(config.extra.get(requirements::CAPABILITY_PROBES_SETTING)).unwrap_or_default() + RUST_TARGET_SH;
+        Self { every_ms: every_s.saturating_mul(1000), interval_ms: config.probe_interval_ms, asks: fleetd_infra::crypto::sha256_hex(asks.as_bytes())[..16].to_owned() }
+    }
+
+    /// The boot whose readings still stand on NODE, None when its next probe asks.
+    fn held(&self, node: &NodeRecord, now: u64) -> Option<String> {
+        let read = tools_read(node)?;
+        let wait = if read.missed == 0 { self.every_ms } else { self.interval_ms.saturating_mul(1 << read.missed.min(16)).min(self.every_ms) };
+        let age = now.checked_sub(read.at_ms)?;
+        (age < wait && read.asks == self.asks && read.boot == boot_id_of(node).unwrap_or_default()).then_some(read.boot)
+    }
+}
+
+/// Record that NODE's slow facts were asked (HEARD), or that it was silent, so its next answer brings them. Answers HEARD.
+fn note_tools_asked(node: &mut NodeRecord, got: &RustTargetInventory, heard: bool) -> bool {
+    let was = tools_read(node);
+    let missed = was.as_ref().map_or(0, |r| r.missed);
+    let read = if heard {
+        ToolsRead { at_ms: now_ms(), boot: boot_id_of(node).unwrap_or_default(), missed: if got.whole { 0 } else { missed.saturating_add(1) }, asks: got.asks.clone() }
+    } else if let Some(r) = was { ToolsRead { missed: missed.max(1), ..r } } else { return false };
+    node.extra.insert(TOOLS_READ.to_owned(), json!(read));
+    heard
+}
+
+/// The node's next probe asks its slow facts: a job was refused for one, or failed as on a box that lacks a tool.
+pub(crate) fn ask_tools_again(node: &mut NodeRecord) { node.extra.remove(TOOLS_READ); }
+
+/// What fabd keeps of a node's slow facts over its own restart, and puts back.
+pub(crate) fn kept_tools(node: &NodeRecord) -> Value {
+    let caps: serde_json::Map<String, Value> = node.extra.get("capabilities").and_then(Value::as_object).into_iter().flatten()
+        .filter(|(kind, _)| PROBE_CAPABILITIES.contains(&kind.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
+    json!({TOOLS_READ: node.extra.get(TOOLS_READ), "capabilities": caps, CAPABILITIES_UNREAD: node.extra.get(CAPABILITIES_UNREAD)})
+}
+pub(crate) fn restore_tools(node: &mut NodeRecord, mut kept: Value) {
+    if !kept[TOOLS_READ].is_object() { return; }
+    for key in [TOOLS_READ, "capabilities", CAPABILITIES_UNREAD] {
+        let value = kept[key].take();
+        if value.is_object() { node.extra.insert(key.to_owned(), value); }
+    }
+}
+
 pub struct NodeProbeRunner {
     store: Arc<Mutex<Box<dyn FabStore>>>,
     engine: Arc<JobEngine>,
@@ -1458,6 +1536,7 @@ pub struct NodeProbeRunner {
     stall: StallScope,
     probe_timeout_ms: u64,
     probe_interval_ms: u64,
+    tools: ToolsPace,
     node_quarantine_ms: u64,
     in_flight: Arc<Mutex<HashMap<String, Arc<ProbeSlot>>>>,
     probe_pool: Mutex<Option<Arc<ProbePool>>>,
@@ -1477,6 +1556,7 @@ impl NodeProbeRunner {
             stall: StallScope::of(config),
             probe_timeout_ms: config.probe_timeout_ms,
             probe_interval_ms: config.probe_interval_ms,
+            tools: ToolsPace::of(config),
             node_quarantine_ms: config.node_quarantine_ms,
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             probe_pool: Mutex::new(None),
@@ -1611,7 +1691,7 @@ impl NodeProbeRunner {
                 Arc::clone(&self.stopped), host.clone(), self.stall.clone(),
             );
             let remote = if local { None } else { self.remote.clone() };
-            let contact = Arc::clone(&self.contact);
+            let (contact, tools) = (Arc::clone(&self.contact), self.tools.clone());
             let submitted = pool.submit(move || {
                 let _in_flight = in_flight;
                 let stopped = || stopped.load(Ordering::SeqCst);
@@ -1629,17 +1709,21 @@ impl NodeProbeRunner {
                     let at = Self::commit_outcome(&store, &engine, &host_w, outcome, quarantine_ms, targets, local);
                     slot_w.with(|s| s.published_at = at);
                 };
+                let held = store.lock().ok().and_then(|g| tools.held(g.snapshot().nodes.get(&host_w)?, now_ms()));
                 if let Some(remote) = remote {
+                    let held = held.unwrap_or_default();
                     let left = remaining();
                     let probe_start_ms = now_ms();
                     let mut replies = if left.is_zero() { BTreeMap::new() }
-                        else { remote.place_probe(std::slice::from_ref(&host_w), &[], Some(left)) };
+                        else { remote.place_probe(std::slice::from_ref(&host_w), &[], Some(left), &held) };
                     let (late, got) = (remaining().is_zero(), replies.remove(&host_w));
                     if late && matches!(&got, Some(Ok(out)) if out.rc == 0) { note_thrown(&store, &host_w, started.elapsed()); }
                     let reply = if late { None } else { got };
                     let mut outcome = remote_outcome(reply.as_ref(), started.elapsed().as_millis() as u64, timeout_ms, &scope);
                     let mut targets = reply.as_ref().and_then(|r| r.as_ref().ok()).map(remote_target_inventory).unwrap_or_default();
+                    targets.asks = tools.asks;
                     if let ProbeOutcome::Answered(ref mut answer) = outcome {
+                        targets.kept = !held.is_empty() && answer.boot_id == held;
                         answer.disk_probe_started_ms = Some(probe_start_ms);
                         targets.browsers = answer.browsers.as_ref().map_or(Value::Null, |b| json!(b));
                         targets.probes = answer.probes.as_ref().map_or(Value::Null, |p| json!(p));
@@ -1650,7 +1734,9 @@ impl NodeProbeRunner {
                     publish(&outcome, None);
                     // The inventory follows the reading it is no part of: rustup's time never makes the box silent.
                     if matches!(outcome, ProbeOutcome::Measured(_)) && slot_w.published_at().is_some() {
-                        if let Some(mut inv) = prober.rust_targets(&host_w, remaining()) {
+                        let inv = if held.is_some() { Some(RustTargetInventory { kept: true, ..Default::default() }) } else { prober.rust_targets(&host_w, remaining()) };
+                        if let Some(mut inv) = inv {
+                            inv.asks = tools.asks;
                             inv.browsers = prober.browsers(&host_w).map_or(Value::Null, |b| json!(b));
                             if !stopped() { Self::commit_outcome(&store, &engine, &host_w, &ProbeOutcome::Skipped, quarantine_ms, Some(inv), true); }
                         }
@@ -1748,8 +1834,10 @@ impl NodeProbeRunner {
                 if let ProbeOutcome::Answered(answer) = outcome {
                     write_policy.device(node, answer.hot_io.as_ref(), answer.at_ms);
                 }
-                let mut caps_changed = false;
+                let (mut caps_changed, mut asked) = (false, false);
                 if let Some(targets) = targets {
+                    let kept = targets.kept;
+                    if !kept { asked = note_tools_asked(node, &targets, answered || capabilities_only); }
                     if local {
                         if targets.browsers.is_array() {
                             node.extra.insert(BROWSERS_KEY.to_owned(), targets.browsers.clone());
@@ -1762,6 +1850,7 @@ impl NodeProbeRunner {
                     let caps = node.extra.entry("capabilities".to_owned()).or_insert_with(|| json!({}));
                     if !caps.is_object() { *caps = json!({}); }
                     for (kind, reading) in PROBE_CAPABILITIES.into_iter().zip(targets.readings()) {
+                        if kept && kind != BROWSER { continue; }
                         if reading.is_null() && caps.get(kind).is_some_and(|had| !had.is_null()) {
                             unread.entry(kind).or_insert_with(|| json!(now_ms()));
                             continue;
@@ -1778,7 +1867,7 @@ impl NodeProbeRunner {
                     if prev_caps.as_ref() != node.extra.get("capabilities") {
                         caps_changed = true;
                     }
-                    if capabilities_only && !caps_changed { return None; }
+                    if capabilities_only && !caps_changed && !asked { return None; }
                 }
                 // A PSI-only update within the same sampled second is still a new observation.
                 if observed_before.as_ref().is_some_and(|before| before == node) {
@@ -3308,12 +3397,7 @@ mod remote_probe_tests {
         let script = crate::node_runner::probe_script(&crate::node_runner::NodeRunnerConfig::from_fab_config(&cfg));
         let reply = |home: &Path| {
             fs::create_dir_all(home).unwrap();
-            let out = std::process::Command::new("bash").arg("-uc").arg(&script)
-                .env("HOME", home).env("FABD_LOGIN_HOME", home).env("R", dir.join("node-root"))
-                .env("FABD_PROBE_CPU_WINDOW_S", "0").env("PATH", "/usr/bin:/bin")
-                .output().expect("run the probe");
-            assert!(out.status.success(), "probe failed: {}", String::from_utf8_lossy(&out.stderr));
-            ssh_ok(&String::from_utf8(out.stdout).unwrap())
+            ssh_ok(&run_login_probe(&script, &dir, home))
         };
         let node = |reply: &SshOutput| {
             let inv = remote_target_inventory(reply);
@@ -3350,6 +3434,23 @@ mod remote_probe_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    // danger: false-green: a box that lost its tools with its last boot still reads as holding them.
+    /// A box fabd holds the tool readings of says none of them again, and says them all once it runs another boot.
+    #[test]
+    fn a_box_says_its_tools_again_only_on_another_boot() {
+        let dir = std::env::temp_dir().join(format!("fleetd-held-{}-{}", std::process::id(), now_ms()));
+        let cfg = crate::node_runner::NodeRunnerConfig::from_fab_config(&FabConfig::for_dir(dir.join("state")));
+        let says = |held: &str| {
+            let out = run_login_probe(&crate::node_runner::placement_probe_script(&cfg, 0.0, Duration::from_secs(20), held).0, &dir, &dir);
+            assert!(out.contains("\nhot_disk_kb ") && out.contains("\nbrowsers -"), "{out}");
+            (out.contains("\nos linux\n"), out.contains("\nrust") || out.contains("\nprobe "))
+        };
+        fs::create_dir_all(&dir).unwrap();
+        let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+        assert_eq!([says(boot.trim()), says("another-boot"), says("")], [(false, false), (true, true), (true, true)]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// --require probe=NAME (requirements::PROBE): the periodic probe, run as the job login, measures each
     /// node.capability_probes name and commits the ones that hold, so a job that needs a device and a program places on
     /// every node that has them now, never on one an inventory line or a --host pin remembers.
@@ -3373,17 +3474,7 @@ mod remote_probe_tests {
         let answer = |setting: Option<Value>| {
             let mut cfg = FabConfig::for_dir(dir.join("state"));
             if let Some(s) = setting { cfg.extra.insert(requirements::CAPABILITY_PROBES_SETTING.to_owned(), s); }
-            let script = crate::node_runner::probe_script(&crate::node_runner::NodeRunnerConfig::from_fab_config(&cfg));
-            let out = std::process::Command::new("bash").arg("-uc").arg(script)
-                .env("HOME", &home).env("FABD_LOGIN_HOME", &home).env("R", dir.join("node-root"))
-                .env("FABD_PROBE_CPU_WINDOW_S", "0").env("PATH", "/usr/bin:/bin")
-                .output().expect("run the probe");
-            assert!(out.status.success(), "probe failed: {}", String::from_utf8_lossy(&out.stderr));
-            let stdout = String::from_utf8(out.stdout).unwrap();
-            match remote_outcome(Some(&Ok(ssh_ok(&stdout))), 10, 5000, "fab") {
-                ProbeOutcome::Answered(a) => a,
-                other => panic!("expected Answered: {other:?}\n{stdout}"),
-            }
+            login_probe_answer(&dir, &home, &cfg)
         };
         let held = answer(Some(setting.clone()));
         assert_eq!(held.probes, Some(vec!["vm".to_owned()]), "only vm holds: its path is read-write and its programs are on the job PATH");
@@ -3447,6 +3538,63 @@ mod remote_probe_tests {
             fs::write(state.join("fabd.json"), json!({"schema": 2, "domain_name": "cp-bad", "policy": {"node.capability_probes": bad}}).to_string()).unwrap();
             let err = crate::daemon::load_fab_config(&state, None, None).unwrap_err();
             assert!(err.to_string().contains("node.capability_probes"), "{err}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The rendered probe run as the login of `home`, its stdout as a node's reply would send it.
+    fn run_login_probe(script: &str, dir: &Path, home: &Path) -> String {
+        let out = std::process::Command::new("bash").arg("-uc").arg(script)
+            .env("HOME", home).env("FABD_LOGIN_HOME", home).env("R", dir.join("node-root"))
+            .env("FABD_PROBE_CPU_WINDOW_S", "0").env("PATH", "/usr/bin:/bin")
+            .output().expect("run the probe");
+        assert!(out.status.success(), "probe failed: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).expect("the probe replies in utf-8")
+    }
+
+    /// The probe as a node answers it: the rendered script run as the login, its stdout read as one outcome.
+    fn login_probe_answer(dir: &Path, home: &Path, cfg: &FabConfig) -> RemoteAnswer {
+        let script = crate::node_runner::probe_script(&crate::node_runner::NodeRunnerConfig::from_fab_config(cfg));
+        let stdout = run_login_probe(&script, dir, home);
+        match remote_outcome(Some(&Ok(ssh_ok(&stdout))), 10, 5000, "fab") {
+            ProbeOutcome::Answered(a) => a,
+            other => panic!("expected Answered: {other:?}\n{stdout}"),
+        }
+    }
+
+    /// node.capability_probes `versions` (requirements::CAPABILITY_PROBES_SETTING): a name holds only where every listed
+    /// program reports the exact version, so a release package job places on a box that has the compilers scripts/
+    /// package-release builds with, never on one that merely has a program of that name.
+    #[test]
+    fn capability_probes_versions_judge_the_version_not_the_name() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("fleetd-capprobe-ver-{}-{}", std::process::id(), now_ms()));
+        let home = dir.join("login");
+        let bin = home.join(".local/bin");
+        fs::create_dir_all(&bin).unwrap();
+        let program = |name: &str, body: &str| {
+            let p = bin.join(name);
+            fs::write(&p, format!("#!/bin/sh\n{body}")).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        // A compiler that answers --version, and one that answers only its `version` subcommand (zig).
+        program("fakecc", "printf 'fakecc (test) 1.2.3\\n'\n");
+        program("fakezig", "[ \"$1\" = version ] && printf '0.14.1\\n'\nexit 2\n");
+        let setting = json!({
+            "release-pack": {"versions": ["fakecc@1.2.3", "fakezig@0.14.1"]},
+            "release-pack-near": {"versions": ["fakecc@1.2.30"]},
+            "release-pack-absent": {"versions": ["no-such-compiler-capprobe@1.0.0"]},
+        });
+        let mut cfg = FabConfig::for_dir(dir.join("state"));
+        cfg.extra.insert(requirements::CAPABILITY_PROBES_SETTING.to_owned(), setting);
+        let held = login_probe_answer(&dir, &home, &cfg);
+        // Positive control: release-pack holds, so the reading is real and not an empty probe.
+        assert_eq!(held.probes, Some(vec!["release-pack".to_owned()]), "only the exact versions hold");
+
+        // The setting is judged at load: a path or a program with no version refuses.
+        for bad in [json!({"x": {"versions": ["/usr/bin/fakecc@1.2.3"]}}), json!({"x": {"versions": ["fakecc"]}}),
+                    json!({"x": {"versions": ["fakecc@"]}}), json!({"x": {"versions": ["fakecc@1.2']"]}})] {
+            assert!(requirements::capability_probes_sh(Some(&bad)).is_err(), "{bad}");
         }
         let _ = fs::remove_dir_all(&dir);
     }
@@ -3525,10 +3673,7 @@ mod remote_probe_tests {
             default_targets: json!(["x86_64-unknown-linux-gnu"]),
             toolchain_targets: json!([]),
             browsers: json!(prober.browsers("local").unwrap()),
-            probes: Value::Null,
-            host_facts: Value::Null,
-            lean_toolchains: Value::Null,
-            job_asks: Default::default(),
+            ..Default::default()
         };
         let reading = prober.sample_host("local", Duration::from_millis(50));
         assert!(NodeProbeRunner::commit_outcome(

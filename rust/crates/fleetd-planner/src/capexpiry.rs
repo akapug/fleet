@@ -377,6 +377,39 @@ fn text(d: &Due) -> String {
     }
 }
 
+/// An account a hold or a fixed order leaves unused at its reset (the published pool's `order_walk`, publisher/holds.rs):
+/// the pool's owner (`incidents.board_owners` layer:tokens, else the lead) is told once per account and cause, and again
+/// only after the word on that account ended. The switch overrules nobody's word. A record that did not read keeps what
+/// was told.
+fn pool_waste(root: &Path, inputs: &Inputs, s: &crate::settings::Settings, doors: &Doors, told: &BTreeMap<String, f64>,
+              standing: &mut Vec<String>, pending: &mut Vec<Notice>) {
+    let max = s.number("planner.pace_record_max_bytes").unwrap_or_default() as u64;
+    let record = crate::autoswitch::read_json(&s.path(root, "planner.pace_record"), max).ok()
+        .filter(|d| d["fresh_until"].as_f64().is_some_and(|t| t >= inputs.clock.now));
+    let Some(record) = record else {
+        standing.push("pool-waste:".into());
+        return;
+    };
+    let owner = crate::settings::read_doc_raw(root).ok()
+        .and_then(|doc| fleetd_bones::holder::Holders::read(&doc, inputs.clock.now).named("layer:tokens").map(str::to_owned));
+    for walk in record["pools"].as_array().into_iter().flatten().filter_map(|p| p.get("order_walk")) {
+        let (pool, order) = (walk["pool"].as_str().unwrap_or("pool"), walk["order"].as_array());
+        let prefix = |account: &str| format!("pool-waste:{pool}:{account}:");
+        standing.extend(walk["ruled"].as_array().into_iter().flatten().filter_map(Value::as_str).map(prefix));
+        for w in walk["waste"].as_array().into_iter().flatten() {
+            let key = format!("{}{}", prefix(w["key"].as_str().unwrap_or_default()), w["cause"].as_str().unwrap_or_default());
+            if told.contains_key(&key) {
+                continue;
+            }
+            let order: Vec<&str> = order.into_iter().flatten().filter_map(Value::as_str).collect();
+            let text = format!("[ACT] {pool}: {}. The order that loses least: {}. A hold or a fixed order is somebody's word, so \
+                                the switch does not overrule it: lift or keep it.", w["said"].as_str().unwrap_or_default(), order.join(", "));
+            let to = owner.clone().or_else(|| doors.lead.as_ref().and_then(|l| l())).filter(|l| !l.trim().is_empty());
+            pending.push(Notice { key, text, to: to.into_iter().collect(), unread: Vec::new(), quiet: false });
+        }
+    }
+}
+
 /// One pass: tell every word owed a notice that no record says was told, and keep the record. -> {told, owed, errors}.
 /// Fails closed (Err, nothing told) on settings, register, zone, bound or record that did not read.
 pub(crate) fn pass(root: &Path, now: f64, doors: &Doors) -> Result<Value, String> {
@@ -419,6 +452,7 @@ pub(crate) fn pass_with_inputs(root: &Path, inputs: &Inputs, doors: &Doors) -> R
             }
         }
     }
+    pool_waste(root, inputs, s, doors, &told.told, &mut standing, &mut pending);
     let before = (told.told.len(), told.words.len());
     told.told.retain(|k, _| standing.iter().any(|p| k.starts_with(p.as_str())));
     told.words.retain(|k, _| standing.iter().any(|p| k.starts_with(p.as_str())));

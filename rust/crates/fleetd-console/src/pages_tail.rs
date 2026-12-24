@@ -14,7 +14,7 @@ use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-const OFF_KEYS: &[&str] = &["compaction.fold_auto", "compaction.fold_seat_words"];
+const DUTY_KEYS: &[&str] = &["seatconfig.auto_compact_enabled"];
 const HTML_ROWS_SHOWN: usize = 20;
 const SETTINGS_ROWS_SHOWN: usize = 200;
 const SETTINGS_PAGE_SIZE: usize = 12;
@@ -537,7 +537,7 @@ pub(crate) fn earlier_values(data: &PageData, key: &str, ledger: &std::path::Pat
 
 /// A key this page's list does not hold: the writer still takes a few of those, and says so when it does not.
 fn unlisted_setting(door: Option<&str>, asked: &str) -> String {
-    if door.is_none() || setting_grant(asked).is_some() || OFF_KEYS.contains(&asked) {
+    if door.is_none() || setting_grant(asked).is_some() || DUTY_KEYS.contains(&asked) {
         return format!(r#"<p class="notice">No setting here is named {}. Search for it above.</p>"#, esc(asked));
     }
     let row = SettingRow { key: asked.to_owned(), value: Value::Null, source: String::new(), doc: String::new() };
@@ -560,7 +560,7 @@ fn draw_settings(data: &PageData, door: Option<&str>, query: &Map<String, Value>
         SettingsView {
             product, keys_n: f("keys").as_u64().unwrap_or(0), changed_n: f("not_default").as_u64().unwrap_or(0),
             q: data.facts.get("q").and_then(Value::as_str).unwrap_or_else(|| qv(query, "q")), matched_n: f("matched").as_u64().unwrap_or(shown.len() as u64),
-            show_pauses: product == "fleet" && shown.iter().any(|r| OFF_KEYS.contains(&r.key.as_str())), shown, prefixes,
+            show_pauses: product == "fleet" && shown.iter().any(|r| DUTY_KEYS.contains(&r.key.as_str())), shown, prefixes,
         }
     } else {
         let product = if qv(query, "product") == "fab" { "fab" } else { "fleet" };
@@ -568,7 +568,7 @@ fn draw_settings(data: &PageData, door: Option<&str>, query: &Map<String, Value>
         entries.sort_by(|a, b| a.key.cmp(&b.key));
         let keys_n = entries.len() as u64;
         let changed_n = entries.iter().filter(|e| e.source != "default").count() as u64;
-        let show_pauses = product == "fleet" && entries.iter().any(|r| OFF_KEYS.contains(&r.key.as_str()));
+        let show_pauses = product == "fleet" && entries.iter().any(|r| DUTY_KEYS.contains(&r.key.as_str()));
         let mut pref_map: BTreeMap<String, u64> = BTreeMap::new();
         for e in &entries { *pref_map.entry(e.key.split('.').next().unwrap_or(&e.key).to_owned()).or_insert(0) += 1; }
         let mut prefixes: Vec<(String, u64)> = pref_map.into_iter().collect();
@@ -588,7 +588,7 @@ fn draw_settings(data: &PageData, door: Option<&str>, query: &Map<String, Value>
     let rows_html: String = apart.into_iter().chain(page_rows).map(|row| {
         let open = !asked.is_empty() && row.key == asked;
         let doc_t = if whole || open || row.doc.chars().count() <= 100 { row.doc.clone() } else { format!("{} ...", row.doc.chars().take(100).collect::<String>()) };
-        let act = if view.product == "fleet" && OFF_KEYS.contains(&row.key.as_str()) { "Settings grant required".into() }
+        let act = if view.product == "fleet" && DUTY_KEYS.contains(&row.key.as_str()) { "Settings grant required".into() }
             else if open { String::new() }
             else { setting_change(eff_door, &row.key, view.q, page) };
         let val_cell = if row.key == "judge.outward_allowed" {
@@ -597,7 +597,7 @@ fn draw_settings(data: &PageData, door: Option<&str>, query: &Map<String, Value>
         } else {
             format!("<code>{}</code>", esc(&short_json(&row.value, 160)))
         };
-        let form = if open && eff_door.is_some() && setting_grant(&row.key).is_none() && !OFF_KEYS.contains(&row.key.as_str()) {
+        let form = if open && eff_door.is_some() && setting_grant(&row.key).is_none() && !DUTY_KEYS.contains(&row.key.as_str()) {
             setting_form(row, &format!("/settings?q={}&page={}", qenc(view.q), qenc(page)))
         } else { String::new() };
         format!(r#"<tr><td><code>{}</code><p class="sub">{}</p></td><td>{val_cell}</td><td>{}</td><td>{act}</td></tr>{form}"#, esc(&row.key), esc(&doc_t), esc(&row.source))
@@ -624,8 +624,8 @@ fn draw_settings(data: &PageData, door: Option<&str>, query: &Map<String, Value>
         else { esc("Fab's keys are read here; your door does not change them yet.") };
     let pauses = if view.show_pauses {
         format!(
-            r#"<p class="sub">Autofold pauses expire on read (Settings grant required). To pause autofold, use a seat with the settings grant and name the deadline, reason and duty holder. Keep other entries when setting seat words.</p>{}"#,
-            same_cli(&["fleet settings set compaction.fold_auto false --until 30m --because WHY --held-by seatconfig.auto_compact_enabled", "fleet settings set compaction.fold_seat_words SEAT:auto=off --until 30m --because WHY --held-by seatconfig.auto_compact_enabled"])
+            r#"<p class="sub">Context-bounded compaction (power-compaction via <code>seatconfig.auto_compact_enabled</code>) holds a declared duty (Settings grant required). To pause it, use a seat with the settings grant and name the deadline, reason and duty holder or accepted loss.</p>{}"#,
+            same_cli(&["fleet settings set seatconfig.auto_compact_enabled false --until 30m --because WHY --accept-loss WHY"])
         )
     } else { String::new() };
     let (gcmd, scmd) = (format!("{} settings get KEY", view.product), format!("{} settings set KEY VALUE --because WHY", view.product));

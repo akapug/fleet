@@ -411,6 +411,12 @@ pub(crate) fn has_close_scope(row: &Row) -> bool {
     !paths.is_empty() || !lanes.is_empty()
 }
 
+/// danger: false-green — a reader takes a close on the project lead's word for a machine proof of the change. What
+/// a close on a row that names no path of its own is proved on, said in the answer and kept on the row: a machine
+/// proof of an unpathed row does not exist, so the reader must read no more into it than that the cited commit is
+/// on the trunk. One line, and no new refusal.
+pub(crate) const ON_YOUR_WORD: &str = "closed on your word: proven is only that the commit is on main";
+
 /// Candidate checkouts and bound lane names recorded by `fab work claim` (in `<root>/<claims_file>` and in git config
 /// `branch.lane/<name>.fabTask` bindings across claimed and registered checkouts). Unreadable files add nothing.
 fn claim_repos_and_lanes(
@@ -900,13 +906,12 @@ fn prove_in(repo: &Path, tokens: &[String], paths: &[String], branch: Option<&st
                 match fit {
                     Fit::Observation(Some(id)) if message_cites(repo, sha, id, git) => continue,
                     Fit::Close(lanes) if !lanes.is_empty() => {
-                        let hits = lane_hits.get_or_insert_with(|| lane_authorship(repo, lanes, &shas, git));
-                        if hits.contains_key(sha) {
+                        if lane_proof(repo, sha, lanes, &shas, git, &mut lane_hits).is_some() {
                             continue;
                         }
                         return Verdict::Refused(format!(
-                            "{} has no named path hit or proof of authorship on the row's recorded lane (lane/{})",
-                            text::repr(token), lanes.join(", lane/")
+                            "{} has no named path hit, proof of authorship on a lane bound to this row, or proof it is a land merge of such a lane",
+                            text::repr(token)
                         ));
                     }
                     Fit::UnscopedClose(lanes) if lanes.is_empty() => {
@@ -916,12 +921,7 @@ fn prove_in(repo: &Path, tokens: &[String], paths: &[String], branch: Option<&st
                         ));
                     }
                     Fit::UnscopedClose(lanes) => {
-                        let hits = lane_hits.get_or_insert_with(|| lane_authorship(repo, lanes, &shas, git));
-                        if hits.contains_key(sha) {
-                            continue;
-                        }
-                        if let Some(lane) = merge_of_lane(repo, sha, lanes, git) {
-                            lane_hits.get_or_insert_with(serde_json::Map::new).insert(sha.to_owned(), lane);
+                        if lane_proof(repo, sha, lanes, &shas, git, &mut lane_hits).is_some() {
                             continue;
                         }
                         return Verdict::Refused(format!(
@@ -970,6 +970,24 @@ fn merge_of_lane(repo: &Path, commit: &str, lanes: &[String], git: &Git) -> Opti
     lane_authorship(repo, lanes, &[(tip.clone(), tip.clone())], git).remove(&tip)
 }
 
+fn lane_proof(
+    repo: &Path,
+    sha: &str,
+    lanes: &[String],
+    shas: &[(String, String)],
+    git: &Git,
+    lane_hits: &mut Option<serde_json::Map<String, Value>>,
+) -> Option<String> {
+    let hits = lane_hits.get_or_insert_with(|| lane_authorship(repo, lanes, shas, git));
+    if let Some(lane) = hits.get(sha).and_then(Value::as_str) {
+        return Some(lane.to_owned());
+    }
+    let lane = merge_of_lane(repo, sha, lanes, git)?;
+    let name = lane.as_str().unwrap_or_default().to_owned();
+    hits.insert(sha.to_owned(), lane);
+    Some(name)
+}
+
 /// As in Repo::reflog_biography, use the branch's own authorship events, not its ancestry. A branch created at a
 /// trunk commit (or fast-forwarded to it) did not author it. A missing/expired reflog contributes no proof. Read
 /// each lane at most once, only on a path miss, and record the evidence by full cited SHA.
@@ -1008,7 +1026,7 @@ fn resolve(repo: &Path, token: &str, git: &Git) -> Result<String, String> {
 
 /// The trunk in git's compact spelling. The repository's own files answer all of it (crate::gitfiles, up to `file_bytes` of
 /// one, `work.git_file_bytes`); 0 asked git for each part, five programs whenever a ref or the config had moved.
-fn trunk_reference(repo: &Path, common: &Path, git: &Git, file_bytes: usize) -> Result<String, String> {
+pub(crate) fn trunk_reference(repo: &Path, common: &Path, git: &Git, file_bytes: usize) -> Result<String, String> {
     let mut kept = Kept::direct(if has_git_bin_override() { 0 } else { file_bytes });
     let caps = Caps { sequence: 0, twin_window: 0, cherry: 0 };
     Repo::new(&mut kept, git, git, repo.to_path_buf(), common.to_path_buf(), caps, 0)
@@ -1642,7 +1660,7 @@ mod close_tests {
         assert!(repo.check(&miss, &hit, true).unwrap_err().contains("touches none"));
         assert!(repo.check(&miss, &other, true).unwrap().is_some());
         // A `:` whose tail is no line number still names no path (`claimed:SEAT`, `lane/NAME`).
-        assert!(named_paths(&row(&["claimed:fleet-demoxb"])).is_empty());
+        assert!(named_paths(&row(&["claimed:fleet-demozb"])).is_empty());
         assert!(named_paths(&row(&["lane/qwen-proxyusage-skip-1216"])).is_empty());
         assert_eq!(named_paths(&row(&["src/a.rs:88"])), vec!["src/a.rs".to_owned()]);
     }
@@ -1702,6 +1720,9 @@ mod close_tests {
         repo.git(&["checkout", "-q", "lane/fix"]);
         repo.change("src/fix.rs", "a second round");
         assert_eq!(repo.check(&lanes_only(&["lane/fix"]), &land, true).unwrap().unwrap()["lanes"][&land], "lane/fix");
+        assert_eq!(repo.check(&Row::from_iter([("refs".to_owned(), json!(["src/other.rs", "lane/fix"]))]), &land, true).unwrap().unwrap()["lanes"][&land], "lane/fix");
+        let refusal = repo.check(&Row::from_iter([("refs".to_owned(), json!(["src/other.rs", "lane/copy"]))]), &land, true).unwrap_err();
+        assert!(refusal.contains("has no named path hit"), "{refusal}");
     }
 
     #[test]

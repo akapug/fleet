@@ -266,6 +266,30 @@ pub fn tail_section(c: &Carry<'_>, budget: usize) -> Vec<String> {
     if only.len() < budget { vec![only] } else { Vec::new() }
 }
 
+/// The person's own words with nothing beside them, for a start that injects nothing else (`inject.enabled` off): `words`
+/// newest first, each whole, as many as `cap` bytes hold, and `file` named for the ones left out. A word the carry
+/// plugin's message of this compaction holds (`carried`) is not said twice. "" when nothing is left to say.
+pub fn words_alone(words: &[OwnerWord], cap: usize, file: &Path, carried: Option<&InlineCarry>) -> String {
+    let held = |w: &OwnerWord| carried.is_some_and(|c| c.inline > 0 && c.oldest <= w.ts && w.ts <= c.newest);
+    let entries: Vec<String> = words.iter().filter(|w| !held(w)).map(owner_entry).collect();
+    if entries.is_empty() {
+        return String::new();
+    }
+    let rest = |n: usize| format!("  ... ({n} older message(s) of theirs did not fit here. Every one is word for word at {}: read it before you go on.)", file.display());
+    let mut out = format!("{VERBATIM_TAG}\n{OWNER_HEAD}");
+    let mut kept = 0;
+    for entry in &entries {
+        let left = entries.len() - kept - 1;
+        let note = if left > 0 { rest(left).len() + 1 } else { 0 };
+        if out.len() + 1 + entry.len() + note > cap {
+            break;
+        }
+        out = format!("{out}\n{entry}");
+        kept += 1;
+    }
+    if kept < entries.len() { format!("{out}\n{}", rest(entries.len() - kept)) } else { out }
+}
+
 /// `render_verbatim_carry` -> (block, owner words not inline).
 pub fn verbatim_with_frame(
     c: &Carry<'_>,

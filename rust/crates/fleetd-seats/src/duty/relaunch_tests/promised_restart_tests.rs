@@ -122,3 +122,63 @@ fn a_fresh_start_relaunch_drains_past_ten_minutes_and_ends_its_pause_after_its_h
     assert_eq!(got.iter().filter(|(to, t)| to == "me" && t.contains("go on working")).count(), 1, "{got:?}");
     assert_eq!(got.iter().filter(|(to, t)| to != "me" && t.contains("fresh-start drain pause ended")).count(), 1, "{got:?}");
 }
+
+/// The seat's own hooks date its turn: opened `ago` seconds back, ended `ended` seconds back.
+fn turn(env: &Env, ago: f64, ended: Option<f64>) {
+    let now = fleetd_infra::time::UtcTimestamp::now().unwrap().as_unix_f64();
+    let dir = env.root.join("_global/.state/reflex-state").join(SID);
+    fs::create_dir_all(&dir).unwrap();
+    let mut rec = json!({"turn-opened-at": now - ago});
+    if let Some(ended) = ended { rec["turn-ended-at"] = json!(now - ended); }
+    fs::write(dir.join("counters.json"), rec.to_string()).unwrap();
+}
+
+#[test]
+fn a_queued_restart_tells_a_long_turn_to_end_once() {
+    let (mut env, con, helpers) = devin("long-turn");
+    let told: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+    let into = Arc::clone(&told);
+    env.duty.seat_tell = Some(Arc::new(move |to: &str, text: &str, _: &str| { into.lock().unwrap().push((to.to_owned(), text.to_owned())); Ok(()) }));
+    head(&con, 1, "user", 90);
+    env.relaunch(&["--why", "memory bound: 25798 message nodes over 20000 (seat.devin_resume_max_nodes)"]);
+    // A young turn, and one that ended with only its helpers left, are told nothing.
+    helpers.store(1, Ordering::SeqCst);
+    turn(&env, 600.0, None);
+    env.duty.queued_relaunches_as_kernel();
+    turn(&env, 7200.0, Some(30.0));
+    env.duty.queued_relaunches_as_kernel();
+    assert!(told.lock().unwrap().is_empty(), "{:?}", told.lock().unwrap());
+    turn(&env, 7200.0, None);
+    let said = env.duty.queued_relaunches_as_kernel();
+    assert!(said.iter().any(|l| l.contains("told once to end it")), "{said:?}");
+    env.duty.queued_relaunches_as_kernel();
+    env.relaunch(&[]);
+    env.duty.queued_relaunches_as_kernel();
+    let got = told.lock().unwrap().clone();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].0 == "me" && got[0].1.contains("A fresh start of this seat waits") && got[0].1.contains("has run 2.0 hours"), "{got:?}");
+    assert!(env.events().is_empty() && env.old_alive(), "nothing typed or ended: {:?}", env.events());
+}
+
+#[test]
+fn a_long_turn_is_told_nothing_when_the_setting_is_off_or_the_owner_holds_the_seat() {
+    for (tag, settings, held) in [("off", json!({"seats.restart_long_turn_s": 0}), false), ("held", json!({"chat.owner_names": ["owner-a"]}), true)] {
+        let (mut env, con, _) = devin(&format!("long-turn-{tag}"));
+        let told: Arc<Mutex<Vec<String>>> = Arc::default();
+        let into = Arc::clone(&told);
+        env.duty.seat_tell = Some(Arc::new(move |_: &str, text: &str, _: &str| { into.lock().unwrap().push(text.to_owned()); Ok(()) }));
+        head(&con, 1, "user", 90);
+        env.relaunch(&[]);
+        let path = env.root.join("_global/settings.json");
+        let mut doc: Value = fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(|| json!({}));
+        for (k, v) in settings.as_object().unwrap() { doc[k] = v.clone(); }
+        fs::write(&path, doc.to_string()).unwrap();
+        if held {
+            let now = fleetd_infra::time::UtcTimestamp::now().unwrap().as_unix_f64();
+            crate::wake::rest::mark(&env.root.join("_global"), "me", crate::wake::rest::HOLD_BECAUSE, "owner-a", "owner", None, now).unwrap();
+        }
+        turn(&env, 7200.0, None);
+        env.duty.queued_relaunches_as_kernel();
+        assert!(!told.lock().unwrap().iter().any(|t| t.contains("waits for the end of this turn")), "{tag}: {:?}", told.lock().unwrap());
+    }
+}

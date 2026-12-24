@@ -24,8 +24,12 @@ const MODULE = /^[a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)+$/;
 const CRATE = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)+$/;
 const REVERT = /^[ \t]*(?:keeper[ \t]+)?revert(?![a-z0-9_])/;
 const CANDIDATES_PER_PATH = 8;
-const SUBJECT_MAX = 100;
-const HEAD = "[fleet spawn-door] last good: the last commits on the paths this brief names, newest first (read before building):";
+// Where fleet's lines start in a brief. crates/fleetd-hooks/src/history/search.rs cuts a brief here (FLEET_MARK), so no
+// reader of "what the caller asked" takes these for the caller's words.
+const MARK = "[fleet wrote the lines below, not your caller]";
+const ORDER = "Last good on the paths named above: read these before you build; name what changed since.";
+/** Every character fleet adds to the brief, the blank line before the mark included. */
+const ADDED_MAX = 600;
 
 type Map = { readonly [key: string]: Json };
 
@@ -92,29 +96,26 @@ function candidates(body: string, crateDirs: readonly Json[], cap: number): stri
   return out;
 }
 
-function subject(value: string): string {
+function cut(value: string, max: number): string {
   const points = Array.from(value);
-  return points.length <= SUBJECT_MAX ? value : points.slice(0, SUBJECT_MAX).join("") + "...";
+  return points.length <= max ? value : points.slice(0, Math.max(0, max - 3)).join("") + "...";
 }
 
-function noteText(rows: readonly Map[]): string {
-  const lines = [HEAD];
-  const reverts: string[] = [];
-  for (const row of rows) {
-    const said: string[] = [];
-    for (const commit of row["commits"] as readonly Map[]) {
-      const sha = text(commit["sha"]), title = text(commit["subject"]);
-      const revert = REVERT.test(lower(title));
-      if (revert) reverts.push(sha);
-      said.push(sha + " " + text(commit["ago"]) + " " + (revert ? "REVERT " : "") + subject(title));
-    }
-    lines.push("  " + text(row["path"]) + ": " + said.join(" | "));
+/** The lines added to the brief: one a path, sha and subject a commit, subjects cut so all of it stays in ADDED_MAX. */
+function addedText(rows: readonly Map[]): string {
+  let kept = rows.slice();
+  for (;;) {
+    const commits = kept.reduce((n, row) => n + (row["commits"] as readonly Map[]).length, 0);
+    const written = (subjectMax: number): string => ["", "", MARK, ORDER, ...kept.map((row) =>
+      text(row["path"]) + ": " + (row["commits"] as readonly Map[]).map((commit) => {
+        const title = text(commit["subject"]);
+        return text(commit["sha"]) + " " + (REVERT.test(lower(title)) ? "REVERT " : "") + cut(title, subjectMax);
+      }).join(" | "))].join("\n");
+    const room = Math.floor((ADDED_MAX - Array.from(written(0)).length) / Math.max(1, commits));
+    // Under 12 characters a subject says nothing: the last path goes instead.
+    if (room >= 12 || kept.length === 1) return Array.from(written(Math.max(0, room))).slice(0, ADDED_MAX).join("");
+    kept = kept.slice(0, -1);
   }
-  if (reverts.length) {
-    lines.push("  A REVERT took that change out on purpose: read why (git show " + reverts.join(" ") +
-      ") before building it again.");
-  }
-  return lines.join("\n");
 }
 
 export function judge(facts: Facts, host: Host): Verdict {
@@ -122,9 +123,11 @@ export function judge(facts: Facts, host: Host): Verdict {
   const raw = host.fact("payload", "tool_input");
   const inputs: Map = raw !== null && typeof raw === "object" && !Array.isArray(raw) ? (raw as Map) : {};
   const description = text(inputs["description"]);
-  if (!changeBrief(host, text(inputs["subagent_type"]), description) || facts.cwd === null) return ABSTAIN;
+  const prompt = text(inputs["prompt"]);
+  // A brief that already carries the mark (a parent handing on a brief it was given) is left as it is.
+  if (!changeBrief(host, text(inputs["subagent_type"]), description) || facts.cwd === null || prompt.includes(MARK)) return ABSTAIN;
   const limit = int(host.fact("setting", "spawn_door.lastgood.paths"), "spawn_door.lastgood.paths");
-  const names = candidates(description + "\n" + text(inputs["prompt"]),
+  const names = candidates(description + "\n" + prompt,
     words(host.fact("setting", "spawn_door.lastgood.crate_dirs")), limit * CANDIDATES_PER_PATH);
   if (!names.length || limit <= 0) return ABSTAIN;
   const rows = host.fact("git.path_log", {
@@ -132,6 +135,11 @@ export function judge(facts: Facts, host: Host): Verdict {
     commits: int(host.fact("setting", "spawn_door.lastgood.commits"), "spawn_door.lastgood.commits"),
     budget_ms: int(host.fact("setting", "spawn_door.lastgood.budget_ms"), "spawn_door.lastgood.budget_ms"),
   });
-  if (rows === null || !rows.length) return ABSTAIN;
-  return { kind: "note", text: noteText(rows as unknown as readonly Map[]) };
+  // A call with no brief in words has no end to add to.
+  if (rows === null || !rows.length || !prompt) return ABSTAIN;
+  return {
+    kind: "rewrite",
+    fields: { prompt: prompt + addedText(rows as unknown as readonly Map[]) },
+    note: "[fleet spawn-door] the last commits on the paths this brief names go to the helper, at the end of its brief.",
+  };
 }

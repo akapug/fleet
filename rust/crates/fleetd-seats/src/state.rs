@@ -344,11 +344,12 @@ impl Facts {
                     );
                 }
             }
+            let stop = det.get("stop").map(|words| format!("{words}; ")).unwrap_or_default();
             if unread(take(&mut seen, "saved", &self.saved)) {
                 return unresolved!("saved");
             }
             if !self.saved.truthy() {
-                return at!(GONE, "nothing is saved to resume".to_owned());
+                return at!(GONE, format!("{stop}nothing is saved to resume"));
             }
             if unread(take(&mut seen, "settings", &self.settings)) {
                 return unresolved!("settings");
@@ -356,20 +357,12 @@ impl Facts {
             // The seat's folder is gone: a start refuses it (duty/start.rs `folder_gone`), whatever is saved.
             if let Some(why) = det.get("folder") {
                 let kept = is_word(&self.settings, SETTINGS_KEPT);
-                return at!(if kept { ASLEEP } else { SAVED_ONLY }, format!("saved, but {why}"));
+                return at!(if kept { ASLEEP } else { SAVED_ONLY }, format!("{stop}saved, but {why}"));
             }
             if is_word(&self.settings, SETTINGS_KEPT) {
-                return at!(
-                    ASLEEP,
-                    "saved, and the settings it ran with are kept, so a wake restores it exactly"
-                        .to_owned()
-                );
+                return at!(ASLEEP, format!("{stop}saved, and the settings it ran with are kept, so a wake restores it exactly"));
             }
-            return at!(
-                SAVED_ONLY,
-                "saved, but its settings are not kept, so a resume lands on today's defaults"
-                    .to_owned()
-            );
+            return at!(SAVED_ONLY, format!("{stop}saved, but its settings are not kept, so a resume lands on today's defaults"));
         }
         if unread(take(&mut seen, "paused", &self.paused)) {
             return unresolved!("paused");

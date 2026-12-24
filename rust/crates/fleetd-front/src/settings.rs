@@ -309,6 +309,15 @@ pub const SPECS: &[Spec] = &[
         doc: "Newest land admission receipts kept by the front's store at each start.",
     },
     Spec {
+        key: "fleetd.nofile",
+        kind: Kind::Count {
+            default: fleetd_infra::nofile::DEFAULT_TARGET,
+            min: 0,
+            max: fleetd_infra::nofile::MAX_TARGET,
+        },
+        doc: "Soft RLIMIT_NOFILE target fleetd raises itself to at start (clamped to hard limit and macOS OPEN_MAX); spawned children restore the inherited soft limit. 0 disables raising.",
+    },
+    Spec {
         key: "keeper_lag.git_timeout_s",
         kind: Kind::Count { default: 60, min: 5, max: 600 },
         doc: "Seconds each git or systemctl call in fleetd and the keeper lag script may take; one that runs past it reads UNKNOWN, never GREEN.",
@@ -374,6 +383,8 @@ pub struct Settings {
     pub store_keep_land_settlements: u64,
     /// Newest land admission receipts kept by the front's store (`fleetd.store_keep_land_admissions`).
     pub store_keep_land_admissions: u64,
+    /// Soft RLIMIT_NOFILE target fleetd raises itself to at start; 0 disables (`fleetd.nofile`).
+    pub nofile: u64,
     /// The trunk keeper's git bound in seconds (`keeper_lag.git_timeout_s`, duty 5's threads git source reads it too).
     pub keeper_lag_git_timeout_s: u64,
 }
@@ -455,6 +466,7 @@ impl Settings {
         let ledger_line_max_bytes = count("fleetd.ledger_line_max_bytes") as usize;
         let store_keep_land_settlements = count("fleetd.store_keep_land_settlements");
         let store_keep_land_admissions = count("fleetd.store_keep_land_admissions");
+        let nofile = count("fleetd.nofile");
         let keeper_lag_git_timeout_s = count("keeper_lag.git_timeout_s");
         let mut secs =
             |key: &str| fleetd_infra::time::safe_duration_secs(get(key).as_f64().expect("checked as seconds"));
@@ -534,6 +546,7 @@ impl Settings {
             ledger_line_max_bytes,
             store_keep_land_settlements,
             store_keep_land_admissions,
+            nofile,
             keeper_lag_git_timeout_s,
         };
         (settings, refused)

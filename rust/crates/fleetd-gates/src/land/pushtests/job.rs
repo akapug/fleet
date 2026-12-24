@@ -13,7 +13,6 @@ use super::{RungSettings, REPLACED_PREFIX};
 use fleetd_infra::child::capped;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufRead, BufReader};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -682,7 +681,7 @@ pub(super) fn run_parts(
             .map(|(units, env, part_cores, quiet_node)| {
                 let part_cores = *part_cores;
                 let quiet_node = *quiet_node;
-                scope.spawn(move || {
+                scope.spawn(move || fleetd_infra::dutyio::fold("push-tests-part", || {
                     let mut relayed = Vec::new();
                     let mut local_relay = |line: &str| relayed.push(line.to_owned());
                     let ran = run_with_env(
@@ -701,7 +700,7 @@ pub(super) fn run_parts(
                         &mut local_relay,
                     );
                     (ran, relayed)
-                })
+                }))
             })
             .collect();
         handles
@@ -911,22 +910,7 @@ fn watched(
         Err(e) => return failed(format!("the push-tests job did not run: {e}")),
     };
     let (tx, rx) = mpsc::channel::<String>();
-    std::thread::spawn(move || {
-        let mut stream = BufReader::new(reader);
-        let mut buf = Vec::new();
-        loop {
-            buf.clear();
-            match stream.read_until(b'\n', &mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    let line = String::from_utf8_lossy(&buf);
-                    if tx.send(line.strip_suffix('\n').unwrap_or(&line).to_owned()).is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-    });
+    git::spawn_line_reader(reader, tx, "push-tests-read");
     let submitted = Instant::now();
     let mut clocks = Clocks { submitted: Some(submitted), ..Clocks::default() };
     let mut next_unplaced = (unplaced.interval_s > 0).then(|| submitted + Duration::from_secs(unplaced.interval_s));

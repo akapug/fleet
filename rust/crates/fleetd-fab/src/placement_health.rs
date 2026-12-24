@@ -1,5 +1,5 @@
-//! Replaces the manual hourly fab-health loop with six settings-driven checks:
-//! `idle_fast_beside_busy_slow`, `threads_over`, `runaway`, `duplicate`, `stuck`,
+//! Replaces the manual hourly fab-health loop with five settings-driven checks:
+//! `threads_over`, `runaway`, `duplicate`, `stuck`,
 //! and `hold_without_work`. Each newly-latched finding emits one fab event
 //! (`events.jsonl`) and one owner-kind row (`owner_rows.jsonl`) via `event_ledger`,
 //! and executes reversible cures when enabled (`placement_health.cure_enabled`).
@@ -47,7 +47,8 @@ const P90_QUANTILE: f64 = 0.9;
 #[serde(default)]
 pub struct PlacementHealthConfig {
     pub enabled: bool, pub interval_s: u64, pub cure_enabled: bool,
-    pub idle_fast_speed_ratio: f64, pub idle_fast_max_load_pct: f64, pub idle_fast_duration_s: u64,
+    /// Under this load past fab's own jobs a held node's holder counts as doing nothing on it (hold_has_backing).
+    pub idle_fast_max_load_pct: f64,
     pub threads_over_pct: f64, pub runaway_p90_mult: f64, pub runaway_min_samples: usize,
     pub duplicate_enabled: bool, pub stuck_enabled: bool,
     pub hold_without_work_enabled: bool, pub hold_without_work_grace_s: u64, pub hold_without_work_warn_s: u64,
@@ -68,7 +69,7 @@ impl Default for PlacementHealthConfig {
     fn default() -> Self {
         Self {
             enabled: true, interval_s: 3600, cure_enabled: true,
-            idle_fast_speed_ratio: 1.2, idle_fast_max_load_pct: 10.0, idle_fast_duration_s: 900,
+            idle_fast_max_load_pct: 10.0,
             threads_over_pct: 100.0, runaway_p90_mult: 2.0, runaway_min_samples: 3,
             duplicate_enabled: true, stuck_enabled: true,
             hold_without_work_enabled: true, hold_without_work_grace_s: 300,
@@ -101,9 +102,7 @@ pub fn apply_policy_entry(cfg: &mut PlacementHealthConfig, k: &str, v: &Value) -
         "placement_health.enabled" => cfg.enabled = parse_bool(k, v)?,
         "placement_health.interval_s" => cfg.interval_s = parse_u64_bound(k, v, 0, 86_400)?,
         "placement_health.cure_enabled" => cfg.cure_enabled = parse_bool(k, v)?,
-        "placement_health.idle_fast_speed_ratio" => cfg.idle_fast_speed_ratio = parse_f64_bound(k, v, 0.0, 10.0)?,
         "placement_health.idle_fast_max_load_pct" => cfg.idle_fast_max_load_pct = parse_f64_bound(k, v, 0.0, 100.0)?,
-        "placement_health.idle_fast_duration_s" => cfg.idle_fast_duration_s = parse_u64_bound(k, v, 0, 86_400)?,
         "placement_health.threads_over_pct" => cfg.threads_over_pct = parse_f64_bound(k, v, 0.0, 1_000.0)?,
         "placement_health.runaway_p90_mult" => cfg.runaway_p90_mult = parse_f64_bound(k, v, 0.0, 100.0)?,
         "placement_health.runaway_min_samples" => cfg.runaway_min_samples = parse_u64_bound(k, v, 1, 1_000)? as usize,
@@ -136,7 +135,7 @@ pub fn live_key(k: &str) -> bool { k.starts_with("placement_health.") || k.start
 
 #[derive(Debug, Clone)]
 pub struct PlacementHealthState {
-    last_scheduled_ms: u64, last_backlog_ms: u64, idle_fast_since: BTreeMap<String, u64>, active_latches: BTreeSet<String>,
+    last_scheduled_ms: u64, last_backlog_ms: u64, active_latches: BTreeSet<String>,
 }
 
 /// What one sweep reads: every check (the scheduled and the asked-for sweep), or only the CI backlog, which runs between
@@ -146,7 +145,7 @@ pub(crate) enum SweepScope { Full, Backlog }
 
 impl PlacementHealthState {
     pub fn new(now_ms: u64) -> Self {
-        Self { last_scheduled_ms: now_ms, last_backlog_ms: now_ms, idle_fast_since: BTreeMap::new(), active_latches: BTreeSet::new() }
+        Self { last_scheduled_ms: now_ms, last_backlog_ms: now_ms, active_latches: BTreeSet::new() }
     }
     pub(crate) fn is_due(&self, now_ms: u64, cfg: &PlacementHealthConfig) -> bool {
         cfg.enabled && cfg.interval_s > 0 && now_ms.saturating_sub(self.last_scheduled_ms) >= cfg.interval_s.saturating_mul(1000)
@@ -170,7 +169,7 @@ pub struct PlacementHealthReport {
 }
 
 enum CureAction {
-    None, ReplaceQueued, ReleaseGameHold(String),
+    None, ReleaseGameHold(String),
     ReleaseBooking { host: String, book_id: String },
     WarnBooking { host: String, book_id: String, warning: Value },
     YieldBooking { host: String, book_id: String, why: String, to: Vec<String> },
@@ -198,13 +197,6 @@ fn current_attempt<'a>(snap: &'a StoreSnapshot, job: &JobRecord) -> Option<&'a A
 }
 fn lock_or<'a, T>(m: &'a Arc<Mutex<T>>, what: &str) -> Result<MutexGuard<'a, T>, FabError> {
     m.lock().map_err(|_| FabError::internal(format!("{what} lock poisoned")))
-}
-
-fn node_speed_milli(node: &NodeRecord) -> Option<u32> {
-    node.measured_speed_milli.filter(|&s| s > 0)
-        .or_else(|| node.catalog_speed_milli.filter(|&s| s > 0))
-        .or_else(|| extra_pos_u32(&node.extra, "core_speed_milli"))
-        .or_else(|| node.extra.get("core_speed").and_then(Value::as_f64).filter(|f| f.is_finite() && *f > 0.0).map(|f| (f * 1000.0).round() as u32))
 }
 
 fn node_threads(node: &NodeRecord) -> u32 { extra_pos_u32(&node.extra, "threads").unwrap_or(node.total_cores) }
@@ -303,49 +295,6 @@ fn has_attributed_job_on_or_pinned(snap: &StoreSnapshot, host: &str, owner: &str
             && book_id.is_none_or(|id| j.extra.get(crate::engine::BOOKING_KEY).and_then(Value::as_str) == Some(id))
             && (j.assigned_host.as_deref() == Some(host) || j.pin_host.as_deref() == Some(host))
     })
-}
-
-fn is_whole_node_booked(snap: &StoreSnapshot, host: &str, now_ms: u64) -> bool {
-    snap.bookings.live_on(host, now_ms).any(|b| !b.holds_cards_only() && b.extra.get("cores").and_then(Value::as_u64).is_none_or(|c| c == 0))
-}
-fn is_node_held(snap: &StoreSnapshot, host: &str, now_ms: u64) -> bool {
-    snap.node_holds.get(host).is_some_and(|h| h.expires_ms.is_none_or(|e| e > now_ms))
-}
-
-fn check_idle_fast(snap: &StoreSnapshot, cfg: &PlacementHealthConfig, engine: &JobEngine, state: &mut PlacementHealthState, now_ms: u64, out: &mut Vec<Candidate>) {
-    if cfg.idle_fast_speed_ratio <= 0.0 || cfg.idle_fast_duration_s == 0 { state.idle_fast_since.clear(); return; }
-    let waiting_queue = snap.jobs.values().filter(|j| j.state == JobState::Accepted && j.assigned_host.is_none() && j.displaced_by.is_none()).count();
-    let mut busy_jobs: BTreeMap<&str, usize> = BTreeMap::new();
-    for j in snap.jobs.values().filter(|j| matches!(j.state, JobState::Dispatched | JobState::Running)) {
-        if let Some(h) = j.assigned_host.as_deref() { *busy_jobs.entry(h).or_default() += 1; }
-    }
-    let dur_ms = cfg.idle_fast_duration_s.saturating_mul(1000);
-    let mut active_fast_hosts = BTreeSet::new();
-    for fast in snap.nodes.values() {
-        if fast.status != NodeStatus::Online || engine.is_quarantined(&fast.host) || is_node_held(snap, &fast.host, now_ms) || is_whole_node_booked(snap, &fast.host, now_ms) { continue; }
-        let (Some(fast_spd), Some(fast_load)) = (node_speed_milli(fast), node_load_pct(fast)) else { continue; };
-        if fast_load >= cfg.idle_fast_max_load_pct { continue; }
-        let matched_slow = snap.nodes.values().filter_map(|slow| {
-            if slow.host == fast.host { return None; }
-            let slow_spd = node_speed_milli(slow)?;
-            let ratio = f64::from(fast_spd) / f64::from(slow_spd);
-            let slow_jobs = busy_jobs.get(slow.host.as_str()).copied().unwrap_or(0);
-            (ratio >= cfg.idle_fast_speed_ratio && (slow_jobs > 0 || waiting_queue > 0)).then(|| (ratio, slow.host.clone(), slow_spd, slow_jobs))
-        }).max_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        if let Some((ratio, slow_host, slow_spd, slow_jobs)) = matched_slow {
-            active_fast_hosts.insert(fast.host.clone());
-            let elapsed_ms = now_ms.saturating_sub(*state.idle_fast_since.entry(fast.host.clone()).or_insert(now_ms));
-            if elapsed_ms >= dur_ms {
-                out.push(Candidate::new(
-                    "idle_fast_beside_busy_slow", fast.host.clone(),
-                    format!("fast node {} ({:.2}x faster than {}) sat at {:.1}% load (<{:.1}%) for {}s while {} holds {} jobs and {} queued", fast.host, ratio, slow_host, fast_load, cfg.idle_fast_max_load_pct, elapsed_ms / 1000, slow_host, slow_jobs, waiting_queue),
-                    json!({ "fast_host": fast.host, "fast_speed_milli": fast_spd, "fast_load_pct": fast_load, "slow_host": slow_host, "slow_speed_milli": slow_spd, "speed_ratio": ratio, "slow_jobs": slow_jobs, "waiting_queue": waiting_queue, "elapsed_s": elapsed_ms / 1000 }),
-                    CureAction::ReplaceQueued,
-                ));
-            }
-        }
-    }
-    state.idle_fast_since.retain(|h, _| active_fast_hosts.contains(h));
 }
 
 fn check_threads_over(snap: &StoreSnapshot, cfg: &PlacementHealthConfig, out: &mut Vec<Candidate>) {
@@ -568,12 +517,6 @@ fn commit_store_cure(engine: &JobEngine, mutate: impl FnOnce(&mut StoreSnapshot)
 fn execute_cure(engine: &JobEngine, action: &CureAction, now_ms: u64, details: &mut Value) -> (bool, Option<String>) {
     match action {
         CureAction::None => (false, None),
-        CureAction::ReplaceQueued => {
-            let replaced = engine.dispatch_queued().ok().and_then(|v| v.get("replaced").and_then(Value::as_array).map(Vec::len)).unwrap_or(0);
-            engine.ring_dispatch();
-            if let Some(obj) = details.as_object_mut() { obj.insert("replaced_jobs".to_owned(), json!(replaced)); }
-            (true, Some(format!("nudged_placement:replaced={replaced}")))
-        }
         CureAction::ReleaseBooking { host, book_id } => {
             let why = format!("placement_health: hold_without_work after {}s", details.get("age_s").and_then(Value::as_u64).unwrap_or(0));
             if engine.release_booking(host, Some(book_id), "fabd/placement_health", Some(&why), Some("hold_without_work")).ok().and_then(|r| r.get("released").and_then(Value::as_bool)) == Some(true) {
@@ -662,7 +605,6 @@ fn run_scoped(engine: &JobEngine, now_ms: u64, scope: SweepScope) -> Result<Plac
     let (newly_latched, active_latches) = {
         let mut st = lock_or(engine.placement_health_state(), "placement_health")?;
         if scope == SweepScope::Full {
-            check_idle_fast(&snap, &cfg, engine, &mut st, now_ms, &mut candidates);
             check_threads_over(&snap, &cfg, &mut candidates);
             check_runaway(&snap, &cfg, &p90s, now_ms, &mut candidates);
             check_duplicate(&snap, &cfg, &mut candidates);

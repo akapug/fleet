@@ -377,7 +377,7 @@ fn a_refusal_dates_its_wall_by_the_later_of_the_proxys_own_wait_and_the_vendors(
 
 /// A Claude seat on the switch pool's home, whose login names `account`: the home is a link onto that account's profile.
 fn on_pool_home(e: &Estate, account: &str) -> PathBuf {
-    let home = e.root.join("fleet-claude-home");
+    let home = e.root.join("fleet-demopb-claude-home");
     let profile = e.root.join(format!("profile-{account}"));
     fs::create_dir_all(&profile).unwrap();
     fs::write(profile.join(".claude.json"), json!({"oauthAccount": {"emailAddress": account}}).to_string()).unwrap();

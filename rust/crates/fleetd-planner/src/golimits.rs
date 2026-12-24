@@ -137,7 +137,7 @@ pub fn changes(before: Option<&Value>, after: &Value) -> Vec<Value> {
 /// naming its age and the twice-poll bound so readers show UNKNOWN rather than a stale number.
 pub fn read(root: &Path, s: &Settings, now: f64) -> (Option<Value>, Option<String>) {
     let path = record_path(root);
-    let bytes = match fleetd_infra::fs::read_regular(&path) {
+    let bytes = match fleetd_infra::filecache::read_bounded(&path, 4 << 20) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return (None, Some(format!("no opencode-go limits read yet ({RECORD_NAME})")));

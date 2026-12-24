@@ -8,7 +8,6 @@ use std::path::Path;
 use std::time::Duration;
 
 pub const SHOW: &str = "land.ready_cost.show";
-pub const EXTRA: &str = "land.ready_cost.extra_queues";
 pub const STALE: &str = "land.ready_cost.stale_h";
 pub const HOUR: f64 = 3600.0;
 pub const DAY: f64 = 86400.0;
@@ -37,14 +36,6 @@ pub struct TicketTip {
     pub tip: Option<String>,
     pub ts: f64,
     pub actor: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct ExtraTip {
-    pub name: String,
-    pub tip: Option<String>,
-    pub since: f64,
-    pub seat: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -114,7 +105,6 @@ pub fn ready_cost(
     now: f64,
     flying: &[FlyingTip],
     tickets: &[TicketTip],
-    extra: &[ExtraTip],
     stale_s: f64,
     truncated: bool,
     mut on_main: Option<&mut dyn FnMut(&str) -> bool>,
@@ -228,19 +218,6 @@ pub fn ready_cost(
         });
     }
 
-    for ex in extra {
-        if ex.name.is_empty() || !ex.since.is_finite() {
-            continue;
-        }
-        tips.push(ReadyTip {
-            lane: ex.name.clone(),
-            tip: ex.tip.clone(),
-            since: ex.since,
-            age_s: (now - ex.since).max(0.0),
-            seat: ex.seat.clone(),
-        });
-    }
-
     tips.sort_by(|a, b| a.since.total_cmp(&b.since).then_with(|| a.lane.cmp(&b.lane)));
 
     let count_span = |span: f64| -> Option<usize> {
@@ -305,57 +282,15 @@ pub fn tip_clause(cost: &ReadyCost, lane: &str) -> Option<String> {
     ))
 }
 
-pub fn extra_refs<F>(mut git_call: F, spec: &str) -> Vec<ExtraTip>
-where
-    F: FnMut(&str, &[&str]) -> Result<String, String>,
-{
-    let Some((path, prefix)) = spec.split_once(':') else { return Vec::new() };
-    if path.is_empty() || prefix.is_empty() {
-        return Vec::new();
-    }
-    let Ok(out) = git_call(
-        path,
-        &["for-each-ref", "--format=%(refname)%09%(objectname)%09%(committerdate:unix)", prefix],
-    ) else {
-        return Vec::new();
-    };
-    let base = Path::new(path.trim_end_matches('/'))
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(path);
-    let mut refs = Vec::new();
-    for line in out.lines() {
-        let mut parts = line.split('\t');
-        let (Some(refname), Some(oid), Some(ts_s)) = (parts.next(), parts.next(), parts.next()) else { continue };
-        let Ok(since) = ts_s.trim().parse::<f64>() else { continue };
-        if !since.is_finite() {
-            continue;
-        }
-        let short_name = refname.strip_prefix(prefix).unwrap_or(refname).trim_start_matches('/');
-        let short_name = if short_name.is_empty() { refname } else { short_name };
-        refs.push(ExtraTip {
-            name: format!("{base}:{short_name}"),
-            tip: (!oid.is_empty()).then(|| oid.to_owned()),
-            since,
-            seat: None,
-        });
-    }
-    refs
-}
-
-/// Read `(show, stale_s, extra_queues)` from fab/fleet global settings overrides.
-pub(crate) fn read_config(fleet_home: &Path, fab_home: &Path, at: f64) -> (bool, f64, Vec<String>) {
+/// Read `(show, stale_s)` from fab/fleet global settings overrides.
+pub(crate) fn read_config(fleet_home: &Path, fab_home: &Path, at: f64) -> (bool, f64) {
     let empty = std::sync::Arc::new(Map::new());
     let fleet_doc = super::cached_override_doc(fleet_home).unwrap_or_else(|_| std::sync::Arc::clone(&empty));
     let fab_doc = super::cached_override_doc(fab_home).unwrap_or(empty);
     let pick = |key: &str| over(&fleet_doc, key, at).or_else(|| over(&fab_doc, key, at));
     let show = pick(SHOW).and_then(Value::as_bool).unwrap_or(true);
     let stale_h = pick(STALE).and_then(Value::as_f64).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(24.0);
-    let extra = pick(EXTRA)
-        .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
-        .unwrap_or_default();
-    (show, stale_h * HOUR, extra)
+    (show, stale_h * HOUR)
 }
 
 /// The `land` rows of a land record's last `budget` bytes, followed by offset: kept per record with the bytes each
@@ -463,7 +398,7 @@ pub fn read(
     now: f64,
     tickets: &[TicketTip],
 ) -> ReadyCost {
-    let (_, stale_s, _) = read_config(fleet_home, fab_home, now);
+    let (_, stale_s) = read_config(fleet_home, fab_home, now);
     let mconf = super::meter::MeterSettings::read(fleet_home, fab_home, now);
     let root = project_root(where_);
     let path = repo_state_dir(fab_home, &train_root(&root, fleet_home))
@@ -490,7 +425,7 @@ pub fn read(
         let Some(head) = head.as_deref() else { return false };
         git::run(where_, &["merge-base", "--is-ancestor", tip, head], Duration::from_secs(mconf.git_probe_s), &[]).ok()
     };
-    ready_cost(rows.as_deref(), now, &[], tickets, &[], stale_s, truncated, Some(&mut on_main))
+    ready_cost(rows.as_deref(), now, &[], tickets, stale_s, truncated, Some(&mut on_main))
 }
 
 /// The queued/refused suffix (`; READY ...`) for `lane` from its project's real run record, or `""` when off or not waiting.
@@ -502,7 +437,7 @@ pub fn queue_suffix(
     now: f64,
     tickets: &[TicketTip],
 ) -> String {
-    let (show, _, _) = read_config(fleet_home, fab_home, now);
+    let (show, _) = read_config(fleet_home, fab_home, now);
     if !show {
         return String::new();
     }

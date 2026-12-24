@@ -500,7 +500,7 @@ func LostFooter(jobID, node string) string {
 	if node == "" {
 		node = "fabd"
 	}
-	return fmt.Sprintf("fab: exit=%d  LOG: %s:~/fab/logs/%s.log  id=%s", UnknownExit(), node, jobID, jobID)
+	return fmt.Sprintf("fab: exit=%d  LOG: %s:fabd/%s  id=%s", UnknownExit(), node, jobID, jobID)
 }
 
 // runnerLabel is client.py's RUNNER_LABEL: CANCEL_REQUESTED stays RUNNING for the old readers (still live on its
@@ -559,12 +559,12 @@ func (r *RunnerLines) See(job map[string]any) {
 	}
 	if node != "" && node != r.Node {
 		if r.Node == "" {
-			fmt.Fprintf(r.W, "fab: id=%s  LOG: %s:~/fab/logs/%s.log  (reattach: fab tail %s %s; stop: fab kill %s %s)\n",
-				r.JobID, node, r.JobID, node, r.JobID, node, r.JobID)
+			fmt.Fprintf(r.W, "fab: id=%s  LOG: fab job log %s  (it runs on %s; reattach: fab tail %s %s; stop: fab kill %s %s)\n",
+				r.JobID, r.JobID, node, node, r.JobID, node, r.JobID)
 			fmt.Fprintf(r.W, "fab-run: %s sha=%s\n", r.JobID, r.Tip)
 		} else {
-			fmt.Fprintf(r.W, "fab: id=%s  MOVED %s -> %s  LOG: %s:~/fab/logs/%s.log  (reattach: fab tail %s %s)\n",
-				r.JobID, r.Node, node, node, r.JobID, node, r.JobID)
+			fmt.Fprintf(r.W, "fab: id=%s  MOVED %s -> %s  LOG: fab job log %s  (reattach: fab tail %s %s)\n",
+				r.JobID, r.Node, node, r.JobID, node, r.JobID)
 		}
 		r.Node = node
 	}

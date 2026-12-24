@@ -38,6 +38,8 @@ const DOC: &str = "each seat's four health sensors and the instant each firing e
 pub type PaneFn = Arc<dyn Fn(&str, &Map<String, Value>, bool) -> (Option<String>, Option<String>) + Send + Sync>;
 /// The task fold's rows by id (the pane sensor's owed rows), or why it did not read.
 pub type RowsFn = Arc<dyn Fn() -> Result<Arc<BTreeMap<String, Arc<Map<String, Value>>>>, String> + Send + Sync>;
+/// The ids of those rows a live stand-down holds at an instant (duty 8's `standdown_hold`, which this crate sits below).
+pub type StoodDownFn = Arc<dyn Fn(&BTreeMap<String, Arc<Map<String, Value>>>, f64) -> BTreeSet<String> + Send + Sync>;
 pub type PostedFn = Arc<dyn Fn(&str, f64) -> Option<f64> + Send + Sync>;
 pub type LeadsFn = Arc<dyn Fn(&str, &Map<String, Value>) -> Vec<(String, String)> + Send + Sync>;
 pub type BlockedFn = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
@@ -47,6 +49,9 @@ pub type CensusFn = Arc<dyn Fn() -> crate::census::Census + Send + Sync>;
 /// the switch writes (fleetd-planner `autoswitch::dialog_debt`, bound by the front); `Err` is UNKNOWN.
 pub type DialogDebtFn = Arc<dyn Fn() -> Result<BTreeMap<String, Value>, String> + Send + Sync>;
 pub type WakeFn = Arc<dyn Fn(&str, &str, &str, f64) -> Result<Option<(String, String)>, String> + Send + Sync>;
+
+/// The agents the pane host says wait on a person, by handle; None: it cannot say.
+pub type WaitingFn = Arc<dyn Fn() -> Option<BTreeMap<String, crate::host::Waiting>> + Send + Sync>;
 
 /// The owner's phone `(title, body)`, or why it did not go (fleetd-front binds duty 14's push).
 pub type PhoneFn = Arc<dyn Fn(&str, &str) -> Result<String, String> + Send + Sync>;
@@ -61,7 +66,11 @@ pub type WallFn = Arc<dyn Fn() -> f64 + Send + Sync>;
 #[derive(Clone, Default)]
 pub struct Bindings {
     pub pane: Option<PaneFn>,
+    /// Orca's answer to who waits; unbound beside an unbound `pane`, the Orca host is asked.
+    pub waiting: Option<WaitingFn>,
     pub tasks: Option<RowsFn>,
+    /// The rows of `tasks` no seat is owed work on now; unbound, a stand-down is not read.
+    pub stood_down: Option<StoodDownFn>,
     pub posted: Option<PostedFn>,
     pub census: Option<CensusFn>,
     pub proc: Option<PathBuf>,
@@ -161,19 +170,7 @@ impl Settings {
             look_s: Settings::look_s(s),
             window_s: num("bones.seathealth.api_window_s", 1800.0),
             checkpoint_every_s: num("bones.seathealth.checkpoint_every_s", 300.0),
-            api: ApiSettings {
-                api_errors: num("bones.seathealth.api_errors", 3.0) as i64,
-                api_no_success_s: num("bones.seathealth.api_no_success_s", 600.0),
-                overload_broken_after_s: num("bones.seathealth.overload_broken_after_s", 180.0),
-                errored_min: num("bones.seathealth.errored_min", 5.0),
-                transient_resume_after_s: num("seat.transient_error_resume_after_s", 300.0),
-                dated_wait_grace_s: num("bones.seathealth.dated_wait_grace_s", 60.0),
-                vendor_reset_zone: s
-                    .raw("seats.vendor_reset_zone")
-                    .and_then(Value::as_array)
-                    .map(|ws| ws.iter().filter_map(Value::as_str).map(str::to_owned).collect())
-                    .unwrap_or_else(|| vec!["zai=Asia/Shanghai".to_owned()]),
-            },
+            api: ApiSettings::read(|key| s.raw(key).cloned()),
             pane: PaneSettings {
                 pane_every_s: num("bones.seathealth.pane_every_s", 60.0),
                 pane_min_s: num("bones.seathealth.pane_min", 10.0) * 60.0,
@@ -245,6 +242,15 @@ fn event(seat: &str, sensor: &str, firing: bool, reading: Option<&str>, why: Opt
     let Value::Object(m) = json!({"seat": seat, "sensor": sensor, "firing": firing, "reading": reading, "why": why,
         "since": since, "fresh_s": fresh_s}) else { unreachable!("a json object") };
     m
+}
+
+/// The pane sensor's words for a seat Orca says waits at a page the screen reader does not know.
+const UNKNOWN_TO_READER: &str = "Orca says its agent waits at a question, on a page fleet's screen reader does not know";
+
+/// The seat's Orca terminal handle, when its pane is in this machine's Orca.
+fn orca_handle(record: &Map<String, Value>) -> Option<&str> {
+    let orca = record.get("pane_host").and_then(Value::as_str).unwrap_or("orca") == "orca";
+    record.get("handle").and_then(Value::as_str).filter(|h| orca && !h.is_empty())
 }
 
 /// Maximum concurrent pane-tail subprocesses during one pass prefetch (bounds host fan-out).
@@ -386,11 +392,13 @@ impl HealthPaneCache {
                         .map(|h| {
                             let h_name = h.as_str();
                             s.spawn(move || {
-                                let settings = crate::duty::DutyHostSettings { global, state_root };
-                                let res = crate::host::host_of(&settings, h_name)
-                                    .and_then(|host| host.list(None))
-                                    .map_err(|e| e.to_string());
-                                (h_name.to_owned(), res)
+                                fleetd_infra::dutyio::fold("healthtick-list", || {
+                                    let settings = crate::duty::DutyHostSettings { global, state_root };
+                                    let res = crate::host::host_of(&settings, h_name)
+                                        .and_then(|host| host.list(None))
+                                        .map_err(|e| e.to_string());
+                                    (h_name.to_owned(), res)
+                                })
                             })
                         })
                         .collect();
@@ -493,26 +501,28 @@ impl HealthPaneCache {
                         let next_ref = &next;
                         let results_ref = &results;
                         s.spawn(move || {
-                            let settings = crate::duty::DutyHostSettings { global, state_root };
-                            let mut local_hosts: BTreeMap<String, Result<Box<dyn crate::host::PaneHost>, String>> = BTreeMap::new();
-                            let mut local_out = Vec::new();
-                            loop {
-                                let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                                if idx >= targets.len() {
-                                    break;
+                            fleetd_infra::dutyio::fold("healthtick-tail", || {
+                                let settings = crate::duty::DutyHostSettings { global, state_root };
+                                let mut local_hosts: BTreeMap<String, Result<Box<dyn crate::host::PaneHost>, String>> = BTreeMap::new();
+                                let mut local_out = Vec::new();
+                                loop {
+                                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                                    if idx >= targets.len() {
+                                        break;
+                                    }
+                                    let t = &targets[idx];
+                                    let host_res = local_hosts
+                                        .entry(t.host.clone())
+                                        .or_insert_with(|| crate::host::host_of(&settings, &t.host).map_err(|e| e.to_string()));
+                                    let res = match host_res {
+                                        Ok(host) => (if t.use_held { host.tail_held(&t.handle, lines) } else { host.tail(&t.handle, lines) })
+                                            .map_err(|e| e.to_string()),
+                                        Err(e) => Err(e.clone()),
+                                    };
+                                    local_out.push((t.host.clone(), t.handle.clone(), t.stamp, res));
                                 }
-                                let t = &targets[idx];
-                                let host_res = local_hosts
-                                    .entry(t.host.clone())
-                                    .or_insert_with(|| crate::host::host_of(&settings, &t.host).map_err(|e| e.to_string()));
-                                let res = match host_res {
-                                    Ok(host) => (if t.use_held { host.tail_held(&t.handle, lines) } else { host.tail(&t.handle, lines) })
-                                        .map_err(|e| e.to_string()),
-                                    Err(e) => Err(e.clone()),
-                                };
-                                local_out.push((t.host.clone(), t.handle.clone(), t.stamp, res));
-                            }
-                            results_ref.lock().unwrap_or_else(|e| e.into_inner()).extend(local_out);
+                                results_ref.lock().unwrap_or_else(|e| e.into_inner()).extend(local_out);
+                            });
                         });
                     }
                 });
@@ -574,6 +584,13 @@ impl HealthPaneCache {
     }
 }
 
+/// The owed index of one pass: the bound fold's rows, those a live stand-down holds at `now` counted as owed to nobody.
+fn owed_index(bind: &Bindings, now: f64) -> Result<IdleIndex, String> {
+    let rows = bind.tasks.as_ref().ok_or("no task fold is bound here")?()?;
+    let held = bind.stood_down.as_ref().map(|f| f(&rows, now)).unwrap_or_default();
+    Ok(IdleIndex::build_maps(&rows, false, |id| held.contains(id)))
+}
+
 /// What one pass reads once and shares across seats: the task fold's owed index, the process census,
 /// and the prefetched pane tails for this pass.
 #[derive(Default)]
@@ -587,6 +604,9 @@ struct Pass {
     /// those whose verdict did not read.
     crashed: BTreeMap<String, String>,
     unread: BTreeSet<String>,
+    asked: PaneQuestions,
+    /// Who Orca says waits, by handle; empty when no seat is in Orca or it cannot say.
+    waiting: BTreeMap<String, crate::host::Waiting>,
 }
 
 #[derive(Debug)]
@@ -693,6 +713,96 @@ impl CrashWatch {
     }
 }
 
+/// What seat-health holds of every seat, for another watch to ask instead of judging the seat a second time
+/// ([`SeatsDuty::why_no_answer`]).
+pub(crate) struct Held {
+    state: Arc<Mutex<SeatHealthState>>,
+    crash: Arc<Mutex<CrashWatch>>,
+    asked: Arc<Mutex<Option<Looked>>>,
+    wall: Option<WallFn>,
+    /// The questions he chose an option of from the console, by [`PaneQuestion::id`], and when: one is answered once.
+    chosen: Mutex<BTreeMap<String, f64>>,
+    /// Held through one choice, so a second waits and then finds the first.
+    choosing: Mutex<()>,
+}
+
+/// One question an agent's CLI waits on in its own pane, for the person (the console's On You page).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PaneQuestion {
+    pub seat: String,
+    /// The question in the page's own words; empty when they have left the screen.
+    pub words: String,
+    pub since: f64,
+    /// The options he may choose from the console; empty when it is answered in its window alone.
+    pub choices: Vec<crate::cliprompt::Choice>,
+}
+
+impl PaneQuestion {
+    /// This one appearance of the question, its words and options whole: what a page showed him is what he answers.
+    pub fn id(&self) -> String {
+        fleetd_infra::crypto::sha256_hex(format!("{self:?}").as_bytes())[..24].to_owned()
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PaneQuestions {
+    pub waiting: Vec<PaneQuestion>,
+    /// The agents whose pane did not read, so a question may stand there.
+    pub unread: Vec<String>,
+}
+
+/// One pass's [`PaneQuestions`], when it was read and for how long it is current.
+struct Looked {
+    at: f64,
+    fresh_s: f64,
+    read: PaneQuestions,
+}
+
+impl Held {
+    /// The questions the last look read. Err: no look is current, so whether one waits is unknown.
+    pub(crate) fn pane_questions(&self) -> Result<PaneQuestions, String> {
+        let now = wall_at(self.wall.as_ref(), SystemTime::now());
+        match &*hold(&self.asked) {
+            None => Err("no look at the agents' windows has ended yet".to_owned()),
+            Some(l) if now - l.at >= l.fresh_s => Err(format!("the last look at the agents' windows was at {}", clock_hm(l.at))),
+            Some(l) => {
+                let mut read = l.read.clone();
+                let chosen = hold(&self.chosen);
+                // One he has answered leaves now; when a later look still reads it, its window is where to see why.
+                read.waiting.retain_mut(|q| match chosen.get(&q.id()) {
+                    None => true,
+                    Some(at) => { q.choices.clear(); l.at > *at }
+                });
+                Ok(read)
+            }
+        }
+    }
+
+    pub(crate) fn choosing(&self) -> std::sync::MutexGuard<'_, ()> { hold(&self.choosing) }
+    pub(crate) fn chosen(&self, id: &str) -> bool { hold(&self.chosen).contains_key(id) }
+    /// Enter is about to go into the question `id`: nothing more is typed for it, whatever becomes of the key.
+    pub(crate) fn note_chosen(&self, id: &str) {
+        let now = wall_at(self.wall.as_ref(), SystemTime::now());
+        let mut chosen = hold(&self.chosen);
+        chosen.retain(|_, at| now - *at < 86_400.0);
+        chosen.insert(id.to_owned(), now);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn asking(question: PaneQuestion) -> Held {
+        let looked = Looked { at: wall_at(None, SystemTime::now()), fresh_s: 3600.0, read: PaneQuestions { waiting: vec![question], unread: Vec::new() } };
+        Held { state: Arc::default(), crash: Arc::default(), asked: Arc::new(Mutex::new(Some(looked))), wall: None, chosen: Mutex::default(), choosing: Mutex::default() }
+    }
+
+    /// Why `seat` does not answer: it crashed, or a sensor of it fires. Empty: it is well, or held on purpose. None: unread.
+    pub(crate) fn why_no_answer(&self, seat: &str) -> Option<Vec<String>> {
+        let mut why = hold(&self.state).broken(seat, wall_at(self.wall.as_ref(), SystemTime::now()))?;
+        let crash = hold(&self.crash);
+        why.extend(crash.onset.contains_key(seat).then(|| format!("crashed: {}", crash.whys.get(seat).map_or("", String::as_str))));
+        Some(why)
+    }
+}
+
 /// The Tick: every registered seat's sensors, as `seat.health` events folded into the projection's state.
 struct Tick {
     duty: Arc<SeatsDuty>,
@@ -709,6 +819,8 @@ struct Tick {
     /// Parallel pass-scoped pane cache when no custom `Bindings::pane` was injected.
     pane_cache: Option<HealthPaneCache>,
     crash: Arc<Mutex<CrashWatch>>,
+    /// What the last pass read for the person, whole ([`Held::pane_questions`]).
+    asked: Arc<Mutex<Option<Looked>>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -806,9 +918,8 @@ impl Tick {
     }
 
     fn pane(&mut self, seat: &str, record: &Map<String, Value>, now: f64, pass: &mut Pass) -> Option<Map<String, Value>> {
-        let project = record.get("project").and_then(Value::as_str);
-        let bind_pane = self.bind.pane.as_ref();
-        let bind_tasks = self.bind.tasks.as_ref();
+        let bind = &self.bind;
+        let bind_pane = bind.pane.as_ref();
         let seat_pane = self.settings.pane_for(record);
         let pane_settings = &seat_pane;
         let fresh_s = self.settings.fresh_s();
@@ -824,12 +935,9 @@ impl Tick {
             Self::look_pane(pane_cache, bind_pane, prefetched, seat, record, now, looks > 1)
         };
         let mut owed = || {
-            let index = pass_owed.get_or_insert_with(|| match bind_tasks {
-                None => Err("no task fold is bound here".to_owned()),
-                Some(rows) => rows().map(|r| IdleIndex::build_maps(&r, false)),
-            });
+            let index = pass_owed.get_or_insert_with(|| owed_index(bind, now));
             match index {
-                Ok(idx) => (Some(idx.unclaimed(seat, 0, project).0 > 0), None),
+                Ok(idx) => (Some(idx.owes(seat)), None),
                 Err(why) => (None, Some(why.clone())),
             }
         };
@@ -992,6 +1100,7 @@ impl Tick {
     fn rested(&mut self, seat: &str, why: &str, record: &Map<String, Value>, now: f64, pass: &Pass) -> Vec<Map<String, Value>> {
         self.pane.stuck.remove(seat);
         self.pane.look.remove(seat);
+        self.pane.asked.remove(seat);
         self.hang.forget(seat);
         self.write.forget(seat);
         let every = self.settings.pane.pane_every_s;
@@ -1058,7 +1167,22 @@ impl Tick {
             }
         }
         let api = self.api(seat, record, now, archive_absent);
-        let pane = self.pane(seat, record, now, pass);
+        let mut pane = self.pane(seat, record, now, pass);
+        // A pane whose program is gone asks nothing. The census here does not see another machine's programs.
+        if live || (remote_node_map(record).is_some() && !pass.crashed.contains_key(seat)) {
+            match self.pane.asked.get(seat) {
+                Some(Ok(Some(q))) if !q.answered || now - q.since >= self.settings.pane.prompt_stall_s =>
+                    pass.asked.waiting.push(PaneQuestion { seat: seat.to_owned(), words: q.words.clone(), since: q.since, choices: q.choices.clone() }),
+                // Orca's word counts only over a page the reader does not know: an input box or a turn on screen wins.
+                Some(Ok(_)) => if let Some(w) = orca_handle(record).and_then(|h| pass.waiting.get(h)).filter(|_| self.pane.unknown.contains(seat)) {
+                    pass.asked.waiting.push(PaneQuestion { seat: seat.to_owned(), words: w.words.clone(), since: w.since, choices: Vec::new() });
+                    if let Some(sensor) = pane.as_mut() {
+                        sensor.insert("reading".into(), json!(UNKNOWN_TO_READER));
+                    }
+                }
+                Some(Err(_)) | None => pass.asked.unread.push(seat.to_owned()),
+            }
+        }
         let fold = self.fold(seat, record, now, pass);
         let hang = self.hang(seat, record, now, pass);
         let write = self.write(seat, record, now, pass);
@@ -1138,7 +1262,18 @@ impl Body for Tick {
             state_root: Some(state_root),
             crashed: BTreeMap::new(),
             unread: BTreeSet::new(),
+            asked: PaneQuestions::default(),
+            waiting: BTreeMap::new(),
         };
+        // Orca's own word on who waits, asked once a look and only when some seat's pane is Orca's.
+        if seats_in_pass.iter().any(|(_, record, _, _)| orca_handle(record).is_some()) {
+            let answer = match (&self.bind.waiting, self.pane_cache.as_ref()) {
+                (Some(ask), _) => ask(),
+                (None, Some(cache)) => crate::host::host_of(&cache.settings(), "orca").ok().and_then(|host| host.waiting()?.ok()),
+                (None, None) => None,
+            };
+            pass.waiting = answer.unwrap_or_default();
+        }
 
         // Phase 2: when using the live pane host (no injected test `Bindings::pane`), prefetch all
         // needed pane tails for this pass concurrently so blocking `orca`/`ssh` calls do not serialize.
@@ -1167,13 +1302,9 @@ impl Body for Tick {
                     if cached {
                         continue;
                     }
-                    let project = record.get("project").and_then(Value::as_str);
-                    let index = pass.owed.get_or_insert_with(|| match &self.bind.tasks {
-                        None => Err("no task fold is bound here".to_owned()),
-                        Some(rows) => rows().map(|r| IdleIndex::build_maps(&r, false)),
-                    });
+                    let index = pass.owed.get_or_insert_with(|| owed_index(&self.bind, now));
                     if let Ok(idx) = index {
-                        if own_login(record) || idx.unclaimed(seat, 0, project).0 > 0 {
+                        if own_login(record) || idx.owes(seat) || !self.settings.pane.prompts.is_empty() {
                             needed.push((host.to_owned(), handle.to_owned(), false));
                         }
                     }
@@ -1194,6 +1325,9 @@ impl Body for Tick {
 
         self.read_cache.prune(&active_seats, &active_counters, &active_folds);
         self.rested_look.retain(|seat, _| active_seats.contains(seat));
+        self.pane.asked.retain(|seat, _| active_seats.contains(seat));
+        self.pane.unknown.retain(|seat| active_seats.contains(seat));
+        *hold(&self.asked) = Some(Looked { at: now, fresh_s: self.settings.fresh_s(), read: std::mem::take(&mut pass.asked) });
 
         // The dialog-debt rows: one read a pass. A `dialog` reading goes for each seat the switch's state holds stuck, and a
         // settling one for each seat the projection still holds stuck that the state no longer names; a seat that never was
@@ -1688,6 +1822,7 @@ pub fn mount(bones: &Bones, duty: Arc<SeatsDuty>, mut bind: Bindings) -> Result<
     let state = Arc::new(Mutex::new(SeatHealthState::default()));
     let pane_cache = bind.pane.is_none().then(|| HealthPaneCache::new(Arc::clone(&duty), settings.pane_tail_lines));
     let crash = Arc::new(Mutex::new(CrashWatch::default()));
+    let asked = Arc::new(Mutex::new(None));
     let fold = Arc::new(Mutex::new(ApiFold::new(duty.global(), settings.window_s, settings.checkpoint_every_s)));
     let (hosts, lines, wall) = (Arc::clone(&duty), settings.pane_tail_lines, bind.wall.clone());
     bind.pane.get_or_insert_with(|| Arc::new(move |_seat: &str, record: &Map<String, Value>, fresh: bool| {
@@ -1708,6 +1843,7 @@ pub fn mount(bones: &Bones, duty: Arc<SeatsDuty>, mut bind: Bindings) -> Result<
         doc: DOC.to_owned(),
         body: Box::new(Projection { state: Arc::clone(&state), crash: Arc::clone(&crash), wall: bind.wall.clone() }),
     })?;
+    duty.hold_health(Held { state: Arc::clone(&state), crash: Arc::clone(&crash), asked: Arc::clone(&asked), wall: bind.wall.clone(), chosen: Mutex::default(), choosing: Mutex::default() });
     let pager = Mutex::new(Pager {
         state: Arc::clone(&state),
         fold: Arc::clone(&fold),
@@ -1744,6 +1880,7 @@ pub fn mount(bones: &Bones, duty: Arc<SeatsDuty>, mut bind: Bindings) -> Result<
             read_cache: HealthReadCache::default(),
             pane_cache,
             crash,
+            asked,
         }),
     })
 }
@@ -2073,6 +2210,7 @@ mod working_pane_tests {
             duty, fold, state: Arc::new(Mutex::new(SeatHealthState::default())), settings, bind,
             pane: PaneWatch::default(), hang: HangWatch::default(), write: WriteWatch::default(), rested_look: BTreeMap::new(),
             read_cache: HealthReadCache::default(), pane_cache: None, crash: Arc::new(Mutex::new(CrashWatch::default())),
+            asked: Arc::default(),
         };
         (bones, tick)
     }

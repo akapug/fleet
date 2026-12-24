@@ -168,7 +168,7 @@ impl Knobs {
             },
             diff_rebuild_lines: num("experts.diff_rebuild_lines")? as i64,
             cross_family_pack_tokens: num("experts.cross_family_pack_tokens")? as i64,
-            cv_exe: if cv_exe.trim().is_empty() { "cv".to_owned() } else { cv_exe },
+            cv_exe,
             cv_timeout_s: num("sessions.cv_timeout_s")?,
             stale_d: num("sessions.expert_stale_d")? as i64,
             face_max_chars: num("face.max_chars")?.max(1.0) as usize,
@@ -182,6 +182,16 @@ impl Knobs {
             ask_stream_keep_kib,
             hook_homes,
         })
+    }
+}
+
+impl Knobs {
+    /// The cv program, or the one line why no session can be packed or looked up: nothing is started without it.
+    fn cv(&self) -> Result<String, String> {
+        match crate::sessions::cv_here(&self.cv_exe) {
+            Ok(read) => read,
+            Err(_) => Err(format!("{}, so no expert session is packed or looked up; nothing ran", crate::sessions::NO_CV_HERE)),
+        }
     }
 }
 
@@ -551,7 +561,7 @@ pub fn decide_strategy(k: &Knobs, row: &Map<String, Value>, repo: Option<&str>, 
 }
 
 pub fn session_out_dir(global: &Path) -> PathBuf {
-    let claude_home = global.parent().unwrap_or(global).join("fleet-claude-home");
+    let claude_home = global.parent().unwrap_or(global).join("fleet-demopb-claude-home");
     if claude_home.is_dir() { claude_home.join("projects") } else { global.join("experts-sessions") }
 }
 
@@ -565,7 +575,7 @@ pub fn claude_config_dir_for(global: &Path, transcript: Option<&str>) -> Option<
             }
         }
     }
-    let candidate = global.parent().unwrap_or(global).join("fleet-claude-home");
+    let candidate = global.parent().unwrap_or(global).join("fleet-demopb-claude-home");
     candidate.is_dir().then(|| candidate.display().to_string())
 }
 
@@ -609,8 +619,9 @@ pub fn resolve_pack_harness(state_root: Option<&Path>, seat: Option<&str>, row: 
 }
 
 pub fn build_topic_session(k: &Knobs, topic: &str, repo: Option<&str>, out_dir: &Path, limit: i64, harness: &str) -> Result<(String, Option<String>, i64), String> {
+    let cv = k.cv()?;
     std::fs::create_dir_all(out_dir).map_err(|e| format!("cv pack --format session failed: {}: {e}", out_dir.display()))?;
-    let mut cmd = Command::new(&k.cv_exe);
+    let mut cmd = Command::new(cv);
     cmd.args(["pack", "--format", "session", "--harness", harness, "--limit"])
         .arg(limit.max(1).to_string())
         .arg("--out").arg(out_dir)
@@ -645,9 +656,10 @@ pub fn build_topic_session(k: &Knobs, topic: &str, repo: Option<&str>, out_dir: 
     Ok((sid, transcript, tokens))
 }
 
+/// `claude ARGS`, pinned to the config home when bound.
 fn claude(config_home: Option<&str>, args: &[&str], what: &str) -> Result<fleetd_infra::child::Bounded, String> {
-    let mut cmd = Command::new("claude");
-    cmd.args(args).env("GIT_CONFIG_GLOBAL", "/dev/null").env_remove("FLEET_CHAT_NAME").env_remove("FLEETD_KEY_FILE");
+    let mut cmd = crate::expert_fork::claude_command("claude");
+    cmd.args(args);
     if let Some(dir) = config_home {
         crate::sessions_catalog::pin_claude_home(&mut cmd, dir);
     }
@@ -1941,7 +1953,7 @@ pub fn resolve_claude(k: &Knobs, prefix: &str) -> Result<String, String> {
     if sid.chars().count() < 6 {
         return Err("need a session id (or a unique prefix, 6+ chars)".into());
     }
-    let rows = crate::sessions::cv_list(&k.cv_exe, k.sessions_all, true, k.cv_tmpdir.as_deref())?;
+    let rows = crate::sessions::cv_list(&k.cv()?, k.sessions_all, true, k.cv_tmpdir.as_deref())?;
     let id = |r: &Value| s_of(r, "id");
     let hit = match rows.iter().find(|r| id(r) == sid) {
         Some(r) => r,
@@ -2468,9 +2480,9 @@ printf '{"session_id":"s-built","path":"%s/slug/s-built.jsonl","tokens":91234}\n
     }
 
     /// A session's transcript under a scratch fleet home's Claude config home, whose last line is a record the author is
-    /// still writing. Answers (fleet-claude-home, transcript, the epoch second of its last request).
+    /// still writing. Answers (fleet-demopb-claude-home, transcript, the epoch second of its last request).
     fn author_session(global: &Path, sid: &str) -> (PathBuf, PathBuf, f64) {
-        let home = global.parent().unwrap().join("fleet-claude-home");
+        let home = global.parent().unwrap().join("fleet-demopb-claude-home");
         let project = home.join("projects").join("-w");
         std::fs::create_dir_all(&project).unwrap();
         let cwd = global.parent().unwrap().join("w");

@@ -41,13 +41,6 @@ fn rest_dir(fleet_home: &Path, fleet_settings: &Map<String, Value>, at: f64) -> 
     global.join(custom.unwrap_or(REST_DIR_DEFAULT))
 }
 
-/// The seat record `name` (`<seat>.json`) as `fleet seat where` reads it (`fleetd-front/seats`), else, only when none
-/// stands there, the leftover in `<global>/seats` (fleetd_seats::record::record_file's rule; this crate is below that one).
-fn record_file(global: &Path, name: &str) -> PathBuf {
-    let own = global.join("fleetd-front/seats").join(name);
-    if own.symlink_metadata().is_ok() { own } else { global.join("seats").join(name) }
-}
-
 fn is_inactive_state(word: &str) -> bool {
     matches!(word.trim().to_ascii_lowercase().as_str(), "resting" | "archived" | "retired" | "gone")
 }
@@ -102,9 +95,9 @@ fn seat_resting(fleet_home: &Path, fleet_settings: &Map<String, Value>, roster_d
             }
         }
     }
-    let global = fleet_home.join("_global");
+    let records = fleet_home.join("_global/fleetd-front/seats");
     for candidate in [format!("{seat}.json"), format!("{lower}.json")] {
-        if let Ok(Some(Value::Object(obj))) = read_json_optional(&record_file(&global, &candidate)) {
+        if let Ok(Some(Value::Object(obj))) = read_json_optional(&records.join(candidate)) {
             if record_marks_inactive(&obj) {
                 return true;
             }
@@ -207,15 +200,15 @@ fn roster_leads(
             }
         }
     }
-    let global = fleet_home.join("_global");
-    let names: BTreeSet<std::ffi::OsString> = [global.join("seats"), global.join("fleetd-front/seats")]
-        .iter()
-        .filter_map(|dir| std::fs::read_dir(dir).ok())
+    let records = fleet_home.join("_global/fleetd-front/seats");
+    let names: BTreeSet<std::ffi::OsString> = std::fs::read_dir(&records)
+        .ok()
+        .into_iter()
         .flat_map(|rd| rd.flatten().map(|e| e.file_name()))
         .collect();
     for name in names.iter().filter_map(|n| n.to_str()) {
         let Some(stem) = name.strip_suffix(".json") else { continue };
-        let Ok(Some(Value::Object(obj))) = read_json_optional(&record_file(&global, name)) else { continue };
+        let Ok(Some(Value::Object(obj))) = read_json_optional(&records.join(name)) else { continue };
         if obj.get("project").and_then(Value::as_str) == Some(project) && role_is_lead(obj.get("role")) {
             let seat = obj.get("seat").and_then(Value::as_str).unwrap_or(stem);
             let room = obj.get("room").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
@@ -247,6 +240,14 @@ pub fn land_lead(fleet_home: &Path, fab_home: &Path, root: &Path, at: f64) -> Op
     answers.then(|| (fallback_lead.to_owned(), None))
 }
 
+/// The room of the project at `root`.
+pub(in crate::land) fn room_of(fleet_home: &Path, fab_home: &Path, root: &Path) -> Result<String, String> {
+    let at = super::now();
+    let named = || over(&read_settings_doc(fleet_home), ROOM_KEY, at).and_then(|v| Some(v.as_str()?.trim().to_owned())).filter(|r| !r.is_empty());
+    land_lead(fleet_home, fab_home, root, at).and_then(|(_, room)| room).or_else(named)
+        .ok_or_else(|| "no room is named for this project. Next: fleet settings get land.red_cap.room".into())
+}
+
 impl Lander {
     /// Says in the project's room what a seat that read a commit said at the door. The door has proved its name.
     pub(in crate::land) fn tell_read(&self, root: &Path, text: &str) -> Result<String, String> {
@@ -256,10 +257,7 @@ impl Lander {
 
     /// The project's room.
     pub(in crate::land) fn room(&self, root: &Path) -> Result<String, String> {
-        let at = super::now();
-        let named = || over(&read_settings_doc(&self.fleet_home), ROOM_KEY, at).and_then(|v| Some(v.as_str()?.trim().to_owned())).filter(|r| !r.is_empty());
-        land_lead(&self.fleet_home, &self.fab_home, root, at).and_then(|(_, room)| room).or_else(named)
-            .ok_or_else(|| "no room is named for this project. Next: fleet settings get land.red_cap.room".into())
+        room_of(&self.fleet_home, &self.fab_home, root)
     }
 
     /// One row in it. A key it has already is no second row.
@@ -373,5 +371,24 @@ impl Lander {
                 Some(json!({"task": tid, "wrote": false, "noticed": false, "why": why}))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod live_register_tests {
+    use super::*;
+
+    #[test]
+    fn a_lead_comes_from_the_live_register_and_no_frozen_record() {
+        let home = std::env::temp_dir().join(format!("frozen-records-lead-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let (global, root) = (home.join("_global"), home.join("shop"));
+        for dir in [&global.join("fleetd-front/seats"), &global.join("seats"), &root] { std::fs::create_dir_all(dir).unwrap(); }
+        std::fs::write(global.join("registry.json"), serde_json::json!({"projects": {"shop": {"path": root}}}).to_string()).unwrap();
+        std::fs::write(global.join("seats/frozenalone.json"), r#"{"seat":"frozenalone","project":"shop","role":"lead","session":"other"}"#).unwrap();
+        assert_eq!(land_lead(&home, &home, &root, 1.0), None);
+        std::fs::write(global.join("fleetd-front/seats/livealone.json"), r#"{"seat":"livealone","project":"shop","role":"lead"}"#).unwrap();
+        assert_eq!(land_lead(&home, &home, &root, 1.0), Some(("livealone".to_owned(), None)));
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

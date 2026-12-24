@@ -1007,6 +1007,14 @@ impl ForkWatch {
         let mut state = self.read_state();
         let clone = self.clone_dir(&cfg);
 
+        // No proxy set up: no clone, none named, none ever checked. A clone that was named or checked once and is gone
+        // still alerts.
+        if cfg.clone_dir.is_empty() && !clone.exists() && !state.contains_key("last_run") {
+            state.insert("last_check".into(), json!({"at": started, "skipped": true, "why": "no proxy fork clone is set up"}));
+            self.write_state(&state)?;
+            return Ok(state);
+        }
+
         let (data, cost) = match self.inspect_clone(&cfg, &clone) {
             Err(e) => (ReportData::error(e.category, e.detail, None, None), Map::new()),
             Ok((checker, commit)) => {
@@ -1178,6 +1186,42 @@ mod tests {
                 _ => Ok(String::new()),
             }
         })
+    }
+
+    #[test]
+    fn a_box_with_no_proxy_is_quiet_and_a_lost_clone_alerts() {
+        let posts = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = Arc::clone(&posts);
+        let post: Post = Arc::new(move |_, text, _| {
+            seen.lock().unwrap().push(text.to_owned());
+            Ok(())
+        });
+        let run: RunFn = Arc::new(|_, _, _| {
+            Ok(RunResult { rc: Some(0), out: clean_framed_output(), err: String::new(), wall_s: 1.0, timed_out: false })
+        });
+        let git = stub_git_for("helm/upstream-tracking", "dddd3333dddd3333");
+        let watch = |root: &Path, s: Setting| ForkWatch::new(root.to_path_buf(), s, Arc::clone(&post), Arc::clone(&run), Arc::clone(&git));
+
+        let fresh = tmp_dir("fresh");
+        watch(&fresh, settings_map(vec![])).check_once(1_700_000_000.0).unwrap();
+        assert!(posts.lock().unwrap().is_empty(), "no proxy set up, nothing to say");
+
+        let named = tmp_dir("named");
+        let s = settings_map(vec![(CLONE_DIR_KEY, json!(named.join("gone").to_string_lossy()))]);
+        let st = watch(&named, s).check_once(1_700_000_000.0).unwrap();
+        assert_eq!(st["last_run"]["error_category"], json!("missing-clone"));
+        assert_eq!(posts.lock().unwrap().len(), 1);
+
+        let lost = tmp_dir("lost");
+        std::fs::create_dir_all(lost.join("proxy-fork/CLIProxyAPI/cmd/helm-upstream-check")).unwrap();
+        let w = watch(&lost, settings_map(vec![(FAB_KEY, json!(["/bin/fake-fab"]))]));
+        w.check_once(1_700_000_000.0).unwrap();
+        std::fs::remove_dir_all(lost.join("proxy-fork")).unwrap();
+        let st = w.check_once(1_700_100_000.0).unwrap();
+        assert_eq!(st["last_run"]["error_category"], json!("missing-clone"));
+        for root in [fresh, named, lost] {
+            let _ = std::fs::remove_dir_all(root);
+        }
     }
 
     #[test]

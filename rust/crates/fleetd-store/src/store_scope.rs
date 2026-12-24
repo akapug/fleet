@@ -4,11 +4,11 @@ use crate::store_jit::FileSig;
 use fleetd_infra::duty::Refusal;
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[derive(Deserialize)]
 struct Registry {
@@ -79,14 +79,32 @@ struct Scopes {
 
 /// One stat-keyed snapshot of the server's projection; malformed or absent is
 /// never an empty, unclaimed registry. No lock spans reading the file.
+///
+/// The snapshot memo is process-level and stat-keyed, not per-lens: a fresh `RegistryLens` over the
+/// same `<state_root>/registry.json` reuses the snapshot another lens already read while its
+/// signature still matches, so the per-call `ProjectLens::new` the hooks and fronts make costs one
+/// stat, not one read. A rewrite changes the signature and is read fresh on the next call.
 pub(crate) struct RegistryLens {
     path: PathBuf,
-    held: Mutex<Option<(FileSig, Arc<Scopes>)>>,
+}
+
+/// Process-wide, stat-keyed: `(registry.json path) -> (FileSig, scopes)`. A `BTreeMap` keyed by path
+/// so `remove`/`insert` are O(log n). A handful of registry paths share one process, so the bound is
+/// never met in practice; over it the first key is evicted.
+type ScopeMap = BTreeMap<PathBuf, (FileSig, Arc<Scopes>)>;
+
+/// The snapshot cache's entry bound: one stat-keyed snapshot per registry path.
+const MAX_SCOPE_CACHE_ENTRIES: usize = 16;
+
+static SCOPE_CACHE: OnceLock<Mutex<ScopeMap>> = OnceLock::new();
+
+fn scope_cache() -> &'static Mutex<ScopeMap> {
+    SCOPE_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
 impl RegistryLens {
     pub(crate) fn new(root: &Path) -> Self {
-        Self { path: root.join("registry.json"), held: Mutex::new(None) }
+        Self { path: root.join("registry.json") }
     }
 
     fn signature(&self) -> Option<FileSig> {
@@ -99,9 +117,14 @@ impl RegistryLens {
     /// registry is never an empty one: the consumer decides what it means.
     fn read(&self) -> Result<Arc<Scopes>, Unread> {
         let sig = self.signature().ok_or(Unread("registry absent or not a file"))?;
-        let lock = || self.held.lock().map_err(|_| Unread("registry memo poisoned"));
-        if let Some((_, scope)) = lock()?.as_ref().filter(|(old, _)| *old == sig) {
-            return Ok(scope.clone());
+        if let Some(scope) = scope_cache()
+            .lock()
+            .map_err(|_| Unread("registry memo poisoned"))?
+            .get(sig.path())
+            .filter(|(old, _)| *old == sig)
+            .map(|(_, scope)| scope.clone())
+        {
+            return Ok(scope);
         }
         let bytes = fleetd_infra::fs::read_regular(sig.path()).map_err(|_| Unread("registry unreadable"))?;
         let decoded = serde_json::from_slice(&bytes).map_err(|_| Unread("registry malformed"))?;
@@ -109,7 +132,14 @@ impl RegistryLens {
         // One open file is one coherent document; memoise it only under the
         // signature it was read at, so a concurrent rewrite is read next call.
         if self.signature() == Some(sig.clone()) {
-            *lock()? = Some((sig, scopes.clone()));
+            if let Ok(mut cache) = scope_cache().lock() {
+                cache.remove(sig.path());
+                while cache.len() >= MAX_SCOPE_CACHE_ENTRIES {
+                    let Some(oldest) = cache.iter().next().map(|(k, _)| k.clone()) else { break };
+                    cache.remove(&oldest);
+                }
+                cache.insert(sig.path().to_path_buf(), (sig, scopes.clone()));
+            }
         }
         Ok(scopes)
     }

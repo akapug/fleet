@@ -1967,8 +1967,7 @@ fn queue_alarms(capacity: &Value, jobs: &[Value], s: &Settings, warm: Option<Dis
         }
         let busy = sub(&d, "busy");
         let cores = number(busy.and_then(|b| get(b, "cores")));
-        let over = number(busy.and_then(|b| get(b, "over_s")));
-        let working = matches!((cores, over), (Some(c), Some(o)) if o > 0.0 && c >= s.num("busy_cpu_s_per_min") / 60.0);
+        let working = cores.is_some_and(|c| c >= s.num("busy_cpu_s_per_min") / 60.0);
         let hint = if working {
             "Still using CPU, so probably working; ask its launcher for its expected length and declare --wall-min for the next run. Do not infer a wedge or kill it."
         } else {

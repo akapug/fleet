@@ -154,10 +154,10 @@ fn usable(key: &str) -> bool { !key.is_empty() && !key.chars().any(char::is_whit
 fn base_of(provider: &str) -> &'static str { if provider == ZAI { ZAI_API } else { GO_API } }
 
 fn config_credentials(dir: &ProxyDir) -> Vec<Cred> {
-    let Ok((raw, _)) = fleetd_infra::fs::read_no_follow(&dir.config, CONFIG_MAX_BYTES, false) else { return Vec::new() };
-    let Ok(text) = String::from_utf8(raw) else { return Vec::new() };
+    let Ok(raw) = fleetd_infra::filecache::read_bounded(&dir.config, CONFIG_MAX_BYTES) else { return Vec::new() };
+    let Ok(text) = std::str::from_utf8(&raw) else { return Vec::new() };
     let mut out = Vec::new();
-    for (provider, blocks) in [(GO, provider_blocks(&text)), (ZAI, claude_key_blocks(&text))] {
+    for (provider, blocks) in [(GO, provider_blocks(text)), (ZAI, claude_key_blocks(text))] {
         for block in blocks.into_iter().filter(|b| b.base_url.as_deref().map(|u| u.trim_end_matches('/')) == Some(base_of(provider))) {
             for key in block.api_keys.iter().filter(|k| usable(k)) {
                 out.push(Cred {
@@ -168,7 +168,7 @@ fn config_credentials(dir: &ProxyDir) -> Vec<Cred> {
             }
         }
     }
-    out.extend(auth_credentials(&text, dir));
+    out.extend(auth_credentials(text, dir));
     out
 }
 
@@ -180,7 +180,7 @@ fn auth_credentials(text: &str, dir: &ProxyDir) -> Vec<Cred> {
     names.sort();
     names.into_iter().filter_map(|name| {
         let path = auth_dir.join(&name);
-        let (raw, _) = fleetd_infra::fs::read_no_follow(&path, CARD_MAX_BYTES, false).ok()?;
+        let raw = fleetd_infra::filecache::read_bounded(&path, CARD_MAX_BYTES).ok()?;
         let Value::Object(login) = serde_json::from_slice::<Value>(&raw).ok()? else { return None };
         let kind = login.get("type").and_then(Value::as_str).unwrap_or_default().to_lowercase();
         if !["antigravity", "gemini", "google"].contains(&kind.as_str()) { return None; }
@@ -198,7 +198,8 @@ fn auth_credentials(text: &str, dir: &ProxyDir) -> Vec<Cred> {
 fn key_cards(root: &Path, records: &[&Value]) -> Vec<Cred> {
     PROVIDERS.iter().filter(|(_, _, kind)| *kind == API_KEY).filter_map(|&(provider, _, _)| {
         let path = root.join("providers").join(provider).join(PROVIDER_KEY);
-        let text = String::from_utf8(fleetd_infra::fs::read_no_follow(&path, CARD_MAX_BYTES, false).ok()?.0).ok()?;
+        let bytes = fleetd_infra::filecache::read_bounded(&path, CARD_MAX_BYTES).ok()?;
+        let text = std::str::from_utf8(&bytes).ok()?;
         let key = text.trim();
         if !usable(key) { return None; }
         let families: BTreeSet<String> = records.iter().filter(|r| r["provider"].as_str() == Some(provider))

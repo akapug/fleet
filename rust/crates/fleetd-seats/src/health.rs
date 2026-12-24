@@ -50,16 +50,9 @@ impl Reading {
 }
 
 
-pub fn clock_hm(epoch: f64) -> String {
-    let (h, m) = utc_hm(epoch);
-    format!("{h:02}:{m:02}Z")
-}
-
-pub fn clock_day_hm(epoch: f64) -> String {
-    let (mon, day) = utc_month_day(epoch);
-    let (h, m) = utc_hm(epoch);
-    format!("{mon:02}-{day:02} {h:02}:{m:02}Z")
-}
+/// The seat passes' clocks, sign words and sign readers: one home in duty 5, which the Tick, the page and the fold share.
+pub use fleetd_bones::seat_passes::{clock_day_hm, clock_hm};
+pub use fleetd_bones::seat_passes::health::{is_upstream_overload, oversize_of, refusal_of, HOLD_CLASS, OVERSIZE_CLASS, SPINNER_SAYS};
 
 pub const GATE_HEADER: &str = "X-Fleet-Keygate";
 
@@ -415,13 +408,13 @@ fn text_reset(text: &str, now: f64, zone: Option<&str>, include_duration: bool) 
         let got = stated_reset(text, zone, f64::NEG_INFINITY);
         return got.at.map_or(Reset::Undated { banner: got.why }, Reset::Dated);
     }
-    // Do not take over a proxy's singular `reset in` or Devin's `reset in ... (at ... UTC)`.
     let short = fleetd_infra::regex::python(r"(?i)\bresets\s+(?:(in\b)|at\b|(?:[a-z]{3}\s+)?[0-9])").unwrap();
     for c in short.captures_iter(text) {
         let at = if let Some(prefix) = c.get(1) {
             let seconds = span(&text[prefix.end()..].to_ascii_lowercase()).map(|(s, _)| s);
             if !include_duration && seconds.is_some() { continue; }
-            seconds.map(|s| now + s as f64)
+            // A proxy repeats the vendor's words late and adds its own cooldown: [`stated_end`] reads both.
+            seconds.and_then(|_| stated_end(text, now))
         } else {
             next_reset_clock(&text[c.get(0).unwrap().start()..], now, zone)
         };
@@ -430,7 +423,41 @@ fn text_reset(text: &str, now: f64, zone: Option<&str>, include_duration: bool) 
             _ => Reset::Undated { banner: "the refusal's reset names no readable duration or zoned clock".into() },
         };
     }
+    if include_duration {
+        if let Some(read) = fleetd_infra::regex::python(COUNTDOWN_RE).ok().and_then(|rx| countdown(&rx, text, now)) {
+            return reset_of(&read);
+        }
+        if let Some(s) = wait_in(text).filter(|_| text.contains("resets_in_seconds")) {
+            return Reset::Dated(now + s as f64);
+        }
+    }
     Reset::NoWall
+}
+
+const VENDOR_DAILY_WALL_RE: &str =
+    r"(?i)free (?:usage )?limit reached|FreeUsageLimitError|you(?:'|\u{2019})?ve used today(?:'|\u{2019})?s free messages|quota exhausted";
+const WINDOW_WORD_RE: &str = r"daily|weekly|monthly|billing cycle|\d-(?:hour|day|week|month)";
+
+pub fn wall_of(text: &str, at: f64, zone: Option<&str>) -> Option<f64> {
+    if !at.is_finite() { return None; }
+    let low = text.to_ascii_lowercase();
+    let cooled = after(&low, "are in cooldown:").and_then(|t| after(t, "reason=quota")).and_then(|t| span(after(t, "remaining=")?));
+    let end = if let Some((s, _)) = cooled {
+        Some(at + s as f64)
+    } else if low.contains("local refusal") || low.contains("nothing sent upstream") {
+        let rate = low.contains("rate limit") || low.contains("per minute") || low.contains("too many requests");
+        let balance = ["insufficient balance", "insufficient credit", "out of credits"].iter().any(|w| low.contains(w));
+        let windowed = fleetd_infra::regex::python(WINDOW_WORD_RE).is_ok_and(|rx| rx.is_match(&low));
+        if !low.contains("cooling down (reset in ") || (rate && !windowed) || balance { return None; }
+        stated_end(text, at)
+    } else {
+        match reset_of_text(text, at, zone) {
+            Reset::Dated(end) => Some(end),
+            Reset::Undated { .. } => None,
+            Reset::NoWall => Some(pane_reset(text, at, Some(VENDOR_DAILY_WALL_RE), zone, None)).filter(|r| !r.passed).and_then(|r| r.at),
+        }
+    };
+    end.filter(|end| end.is_finite() && *end > at)
 }
 
 /// Match `<head>\W+(\d+)` after any of `heads` (case-insensitive), returning the number.
@@ -450,28 +477,7 @@ fn find_after_number(text: &str, heads: &[&str]) -> Option<i64> {
     None
 }
 
-// ---------------------------------------------------------------------------------------------------
-// UTC calendar (std-only; the `time` crate is not vendored)
-// ---------------------------------------------------------------------------------------------------
 
-fn split_epoch(epoch: f64) -> (i64, u32, u32, u32, u32, u32) {
-    let whole = epoch.floor() as i64;
-    let secs = whole.rem_euclid(86_400) as u32;
-    let (y, mon, day) = fleetd_infra::time::civil_from_days(whole.div_euclid(86_400));
-    (y, mon as u32, day as u32, secs / 3600, secs % 3600 / 60, secs % 60)
-}
-
-fn utc_month_day(epoch: f64) -> (u32, u32) {
-    let (_, mon, day, ..) = split_epoch(epoch);
-    (mon, day)
-}
-fn utc_hm(epoch: f64) -> (u32, u32) {
-    let (.., h, m, _) = split_epoch(epoch);
-    (h, m)
-}
-
-
-pub const SPINNER_SAYS: &str = "its pane shows a busy spinner: ";
 fn is_api_error(line: &str) -> bool {
     let lower = line.to_lowercase();
     if let Some(at) = lower.find("api error:") { return line[at + "api error:".len()..].trim_start().chars().next().is_some(); }
@@ -854,14 +860,6 @@ pub const CLASSES: &[&str] = &[
     "overloaded_error",
 ];
 
-pub const OVERSIZE_CLASS: &str = "request over its cap";
-
-/// The class of a request the provider HELD: it stayed open with no token until the client gave up (a 499 at least
-/// [`PROVIDER_HOLD_MS`] long that carries no output), or the proxy's own first-content bound cut it (a 504 whose
-/// body says "stalled in first-content"). A hold is the provider's throttle, so it counts with the rate-limit and
-/// overload answers ([`is_upstream_overload`]).
-pub const HOLD_CLASS: &str = "provider hold";
-
 /// How long a cancelled request with no token must have been open to read as a [`HOLD_CLASS`]: measured, a ~513k-token
 /// cached request answers its first token in 2-5 s and Claude Code cancels a request with no headers at 339-360 s, so
 /// two minutes is no prefill and still well before the cancel.
@@ -1218,36 +1216,6 @@ fn valid_status(status: Option<i64>) -> String {
     }
 }
 
-pub fn oversize_of(sign: Option<&str>) -> bool {
-    matches!(sign, Some(s) if s.contains(&format!(" {OVERSIZE_CLASS} #")))
-}
-
-pub fn refusal_of(sign: Option<&str>) -> Option<String> {
-    let sign = sign?;
-    // ^\S+ content refusal \(([a-z0-9_.-]+)\) #
-    let head_end = sign.find(' ')?;
-    let rest = &sign[head_end + 1..];
-    let marker = "content refusal (";
-    if let Some(stripped) = rest.strip_prefix(marker) {
-        let close = stripped.find(") #")?;
-        let code = &stripped[..close];
-        if !code.is_empty() && code.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '.' | '-')) {
-            return Some(code.to_owned());
-        }
-    }
-    None
-}
-
-pub fn is_upstream_overload(sign: Option<&str>) -> bool {
-    let Some(sign) = sign else { return false };
-    if sign.is_empty() || oversize_of(Some(sign)) || refusal_of(Some(sign)).is_some() { return false; }
-    let head = sign.split(" #").next().unwrap_or("");
-    let mut parts = head.splitn(2, ' ');
-    let status = parts.next().unwrap_or("");
-    let cls = parts.next().unwrap_or("");
-    matches!(status, "429" | "529" | "503") || matches!(cls, "rate_limit_error" | "overloaded_error" | HOLD_CLASS)
-}
-
 /// Whether a sign is a [`HOLD_CLASS`] (a request the provider held open with no token).
 pub fn is_provider_hold(sign: Option<&str>) -> bool {
     sign.and_then(|s| s.split(" #").next()).is_some_and(|head| head.split_once(' ').is_some_and(|(_, cls)| cls == HOLD_CLASS))
@@ -1256,20 +1224,20 @@ pub fn is_provider_hold(sign: Option<&str>) -> bool {
 pub fn sign_remedy(sign: Option<&str>) -> Option<&'static str> {
     let sign = sign?;
     if sign.is_empty() { return None; }
-    if oversize_of(Some(sign)) || refusal_of(Some(sign)).is_some() { return Some("fold"); }
+    if oversize_of(sign) || refusal_of(sign).is_some() { return Some("fold"); }
     let head = sign.split(" #").next().unwrap_or("");
     let mut parts = head.splitn(2, ' ');
     let status = parts.next().unwrap_or("");
     let cls = parts.next().unwrap_or("");
     if status == "413" || cls == "request_too_large" { return Some("fold"); }
     if status == "400" && cls == "invalid_request_error" { return Some("fold"); }
-    if is_upstream_overload(Some(sign)) { return Some("wait"); }
+    if is_upstream_overload(sign) { return Some("wait"); }
     None
 }
 
 pub fn sign_remedies(sign: Option<&str>) -> Vec<&'static str> {
     match sign_remedy(sign) {
-        Some("fold") if refusal_of(sign).is_some() => vec!["fold", "reroute"],
+        Some("fold") if sign.and_then(refusal_of).is_some() => vec!["fold", "reroute"],
         Some(word) => vec![word],
         None => Vec::new(),
     }
@@ -1438,7 +1406,7 @@ impl ApiState {
             None
         };
         let size = if failed || gated { None } else { request_size(row) };
-        if failed && is_upstream_overload(sign.as_deref()) && !is_provider_hold(sign.as_deref()) {
+        if failed && sign.as_deref().is_some_and(is_upstream_overload) && !is_provider_hold(sign.as_deref()) {
             if let Some(words) = provider_words(row) {
                 if self.said.get(&seat).is_none_or(|(when, _)| *when <= at) { self.said.insert(seat.clone(), (at, words)); }
             }
@@ -1548,6 +1516,25 @@ pub struct ApiSettings {
     pub vendor_reset_zone: Vec<String>,
 }
 
+impl ApiSettings {
+    /// The settings as `get` answers each key; a key it does not answer keeps the shipped default.
+    pub fn read(get: impl Fn(&str) -> Option<serde_json::Value>) -> ApiSettings {
+        let d = ApiSettings::default();
+        let num = |key: &str, default: f64| get(key).and_then(|v| v.as_f64()).unwrap_or(default);
+        ApiSettings {
+            api_errors: num("bones.seathealth.api_errors", d.api_errors as f64) as i64,
+            api_no_success_s: num("bones.seathealth.api_no_success_s", d.api_no_success_s),
+            overload_broken_after_s: num("bones.seathealth.overload_broken_after_s", d.overload_broken_after_s),
+            errored_min: num("bones.seathealth.errored_min", d.errored_min),
+            transient_resume_after_s: num("seat.transient_error_resume_after_s", d.transient_resume_after_s),
+            dated_wait_grace_s: num("bones.seathealth.dated_wait_grace_s", d.dated_wait_grace_s),
+            vendor_reset_zone: get("seats.vendor_reset_zone")
+                .and_then(|v| v.as_array().map(|ws| ws.iter().filter_map(serde_json::Value::as_str).map(str::to_owned).collect()))
+                .unwrap_or(d.vendor_reset_zone),
+        }
+    }
+}
+
 impl Default for ApiSettings {
     fn default() -> Self {
         ApiSettings {
@@ -1557,7 +1544,7 @@ impl Default for ApiSettings {
             errored_min: 5.0,
             transient_resume_after_s: 300.0,
             dated_wait_grace_s: 60.0,
-            vendor_reset_zone: vec!["zai=Asia/Shanghai".to_owned()],
+            vendor_reset_zone: crate::duty::shipped_defaults().get("seats.vendor_reset_zone").and_then(|v| v.as_array()).into_iter().flatten().filter_map(|w| w.as_str().map(str::to_owned)).collect(),
         }
     }
 }
@@ -1680,8 +1667,8 @@ pub fn ledger_reading<'a>(seat: &str, now: f64, input: LedgerInput<'a>) -> ApiRe
     let run = state.run(seat, floor, main);
     let count = run.count;
     let mut bar = settings.api_errors;
-    let refusal = if count > 0 { refusal_of(run.sign.as_deref()) } else { None };
-    let over = count > 0 && oversize_of(run.sign.as_deref());
+    let refusal = if count > 0 { run.sign.as_deref().and_then(refusal_of) } else { None };
+    let over = count > 0 && run.sign.as_deref().is_some_and(oversize_of);
     if refusal.is_some() || over { bar = 1; }
     let quiet_s = settings.api_no_success_s;
     let first = run.trying_since;
@@ -1691,7 +1678,7 @@ pub fn ledger_reading<'a>(seat: &str, now: f64, input: LedgerInput<'a>) -> ApiRe
         _ => false,
     };
     let mut streak = count as i64 >= bar;
-    let overload = count > 0 && is_upstream_overload(run.sign.as_deref());
+    let overload = count > 0 && run.sign.as_deref().is_some_and(is_upstream_overload);
     let mut overload_held: Option<i64> = None;
     let mut healed_by_post = false;
     if overload {
@@ -1921,6 +1908,48 @@ pub struct PaneWatch {
     pub prompt_answers: std::collections::BTreeMap<String, std::collections::BTreeMap<String, PromptReply>>,
     /// Whether the last tail read of a seat's pane showed Claude Code's account question; no entry when the last look read none.
     pub account: std::collections::BTreeMap<String, bool>,
+    pub asked: std::collections::BTreeMap<String, Result<Option<Asked>, String>>,
+    /// The seats whose last read screen shows neither an input box nor anything else the reader knows.
+    pub unknown: std::collections::BTreeSet<String>,
+}
+
+/// One question a CLI waits on in its own pane, whoever is owed what: the console's On You page names it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Asked {
+    /// The question in the page's own words ([`crate::cliprompt::asks`]); empty when they are off the screen.
+    pub words: String,
+    /// The options he may choose from away from the pane ([`crate::cliprompt::choices`]).
+    pub choices: Vec<crate::cliprompt::Choice>,
+    /// When a look first read it.
+    pub since: f64,
+    /// Fleet has an answer of its own for it, so it waits on a person only once it has stood `seats.prompt_stall_s`.
+    pub answered: bool,
+}
+
+/// Keep what one look at `seat`'s pane read for the person. A question keeps its first look while its words stand.
+fn note_asked(watch: &mut PaneWatch, seat: &str, now: f64, settings: &PaneSettings, read: Result<&str, String>) {
+    watch.unknown.remove(seat);
+    // A turn or an empty box on the screen is no page to ask the pane host about, whatever it still says. A menu the reader
+    // does not know ends in the named rule under it, which reads `UNDRAWN` (2.1.358's pages do) or `frozen`.
+    let unknown = |tail: &str| !crate::host::claude_box_live(tail) && pane_mark(tail, settings).is_some_and(|(kind, _)| kind == "frozen" || kind == UNDRAWN);
+    if read.as_deref().is_ok_and(unknown) {
+        watch.unknown.insert(seat.to_owned());
+    }
+    let got = read.and_then(|tail| {
+        if tail.trim().is_empty() { return Err("its screen reads blank".to_owned()); }
+        match pane_mark(tail, settings) {
+            Some((kind, why)) if kind == NARROW => Err(why),
+            Some((kind, _)) if kind == "prompt" => Ok(crate::cliprompt::asking(tail, &settings.prompts).filter(|p| !p.helper_page())
+                .map(|p| (crate::cliprompt::asks(tail, p), crate::cliprompt::choices(tail, p), p.answer.is_some()))),
+            _ => Ok(None),
+        }
+    });
+    let before = watch.asked.remove(seat);
+    let got = got.map(|asks| asks.map(|(words, choices, answered)| {
+        let since = match before { Some(Ok(Some(b))) if b.words == words => b.since, _ => now };
+        Asked { words, choices, since, answered }
+    }));
+    watch.asked.insert(seat.to_owned(), got);
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -2029,17 +2058,22 @@ where
 {
     let (held, owed_why) = owed();
     let Some(held) = held else {
+        note_asked(watch, seat, now, settings, Err(owed_why.clone().unwrap_or_else(|| "the tasks did not read".to_owned())));
         return PaneRecord { firing: None, why: owed_why, ..Default::default() };
     };
     let at_account = |tail: &str| settings.account.as_ref().map(|(rows, pages)| crate::accountpage::read(tail, *rows, pages).is_some());
     watch.account.remove(seat);
-    let first = if held { None } else { settings.account.as_ref().map(|_| look()) };
+    let first = (!held && (settings.account.is_some() || !settings.prompts.is_empty())).then(&mut *look);
+    if let Some((tail, why)) = &first {
+        note_asked(watch, seat, now, settings, tail.as_deref().ok_or_else(|| why.clone().unwrap_or_else(|| "the pane did not read".to_owned())));
+    }
     if !held && !first.as_ref().and_then(|(tail, _)| at_account(tail.as_deref()?)).unwrap_or(false) {
-        if first.is_some_and(|(tail, _)| tail.is_some_and(|t| !t.trim().is_empty())) { watch.account.insert(seat.to_owned(), false); }
+        if settings.account.is_some() && first.is_some_and(|(tail, _)| tail.is_some_and(|t| !t.trim().is_empty())) { watch.account.insert(seat.to_owned(), false); }
         watch.stuck.remove(seat);
         return benign("no rows are owed to it");
     }
     let (tail, why) = first.unwrap_or_else(&mut *look);
+    if held { note_asked(watch, seat, now, settings, tail.as_deref().ok_or_else(|| why.clone().unwrap_or_else(|| "the pane did not read".to_owned()))); }
     if let Some(at) = tail.as_deref().filter(|t| !t.trim().is_empty()).and_then(at_account) { watch.account.insert(seat.to_owned(), at); }
     let Some(tail) = tail else {
         return PaneRecord {
@@ -2702,10 +2736,10 @@ pub fn quota_window(banner: &str) -> Option<String> {
 /// The one quota window a refusal names (`5h`, `daily`, `weekly`, `monthly`), or None when it names none or more than one.
 /// Only a limit's own name counts: a countdown ("resets in 5 hours") is how long is left, never which window is spent.
 pub fn named_window(text: &str) -> Option<&'static str> {
-    let rx = fleetd_infra::regex::python(r"(?i)\b(5-hour|daily|weekly|monthly)\b").ok()?;
+    let rx = fleetd_infra::regex::python(r"(?i)\b(5-hour|daily|7-day|weekly|monthly)\b").ok()?;
     let named: std::collections::BTreeSet<&'static str> = rx.captures_iter(text)
         .filter_map(|c| c.get(1))
-        .map(|m| match m.as_str().as_bytes()[0].to_ascii_lowercase() { b'5' => "5h", b'd' => "daily", b'w' => "weekly", _ => "monthly" })
+        .map(|m| match m.as_str().as_bytes()[0].to_ascii_lowercase() { b'5' => "5h", b'd' => "daily", b'7' | b'w' => "weekly", _ => "monthly" })
         .collect();
     named.first().copied().filter(|_| named.len() == 1)
 }
@@ -2751,6 +2785,10 @@ pub fn pane_reset(tail: &str, now: f64, pattern: Option<&str>, fallback_zone: Op
         }
         return none("the limit line prints no reset clause this reader can read".into(), Some(wall));
     };
+    // A clock followed by a bare `UTC`, with no parentheses (grok: `Resets at 5:00 PM UTC.`), names its own zone.
+    if !is_dated && zone.is_none() {
+        zone = ztok_rx.captures(&wall[m_end..]).and_then(|c| c.get(1)).map(|t| t.as_str().to_ascii_uppercase()).filter(|t| t == "UTC" || t == "GMT").map(|_| "UTC".to_owned());
+    }
     if !is_dated && zone.is_none() {
         if let Some(fz) = fallback_zone.filter(|s| !s.trim().is_empty()) {
             if let Some(tok) = ztok_rx.captures(&wall[m_end..]).and_then(|c| c.get(1)) {
@@ -2881,14 +2919,20 @@ pub fn tail_wall_state(tail: &str, pattern: &str, turn_end: Option<&str>, zone: 
         Reset::NoWall if turn_end.is_some() => (crate::state::LINE_CLEAR, "its newest turn shows no wall".into()),
         Reset::NoWall => (crate::state::LINE_CLEAR, read.why),
         Reset::Dated(at) if at <= now => (crate::state::LINE_CLEAR, read.why),
-        Reset::Dated(_) | Reset::Undated { .. } => {
+        reset @ (Reset::Dated(_) | Reset::Undated { .. }) => {
+            // The time the pane states goes with the words: status and availability print this reason.
+            let until = match reset {
+                Reset::Dated(at) if at - now < 86_400.0 => format!(" (resets {})", clock_hm(at)),
+                Reset::Dated(at) => format!(" (resets {})", clock_day_hm(at)),
+                _ => String::new(),
+            };
             let banner = read.banner.unwrap_or_default();
             // A CLI with no turn-end line names the limit words its pattern matched, as the region read always has.
             let shown = match turn_end {
                 Some(_) => banner.as_str(),
                 None => rx.find(&banner).map_or(banner.as_str(), |m| m.as_str()),
             };
-            (crate::state::LINE_REFUSING, format!("the pane shows: {shown}"))
+            (crate::state::LINE_REFUSING, format!("the pane shows: {shown}{until}"))
         }
     }
 }

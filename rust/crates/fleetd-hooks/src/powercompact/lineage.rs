@@ -132,7 +132,7 @@ impl Index {
     fn take(&mut self, line: &[u8], settings: &BTreeMap<String, Value>, now: f64) {
         let Ok(Value::Object(row)) = fleetd_infra::json::decode::<Value>(line) else { return };
         let text = |k: &str| row.get(k).and_then(Value::as_str).unwrap_or("");
-        let to = if text("speaker_by") == "console" { text("to").to_lowercase() } else { String::new() };
+        let to = fleetd_infra::ownerwords::sent_to(&row).unwrap_or("").to_lowercase();
         let (session, seat) = (text("session"), if to.is_empty() { text("seat").to_lowercase() } else { to.clone() });
         if session.is_empty() && to.is_empty() {
             return;

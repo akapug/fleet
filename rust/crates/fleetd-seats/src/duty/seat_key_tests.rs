@@ -14,10 +14,10 @@ const ACCOUNT: &str = "This session belongs to another account";
 /// A fake pane: `menu` as its CLI draws it, or `page` of the menu's cursor. The first `lag` reads after a key still show the
 /// screen from before it, and `blind` fails every read.
 #[derive(Default)]
-struct Screen { menu: Menu, page: Option<fn(usize) -> String>, lag: usize, stale: Vec<String>, blind: bool, reads: usize }
+struct Screen { menu: Menu, page: Option<fn(usize) -> String>, then: Option<fn(usize) -> String>, lag: usize, stale: Vec<String>, blind: bool, reads: usize, on_down: Option<Box<dyn Fn() + Send>>, other_keys: Vec<String> }
 
 impl Screen {
-    fn draw(&self) -> String { self.page.map_or_else(|| self.menu.draw(), |page| page(self.menu.cursor)) }
+    fn draw(&self) -> String { self.then.filter(|_| self.menu.chose.is_some()).or(self.page).map_or_else(|| self.menu.draw(), |page| page(self.menu.cursor)) }
 }
 
 #[derive(Clone)]
@@ -29,17 +29,19 @@ impl PaneHost for FakeHost {
     fn start(&self, _: &Start) -> Result<String, HostError> { panic!("no start") }
     fn stop(&self, _: &str) -> Result<(), HostError> { panic!("no stop") }
     fn tail(&self, handle: &str, _: usize) -> Result<String, HostError> {
-        assert_eq!(handle, PANE);
+        if handle != PANE { return Ok(CLAUDE_BOX.into()); }
         let mut screen = self.0.lock().unwrap();
         screen.reads += 1;
         if screen.blind { return Err(HostError::unreadable("no screen")); }
         Ok(screen.stale.pop().unwrap_or_else(|| screen.draw()))
     }
     fn send(&self, handle: &str, text: &str, enter: bool) -> Result<(), HostError> {
-        assert_eq!((handle, enter), (PANE, false), "a key is never a line");
+        assert!(!enter, "a key is never a line");
         let mut screen = self.0.lock().unwrap();
+        if handle != PANE { screen.other_keys.push(text.to_owned()); return Ok(()); }
         screen.stale = vec![screen.draw(); screen.lag];
         screen.menu.press(text);
+        if text == DOWN { if let Some(hook) = screen.on_down.take() { drop(screen); hook(); } }
         Ok(())
     }
 }
@@ -329,4 +331,102 @@ fn the_help_texts_name_every_key_of_the_table() {
     let (_, help) = world.run(&["seat", "--help"], json!([]));
     let typed: Vec<&str> = names.into_iter().filter(|name| !crate::host::keys::is_turn_ending(name)).collect();
     assert!(help.contains(&format!("key <seat> [{}]", typed.join("|"))), "{help}");
+}
+
+/// Claude Code's question as it is drawn with the cursor on option `at`.
+fn day(at: usize) -> String {
+    let screen = crate::cliprompt::tests::CLAUDE_CHOICE.replace('\u{276f}', " ");
+    let row = ["  1. ", "  2. ", "  3. ", "  4. "][at];
+    screen.replacen(row, &row.replacen("  ", "\u{276f} ", 1), 1)
+}
+fn permission(at: usize) -> String {
+    let screen = crate::cliprompt::tests::CLAUDE_PERMISSION.to_owned();
+    if at == 0 { screen } else { screen.replace("\u{276f} 1.", "  1.").replace("   2. No", " \u{276f} 2. No") }
+}
+fn boxed(_: usize) -> String { CLAUDE_BOX.into() }
+
+impl World {
+    /// `page` stands in the pane, the sensor has read it, and the console drew it: the id its buttons carry.
+    fn asks(page: fn(usize) -> String) -> (World, String) {
+        let world = World::new(Screen { menu: Menu { options: vec!["1", "2", "3", "4"], ..Menu::default() }, page: Some(page), then: Some(boxed), ..Screen::default() });
+        let rows = crate::cliprompt::guarding(&DutyHostSettings { global: &world.duty.global_dir, state_root: &world.duty.state_root });
+        let screen = page(0);
+        let prompt = crate::cliprompt::asking(&screen, &rows).expect("a question");
+        let question = crate::healthtick::PaneQuestion { seat: SEAT.into(), words: crate::cliprompt::asks(&screen, prompt), since: 1.0, choices: crate::cliprompt::choices(&screen, prompt) };
+        let id = question.id();
+        world.duty.hold_health(crate::healthtick::Held::asking(question));
+        (world, id)
+    }
+    fn choose(&self, id: &str, choice: &str, capabilities: Value) -> Result<String, String> {
+        struct Nobody;
+        impl fleetd_infra::duty::Roster for Nobody { fn known(&self, _: &str) -> Option<bool> { None } }
+        let caller = json!({"name": "sam", "capabilities": capabilities});
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        self.duty.choose_in_pane(&Call { op: WORDS_OP, request: &Map::new(), caller: Some(&caller), roster: &Nobody, deadline }, SEAT, id, choice)
+    }
+}
+
+const DOWN: &str = "\x1b[B";
+const ENTER: &str = "\r";
+
+// danger: refusal: a second press answers the agent's next question for him.
+#[test]
+fn his_choice_in_a_pane_takes_one_enter_whoever_else_presses() {
+    let manage = || json!(["seats.manage"]);
+    let (world, id) = World::asks(permission);
+    assert_eq!(world.choose(&id, "No", manage()), Ok("seat-x has your answer: No.".to_owned()));
+    assert_eq!(world.pressed(), [DOWN, ENTER]);
+
+    let (world, id) = World::asks(day);
+    // The CLI draws nothing new for a while, so the second finds the same screen.
+    world.screen.lock().unwrap().then = Some(|_| day(1));
+    let said: Vec<_> = std::thread::scope(|s| { let two = [0, 1].map(|_| s.spawn(|| world.choose(&id, "Friday", manage()))); two.map(|t| t.join().unwrap()).into() });
+    assert_eq!(world.pressed(), [DOWN, ENTER], "{said:?}");
+    assert_eq!(said.iter().filter(|s| **s == Err("This was answered already. Nothing more was typed.".to_owned())).count(), 1, "{said:?}");
+    assert!(world.duty.pane_questions().unwrap().waiting.is_empty(), "it leaves the page at once");
+}
+
+// danger: refusal: his press answers a question he never saw.
+/// The pane is read again at the press and at every key: unless it still asks the same words over the same options, Enter
+/// never goes in. An option the page did not offer, another id and a caller who may not type there press nothing.
+#[test]
+fn a_choice_for_a_question_that_changed_or_from_no_one_who_may_is_not_made() {
+    let manage = || json!(["seats.manage"]);
+    let changed = Err("The question has changed. Nothing was chosen.".to_owned());
+    for (why, now, keys) in [
+        ("other words", (|at| day(at).replace("machines", "servers")) as fn(usize) -> String, &[][..]),
+        ("another option", |at| day(at).replace("  3. Type", "  3. Sunday\n  4. Type").replace("  4. Chat", "  5. Chat"), &[]),
+        ("the same options in another order", |at| day(at).replace("Thursday", "X").replace("Friday", "Thursday").replace("X", "Friday"), &[]),
+        ("what an option says of itself", |at| day(at).replace("One more day", "No more days"), &[]),
+        ("answered in the window", boxed, &[]),
+        ("another question while the cursor was moving", |at| if at == 0 { day(0) } else { day(at).replace("machines", "servers") }, &[DOWN]),
+    ] {
+        let (world, id) = World::asks(day);
+        world.screen.lock().unwrap().page = Some(now);
+        assert_eq!(world.choose(&id, "Friday", manage()), changed, "{why}");
+        assert_eq!(world.pressed(), keys, "{why}");
+    }
+    let (world, id) = World::asks(day);
+    assert_eq!(world.choose(&id, "Type something.", manage()), changed);
+    assert_eq!(world.choose("0", "Friday", manage()), changed);
+    let said = world.choose(&id, "Thursday (Recommended)", json!([])).unwrap_err();
+    assert!(said.contains("holds no seats.manage") && !said.contains("It is not known"), "{said}");
+    assert_eq!(world.duty.pane_questions().unwrap().waiting.len(), 1, "denied press on option 1 must not hide or poison the question");
+    assert_eq!(world.choose(&id, "Thursday (Recommended)", manage()), Ok("seat-x has your answer: Thursday (Recommended).".to_owned()));
+    assert_eq!(world.pressed(), [ENTER]);
+
+    // A handle rebind while the cursor moves must stop before Enter and never type into the new pane.
+    let (world, id) = World::asks(day);
+    let reg = world.duty.register();
+    world.screen.lock().unwrap().on_down = Some(Box::new(move || {
+        let mut rec = json!({"seat": SEAT, "harness": "claude-native", "pane_host": "orca", "handle": "term_2"});
+        record::put_map(&reg, SEAT, rec.as_object_mut().unwrap()).unwrap();
+    }));
+    assert_eq!(world.choose(&id, "Friday", manage()), changed);
+    assert!(world.screen.lock().unwrap().other_keys.is_empty(), "Enter must not land in rebound pane");
+
+    let (world, id) = World::asks(day);
+    world.screen.lock().unwrap().blind = true;
+    assert_eq!(world.choose(&id, "Friday", manage()), Err("Its window did not read. Nothing was chosen.".to_owned()));
+    assert_eq!(world.pressed(), Vec::<String>::new());
 }

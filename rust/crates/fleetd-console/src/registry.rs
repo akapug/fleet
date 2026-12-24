@@ -28,7 +28,6 @@ pub enum SourceKind {
     Whispers,
     Slice,
     Health,
-    Utilization,
     Quota,
     Capacity,
     Sessions,
@@ -46,11 +45,9 @@ pub enum SourceKind {
     /// The Rainbow Compact (crate::rainbow_compact): the constitution's page one — five lines, their
     /// guards and weekly fire counts from the friction census.
     RainbowCompact,
-    /// The progress board (crate::console_board::PAGE), served only while its host file exists; not a PAGES row.
-    Progress,
+    /// The activity page (crate::activity_page::PAGE): the seat activity graph (agents and lanes, 48 h); not a PAGES row.
     Activity,
     DueTruth,
-    Dropped,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -81,7 +78,7 @@ macro_rules! page {
     };
 }
 
-/// The 32 console pages. Which menu row holds each is crate::navplan::ROWS (the aliases redirect HTML requests to the
+/// The console pages. Which menu row holds each is crate::navplan::ROWS (the aliases redirect HTML requests to the
 /// page that took them in, via [`served_page`]).
 pub const PAGES: &[Page] = &[
     page!("home", "Home", "stable", "see each page", "home_read", SourceKind::Aggregate),
@@ -102,7 +99,6 @@ pub const PAGES: &[Page] = &[
     page!("slice", "Slice", "experimental", "fleet seat learn slice", "slice_read", SourceKind::Slice),
     page!("health", "Health", "stable", "fleet q board health; fleet pieces list; timer probe; socket ops chat.index, hook.stats, identity.stats; fronts' gauges from run/fleetd-rs.sock.handoff-stats.json, hooks-unanswered.jsonl and /proc", "health_read", SourceKind::Health),
     page!("seats", "Agents", "stable", "fleet seat list --json", "seats_read", SourceKind::SeatRecords),
-    page!("utilization", "Utilization", "stable", "fleet capacity; fleet q width; fleet q idle-seat", "utilization_read", SourceKind::Utilization),
     page!("capacity", "Capacity", "stable", "fleet capacity board --json --all; fleet burn; fleet creds; fleet accounts", "capacity_read", SourceKind::Capacity),
     page!("sessions", "Sessions", "stable", "fleet sessions", "sessions_read", SourceKind::Sessions),
     page!("experts", "Experts", "stable", "fleet expert list; fleet expert for-files PATH; fleet expert ask|open|rebuild TOPIC; fleet expert expire [--topic TOPIC] --apply", "console_experts.experts_read", SourceKind::Experts),
@@ -129,13 +125,10 @@ pub const ALIAS_PAGES: &[Page] = &[
     page!("plan", "Plan", "stable", "fleet plan --json", "plan_read", SourceKind::Plan),
 ];
 
-/// Pages in no menu row that answer only while their source is bound (`Console::serves`).
+/// Pages in no menu row that answer alongside [`PAGES`].
 static UNLISTED: &[&Page] = &[
-    &crate::console_board::PAGE,
-    &crate::console_board::ALIAS_PAGE,
     &crate::activity_page::PAGE,
     &crate::due_truth::PAGE,
-    &crate::dropped_sections::PAGE,
 ];
 
 /// Every page the console can answer a GET with: a page is served by being in one of these lists, and no other way

@@ -131,7 +131,7 @@ impl SettingsDuty {
                 if timers.is_some_and(|t| t.get(key).is_some()) { return Err(format!("{name} settings {key} is timed; resolve its timer before renaming")); }
                 let entry = product.cat.entry(key).ok_or_else(|| format!("{name} settings {key} is not a canonical key"))?;
                 if let Some(why) = catalog::value_error(key, &after, entry, Some(&product.state_root))
-                    .or_else(|| catalog::write_error(key, &after, entry))
+                    .or_else(|| catalog::write_error_against(key, Some(before), &after, entry))
                     .or_else(|| wordgrammar::refusal(key, Some(entry), before, &after)) {
                     return Err(format!("{name} settings {key}: {why}"));
                 }

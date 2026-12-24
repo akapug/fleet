@@ -1,6 +1,6 @@
 //! The `fleet q` books duty 8 owns by the ledger (ledger/duty8.jsonl `invocation:q:fleet q <book>`), reached through the words router
 //! (fleetd-front words.rs: a duty map's q row names the duty a `fleet q <book>` call goes to). Books backed by mounted
-//! resident projections (`helper-pool`, `asks`, `lane-end`, `lane-fill`, `idle-seat`) read directly from their live
+//! resident projections (`asks`, `lane-end`, `lane-fill`, `idle-seat`) read directly from their live
 //! mounted projections; books backed by on-disk ledgers (`places`, `paused-work`, `saiddone`, `acts`) fold directly from
 //! their records at read time. Never an empty book that reads as "nothing there" when a source failed to read.
 
@@ -53,10 +53,9 @@ fn mounted(root: &Path, book: &str) -> Option<BookReader> {
 }
 
 /// Every book this duty answers on `cli.run` (the words after `fleet q`).
-pub const BOOKS: [&str; 9] = [
+pub const BOOKS: [&str; 8] = [
     "places",
     "paused-work",
-    "helper-pool",
     "saiddone",
     "acts",
     "asks",
@@ -69,11 +68,6 @@ const CLOSED: [&str; 2] = ["done", "abandoned"];
 
 /// `fleet q <book> [args]` for one of BOOKS.
 pub fn q(t: &Tasks, st: &Settings, book: &str, args: &[String]) -> CliAnswer {
-    if book == "helper-pool" {
-        if let Some(reader) = t.pool_reader() {
-            return CliAnswer::out(0, reader(args));
-        }
-    }
     if book == "asks" {
         if let Some(reader) = t.asks_reader().or_else(|| mounted(t.root(), "asks")) {
             return CliAnswer::out(0, reader(args));
@@ -83,7 +77,7 @@ pub fn q(t: &Tasks, st: &Settings, book: &str, args: &[String]) -> CliAnswer {
             "fleet q asks: the asks projection is not mounted on this resident".to_owned(),
         );
     }
-    if matches!(book, "helper-pool" | "lane-end" | "lane-fill" | "idle-seat") {
+    if matches!(book, "lane-end" | "lane-fill" | "idle-seat") {
         if let Some(reader) = mounted(t.root(), book) {
             return CliAnswer::out(0, reader(args));
         }

@@ -15,7 +15,7 @@ pub(super) fn seat_type_line(duty: &SeatsDuty, seat: &str, line: &str) -> TypeAs
 /// The one gated pane typer's facade for `seat`: the hold gate, the presence windows, judged by the record's harness (`fleet seat type` and the queued relaunch).
 pub(super) fn seat_gate<'a>(hs: &DutyHostSettings<'_>, host: &'a dyn crate::host::PaneHost, holds: &'a dyn crate::host::Holds, record: &Map<String, Value>) -> crate::host::Gated<'a> {
     use crate::host::Settings;
-    crate::host::Gated::new(host, Some(holds), hs.number("seats.presence_settle_s").unwrap_or(2.0))
+    crate::host::Gated::new(host, Some(holds), hs.number("seats.presence_settle_s").unwrap_or_else(|_| super::settings::shipped_num("seats.presence_settle_s")))
         .with_harness(record.get("harness").and_then(Value::as_str))
 }
 
@@ -43,7 +43,7 @@ pub fn seat_prompt_answer(duty: &SeatsDuty, seat: &str, prompt: &crate::clipromp
     let holds = DutyHolds { duty, register: &register, waking: None, asking: None };
     let gated = seat_gate(&hs, host.as_ref(), &holds, &record);
     let mut sleep = |s: f64| { if s > 0.0 { std::thread::sleep(fleetd_infra::time::safe_duration_secs(s)); } };
-    let step_s = { use crate::host::Settings as _; hs.number("seats.pane_busy_s").unwrap_or(10.0) };
+    let step_s = { use crate::host::Settings as _; hs.number("seats.pane_busy_s").unwrap_or_else(|_| super::settings::shipped_num("seats.pane_busy_s")) };
     match gated.answer_into(seat, handle, prompt, step_s, &mut sleep) {
         crate::host::Typed::Sent => Ok(format!("its answer `{}` was typed", prompt.spelled)),
         crate::host::Typed::Held { why, .. } => Err(format!("it is held ({why})")),
@@ -285,7 +285,7 @@ fn restart_first(duty: &SeatsDuty, hs: &DutyHostSettings<'_>, seat: &str, record
     let now = crate::record::now_epoch();
     let (call, opened, ended) = record.get("session").and_then(Value::as_str).and_then(|s| crate::gather::hook_times(&duty.global_dir, s, now)).unwrap_or_default();
     let newest = [doc.get(q::QUEUED_AT).and_then(Value::as_f64), call, opened, ended].into_iter().flatten().reduce(f64::max)?;
-    let drain_s = hs.number("seats.relaunch_drain_s").unwrap_or(600.0);
+    let drain_s = hs.number("seats.relaunch_drain_s").unwrap_or_else(|_| super::settings::shipped_num("seats.relaunch_drain_s"));
     (now - newest <= drain_s).then(|| format!("its queued restart goes first, at its turn end; fleet's own lines wait for it, at most {}s after its last turn", drain_s as i64))
 }
 
@@ -572,6 +572,8 @@ pub fn process_of(generation: &str) -> Option<&str> {
     generation.split_once("/filed:").map(|(process, _)| process).filter(|process| process.starts_with("proc:"))
 }
 
+type PaneHostHandle = (String, Box<dyn crate::host::PaneHost>);
+
 impl SeatsDuty {
     /// The pane a seat's record binds and the one live main harness process inside it, read fresh: the binding and that
     /// process's session leader, or why no single owner is proved.
@@ -609,16 +611,30 @@ impl SeatsDuty {
         hs.count("seats.pane_tail_lines").ok().filter(|n| *n > 0).map_or(40, |n| n as usize)
     }
 
-    /// ONE OBSERVATION of a seat's pane for a fenced write: its last `lines` screen lines read now, between two reads of
-    /// who owns the pane. `Ok(None)`: the seat's record binds no pane. The binding stands only when both identity reads
-    /// agree; the caller decides on `screen` and hands `binding` back to [`Self::type_if`].
-    pub fn pane_sight(&self, seat: &str, lines: usize) -> Result<Option<PaneSight>, String> {
+    fn pane_host(&self, seat: &str) -> Result<Option<PaneHostHandle>, String> {
         let record = self.register().get_map(seat).map_err(|e| format!("the register did not read: {e}"))?
             .ok_or_else(|| format!("unknown seat '{seat}'"))?;
         let Some(handle) = record.get("handle").and_then(Value::as_str).filter(|s| !s.is_empty()) else { return Ok(None) };
         let host = resolve_host(self, record.get("pane_host").and_then(Value::as_str), "pane")?;
+        Ok(Some((handle.to_owned(), host)))
+    }
+
+    /// Read-only tail of a seat's pane screen (`lines` trailing lines) without taking a census walk or owner binding.
+    /// `Ok(None)`: the seat's record binds no pane. Callers that need a proven owner or plan to write MUST call
+    /// [`Self::pane_sight`].
+    pub fn pane_screen(&self, seat: &str, lines: usize) -> Result<Option<String>, String> {
+        let Some((handle, host)) = self.pane_host(seat)? else { return Ok(None) };
+        let screen = host.tail(&handle, lines).map_err(|e| format!("its pane {handle} did not read: {e}"))?;
+        Ok(Some(screen))
+    }
+
+    /// ONE OBSERVATION of a seat's pane for a fenced write: its last `lines` screen lines read now, between two reads of
+    /// who owns the pane. `Ok(None)`: the seat's record binds no pane. The binding stands only when both identity reads
+    /// agree; the caller decides on `screen` and hands `binding` back to [`Self::type_if`].
+    pub fn pane_sight(&self, seat: &str, lines: usize) -> Result<Option<PaneSight>, String> {
+        let Some((handle, host)) = self.pane_host(seat)? else { return Ok(None) };
         let before = self.pane_owner(seat);
-        let screen = host.tail(handle, lines).map_err(|e| format!("its pane {handle} did not read: {e}"))?;
+        let screen = host.tail(&handle, lines).map_err(|e| format!("its pane {handle} did not read: {e}"))?;
         let after = self.pane_owner(seat);
         let (binding, why) = match (before, after) {
             (Ok((a, _)), Ok((b, _))) if a == b => (Some(a), None),
@@ -685,7 +701,7 @@ impl SeatsDuty {
         {
             use crate::host::Settings as _;
             let hs = DutyHostSettings { global: &self.global_dir, state_root: &self.state_root };
-            let settle_s = hs.number("seats.presence_settle_s").unwrap_or(2.0);
+            let settle_s = hs.number("seats.presence_settle_s").unwrap_or_else(|_| super::settings::shipped_num("seats.presence_settle_s"));
             let mut read = || host.draft(pane).unwrap_or(Err(crate::host::HostError::unreadable("no draft slot")));
             let mut sleep = |s: f64| {
                 if !s.is_finite() || s <= 0.0 { return; }

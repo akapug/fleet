@@ -87,6 +87,43 @@ pub fn waits_on_owner(row: &Value, owner: &str, phrases: &[String]) -> bool {
     })
 }
 
+/// What a card's first line opens on when it says what he does. A question needs none of them.
+const HIS_VERBS: &[&str] = &[
+    "accept", "add", "allow", "answer", "approve", "buy", "call", "cancel", "check", "choose", "close", "confirm", "connect", "copy",
+    "decide", "delete", "enter", "give", "install", "keep", "log", "look", "merge", "move", "open", "pay", "pick", "plug", "power", "press",
+    "publish", "read", "remove", "rename", "restart", "revoke", "run", "say", "send", "set", "sign", "switch", "take", "talk", "tell", "test",
+    "try", "turn", "type", "unlock", "unplug", "update", "upload", "use", "watch", "write",
+];
+
+/// What is wrong with `line` as the first line the owner reads on a card, told to its writer at once. It is a note: the
+/// card is written either way.
+pub fn card_line_note(line: &str) -> Option<String> {
+    let line = line.trim().lines().next().unwrap_or("");
+    let words: Vec<&str> = line.split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '/' && c != '~' && c != '#'))
+        .filter(|w| !w.is_empty()).collect();
+    let row_number = |w: &str| w.strip_prefix("task/").or_else(|| w.strip_prefix("goal/")).or_else(|| w.strip_prefix('#'))
+        .is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()));
+    let commit = |w: &str| (7..=40).contains(&w.len()) && w.bytes().all(|b| b.is_ascii_hexdigit())
+        && w.bytes().any(|b| b.is_ascii_digit()) && w.bytes().any(|b| b.is_ascii_alphabetic());
+    let path = |w: &str| !row_number(w) && !w.contains("://") && (w.starts_with("~/") || w.matches('/').count() > 1
+        // One slash alone is a choice ("yes/no") or a program's own command ("/login").
+        || w.rsplit_once('.').is_some_and(|(_, end)| matches!(end, "rs" | "md" | "json" | "jsonl" | "toml" | "py" | "sh" | "ts" | "yaml" | "db")));
+    let asks = line.ends_with('?') || words.first().is_some_and(|w| ["may", "should"].iter().any(|q| w.eq_ignore_ascii_case(q)));
+    // "In that window, type ..." says it after where.
+    let led = words.first().is_some_and(|w| ["after", "at", "before", "from", "in", "on", "when", "with"].iter().any(|p| w.eq_ignore_ascii_case(p)));
+    let tells = words.iter().take(if led { 8 } else { 1 }).any(|w| HIS_VERBS.iter().any(|v| w.eq_ignore_ascii_case(v)));
+    let faults: Vec<&str> = [
+        (words.iter().any(|w| row_number(w)), "has a row number"),
+        (words.iter().any(|w| commit(w)), "has a commit id"),
+        (words.iter().any(|w| path(w)), "has a file path"),
+        (!asks && !tells, "does not open on what he does or decides"),
+    ].into_iter().filter_map(|(is, said)| is.then_some(said)).collect();
+    (!faults.is_empty()).then(|| format!(
+        "note: the owner reads this first on the card, and it {}: \"{}\". Say what he does in plain words, like \"Revoke the two old Cursor keys, or say they are already dead.\"",
+        faults.join(" and "), line.chars().take(100).collect::<String>()))
+}
+
 /// How far before a question a word that turns it ("no question for him") is looked for, in characters.
 const TURNED_WITHIN: usize = 60;
 
@@ -185,6 +222,25 @@ mod tests {
         assert!(waits("Not waiting on Quinnell; waiting on QUINN."));
         assert!(waits("No build left. Owner decision: which date?"));
         assert!(waits("Not waiting on Quinn for A; waiting on Quinn for B."));
+    }
+
+    #[test]
+    fn a_card_first_line_that_he_cannot_act_on_is_named_to_its_writer() {
+        let note = |line: &str| card_line_note(line).unwrap_or_default();
+        for (line, fault) in [
+            ("task/5674", "a row number and does not open"),
+            ("Read what f570787b18 changed", "a commit id"),
+            ("Delete /srv/old/notes when you can", "a file path"),
+            ("Devin sessions.db 9.6 GB: fold the old session", "a file path and does not open"),
+            ("The dead seat folder still holds two keys", "does not open on what he does"),
+        ] {
+            assert!(note(line).contains(fault), "{line}: {}", note(line));
+        }
+        for line in ["Revoke the two old Cursor keys, or say they are dead.", "May the new rule publish one test repository?",
+                     "Look at Settings, Usage at https://example.org/a/b and pick a plan", "Say yes/no: keep the old defaced logo",
+                     "In that window type /login and follow the page"] {
+            assert_eq!(card_line_note(line), None, "{line}");
+        }
     }
 
     #[test]

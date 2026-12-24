@@ -6,7 +6,6 @@
 //! nothing.
 
 use fleetd_infra::codexreset as core;
-use fleetd_infra::fs::read_no_follow;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -48,8 +47,8 @@ pub fn settings(s: &Settings) -> Option<(f64, f64)> {
 /// One native pooled credential bound to a member digest: `(member, access_token, account_id, email, plan)`.
 pub fn native_accounts(root: &Path) -> Result<Vec<NativeAccount>, String> {
     let path = root.join("codex/state.json");
-    let raw = match read_no_follow(&path, STATE_MAX_BYTES, false) {
-        Ok((b, _)) => b,
+    let raw = match fleetd_infra::filecache::read_bounded(&path, STATE_MAX_BYTES) {
+        Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(format!("codex/state.json did not read ({e})")),
     };
@@ -171,7 +170,7 @@ fn ledger_path(root: &Path) -> std::path::PathBuf {
 
 /// Budget readings from `.state/codex-pool-budget.json`: (ts, member_plans, rows), or None when unread.
 pub fn read_budget(root: &Path) -> Option<(f64, Map<String, Value>, Vec<Value>)> {
-    let raw = read_no_follow(&root.join(".state").join(BUDGET_NAME), STATE_MAX_BYTES, false).ok()?.0;
+    let raw = fleetd_infra::filecache::read_bounded(&root.join(".state").join(BUDGET_NAME), STATE_MAX_BYTES).ok()?;
     let doc: Value = fleetd_infra::json::decode(&raw).ok()?;
     let ts = doc.get("ts").and_then(Value::as_f64)?;
     let plans = doc.get("member_plans").and_then(Value::as_object)?.clone();

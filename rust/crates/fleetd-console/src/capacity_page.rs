@@ -55,6 +55,8 @@ pub(crate) struct Outlook {
     refill_h: Option<f64>,
     /// What the account that refills next still holds: no more than this can go unused.
     refill_left: Option<f64>,
+    /// Its meter is a wall that is up or down (Devin's free limit), not a share of anything: no speed can be read off it.
+    flag: bool,
 }
 
 impl Outlook {
@@ -86,11 +88,13 @@ impl Outlook {
             }
             if matched { Some(sum) } else { fopt(p, "next_reset_left_pct") }
         });
+        let flag = sopt(p, "meter") == Some("free");
         Outlook {
+            flag,
             left: read.or_else(|| fopt(p, "left_floor_pct")),
             floor: read.is_none(),
             whole: fopt(p, "capacity_pct").filter(|c| *c > 0.0).unwrap_or(100.0),
-            rate: fopt(p, "actual_pct_per_h").or_else(|| fopt(p, "burn_pct_h")),
+            rate: fopt(p, "actual_pct_per_h").or_else(|| fopt(p, "burn_pct_h")).filter(|_| !flag),
             refill_h,
             refill_left,
         }
@@ -150,9 +154,16 @@ fn unread_supply(supply: &Value) -> String {
     format!(r#"<p class="notice warn">The accounts did not read: {}.</p>"#, esc(sopt(supply, "why").unwrap_or("no reason was given")))
 }
 
+/// A Devin pool's name as a person says it; the account record keeps its own, which the row's title says.
+pub(crate) fn short_pool_name(name: &str) -> String {
+    let (name, free) = name.strip_suffix(" (free-limit meter)").map_or((name, false), |n| (n, true));
+    let (pool, plan) = name.split_once(", Devin's status API reads plan ").map_or((name, ""), |(pool, plan)| (pool, plan));
+    if free { format!("{pool}, free limit") } else if plan.is_empty() { pool.to_owned() } else { format!("{pool}, {plan}") }
+}
+
 /// The one sentence that answers "will they last".
 fn lead(pools: &[(&Value, Outlook)]) -> String {
-    let name = |p: &Value| break_identities(sopt(p, "name").unwrap_or("a pool"));
+    let name = |p: &Value| break_identities(&short_pool_name(sopt(p, "name").unwrap_or("a pool")));
     let count = |rank: u8| pools.iter().filter(|(_, o)| o.rank().0 == rank).count();
     let many = |n: usize, one: &str, more: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {more}") };
     let mut out = String::from(r#"<p class="lead">"#);
@@ -174,7 +185,8 @@ fn lead(pools: &[(&Value, Outlook)]) -> String {
             None => out.push_str("No pool's speed was read, so how long they last is not known."),
         },
     }
-    if count(2) > 0 { let _ = write!(out, " {} did not read in full.", many(count(2), "pool", "pools")); }
+    let partly = pools.iter().filter(|(_, o)| o.rank().0 == 2 && !o.flag).count();
+    if partly > 0 { let _ = write!(out, " {} did not read in full.", many(partly, "pool", "pools")); }
     out.push_str("</p>");
     out
 }
@@ -221,7 +233,7 @@ fn now_tab(data: &PageData) -> String {
     let numbers = facts(&[
         Fact { label: "helpers running", value: running, note: running_note, href: "/capacity?tab=seats".into(), warn: false },
         Fact { label: "more helpers can start", value: free_lanes, note: free_note, href: "/capacity?tab=seats".into(), warn: false },
-    ]);
+    ]) + r#"<p><a href="/activity?by=lanes">Last 48 hours</a></p>"#;
     if sopt(supply, "state") != Some("ok") {
         return format!("{}{}{numbers}", unread_supply(supply), board_note(data));
     }
@@ -233,11 +245,13 @@ fn now_tab(data: &PageData) -> String {
     }
     let rows: String = pools.iter().map(|(p, o)| {
         // What the numbers of this row say comes before the word its budget was given.
-        let (word, class) = match o.rank().0 { 0 => ("burning too fast", "warn"), 3 if p["weekly"] == true => ("on pace", "ok"), _ => pool_words(p) };
+        let (word, class) = match o.rank().0 { 0 => ("burning too fast", "warn"), 3 if p["weekly"] == true => ("on pace", "ok"), _ if o.flag && o.left.is_some_and(|l| l > 0.0) => ("speed not read", "unknown"), _ => pool_words(p) };
+        let long = sopt(p, "name").unwrap_or("pool");
+        let title = match sopt(p, "says").filter(|s| !s.is_empty()) { Some(says) => format!("{long}: {says}"), None => long.to_owned() };
         let only = if sopt(p, "scope") == Some("detail") { " <small>some seats only</small>" } else { "" };
         format!(
             r#"<tr><td class="prose" title="{}">{}{only}</td><td data-l="Left" class="nowrap">{}</td><td data-l="Runs out in">{}</td><td data-l="Refills in">{}</td><td data-l="Will go unused">{}</td><td data-l="Pace"><span class="pill {class}">{}</span></td></tr>"#,
-            esc(sopt(p, "says").unwrap_or("")), break_identities(sopt(p, "name").unwrap_or("pool")), o.left_cell(), esc(&o.out_cell()),
+            esc(&title), break_identities(&short_pool_name(long)), o.left_cell(), esc(&o.out_cell()),
             esc(&o.refill_h.map_or_else(|| "not read".into(), hours_words)), esc(&o.unused_cell()), esc(word),
         )
     }).collect();

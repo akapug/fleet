@@ -382,6 +382,15 @@ impl Readable {
     }
 }
 
+/// One agent its pane host says waits on a person ([`PaneHost::waiting`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Waiting {
+    /// The question, or what permission is asked, in the host's words.
+    pub words: String,
+    /// When the host says the wait began, epoch seconds.
+    pub since: f64,
+}
+
 /// THE HOST CHOICE IS CONFIGURATION, NOT A MATCH. A caller names a host by a string from
 /// `seats.pane_host` and [`host_of`] builds it; a fourth host is a new `impl PaneHost` registered in
 /// [`registry`], never an edit to a match arm inside a verb.
@@ -463,6 +472,23 @@ pub trait PaneHost {
     /// Take back fleet's own key (a backspace): nothing is asked first, the key it takes back already went in.
     fn take_back(&self, handle: &str, keys: &str) -> Result<(), HostError> {
         self.send(handle, keys, false)
+    }
+
+    /// Whether fleet's own record says it typed `key` into the pane and never took it back. A host with no record: false.
+    fn key_stands(&self, _handle: &str, _key: &str) -> bool {
+        false
+    }
+
+    /// Whether the host's own record proves the listed `pane` is still the process it started (its pid and birth). A
+    /// handle, a label or a title is no such proof: each can pass to another program.
+    fn vouches(&self, _pane: &Pane) -> bool {
+        false
+    }
+
+    /// Close the very `pane` that was listed and proven, by its leader. A host whose handles pass to other panes closes
+    /// nothing when another process leads it by now, and leaves what else stands under that name.
+    fn close_proven(&self, pane: &Pane) -> Result<(), HostError> {
+        self.stop(&pane.handle)
     }
 
     /// Close the pane.
@@ -626,6 +652,12 @@ pub trait PaneHost {
     /// The fleet plugin a Claude seat's start loads so the host's window shows the seat's program, state and helpers, by its
     /// name under `plugins/` (optional: None is a host that shows none, or one whose own part is not in `user_home`).
     fn status_plugin(&self, _user_home: &std::path::Path) -> Option<&'static str> {
+        None
+    }
+
+    /// Every pane whose agent the host itself says waits on a person, by handle, in one call (optional: `None` is a host
+    /// that cannot say). An `Err` is no answer, never "none waits".
+    fn waiting(&self) -> Option<Result<BTreeMap<String, Waiting>, HostError>> {
         None
     }
 
@@ -902,8 +934,13 @@ impl PaneHost for Typing {
         Ok(())
     }
     fn take_back(&self, handle: &str, keys: &str) -> Result<(), HostError> {
+        // Recorded once it went in: a backspace that failed leaves the key standing in the record too ([`PaneHost::key_stands`]).
+        self.inner.take_back(handle, keys)?;
         self.typed("take_back", handle, keys);
-        self.inner.take_back(handle, keys)
+        Ok(())
+    }
+    fn key_stands(&self, handle: &str, key: &str) -> bool {
+        fleetd_infra::panetyped::key_stands(&self.global, handle, key)
     }
     fn confirm_submitted(&self, handle: &str, text: &str) -> Option<bool> {
         if self.submit.settle_s <= 0.0 || text.trim().is_empty() {
@@ -911,6 +948,8 @@ impl PaneHost for Typing {
         }
         self.confirm(handle, text, None)
     }
+    fn vouches(&self, pane: &Pane) -> bool { self.inner.vouches(pane) }
+    fn close_proven(&self, pane: &Pane) -> Result<(), HostError> { self.inner.close_proven(pane) }
     fn stop(&self, handle: &str) -> Result<(), HostError> { self.inner.stop(handle) }
     fn stop_in_place(&self, handle: &str, within_s: f64) -> Result<Stopped, HostError> { self.inner.stop_in_place(handle, within_s) }
     fn stop_owned(&self, pane: &Pane, within_s: f64, owns: &dyn Fn(i32, i32) -> bool) -> Result<Stopped, HostError> {
@@ -948,6 +987,7 @@ impl PaneHost for Typing {
     }
     fn kept_copies(&self, user_home: &std::path::Path) -> Vec<std::path::PathBuf> { self.inner.kept_copies(user_home) }
     fn status_plugin(&self, user_home: &std::path::Path) -> Option<&'static str> { self.inner.status_plugin(user_home) }
+    fn waiting(&self) -> Option<Result<BTreeMap<String, Waiting>, HostError>> { self.inner.waiting() }
     fn workspace_note(&self, folder: &str) -> Option<Result<Option<String>, HostError>> { self.inner.workspace_note(folder) }
     fn set_workspace_note(&self, folder: &str, note: &str) -> Result<(), HostError> { self.inner.set_workspace_note(folder, note) }
     fn projects(&self) -> Option<Result<Vec<Project>, HostError>> { self.inner.projects() }
@@ -1329,6 +1369,10 @@ pub const BOX_OPEN: char = '\u{27E6}';
 pub const BOX_CLOSE: char = '\u{27E7}';
 const BOX_BACKSPACE: &str = "\u{7f}";
 const BOX_CLEAR: &str = "\u{15}";
+/// The one key [`box_probe`] types and takes back.
+const PROBE_KEY: &str = "x";
+/// Why a send refused behind a probe that proved the box empty: its key would not come out again.
+const OWN_KEY_STAYS: &str = "fleet's own probe key did not leave the input box after two backspaces; no person typed it";
 const BOX_ENTER: &str = "\r";
 pub(crate) const KEY_SETTLE_S: f64 = 0.35;
 const BOX_POLL_S: f64 = 3.0;
@@ -1392,17 +1436,33 @@ pub fn probed_send(host: &dyn PaneHost, handle: &str, text: &str, clock: &mut Bo
 
 /// The box's text after the one-key probe: `Some("")` when it proved empty, else what it reads (`None`: unread).
 pub(crate) fn box_probe(host: &dyn PaneHost, handle: &str, clock: &mut BoxClock<'_>) -> Result<Option<String>, HostError> {
-    let seen = box_read(host, handle);
+    let mut seen = box_read(host, handle);
+    if seen.as_deref().is_some_and(|s| box_fold(s) == PROBE_KEY) && host.key_stands(handle, PROBE_KEY) {
+        host.take_back(handle, BOX_BACKSPACE)?;
+        (clock.sleep)(KEY_SETTLE_S);
+        seen = box_read(host, handle);
+    }
     if seen.as_deref().is_some_and(|s| box_fold(s).is_empty()) {
         return Ok(seen);
     }
-    box_keys(host, handle, "x", clock)?;
+    box_keys(host, handle, PROBE_KEY, clock)?;
     let probe = box_read(host, handle);
     // Straight after the read, no look at the screen between: a key a person types here would be the one taken back.
     host.take_back(handle, BOX_BACKSPACE)?;
     (clock.sleep)(KEY_SETTLE_S);
-    if probe.as_deref().map(box_fold).as_deref() == Some("x") {
-        return Ok(Some(String::new()));
+    if probe.as_deref().map(box_fold).as_deref() == Some(PROBE_KEY) {
+        // The box held nothing, so a key still in it is fleet's own: one more backspace, then said as what it is, never called
+        // a person's line a pass later.
+        for again in [true, false] {
+            if box_read(host, handle).as_deref().map(box_fold).as_deref() != Some(PROBE_KEY) {
+                return Ok(Some(String::new()));
+            }
+            if again {
+                host.take_back(handle, BOX_BACKSPACE)?;
+                (clock.sleep)(KEY_SETTLE_S);
+            }
+        }
+        return Err(HostError::refused(OWN_KEY_STAYS));
     }
     Ok(if seen.is_some() || probe.is_some() { box_read(host, handle) } else { None })
 }
@@ -1966,6 +2026,8 @@ pub mod orca {
     mod groups;
     mod notes;
     mod samepane;
+    mod waiting;
+    pub use waiting::{address_by_pane, waiting_from};
 
     /// The longest frame line a runtime may send (16 MiB), node_runner's `WATCH_LINE_MAX_BYTES`: one JSON frame of
     /// Orca's runtime is far under it, and a longer line is refused rather than held in memory.
@@ -3177,6 +3239,10 @@ pub mod orca {
 
         fn set_workspace_note(&self, folder: &str, note: &str) -> Result<(), HostError> {
             self.write_note(folder, note)
+        }
+
+        fn waiting(&self) -> Option<Result<BTreeMap<String, Waiting>, HostError>> {
+            Some(self.waiting_panes())
         }
 
         fn projects(&self) -> Option<Result<Vec<Project>, HostError>> {
@@ -4699,6 +4765,34 @@ pub mod tmux {
                 .map(|_| ())
         }
 
+        fn close_proven(&self, pane: &Pane) -> Result<(), HostError> {
+            let leads = |row: &Generation| Some(row.leader) == pane.leader || self.node.is_none() && session_of(row.leader).is_some_and(|sid| Some(sid) == pane.leader);
+            let (_, panes) = self.inventory()?.unwrap_or_default();
+            let found: Vec<&Generation> = panes.iter().filter(|row| row.handle == pane.handle && !row.dead && leads(row)).collect();
+            let [only] = found.as_slice() else {
+                return Err(HostError::refused(format!("tmux: no one pane of {} is still led by the process that was proven; nothing was closed", pane.handle)));
+            };
+            // The marker first: closing a server's last pane ends the server, and it answers nothing after that.
+            self.guarded(only, "kill-pane", &format!("display-message -p {ACCEPTED} ; {}", command_line(&["kill-pane", "-t", &only.pane_id]))).map(|_| ())
+        }
+
+        /// The proven pane alone: a window a person opened beside it stays.
+        fn stop_owned(&self, pane: &Pane, _within_s: f64, _owns: &dyn Fn(i32, i32) -> bool) -> Result<Stopped, HostError> {
+            self.close_proven(pane).map(|()| Stopped::Closed(String::new()))
+        }
+
+        /// A start makes a session of the seat's name. Another pane beside the seat's keeps that session after the seat's own
+        /// is closed, and the start would then fail with the seat down: refused here, before anything is stopped.
+        fn place(&self, start: &Start, _prior: Option<&str>, _recorded: Option<&str>) -> Result<Option<String>, HostError> {
+            let name = self.session_name(&start.seat);
+            // fail-open-allow: an inventory that does not read stops nothing here; the start itself answers for tmux.
+            let panes = self.inventory().ok().flatten().map(|(_, panes)| panes).unwrap_or_default();
+            match panes.iter().filter(|p| p.handle == name && !p.dead).count() {
+                0 | 1 => Ok(None),
+                n => Err(HostError::refused(format!("tmux session {name} holds {n} panes, and a start needs that name free: close or move the others (`tmux list-panes -s -t {name}` lists them)"))),
+            }
+        }
+
         fn draft(&self, handle: &str) -> Option<Draft> {
             Some(self.draft_read(handle))
         }
@@ -4803,21 +4897,24 @@ pub mod tmux {
 
     impl Tmux {
         fn pane_command(&self, pane: &Generation, words: &[&str]) -> Result<String, HostError> {
+            self.guarded(pane, words[0], &format!("{} ; display-message -p {ACCEPTED}", command_line(words)))
+        }
+
+        /// `body`, whose last line of output is [`ACCEPTED`], run on tmux's own queue only while `pane` is the captured generation.
+        fn guarded(&self, pane: &Generation, verb: &str, body: &str) -> Result<String, HostError> {
             let guard = format!(
                 "#{{&&:{},{}}}",
                 equals(GENERATION, &pane.stamp()),
                 equals("#{session_name}", &pane.handle)
             );
             let target = pane.target();
-            let body = format!("{} ; display-message -p {ACCEPTED}", command_line(words));
             let refused = format!("display-message -p {REFUSED}");
-            let out = self.call(&["if-shell", "-F", "-t", &target, &guard, &body, &refused], None, false)?;
+            let out = self.call(&["if-shell", "-F", "-t", &target, &guard, body, &refused], None, false)?;
             let out = out.strip_suffix('\n').unwrap_or(&out);
             let (data, status) = out.rsplit_once('\n').unwrap_or(("", out));
             if status != ACCEPTED {
                 return Err(HostError::refused(format!(
-                    "tmux {}: captured {target} custody changed or is unknown",
-                    words[0]
+                    "tmux {verb}: captured {target} custody changed or is unknown"
                 )));
             }
             Ok(data.to_owned())
@@ -5144,7 +5241,6 @@ pub mod tmux {
 pub mod headless {
     use super::*;
     use crate::clock::{self, SharedClock};
-    use std::os::unix::process::CommandExt;
 
     const SHELL: &str = "/bin/sh";
 
@@ -5319,7 +5415,8 @@ pub mod headless {
             if std::env::var_os("PATH").is_some() {
                 sr.arg("--setenv=PATH");
             }
-            sr.arg(format!("--slice={slice}"))
+            sr.arg(format!("--setenv={}={handle}", crate::census::HEADLESS_HANDLE_ENV))
+                .arg(format!("--slice={slice}"))
                 .arg(format!("--unit={unit}"))
                 .arg(format!("--working-directory={}", cwd_abs.display()))
                 .args([
@@ -5494,6 +5591,7 @@ pub mod headless {
                     title: record.get("title").and_then(|v| v.as_str()).map(str::to_owned),
                     cwd: record.get("cwd").and_then(|v| v.as_str()).map(str::to_owned),
                     alive,
+                    leader: alive.then_some(pid).flatten(),
                     last_output_s: quiet,
                     last_output_at: at,
                     ..Pane::default()
@@ -5571,11 +5669,11 @@ pub mod headless {
                 cmd.arg("-c")
                     .arg(&start.line)
                     .current_dir(&start.cwd)
+                    .env(crate::census::HEADLESS_HANDLE_ENV, &handle)
                     .stdin(std::process::Stdio::null())
                     .stdout(out)
-                    .stderr(errs)
-                    .process_group(0);
-                let mut child = cmd.spawn().map_err(|err| {
+                    .stderr(errs);
+                let mut child = fleetd_infra::proc::spawn_new_session(&mut cmd).map_err(|err| {
                     HostError::unreadable(format!(
                         "headless pane not started in {}: {err}",
                         start.cwd
@@ -5662,6 +5760,10 @@ pub mod headless {
             Ok(alive.then_some(record.pid))
         }
 
+        fn vouches(&self, pane: &Pane) -> bool {
+            pane.leader.is_some() && self.custody_leader(pane, &|_, _| false).is_ok_and(|leader| leader == pane.leader)
+        }
+
         fn stop(&self, handle: &str) -> Result<(), HostError> {
             // Require positive recorded identity (never treat `(None, None)` as equality) and hold a
             // kernel `pidfd` across `/proc/<pid>/stat` verification into `pidfd_send_signal` with
@@ -5707,22 +5809,7 @@ pub mod headless {
     }
 }
 
-/// `which(1)`: the absolute path of `exe` on `PATH`, or `None`.
-pub(crate) fn which(exe: &str) -> Option<std::path::PathBuf> {
-    crate::host::which_on(std::env::var_os("PATH").as_deref(), exe)
-}
-
-/// The impure half of [`which`], split so a test can pass a PATH without touching the process's own.
-pub(crate) fn which_on(path: Option<&std::ffi::OsStr>, exe: &str) -> Option<std::path::PathBuf> {
-    let exe_path = std::path::Path::new(exe);
-    if exe_path.is_absolute() {
-        return (exe_path.is_file()).then(|| exe_path.to_path_buf());
-    }
-    let path = path?;
-    std::env::split_paths(path)
-        .map(|dir| dir.join(exe))
-        .find(|candidate| candidate.is_file())
-}
+pub(crate) use fleetd_infra::cv::{which, which_on};
 
 pub mod keys {
     use super::{HostError, PaneHost};
@@ -5834,7 +5921,7 @@ mod typing_tests {
 
     #[test]
     fn headless_start_launches_in_transient_service_and_falls_back_on_runner_error() {
-        assert_eq!(headless::headless_slice("fleet-demoxb"), "agents-fleet_demoxb.slice");
+        assert_eq!(headless::headless_slice("fleet-demozb"), "agents-fleet_demozb.slice");
         assert_eq!(headless::headless_slice("Seat.1"), "agents-seat_1.slice");
         assert_eq!(headless::headless_slice(""), "agents.slice");
         assert_eq!(headless::headless_slice("---"), "agents.slice");
@@ -5842,7 +5929,7 @@ mod typing_tests {
             "0::/user.slice/user-1000.slice/user@1000.service/fleet.slice/fleet-fleetd-current.service\n"
         ));
         assert!(!headless::running_in_resident_service(
-            "0::/user.slice/user-1000.slice/user@1000.service/agents.slice/agents-fleet_demoxb.slice/fleet-headless-pane_1.service\n"
+            "0::/user.slice/user-1000.slice/user@1000.service/agents.slice/agents-fleet_demozb.slice/fleet-headless-pane_1.service\n"
         ));
         assert!(!headless::running_in_resident_service(
             "0::/user.slice/user-1000.slice/user@1000.service/fleet-checks.slice/fleet-check-1.service\n"
@@ -5913,10 +6000,10 @@ mod typing_tests {
             let start = Start {
                 cwd: dir.to_string_lossy().into_owned(),
                 place: None,
-                title: "fleet-demoxb helper task/24093".into(),
+                title: "fleet-demozb helper task/24093".into(),
                 line: "echo isolated-ok; sleep 30".into(),
                 folder: None,
-                seat: "fleet-demoxb".into(),
+                seat: "fleet-demozb".into(),
                 had: None,
             };
             let handle = host.start(&start).unwrap();
@@ -5924,7 +6011,7 @@ mod typing_tests {
             assert_eq!(calls.lines().count(), 1, "systemd-run must be attempted once: {calls}");
             let line = calls.lines().next().unwrap();
             assert!(line.contains("--user --collect --quiet --expand-environment=no"), "{line}");
-            assert!(line.contains("--slice=agents-fleet_demoxb.slice"), "{line}");
+            assert!(line.contains("--slice=agents-fleet_demozb.slice"), "{line}");
             assert!(line.contains(&format!("--unit=fleet-headless-{handle}")), "{line}");
             assert!(line.contains("-p Type=exec"), "{line}");
             assert!(line.contains("-p StandardInput=null"), "{line}");
@@ -6505,5 +6592,97 @@ mod typing_tests {
         let g = Gated::new(&err_host, None, 0.0).with_harness(Some("vendor-cli"));
         assert!(matches!(g.answer_into("grok", "h1", &one, 1.0, &mut noop), Typed::Refused(ref w) if w.contains("pane gone")));
         assert!(err_host.sent.lock().unwrap().is_empty());
+    }
+
+    /// A Claude Code box: keys push, a backspace pops, an Enter submits what the box holds. Its text is read back as the
+    /// draft (empty named as `Missing`, as Orca does).
+    #[derive(Default)]
+    struct BoxHost {
+        text: std::sync::Mutex<String>,
+        submitted: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl PaneHost for BoxHost {
+        fn name(&self) -> &str { "box" }
+        fn present(&self) -> bool { true }
+        fn list(&self, _: Option<f64>) -> Result<Vec<Pane>, HostError> { Ok(Vec::new()) }
+        fn start(&self, _: &Start) -> Result<String, HostError> { Ok("p".into()) }
+        fn stop(&self, _: &str) -> Result<(), HostError> { Ok(()) }
+        fn reads_composer(&self) -> bool { true }
+        fn tail(&self, _: &str, _: usize) -> Result<String, HostError> {
+            // A turn that ended: no working row over the box, so `claude_turn_runs` is false and `still_idle` passes.
+            let rule = "\u{2500}".repeat(40);
+            Ok(format!("\u{273b} Baked for 8s\n{rule}\n\u{276f} \n{rule}\n  opus | ~/dev\n"))
+        }
+        fn draft(&self, _: &str) -> Option<Draft> {
+            let text = self.text.lock().unwrap().clone();
+            let state = if text.is_empty() { DraftState::Missing } else { DraftState::String };
+            Some(Ok((text, state)))
+        }
+        fn send(&self, _: &str, keys: &str, enter: bool) -> Result<(), HostError> {
+            let mut text = self.text.lock().unwrap();
+            for key in keys.chars() {
+                match key {
+                    '\u{7f}' => { text.pop(); }
+                    '\u{15}' => text.clear(),
+                    '\r' => {}
+                    _ => text.push(key),
+                }
+            }
+            if enter || keys == "\r" {
+                self.submitted.lock().unwrap().push(std::mem::take(&mut *text));
+            }
+            Ok(())
+        }
+    }
+
+    /// WHY NO LINE FOLLOWED: a fleetd reload ended the old front between its probe key and the backspace, so fleet's
+    /// own `x` stood in the box and every later probe read it as a person's line. The typed record says whose key it
+    /// is: a key the record shows fleet typed and never took back is taken back and the line goes. The same letter with
+    /// no such record is a person's and stands.
+    ///
+    /// danger: refusal: without this a standing probe key reads as a person's line and the seat is never typed into again.
+    #[test]
+    fn a_probe_key_a_reload_left_in_the_box_is_taken_back_not_read_as_a_person() {
+        let line = "[from beacons] read your row";
+        for ours in [true, false] {
+            let dir = std::env::temp_dir().join(format!("probe-left-{ours}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let box_ = std::sync::Arc::new(BoxHost::default());
+            let host = Typing::over(Box::new(BoxShared(box_.clone())), dir.clone(), &Shipped(dir.clone()));
+            if ours {
+                // Fleet's own key in, its backspace lost to the reload: the record's last `send` of `x` with no `take_back`
+                // after it is what says the standing key is fleet's.
+                host.send("p", "x", false).unwrap();
+            } else {
+                // The same letter, typed by no send of fleet's: nothing in the record says it is fleet's.
+                box_.text.lock().unwrap().push('x');
+            }
+            let (mut sleep, mut now) = (|_s: f64| {}, || 0.0);
+            let said = probed_send(&host, "p", line, &mut BoxClock { sleep: &mut sleep, now: &mut now }, None);
+            let (seen, submitted) = (box_.text.lock().unwrap().clone(), box_.submitted.lock().unwrap().clone());
+            if ours {
+                assert!(said.is_ok(), "fleet's own standing key must not read as a person's line: {said:?}");
+                assert_eq!(submitted, vec![line], "the line goes once the key is cleared");
+            } else {
+                assert!(said.as_ref().is_err_and(|why| why.contains(PERSONS_LINE)), "a person's letter stands: {said:?}");
+                assert_eq!((seen.as_str(), submitted.len()), ("x", 0), "the person's letter is left whole");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    struct BoxShared(std::sync::Arc<BoxHost>);
+    impl PaneHost for BoxShared {
+        fn name(&self) -> &str { "box" }
+        fn present(&self) -> bool { true }
+        fn list(&self, _: Option<f64>) -> Result<Vec<Pane>, HostError> { Ok(Vec::new()) }
+        fn start(&self, _: &Start) -> Result<String, HostError> { Ok("p".into()) }
+        fn stop(&self, _: &str) -> Result<(), HostError> { Ok(()) }
+        fn reads_composer(&self) -> bool { true }
+        fn tail(&self, _: &str, _: usize) -> Result<String, HostError> { self.0.tail("", 0) }
+        fn draft(&self, _: &str) -> Option<Draft> { self.0.draft("") }
+        fn send(&self, _: &str, keys: &str, enter: bool) -> Result<(), HostError> { self.0.send("", keys, enter) }
+        fn take_back(&self, handle: &str, keys: &str) -> Result<(), HostError> { self.0.take_back(handle, keys) }
     }
 }

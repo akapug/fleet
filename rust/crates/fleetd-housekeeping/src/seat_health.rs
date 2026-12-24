@@ -1,71 +1,19 @@
 
-use crate::doctor::{Check, FAULT, OK};
-use fleetd_infra::ledger_resume::{self, checkpoint_path};
-use fleetd_seats::health::{ApiSettings, ApiState, LedgerInput, MainBinding, Reading};
-use fleetd_seats::health_read::{fold_line, recorded_failure, seat_api_reading, CHECKPOINT, LEDGER};
+use crate::doctor::{Check, FAULT, NA, OK};
+use fleetd_seats::health::Reading;
+use fleetd_seats::health_read::standing_api_reading;
 use serde_json::{Map, Value};
-use std::io::ErrorKind;
 use std::path::Path;
 
-const WINDOW_S: f64 = 1800.0;
-
-fn read_api_ledger(global_dir: &Path, now: f64) -> (ApiState, Option<String>) {
-    let path = global_dir.join(LEDGER);
-    let ckpt = checkpoint_path(&path, CHECKPOINT);
-    let floor = now - WINDOW_S;
-    let mut slot = ledger_resume::load::<ApiState>(&ckpt).map(|(c, mut s)| {
-        s.window_s = WINDOW_S;
-        (c, s)
-    });
-    match ledger_resume::fold_resumed(
-        &path,
-        &mut slot,
-        Some(floor),
-        || ApiState::new(WINDOW_S),
-        |s, _, line| fold_line(s, line),
-    ) {
-        Ok(_) => {
-            let mut state = slot.map_or_else(|| ApiState::new(WINDOW_S), |(_, s)| s);
-            state.prune(floor);
-            (state, None)
-        }
-        Err(e) if e.kind() == ErrorKind::NotFound => (ApiState::new(WINDOW_S), None),
-        Err(e) => (
-            ApiState::new(WINDOW_S),
-            Some(format!("the proxy-usage ledger {} did not read: {e}", path.display())),
-        ),
+/// Evaluate the live `api` health check for a registered seat record.
+pub fn seat_api_check(global_dir: &Path, state_root: &Path, seat: &str, record: &Map<String, Value>, now: f64) -> Check {
+    let (reading, held) = match standing_api_reading(global_dir, state_root, seat, record, now) {
+        Ok(got) => got,
+        Err(why) => return Check::unknown("api", format!("seat-health's settings did not read: {why}")),
+    };
+    if let (Reading::Unwell(_), Some(why)) = (&reading.reading, &held) {
+        return Check::say("api", NA, format!("held on purpose: {why}; {}", reading.text));
     }
-}
-
-/// Evaluate the live `api` health check for a registered seat record using `seat_api_reading`.
-pub fn seat_api_check(global_dir: &Path, seat: &str, record: &Map<String, Value>, now: f64) -> Check {
-    let session = record.get("session").and_then(Value::as_str).filter(|s| !s.is_empty());
-    let main = session.map_or(MainBinding::Unnamed, |s| MainBinding::Named(s.to_owned()));
-    let provider_from_record = record
-        .get("provider")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_owned);
-    let ended = session.and_then(|s| recorded_failure(global_dir, s, now));
-    let (state, why) = read_api_ledger(global_dir, now);
-    let settings = ApiSettings::default();
-    let reading = seat_api_reading(
-        global_dir,
-        seat,
-        now,
-        LedgerInput {
-            state: &state,
-            why,
-            main,
-            settings: &settings,
-            provider_from_record,
-            posted_epoch: None,
-        },
-        ended.as_ref(),
-        None,
-        None,
-        None,
-    );
     match reading.reading {
         Reading::Unwell(_) => {
             let remedy = match reading.remedy.as_deref() {
@@ -87,6 +35,7 @@ pub fn seat_api_check(global_dir: &Path, seat: &str, record: &Map<String, Value>
 mod tests {
     use super::*;
     use crate::doctor::UNKNOWN;
+    use fleetd_seats::health_read::LEDGER;
     use serde_json::json;
     use std::fs;
     use std::path::PathBuf;
@@ -149,7 +98,7 @@ mod tests {
         let line = fail_row(now - 20.0, seat, "sess-any", 500, "api_error") + "\n";
         fs::write(s.root.join(LEDGER), line).expect("write ledger");
 
-        let check = seat_api_check(&s.root, seat, &seat_record(None), now);
+        let check = seat_api_check(&s.root, &s.root, seat, &seat_record(None), now);
         assert_eq!(check.verdict, UNKNOWN, "unnamed main session with ledger rows must be UNKNOWN: {check:?}");
         assert!(
             check.detail.contains("main session is not bound"),
@@ -165,7 +114,7 @@ mod tests {
         let ledger = s.root.join(LEDGER);
         fs::create_dir_all(&ledger).expect("dir where ledger file belongs");
 
-        let dir_check = seat_api_check(&s.root, seat, &seat_record(Some("sess-main")), now);
+        let dir_check = seat_api_check(&s.root, &s.root, seat, &seat_record(Some("sess-main")), now);
         assert_eq!(dir_check.verdict, UNKNOWN, "directory ledger must fail closed as UNKNOWN: {dir_check:?}");
         assert!(
             dir_check.detail.contains("did not read"),
@@ -178,7 +127,7 @@ mod tests {
             let real = s.root.join("elsewhere.jsonl");
             fs::write(&real, "").expect("write target");
             std::os::unix::fs::symlink(&real, &ledger).expect("symlink ledger");
-            let sym_check = seat_api_check(&s.root, seat, &seat_record(Some("sess-main")), now);
+            let sym_check = seat_api_check(&s.root, &s.root, seat, &seat_record(Some("sess-main")), now);
             assert_eq!(sym_check.verdict, UNKNOWN, "symlink ledger must fail closed as UNKNOWN: {sym_check:?}");
             assert!(
                 sym_check.detail.contains("did not read"),

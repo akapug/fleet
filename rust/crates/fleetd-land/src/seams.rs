@@ -59,6 +59,10 @@ pub trait Run: Send + Sync {
     fn run_until(&self, asks: &[Ask], not_on: &BTreeSet<String>, _off: &AtomicBool) -> Vec<Proof> {
         self.run_but(asks, not_on)
     }
+    /// There is one place only and never a second box: its red counts as it is.
+    fn one_place(&self) -> bool {
+        false
+    }
     /// Where the checks of this commit run now, or what they wait for, in words.
     fn at(&self, _commit: &Oid) -> Option<String> {
         None
@@ -87,6 +91,11 @@ pub trait Run: Send + Sync {
 /// loser of a swap merges again onto the new head and keeps every proof whose inputs did not change.
 pub trait Enter: Send + Sync {
     fn enter(&self, change: &Change) -> Result<Entered, Fault>;
+    /// The change with what it needs said before it is written down as asked: the words of its commit on main, where the
+    /// project wants them. A fault names the next step. An `Enter` around another one passes this on.
+    fn worded(&self, change: &Change) -> Result<Change, Fault> {
+        Ok(change.clone())
+    }
     /// Takes one landed change out of main as a new commit. A conflict with later changes is a `Refusal::Conflict` naming them.
     fn undo(&self, change: &ChangeId, because: &Because) -> Result<Entered, Fault>;
     /// The landing by which main has this commit. None: it is a commit of main's own line, which is nobody's change, or main
@@ -308,6 +317,9 @@ pub struct Listed {
 pub struct Red {
     pub test: TestId,
     pub last_green: Option<Mark>,
+    /// The commit after the last green on which the test was still red for other words alone: this red began after it, and
+    /// on it and before it the test counts as green for this red.
+    pub old_words: Option<Mark>,
     pub first_red: Mark,
     pub between: Vec<Landed>,
 }
@@ -368,4 +380,17 @@ impl<T: Shop + ?Sized> Shop for &T {
     fn each(&self, asks: &[Ask], said: &(dyn Fn(Vec<Proof>) -> bool + Sync)) {
         (**self).each(asks, said);
     }
+}
+
+/// The clock on the wall.
+pub struct Wall;
+
+impl Time for Wall {
+    fn now_ms(&self) -> u64 {
+        now_ms()
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }

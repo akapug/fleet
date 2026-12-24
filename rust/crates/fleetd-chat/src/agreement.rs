@@ -6,7 +6,7 @@ use crate::holdclass::{self, HeardAgreed, Hold, RoomHoldsState};
 use crate::meld::block::{self as meldblock, Outcome};
 use crate::store::{canonical_json_bytes, now_ts, slug, ChatStore};
 use fleetd_infra::crypto;
-use fleetd_infra::fs::{open_no_follow, read_regular};
+use fleetd_infra::fs::open_no_follow;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -104,7 +104,7 @@ fn blocks_path_for(store: &ChatStore, project_id: Option<&str>, room: &str) -> P
 fn blocks_lock_key(project_id: Option<&str>, room: &str) -> String { format!("meld-block-{}", blocks_scope(project_id, room).unwrap_or_else(|| slug(room))) }
 
 pub fn read_blocks_for(store: &ChatStore, project_id: Option<&str>, room: &str) -> Result<Vec<MeldBlockRow>> {
-    let bytes = match read_regular(&blocks_path_for(store, project_id, room)) {
+    let bytes = match fleetd_infra::filecache::read_bounded(&blocks_path_for(store, project_id, room), 16 << 20) {
         Ok(b) => b,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(ChatError::Io(e)),
@@ -770,6 +770,37 @@ mod room_holds_rchar_tests {
         append_row(&room_path, "seat-a", "2026-12-23T12:00:00Z", "@seat-b [MELD e:7] PROBLEM: fresh [HOLD]", None);
         assert!(room_holds(&store, "work-room", &[]).is_empty());
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn settled_blocks_and_agreement_settings_hit_cache() {
+        let root = std::env::temp_dir().join(format!("g5-chat-agree-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let chat = root.join("chat");
+        std::fs::create_dir_all(&chat).unwrap();
+        let store = ChatStore::new(&chat, &root);
+        let bp = blocks_path_for(&store, None, "work-room");
+        std::fs::create_dir_all(bp.parent().unwrap()).unwrap();
+        let pad = "p".repeat(16_384);
+        let row = json!({
+            "seq": 1, "ts": "2026-12-23T10:00:00Z", "room": "work-room", "seat": "a",
+            "author": true, "tree": "0".repeat(40), "text": pad,
+            "block": {"outcome": "AGREED", "tip": "0".repeat(40)}
+        });
+        std::fs::write(&bp, format!("{row}\n")).unwrap();
+        std::fs::write(root.join("agreement.json"), json!({"min_seats": 2}).to_string()).unwrap();
+        let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(5));
+        assert_eq!(read_blocks_for(&store, None, "work-room").unwrap().len(), 1);
+        assert_eq!(load_settings(&root).unwrap().min_seats, 2);
+        if let Some(r0) = fleetd_infra::proc::thread_read_bytes() {
+            for _ in 0..10 {
+                assert_eq!(read_blocks_for(&store, None, "work-room").unwrap().len(), 1);
+                assert_eq!(load_settings(&root).unwrap().min_seats, 2);
+            }
+            let delta = fleetd_infra::proc::thread_read_bytes().unwrap_or(r0).saturating_sub(r0);
+            assert!(delta < 32_768, "10 settled agreement reads must hit cache (read {delta} B)");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }

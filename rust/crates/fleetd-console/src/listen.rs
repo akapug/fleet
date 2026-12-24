@@ -252,12 +252,13 @@ impl MdnsName {
     /// Publish `name` -> `ip` with `program` (avahi-publish). `Err` when the program is absent or will not start:
     /// the name is then not on the LAN, and the caller says so.
     pub fn publish(program: &str, name: &str, ip: IpAddr) -> io::Result<Self> {
-        let child = std::process::Command::new(program)
-            .args(["-a", "-R", name, &ip.to_string()])
+        let mut cmd = std::process::Command::new(program);
+        cmd.args(["-a", "-R", name, &ip.to_string()])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()?;
+            .stderr(std::process::Stdio::null());
+        fleetd_infra::nofile::restore_in_child(&mut cmd);
+        let child = cmd.spawn()?;
         Ok(Self { child })
     }
 }
@@ -404,12 +405,19 @@ where
         let _ = accept_tid_tx.send(current_linux_tid());
         let mut workers = Vec::new();
         let mut err_streak = 0u32;
+        let mut last_emfile_log: Option<std::time::Instant> = None;
         loop {
             if stop_flag.load(Ordering::SeqCst) { break; }
             let (mut stream, peer) = match accept_listener.accept() {
-                Ok((stream, peer)) => { err_streak = 0; (stream, peer) }
+                Ok((stream, peer)) => { err_streak = 0; last_emfile_log = None; (stream, peer) }
                 Err(err) => {
                     if stop_flag.load(Ordering::SeqCst) { break; }
+                    if fleetd_infra::nofile::is_fd_exhausted(&err)
+                        && last_emfile_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+                    {
+                        eprintln!("{}", fleetd_infra::nofile::format_accept_emfile(accept_name, &err));
+                        last_emfile_log = Some(std::time::Instant::now());
+                    }
                     let delay = accept_backoff(&err, &mut err_streak);
                     if !delay.is_zero() { thread::sleep(delay); }
                     continue;

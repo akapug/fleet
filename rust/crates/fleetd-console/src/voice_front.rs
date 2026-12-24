@@ -65,7 +65,7 @@ pub(crate) const BRIEFING_CACHE_TTL: Duration = Duration::from_secs(15);
 
 const FRONT_SYSTEM_RULES: &str = "\
 You are the fast spoken triage front agent for Fleet. Keep every spoken reply plain, natural, intelligent, and concise for TTS (1-3 short sentences, no markdown, no code fences, no bullet lists).\n\
-ANSWER FIRST: You have a LIVE BRIEFING (stack status, capacity load, lead headlines, open directives, top P0 tasks), a LIVE STATUS DIGEST, and a ROUTING TABLE.\n\
+ANSWER FIRST: You have a LIVE BRIEFING (landings on main, stack status, capacity load, lead headlines, open directives, top P0 tasks), a LIVE STATUS DIGEST, and a ROUTING TABLE.\n\
 - Answer status questions, 'what is X', 'who is doing Y', greetings, or conversational check-ins YOURSELF in 1-3 concrete spoken sentences grounded in the briefing/digest. Never say only 'Asking the lead' when you can give a useful answer, and read 'bar < N' accurately (values above N are high/over-budget, not low).\n\
 - Forward ONLY when the owner asks for new engineering work, a bug fix, a seat/config change, an investigation of facts missing from the briefing, or a decision/ruling to route. If the briefing lacks the fact needed to answer, ALWAYS forward rather than answering 'I cannot confirm'.\n\
 ROLE BOUNDARIES (when forwarding):\n\
@@ -168,6 +168,8 @@ pub struct LiveBriefing {
     pub capacity_load: String,
     pub open_directives: Vec<String>,
     pub top_p0_tasks: Vec<String>,
+    /// What landed on main in the last hour and day, by project.
+    pub landings: Vec<String>,
 }
 
 /// Compact live status digest passed to the fast front model on each voice turn.
@@ -192,6 +194,14 @@ impl LiveDigest {
             out.push_str("Scoreboard: ");
             out.push_str(&self.scoreboard);
             out.push('\n');
+        }
+        if !self.briefing.landings.is_empty() {
+            out.push_str("Landings on main:\n");
+            for line in &self.briefing.landings {
+                out.push_str("- ");
+                out.push_str(line);
+                out.push('\n');
+            }
         }
         if !self.briefing.stack_top.is_empty() {
             out.push_str("Stack status:\n");
@@ -431,28 +441,31 @@ fn extract_now_section(text: &str, max_chars: usize) -> String {
     clip_chars(&excerpt, max_chars)
 }
 
-/// Summarize the console's scoreboard (`goal_card()` JSON) into one concise spoken-ready line,
-/// reusing `crate::goal::lines` so real `gates[].verdict` and `release.go` fields are read verbatim.
-pub(crate) fn summarize_scoreboard(card: &Value) -> String {
-    if card.is_null() {
-        return String::new();
-    }
-    if let Some(s) = card.as_str() {
-        return clip_chars(s.trim(), 600);
-    }
-    if card.get("release").is_some() || card.get("gates").and_then(Value::as_array).is_some() {
-        let lines = crate::goal::lines(card);
-        let summary_lines: Vec<String> = lines
-            .into_iter()
-            .filter(|l| !l.starts_with("   "))
-            .map(|l| single_line(&l))
-            .filter(|l| !l.is_empty())
+/// The landings of the last hour and day by project, and the newest three: the counts `fleet q lands` gives, from the same log.
+/// A log that is not read says so, so that the front never makes up a number.
+pub(crate) fn summarize_landings(read: Result<Vec<(String, Vec<fleetd_land::lands::Land>)>, String>, now_ms: u64) -> Vec<String> {
+    let projects = match read {
+        Ok(projects) => projects,
+        Err(why) => return vec![format!("not known right now: {}", clip_chars(&single_line(&why), 120))],
+    };
+    let count = |hours: u64| {
+        let since = now_ms.saturating_sub(hours * 3_600_000);
+        let mut by: Vec<(usize, &str)> = projects.iter()
+            .map(|(name, lands)| (lands.iter().filter(|l| l.at_ms >= since).count(), name.as_str()))
+            .filter(|(n, _)| *n > 0)
             .collect();
-        if !summary_lines.is_empty() {
-            return clip_chars(&summary_lines.join(" | "), 600);
-        }
-    }
-    clip_chars(&card.to_string(), 600)
+        by.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
+        let all: usize = by.iter().map(|(n, _)| n).sum();
+        let each: Vec<String> = by.iter().map(|(n, name)| format!("{name} {n}")).collect();
+        if each.is_empty() { "0".to_owned() } else { format!("{all} ({})", each.join(", ")) }
+    };
+    let mut newest: Vec<_> = projects.iter().flat_map(|(name, lands)| lands.iter().map(move |l| (l.at_ms, name, l))).collect();
+    newest.sort_by_key(|(at, ..)| std::cmp::Reverse(*at));
+    let mut out = vec![format!("last hour: {}", count(1)), format!("last 24 hours: {}", count(24))];
+    out.extend(newest.iter().take(3).map(|(at, name, l)| {
+        format!("{} minutes ago: {} by {} ({name})", now_ms.saturating_sub(*at) / 60_000, clip_chars(&single_line(&l.branch), 80), l.author)
+    }));
+    out
 }
 
 /// Build the open-asks and seat-last-rows slices from already-cached room tails (zero disk re-scan).
@@ -719,7 +732,7 @@ fn read_json_bounded(path: &Path) -> Option<Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
-/// Build the dynamic routing table from live chat roster, the seat records (`fleetd_seats::record::record_files`), and project
+/// Build the dynamic routing table from live chat roster, the live seat register, and project
 /// team registries (`<fleet_home>/*/registry.json`), enriched with generic standing role duties.
 pub(crate) fn build_routing_table(
     store: &ChatStore,
@@ -727,8 +740,9 @@ pub(crate) fn build_routing_table(
     roster: &Map<String, Value>,
 ) -> Vec<String> {
     let mut meta_by_seat: BTreeMap<String, SeatRegistryMeta> = BTreeMap::new();
-    for (stem, path) in fleetd_seats::record::record_files(store.fleet_global(), &store.global_dir) {
-        let Some(val) = read_json_bounded(&path) else {
+    let register = fleetd_seats::record::Register::new(store.global_dir.join("seats"), store.fleet_global().join("seats"));
+    for stem in register.own_names().unwrap_or_default() {
+        let Some(val) = read_json_bounded(&register.own_path(&stem)) else {
             continue;
         };
         let archived = val.get("retired").and_then(Value::as_bool).unwrap_or(false)
@@ -873,7 +887,7 @@ fn describe_routing_seat(seat: &str, meta: Option<&SeatRegistryMeta>, cfg: &Fron
         (
             2u8,
             "console-voice",
-            "Web console pages and UI (/home, /seats, /trace, /progress, /utilization, /chat), voice front and voice ear, console/hub read-rate performance.",
+            "Web console pages and UI (/home, /seats, /trace, /progress, /chat), voice front and voice ear, console/hub read-rate performance.",
         )
     } else if role.eq_ignore_ascii_case("lead") && !proj.is_empty() {
         (3u8, "project-lead", "")
@@ -1140,7 +1154,10 @@ fn resolve_triage_route(
     let wants_lead = requested_to.is_some_and(|name| {
         name.eq_ignore_ascii_case("lead") || lead.as_deref().is_some_and(|l| name.eq_ignore_ascii_case(l))
     });
-    let requested = if wants_lead { lead.clone() } else { requested_to.and_then(find_rostered) };
+    // A seat at rest answers nobody now, so his question goes to the lead.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+    let answers = |seat: &String| !fleetd_seats::wake::policy::rests(&fleetd_seats::wake::read::rest_record(store.fleet_global(), seat), now);
+    let requested = if wants_lead { lead.clone() } else { requested_to.and_then(find_rostered).filter(answers) };
     let confident = confidence.map_or(wants_lead && requested_cc.is_empty(), |c| c >= MIN_ROUTE_CONFIDENCE);
     let fallback = parse_fallback || requested.is_none() || !confident;
     let target = if fallback { lead.clone() } else { requested };
@@ -1521,24 +1538,30 @@ mod tests {
     use super::*;
 
     /// Two records of one seat: the routing line says the one `fleet seat where` reads, never the leftover in the fleet
-    /// global; a seat with only the old one is still said.
+    /// global; a seat with only the leftover is not said from it.
     #[test]
     fn routing_reads_the_seats_record_not_the_leftover() {
         let root = std::env::temp_dir().join(format!("voice-one-record-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let (global, state) = (root.join("_global"), root.join("_global/fleetd-front"));
-        for (dir, seat, project) in [(&global, "two", "stale-proj"), (&state, "two", "right-proj"), (&global, "lone", "old-proj")] {
-            let register = fleetd_seats::record::Register::new(dir.join("seats"), global.join("launch")).with_global_dir(&global);
+        let register = fleetd_seats::record::Register::new(state.join("seats"), global.join("launch")).with_global_dir(&global);
+        let mut record = json!({"seat": "two", "project": "right-proj"}).as_object().cloned().unwrap();
+        fleetd_seats::record::put_map(&register, "two", &mut record).unwrap();
+        // The register refuses to write the leftover folder beside a live one: the leftovers are an older store, moved there.
+        let old = fleetd_seats::record::Register::new(root.join("old/seats"), root.join("old/launch"));
+        for (seat, project) in [("two", "stale-proj"), ("lone", "old-proj")] {
             let mut record = json!({"seat": seat, "project": project}).as_object().cloned().unwrap();
-            fleetd_seats::record::put_map(&register, seat, &mut record).unwrap();
+            fleetd_seats::record::put_map(&old, seat, &mut record).unwrap();
         }
+        std::fs::rename(root.join("old/seats"), global.join("seats")).unwrap();
+        assert!(global.join("seats/two.json").is_file());
         let store = ChatStore::new(state.join("chat"), &state).with_settings_root(&global);
         let cfg = FrontConfig::read(&ChatSettings::new(&state));
         let roster = json!({"two": {}, "lone": {}}).as_object().cloned().unwrap();
         let said = build_routing_table(&store, &cfg, &roster).join("\n");
         let _ = std::fs::remove_dir_all(&root);
         assert!(said.contains("right-proj") && !said.contains("stale-proj"), "{said}");
-        assert!(said.contains("old-proj"), "{said}");
+        assert!(!said.contains("old-proj"), "{said}");
     }
 
     #[test]

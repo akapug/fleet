@@ -45,24 +45,35 @@ pub fn ref_records(raw: &str) -> Result<Vec<[String; 4]>, String> {
     Ok(out)
 }
 
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    s.get(..prefix.len()).filter(|h| h.eq_ignore_ascii_case(prefix)).map(|_| &s[prefix.len()..])
+}
+
 pub fn github_slug(url: &str) -> Option<String> {
     // The scp and ssh forms' user is git's own (spelled in two halves, so no line here reads as an address).
     let word = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "_.~-".contains(c));
-    let rest = if let Some(r) = url.strip_prefix(concat!("git", "@github.com:")).or_else(|| url.strip_prefix(concat!("ssh://git", "@github.com/"))) {
+    let rest = if let Some((host, r)) = url.strip_prefix(concat!("git", "@")).and_then(|r| r.split_once(':')) {
+        if !host.eq_ignore_ascii_case("github.com") {
+            return None;
+        }
+        r
+    } else if let Some(r) = strip_prefix_ci(url, "ssh://").and_then(|r| r.strip_prefix(concat!("git", "@"))) {
+        let (hostport, r) = r.split_once('/')?;
+        if !(hostport.eq_ignore_ascii_case("github.com") || hostport.eq_ignore_ascii_case("github.com:22")) {
+            return None;
+        }
         r
     } else {
-        let r = url.strip_prefix("https://")?;
-        match r.strip_prefix("github.com/") {
-            Some(r) => r,
-            None => {
-                let (user, host) = r.split_once('@')?;
-                let (name, pass) = user.split_once(':').unwrap_or((user, ""));
-                if !word(name) || !(pass.is_empty() || word(pass)) {
-                    return None;
-                }
-                host.strip_prefix("github.com/")?
+        let r = strip_prefix_ci(url, "https://")?;
+        let (authority, r) = r.split_once('/')?;
+        if !authority.eq_ignore_ascii_case("github.com") {
+            let (user, host) = authority.split_once('@')?;
+            let (name, pass) = user.split_once(':').unwrap_or((user, ""));
+            if !word(name) || !(pass.is_empty() || word(pass)) || !host.eq_ignore_ascii_case("github.com") {
+                return None;
             }
         }
+        r
     };
     let rest = rest.strip_suffix('/').unwrap_or(rest);
     let rest = rest.strip_suffix(".git").filter(|r| !r.ends_with('/')).unwrap_or(rest);
@@ -106,20 +117,32 @@ pub fn github_any(url: &str) -> Result<String, &'static str> {
 
 /// The `ssh -G` arguments git's own push runs for a plain GitHub SSH URL, or None for HTTPS/non-plain URLs.
 fn ssh_github_args(url: &str) -> Option<Vec<String>> {
-    let remote_path = if let Some(rest) = url.strip_prefix(concat!("git", "@github.com:")) {
-        rest.to_owned()
+    let (host, port, remote_path) = if let Some((host, rest)) = url.strip_prefix(concat!("git", "@")).and_then(|r| r.split_once(':')) {
+        if !host.eq_ignore_ascii_case("github.com") {
+            return None;
+        }
+        (host, None, rest.to_owned())
     } else {
-        let rest = url.strip_prefix(concat!("ssh://git", "@github.com/"))?;
-        format!("/{rest}")
+        let r = strip_prefix_ci(url, "ssh://")?.strip_prefix(concat!("git", "@"))?;
+        let (hostport, rest) = r.split_once('/')?;
+        let (host, port) = match hostport.split_once(':') {
+            Some((h, "22")) if h.eq_ignore_ascii_case("github.com") => (h, Some("22")),
+            None if hostport.eq_ignore_ascii_case("github.com") => (hostport, None),
+            _ => return None,
+        };
+        (host, port, format!("/{rest}"))
     };
-    Some(vec![
-        "-G".into(),
-        "-o".into(),
-        "SendEnv=GIT_PROTOCOL".into(),
+    let mut args = vec!["-G".into(), "-o".into(), "SendEnv=GIT_PROTOCOL".into()];
+    if let Some(p) = port {
+        args.push("-p".into());
+        args.push(p.into());
+    }
+    args.extend([
         "--".into(),
-        concat!("git", "@github.com").into(),
+        format!("{}{host}", concat!("git", "@")),
         format!("git-receive-pack '{remote_path}'"),
-    ])
+    ]);
+    Some(args)
 }
 
 /// Whether an `ssh -G` dump proves the connection goes straight to GitHub as the git user with no proxy,
@@ -749,11 +772,17 @@ mod tests {
     #[test]
     fn slugs_and_ref_lines() {
         assert_eq!(github_slug(concat!("git", "@github.com:Org/Repo.git")).as_deref(), Some("Org/Repo"));
+        assert_eq!(github_slug(concat!("git", "@GITHUB.COM:Org/Repo.git")).as_deref(), Some("Org/Repo"));
+        assert_eq!(github_slug(concat!("ssh://git", "@github.com:22/Org/Repo.git")).as_deref(), Some("Org/Repo"));
+        assert_eq!(github_slug(concat!("ssh://git", "@GITHUB.COM:22/Org/Repo.git")).as_deref(), Some("Org/Repo"));
+        assert_eq!(github_slug(concat!("ssh://git", "@github.com:2222/Org/Repo.git")), None);
         assert_eq!(github_slug("https://github.com/Org/repo").as_deref(), Some("Org/repo"));
+        assert_eq!(github_slug("https://GITHUB.COM/Org/repo.git").as_deref(), Some("Org/repo"));
         assert_eq!(github_slug("https://gitlab.com/Org/repo"), None);
         // Only a user part may stand before the host: another host's path never spells its way to github.com.
         assert_eq!(github_slug(concat!("https://other.example/x", "@github.com/o/r")), None);
         assert_eq!(github_slug(concat!("https://tok:x-1", "@github.com/o/r.git")).as_deref(), Some("o/r"));
+        assert_eq!(github_slug(concat!("https://tok:x-1", "@GitHub.Com/o/r.git")).as_deref(), Some("o/r"));
         assert_eq!(github_any("/srv/x.git"), Err(NOT_GITHUB));
         assert_eq!(github_any("ssh://host.example/o/r"), Err(NOT_GITHUB));
         assert_eq!(github_any("https://www.github.com/o/r/tree/x").as_deref(), Ok("o/r"));
@@ -812,10 +841,19 @@ mod tests {
             }
         }
         let none_ssh = |_: &[String]| None;
-        for url in [scp, ssh] {
-            assert_eq!(visibility_with(Some(url), Some(&none_ssh), &gh_never), ("UNKNOWN", SSH_UNPROVEN.to_owned()));
-            assert_eq!(visibility_with(Some(url), None, &gh_never), ("UNKNOWN", SSH_UNPROVEN.to_owned()));
+        let scp_upper = concat!("git", "@GITHUB.COM:Org/Repo.git");
+        let ssh_22 = concat!("ssh://git", "@github.com:22/Org/Repo.git");
+        for url in [scp, ssh, scp_upper, ssh_22] {
+            assert_eq!(visibility_with(Some(url), Some(&none_ssh), &gh_never), ("UNKNOWN", SSH_UNPROVEN.to_owned()), "{url}");
+            assert_eq!(visibility_with(Some(url), None, &gh_never), ("UNKNOWN", SSH_UNPROVEN.to_owned()), "{url}");
         }
+        assert_eq!(visibility_with(Some(scp_upper), Some(&plain_22), &ok_gh), ("PRIVATE", String::new()));
+        assert_eq!(visibility_with(Some(ssh_22), Some(&plain_22), &ok_gh), ("PRIVATE", String::new()));
+        assert_eq!(
+            asked.borrow().last().unwrap(),
+            &["-G", "-o", "SendEnv=GIT_PROTOCOL", "-p", "22", "--", concat!("git", "@github.com"), "git-receive-pack '/Org/Repo.git'"]
+                .map(str::to_owned).to_vec()
+        );
         // HTTPS does not invoke ssh_g.
         let ssh_never = |_: &[String]| -> Option<String> { panic!("https must not call ssh_g") };
         assert_eq!(visibility_with(Some("https://github.com/Org/Repo.git"), Some(&ssh_never), &ok_gh), ("PRIVATE", String::new()));

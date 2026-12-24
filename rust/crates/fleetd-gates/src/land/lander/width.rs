@@ -13,10 +13,6 @@ use std::path::{Path, PathBuf};
 pub(crate) const WIDTH_NAME: &str = "train-width.json";
 const WIDTH_VERSION: i64 = 1;
 
-pub(crate) const TRAIN_LOOKBACK: usize = 200;
-
-pub(crate) const BUDGET: &str = "refused:budget";
-
 /// The width one destination's next train composes at, and the trunk base it was measured on.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct HeldWidth {
@@ -135,21 +131,6 @@ impl Lander {
     }
 }
 
-pub(crate) fn budget_caps(rides: &[(usize, &str)], floor: u64, regrow: u64) -> (Vec<Option<u64>>, Option<u64>) {
-    let mut cap: Option<u64> = None;
-    let mut out = Vec::with_capacity(rides.len());
-    for &(width, outcome) in rides {
-        out.push(cap);
-        let w = width as u64;
-        if outcome == BUDGET && w > 0 {
-            cap = Some(w.div_ceil(2).max(floor.max(1)));
-        } else if outcome == "landed" && cap.is_some_and(|c| w >= c) {
-            cap = if regrow == 0 { None } else { cap.map(|c| c.saturating_mul(regrow)) };
-        }
-    }
-    (out, cap)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,30 +155,6 @@ mod tests {
         clear_width(&d);
         assert!(read_width(&d).is_none(), "clear removes the record");
         let _ = std::fs::remove_dir_all(&d);
-    }
-
-    #[test]
-    fn budget_caps_replays_ledger_halve_and_regrow() {
-        use super::BUDGET;
-        let rides: Vec<(usize, &str)> = vec![
-            (27, "refused:push"),
-            (8, "refused:push"),
-            (4, BUDGET),
-            (39, BUDGET),
-            (20, BUDGET),
-            (3, "landed"),
-            (10, "refused:tests"),
-            (10, "landed"),
-        ];
-        let (caps, cap) = budget_caps(&rides, 1, 2);
-        assert_eq!(caps, vec![None, None, None, Some(2), Some(20), Some(10), Some(10), Some(10)]);
-        assert_eq!(cap, Some(20), "a train as wide as the cap fit the hold: it grows by the regrow");
-        // The floor: ceil(9/2) = 5 never under 6.
-        assert_eq!(budget_caps(&[(9, BUDGET)], 6, 2).1, Some(6));
-        // A regrow of 0 lifts the cap at the first landing at its width.
-        assert_eq!(budget_caps(&[(9, BUDGET), (5, "landed")], 1, 0).1, None);
-        // A narrower landing proves nothing of the cap and leaves it.
-        assert_eq!(budget_caps(&[(9, BUDGET), (3, "landed")], 1, 2).1, Some(5));
     }
 
     #[test]

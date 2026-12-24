@@ -31,6 +31,8 @@ pub struct CvSessions {
     seen: BTreeMap<String, f64>,
     sessions: BTreeMap<String, Seen>,
     pub why: Option<String>,
+    /// Why nothing is read at all, while the listing is off: the line the projection answers with.
+    pub off: Option<&'static str>,
 }
 
 pub fn stamp_epoch(value: &Value) -> Option<f64> {
@@ -60,6 +62,7 @@ pub fn seat_of(cwd: &str) -> Option<String> {
 
 impl CvSessions {
     pub fn pass(&mut self, read: Result<Vec<Value>, String>) -> Vec<Seen> {
+        self.off = None;
         let rows = match read {
             Ok(rows) => rows,
             Err(why) => {
@@ -125,7 +128,7 @@ impl CvSessions {
             }
         }
         if out.is_empty() {
-            out.push("no lane session read yet".into());
+            out.push(self.off.unwrap_or("no lane session read yet").into());
         }
         out
     }

@@ -173,6 +173,26 @@ func TestInstallGuardRailReportsRefusingAndAdvisoryDoorsSeparately(t *testing.T)
 	}
 }
 
+func TestInstallGuardApplyReadsAChainedGuardBackArmed(t *testing.T) {
+	var f *guardFixture
+	f, _ = installGuardFixture(t, func([]string, io.Writer) int {
+		f.arm(filepath.Join(f.repo, ".git", guardChainedVenue), f.guard)
+		return 0
+	})
+	tracked := filepath.Join(f.repo, ".githooks")
+	for _, door := range guardDoors {
+		f.put(filepath.Join(tracked, door), "#!/bin/sh\ncommon=\"$(git rev-parse --path-format=absolute --git-common-dir)\"\nfab_chain=\"$common/"+guardChainedVenue+"/"+door+"\"\nif [ -x \"$fab_chain\" ]; then \"$fab_chain\" \"$@\" || exit $?; fi\nexit 0\n", 0o755)
+	}
+	cmd := exec.Command("git", "-C", f.repo, "config", "core.hooksPath", tracked)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	rc, out, errw := runInstallGuard("--apply", "--repo", f.repo)
+	if rc != 0 || !strings.Contains(out, ": armed (") || strings.Contains(errw, "NOT_ARMED after the install") || errw != "" {
+		t.Fatalf("a chained armed guard: rc %d out %s err %s", rc, out, errw)
+	}
+}
+
 // --downgrade-push-tests is fleetd's own named drop (install.rs): the word passes through verbatim on a dry run and an
 // apply, so a leak chain whose kept pre-push still runs push-tests can be armed by name; the dropped hook's preimage and
 // the downgrade log are fleetd's, never this client's.

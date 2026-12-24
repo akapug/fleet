@@ -21,7 +21,13 @@
 //! never a refusal and never a stale answer. The index serves nothing until that first refresh has replayed.
 
 use super::*;
-use rusqlite::MAIN_DB;
+use super::folds::{CommitKey, FileMeta, Kept, RoomHeld, TaskDoc, TaskRev, RefStamp, RepoHeld};
+use super::words::{WORDS_TABLE, Words};
+use super::wordindex::{words_blob_bytes, words_blob_str, row_words, Row as ChatWordRow};
+use fleetd_infra::crypto::sha256;
+use rusqlite::{params, Connection, MAIN_DB};
+use std::time::{Duration, Instant};
+use std::fs::File;
 
 /// The layout of a keep file; bump it when a fold's held state or its encoding changes.
 const KEEP_V: u64 = 1;
@@ -197,7 +203,7 @@ impl KeepKey for CommitKey {
 // ---------------------------------------------------------------- the word index itself
 
 /// A fold's word index as read back: the restored in-memory database and its slots.
-struct KeptWords<K> {
+pub(super) struct KeptWords<K> {
     conn: Connection,
     keys: Vec<K>,
     alive: Vec<bool>,

@@ -27,8 +27,8 @@ pub(crate) struct Line<'a> {
     pub state: &'a str,
     /// Why it needs him, when it does.
     pub stuck: Option<String>,
-    /// For a seat on another computer, when it was last heard from; empty for every other.
-    pub heard: &'a str,
+    /// For a seat on another computer, the computer it runs on and when it was last heard from; empty for every other.
+    pub heard: String,
     /// For a seat at a rest for pace, what it does until when, drawn in place of its state word; empty for every other.
     pub rest: String,
     /// The work under way, or why none is named; the flag says which.
@@ -188,11 +188,11 @@ pub(crate) fn now_rows(lines: &[Line<'_>], now: f64, hand: Hand<'_>) -> String {
     out
 }
 
-/// The state word, with when a seat on another computer was last heard from.
+/// The state word, with the computer a seat on another computer runs on and when it was last heard from.
 fn state_words(l: &Line<'_>) -> String {
     if !l.rest.is_empty() { return l.rest.clone(); }
     if l.heard.is_empty() { return esc(l.state); }
-    format!("{} <small>{}</small>", esc(l.state), esc(l.heard))
+    format!("{} <small>{}</small>", esc(l.state), esc(&l.heard))
 }
 
 /// A line that sums up agents the tab does not list, with a link to them.
@@ -308,7 +308,7 @@ mod tests {
     #[test]
     fn an_unreadable_lane_is_never_drawn_as_empty() {
         let line = Line {
-            seat: "seat-a", face: "", state: "Working", stuck: None, heard: "", rest: String::new(), doing: (String::new(), false),
+            seat: "seat-a", face: "", state: "Working", stuck: None, heard: String::new(), rest: String::new(), doing: (String::new(), false),
             said: &Value::Null, helpers: "0".into(), model: "", last: "1m".into(), held: false, mood: String::new(),
         };
         let unread = serde_json::json!({"name": "dm-seat-a", "not_read": true, "lines": []});

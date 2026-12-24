@@ -1,8 +1,8 @@
-//! Storage, scratch quota, cachecap, and disk housekeeping manager.
+//! The disk cushions a submit is judged by.
 
 use crate::{now_ms, ErrorCode, FabError};
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde::Deserialize;
+use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
@@ -65,15 +65,8 @@ impl CatalogCushion {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ScratchEntry {
-    pub name: String, pub owner: String, pub tier: String, pub bytes: u64, pub last_used_ms: u64,
-    #[serde(flatten, default)] pub extra: BTreeMap<String, Value>,
-}
-
 pub struct StorageManager {
-    scratch_dir: PathBuf, events_path: PathBuf, fab_home: PathBuf, max_scratch_bytes: u64,
-    entries: Mutex<BTreeMap<String, ScratchEntry>>,
+    events_path: PathBuf, fab_home: PathBuf,
     pub disk_probe: Mutex<DiskUsageProbe>,
     pub disk_device: Mutex<DiskDeviceProbe>,
     work_warn_latched: Mutex<bool>,
@@ -82,17 +75,15 @@ pub struct StorageManager {
 }
 
 impl StorageManager {
-    pub fn new(scratch_dir: PathBuf, max_scratch_bytes: u64) -> Result<Self, FabError> {
-        fs::create_dir_all(&scratch_dir)?;
-        let fab_home = scratch_dir.parent().unwrap_or(&scratch_dir).to_path_buf();
+    pub fn new(fab_home: PathBuf) -> Self {
         let events_path = fab_home.join("events.jsonl");
         let disk_probe: DiskUsageProbe = Arc::new(|p: &Path| fleetd_infra::fs::statvfs(p).map(|space| (space.total, space.avail)));
         let disk_device: DiskDeviceProbe = Arc::new(|p| fs::metadata(p).map(|m| m.dev()));
-        Ok(Self { scratch_dir, events_path, fab_home, max_scratch_bytes, entries: Mutex::new(BTreeMap::new()),
-            disk_probe: Mutex::new(disk_probe), disk_device: Mutex::new(disk_device),
-            work_warn_latched: Mutex::new(false), catalog_levels: Mutex::new(BTreeMap::new()) })
+        Self { events_path, fab_home, disk_probe: Mutex::new(disk_probe), disk_device: Mutex::new(disk_device),
+            work_warn_latched: Mutex::new(false), catalog_levels: Mutex::new(BTreeMap::new()) }
     }
 
+    #[cfg(debug_assertions)]
     pub fn work_warn_latched(&self) -> bool { self.work_warn_latched.lock().map(|g| *g).unwrap_or(false) }
 
     fn check_catalog_cushion(&self, probe: impl Fn(&Path) -> Option<(u64, u64)>) -> Result<(), FabError> {
@@ -183,91 +174,5 @@ impl StorageManager {
             return Err(FabError::with_details(ErrorCode::Backpressure, format!("REFUSED BACKPRESSURE: work disk '{path}' is {used_pct}% used ({free_gb} GB free), at or above disk.work_refuse_pct ({refuse_pct}%; set disk.work_refuse_pct=0 or disk.work_path=\"\" to disable)"), json!({ "reason": "work_disk_cushion", "path": path, "used_pct": used_pct, "free_gb": free_gb, "warn_pct": warn_pct, "refuse_pct": refuse_pct, "rollback_setting": "disk.work_refuse_pct" })));
         }
         Ok(())
-    }
-
-    pub fn allocate_scratch(&self, name: &str, owner: &str, tier: &str, bytes: u64) -> Result<Value, FabError> {
-        let dir = crate::confined_child_path(&self.scratch_dir, name)?;
-        let mut guard = self.entries.lock().map_err(|_| FabError::internal("storage lock poisoned"))?;
-        fs::create_dir_all(&dir)?;
-        let entry = ScratchEntry { name: name.to_owned(), owner: owner.to_owned(), tier: tier.to_owned(), bytes, last_used_ms: now_ms(), extra: BTreeMap::new() };
-        guard.insert(name.to_owned(), entry.clone());
-        Ok(json!({ "scratch": entry, "path": dir.to_string_lossy() }))
-    }
-
-    /// Lease a warm target slot under `<scratch_dir>/target/<name>`, pre-creating `<target>/.trim/<name>`.
-    pub fn lease_warm_slot(&self, name: &str, owner: &str, bytes: u64) -> Result<Value, FabError> {
-        let seg = crate::path_segment(name)?.to_owned();
-        let (slot, room) = crate::node_runner::lease_warm_slot(&self.scratch_dir.join("target"), &seg, 0, None)?;
-        let mut guard = self.entries.lock().map_err(|_| FabError::internal("storage lock poisoned"))?;
-        let entry = ScratchEntry { name: seg.clone(), owner: owner.to_owned(), tier: "warm_slot".to_owned(), bytes, last_used_ms: now_ms(), extra: BTreeMap::new() };
-        guard.insert(seg, entry.clone());
-        Ok(json!({ "scratch": entry, "path": slot.to_string_lossy(), "trim_room": room.to_string_lossy() }))
-    }
-
-    pub fn disk_status(&self) -> Result<Value, FabError> {
-        let guard = self.entries.lock().map_err(|_| FabError::internal("storage lock poisoned"))?;
-        let used_bytes: u64 = guard.values().fold(0u64, |acc, e| acc.saturating_add(e.bytes));
-        Ok(json!({ "scratch_dir": self.scratch_dir.to_string_lossy(), "max_scratch_bytes": self.max_scratch_bytes, "used_bytes": used_bytes, "entry_count": guard.len(), "entries": guard.values().collect::<Vec<_>>(), "work_disk_warn_latched": self.work_warn_latched() }))
-    }
-
-    /// Enforce cachecap by evicting LRU scratch entries and sweeping orphaned warm-slot trim rooms.
-    // writes: fleet's own
-    pub fn run_cachecap(&self, target_bytes: Option<u64>) -> Result<Value, FabError> {
-        let cap = target_bytes.unwrap_or(self.max_scratch_bytes);
-        let mut guard = self.entries.lock().map_err(|_| FabError::internal("storage lock poisoned"))?;
-        let mut used: u128 = guard.values().map(|e| u128::from(e.bytes)).sum();
-        let mut evicted = Vec::new();
-        while used > u128::from(cap) {
-            let Some((name, bytes)) = guard.iter().min_by_key(|(_, v)| v.last_used_ms).map(|(k, v)| (k.clone(), v.bytes)) else { break };
-            guard.remove(&name);
-            if let Ok(seg) = crate::path_segment(&name) {
-                if let Some(safe_path) = crate::confined_existing_path(&self.scratch_dir, &self.scratch_dir.join(seg)) { let _ = fs::remove_dir_all(safe_path); }
-            }
-            used = used.saturating_sub(u128::from(bytes));
-            evicted.push(name);
-        }
-        let used_bytes = u64::try_from(used).unwrap_or(u64::MAX);
-        let swept_trim_rooms = crate::node_runner::sweep_orphan_trim_rooms(&self.scratch_dir.join("target"))?;
-        Ok(json!({ "cap_bytes": cap, "used_bytes": used_bytes, "evicted": evicted, "swept_trim_rooms": swept_trim_rooms }))
-    }
-}
-
-#[cfg(test)]
-mod hardening_tests {
-    use super::*;
-
-    struct TempDir(PathBuf);
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[test]
-    fn disk_status_and_cachecap_handle_u64_sum_overflow() {
-        let dir = std::env::temp_dir().join(format!("fab-storage-hardening-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp dir");
-        let tmp = TempDir(dir);
-        let sm = StorageManager::new(tmp.0.join("scratch"), 100).expect("StorageManager::new");
-        sm.allocate_scratch("slot_a", "owner", "fast", u64::MAX).expect("alloc a");
-        sm.allocate_scratch("slot_b", "owner", "fast", u64::MAX).expect("alloc b");
-
-        let status = sm.disk_status().expect("disk_status");
-        assert_eq!(status["used_bytes"], json!(u64::MAX));
-
-        let cap = sm.run_cachecap(Some(100)).expect("run_cachecap");
-        assert_eq!(cap["used_bytes"], json!(0));
-        let evicted = cap["evicted"].as_array().expect("evicted array");
-        assert_eq!(evicted.len(), 2);
-    }
-}
-
-fleetd_infra::heap_size!(ScratchEntry; name, owner, tier, extra);
-
-impl StorageManager {
-    /// The scratch entries, one per scratch dir held, bounded by the scratch byte budget.
-    pub fn census(&self) -> fleetd_infra::heap::Reading {
-        fleetd_infra::heap::Reading::new("fab.storage.entries", "storage.rs:StorageManager::entries", "fab max_scratch_bytes").read(&self.entries, |r, entries| r.of(entries.len(), entries))
     }
 }

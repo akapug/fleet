@@ -260,7 +260,12 @@ pub fn forecast(rows: &[Row], sizes: &BTreeMap<String, f64>, rate: Option<f64>, 
     let room0: BTreeMap<String, f64> = ordered.iter().map(|(m, w)| (key(m), size[&key(m)] * room(w))).collect();
     let deadline0: BTreeMap<String, f64> =
         ordered.iter().map(|(m, w)| (key(m), reset_of(w).unwrap_or(f64::INFINITY))).collect();
+    // A row under somebody's word (publisher/holds.rs): drawn by nobody before its `from`, and after every other account
+    // until its `last_until`. A row naming neither is drawn by its reset alone.
+    let ruled: BTreeMap<String, (f64, f64)> = ordered.iter()
+        .map(|(m, _)| (key(m), (n(&m["from"]).unwrap_or(0.0), n(&m["last_until"]).unwrap_or(0.0)))).collect();
     let mut at_steps: Vec<f64> = steps.iter().filter_map(|s| n(&s["at"])).collect();
+    at_steps.extend(ruled.values().flat_map(|r| [r.0, r.1]).filter(|t| *t > now && last.is_some_and(|l| *t < l)));
     at_steps.sort_by(f64::total_cmp);
     at_steps.dedup();
     let walk = |r: f64, full: bool| {
@@ -269,7 +274,7 @@ pub fn forecast(rows: &[Row], sizes: &BTreeMap<String, f64>, rate: Option<f64>, 
         let (mut dry, mut breach, mut strand) = (None::<(f64, f64, String)>, None::<f64>, BTreeMap::new());
         for &t in &at_steps {
             let mut need = r * (t - at) / HOUR;
-            let left = room_of.values().sum::<f64>() + credit_left;
+            let left = room_of.iter().filter(|(k, _)| ruled[*k].0 <= at).fold(0.0, |sum, (_, v)| sum + v) + credit_left;
             if r > 0.0 && need > left && dry.is_none() {
                 let mut names: Vec<&String> = room_of.keys().filter(|k| deadline[*k] == t).map(|k| &label[k]).collect();
                 names.sort();
@@ -281,8 +286,9 @@ pub fn forecast(rows: &[Row], sizes: &BTreeMap<String, f64>, rate: Option<f64>, 
             if r > 0.0 && left - need < reserve && breach.is_none() {
                 breach = Some(at + (left - reserve).max(0.0) / r * HOUR);
             }
-            let mut order: Vec<String> = room_of.keys().cloned().collect();
+            let mut order: Vec<String> = room_of.keys().filter(|k| ruled[*k].0 <= at).cloned().collect();
             order.sort_by(|a, b| (Some(a.as_str()) != first).cmp(&(Some(b.as_str()) != first))
+                .then((at < ruled[a].1).cmp(&(at < ruled[b].1)))
                 .then(deadline[a].total_cmp(&deadline[b])).then_with(|| a.cmp(b)));
             for k in order {
                 let take = need.min(room_of[&k]);

@@ -716,14 +716,14 @@ fn reconcile_room(
         rows = fleetd_chat::rows::read_checked(store, &invited_room).rows.clone();
     }
 
-    if st.auto_meld.prior_asks && !rows.iter().any(|r| row_text(r).contains("PRIOR ASKS")) {
+    if let Some(cv) = prior_asks_cv(st)?.filter(|_| !rows.iter().any(|r| row_text(r).contains("PRIOR ASKS"))) {
         let epoch_str = fleetd_chat::meld::seed_epoch(&rows)
             .map(|e| e.to_string())
             .unwrap_or_else(|| "None".to_owned());
         let mention: String = peers.iter().map(|p| format!("@{p} ")).collect();
         let prior = collect_prior_asks_with(
             current,
-            &st.auto_meld.cv_exe,
+            &cv,
             &mut run_cv_cmd,
             Duration::from_secs(st.auto_meld.prior_asks_timeout_s),
             Duration::from_secs(st.auto_meld.prior_asks_budget_s),
@@ -741,6 +741,22 @@ fn reconcile_room(
 
     drop(room_lock);
     Ok(())
+}
+
+/// The cv that `PRIOR ASKS` asks, or None: the recall is switched off, or there is no cv here and the meld opens without
+/// it, said once. A set path that does not run fails the reconcile, loud.
+fn prior_asks_cv(st: &Settings) -> Result<Option<String>, String> {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    if !st.auto_meld.prior_asks {
+        return Ok(None);
+    }
+    match fleetd_infra::cv::cv_here(&st.auto_meld.cv_exe) {
+        Ok(read) => read.map(Some),
+        Err(_) => {
+            SAID.call_once(|| eprintln!("auto-meld: {}, melds open without PRIOR ASKS", fleetd_infra::cv::NO_CV_HERE));
+            Ok(None)
+        }
+    }
 }
 
 fn confirm_native(t: &Tasks, rid: &str, room: &str, comment: &str) -> Result<(), String> {

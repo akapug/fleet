@@ -305,6 +305,16 @@
       "max": 65536,
       "doc": "the UTF-8 bytes of a row the delivery line carries when the row is an [ACT] ask addressed to the seat it is delivered to; every other row keeps the 200-byte delivery clip (names.MAX_BYTES). A cut still names the read that prints it whole. 200 restores the old clip for asks"
     },
+    "chat.owner_row_bytes": {
+      "type": "int",
+      "default": 8192,
+      "min": 200,
+      "max": 65536,
+      "authority": {
+        "steers_nothing": "a UTF-8 byte bound on how much of a proven console owner row a wake or boundary delivery line carries; it grants, admits and refuses no act"
+      },
+      "doc": "the UTF-8 bytes of a proven console owner row (ownerproof::typed_record, attributed in the owner record) that a wake line, tool-boundary delivery, doorbell headline, or Monitor truncation recovery carries whole (fleetd-chat wake.rs owner_row_bytes, doorbell.rs headline, ownerproof.rs wake_whole); every other sender and any unproven owner row keeps the 200-byte delivery clip (names.MAX_BYTES). A cut still names the read that prints it whole. 200 restores the old 200-byte clip."
+    },
     "chat.ack_done_needs_evidence": {
       "type": "bool",
       "default": true,

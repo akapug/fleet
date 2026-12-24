@@ -8,7 +8,6 @@ mod census_row;
 pub mod afterloss;
 pub mod bnw;
 pub mod clock;
-pub mod conflict;
 pub mod dead_trigger;
 pub mod desktop_wake;
 pub mod flips;
@@ -23,6 +22,7 @@ pub mod lanecap_sample;
 pub mod loops;
 pub mod ops_passes;
 pub mod outbound;
+pub mod panehost;
 pub mod precompute;
 pub mod pressure;
 pub mod q;
@@ -78,6 +78,8 @@ pub struct Bones {
     pulse_mood: Arc<Mutex<Option<loops::SeatClause>>>,
     /// Why a seat cannot answer now (duty 2's rest, archive and roster), bound via `bind_away`: whom a duty asks (holder.rs).
     away: Arc<Mutex<Option<holder::Away>>>,
+    /// Keyed DM door for `retro-complete` breach pages (`bind_retro_tell`), bound by the front.
+    retro_tell: Arc<Mutex<Option<bnw::Tell>>>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
@@ -105,11 +107,17 @@ impl Bones {
 
     /// `compose` with the process environment read through `env`.
     pub fn compose_in(state_root: &Path, env: &dyn Fn(&str) -> Option<String>) -> Result<Bones, String> {
-        Bones::build(state_root, env, false, true)
+        Bones::build(state_root, env, false, true, None)
+    }
+
+    /// `start` for the front with `retro-complete`'s paging door already bound before the clock starts
+    /// (zero race even when `held` is false or `bones.hold_runs_until_serving` is off).
+    pub fn start_with_retro_tell(state_root: &Path, held: bool, retro_tell: bnw::Tell) -> Result<Bones, String> {
+        Bones::build(state_root, &|k: &str| std::env::var(k).ok(), held, false, Some(retro_tell))
     }
 
     fn start_with(state_root: &Path, env: &dyn Fn(&str) -> Option<String>, held: bool) -> Result<Bones, String> {
-        Bones::build(state_root, env, held, false)
+        Bones::build(state_root, env, held, false, None)
     }
 
     /// The one build behind `start*` and `compose*`: `muted` books the shared half with no clock thread (clock::compose);
@@ -119,6 +127,7 @@ impl Bones {
         env: &dyn Fn(&str) -> Option<String>,
         held: bool,
         muted: bool,
+        retro_tell: Option<bnw::Tell>,
     ) -> Result<Bones, String> {
         let settings = settings::Settings::load(state_root)?;
         let held = held && settings.hold_runs_until_serving;
@@ -201,6 +210,7 @@ impl Bones {
             measured: Arc::new(Mutex::new(None)),
             pulse_mood: Arc::new(Mutex::new(None)),
             away: Arc::default(),
+            retro_tell: Arc::new(Mutex::new(retro_tell)),
             thread: Mutex::new(thread),
         };
         tails::mount(&bones, fold.as_ref(), healing.as_ref(), fab.as_deref(), machine.as_deref(), &reader_settings)?;
@@ -242,6 +252,16 @@ impl Bones {
     /// Bind duty 2's answer to why a seat cannot answer now; unbound, every named seat is asked.
     pub fn bind_away(&self, away: holder::Away) {
         *hold(&self.away) = Some(away);
+    }
+
+    /// Bind the keyed DM door used when a `retro-complete/<id>` duty breaches without a close row.
+    pub fn bind_retro_tell(&self, tell: bnw::Tell) {
+        *hold(&self.retro_tell) = Some(tell);
+    }
+
+    /// Shared live cell for `retro-complete`'s paging door so `mount_retro` sees bindings made after start.
+    pub(crate) fn retro_tell_cell(&self) -> Arc<Mutex<Option<bnw::Tell>>> {
+        Arc::clone(&self.retro_tell)
     }
 
     /// Whom a duty asks, over this kernel's settings file and the `bind_away` answer, each read at the ask.

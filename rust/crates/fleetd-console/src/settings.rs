@@ -84,7 +84,7 @@ impl Default for PageBudgets {
     fn default() -> Self {
         Self {
             bytes: btree(&[
-                ("*", 65_536), ("chat", 114_688), ("seats", 81_920), ("utilization", 131_072), ("features", 131_072),
+                ("*", 65_536), ("chat", 114_688), ("seats", 81_920), ("features", 131_072),
                 ("whispers", 524_288), ("sensors", 98_304), ("roster", 262_144), ("nodes", 393_216),
             ]),
             script_bytes: btree(&[
@@ -181,7 +181,6 @@ settings_struct! {
         quota_ttl_s: f64 = 60.0,
         vitals_ttl_s: f64 = 60.0,
         fabd_ttl_s: f64 = 15.0,
-        utilization_ttl_s: u64 = 30,
         slice_turns_shown: usize = 20,
         skill_homes: Vec<String> = owned(DEFAULT_SKILL_HOMES),
         /// `console.node_history_dir`: where example-project's node-history writes history.json and history.html (/node-history).
@@ -422,7 +421,6 @@ impl ConsoleSettings {
             "quota" => self.quota_ttl_s,
             "drives" => self.vitals_ttl_s,
             "nodes" => self.fabd_ttl_s,
-            "utilization" => self.utilization_ttl_s as f64,
             "sessions" => self.sessions_ttl_s,
             "work" => self.work_ttl_s,
             "models" => self.models_ttl_s,
@@ -433,8 +431,7 @@ impl ConsoleSettings {
             "plan" | "big-asks" => self.plan_ttl_s,
             "map" => self.map_ttl_s,
             "loop" | "trace" => self.loop_ttl_s,
-            "whispers" | "sensors" | "progress" | "activity" | "pulse" | "fire" | "experts" | "rainbow-compact" => self.refresh_s as f64,
-            k if k == crate::console_board::ALIAS_PAGE.key => self.refresh_s as f64,
+            "whispers" | "sensors" | "activity" | "pulse" | "fire" | "experts" | "rainbow-compact" => self.refresh_s as f64,
             _ => 0.0,
         }
     }
@@ -561,7 +558,6 @@ impl ConsoleSettings {
         ov_u64_between(map, WINDOW_TTL, 0, 2_592_000, &mut self.window_ttl_s);
         ov_u64_between(map, "console.window_request_s", 1, 600, &mut self.window_request_s);
         ov_usize_between(map, "console.tray_max", 1, 64, &mut self.tray_max);
-        ov_u64_between(map, "console.utilization_ttl_s", 1, 3_600, &mut self.utilization_ttl_s);
         ov_f64_between(map, "console.vitals_ttl_s", 0.0, 3_600.0, &mut self.vitals_ttl_s);
         ov_usize_between(map, "console.work_rows_shown", 1, 10_000, &mut self.work_rows_shown);
         ov_f64_between(map, "console.work_ttl_s", 0.0, 3_600.0, &mut self.work_ttl_s);
@@ -675,15 +671,14 @@ mod tests {
     #[test]
     fn activity_and_progress_pages_use_refresh_ttl_and_gauge_hold() {
         let settings = ConsoleSettings::default();
-        for key in ["activity", "progress", crate::console_board::ALIAS_PAGE.key] {
-            assert_eq!(settings.page_ttl_s(key), settings.refresh_s as f64, "{key}");
-            assert!(settings.page_ttl_s(key) > 0.0, "{key}");
-            assert_eq!(
-                settings.effective_ttl_s(key, true),
-                settings.gauge_refresh_after_s,
-                "{key} gauge hold"
-            );
-        }
+        let key = "activity";
+        assert_eq!(settings.page_ttl_s(key), settings.refresh_s as f64, "{key}");
+        assert!(settings.page_ttl_s(key) > 0.0, "{key}");
+        assert_eq!(
+            settings.effective_ttl_s(key, true),
+            settings.gauge_refresh_after_s,
+            "{key} gauge hold"
+        );
     }
 
     #[test]

@@ -11,6 +11,7 @@ pub mod needs;
 pub mod rise;
 pub mod runway;
 pub mod stall;
+pub mod toolcall;
 pub mod view;
 pub mod wake;
 pub mod watch;

@@ -299,6 +299,15 @@ pub fn fork_settings(author: Option<&str>, allowed: &[String]) -> Result<String,
     Ok(doc.to_string())
 }
 
+/// Claude Code as the experts start it: the resident's environment minus the seat and key names, with the words a seat's own
+/// start gives it (duty/start.rs): no telemetry, its flags from the home's cache.
+pub(crate) fn claude_command(exe: &str) -> Command {
+    let mut cmd = Command::new(exe);
+    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null").env_remove("FLEET_CHAT_NAME").env_remove("FLEETD_KEY_FILE")
+        .envs([("DISABLE_TELEMETRY", "1"), ("CLAUDE_CODE_GB_DISK_CACHE_WHEN_TELEMETRY_OFF", "1"), ("DO_NOT_TRACK", "1")]);
+    cmd
+}
+
 /// How one fork runs: the Claude Code program, the config home and cwd it runs in, the flags the live session was started
 /// with, the tools it may run, the model it asks and its deadline.
 #[derive(Debug, Clone)]
@@ -521,8 +530,8 @@ pub fn ask(transcript: &Path, sid: &str, question: &str, run: &Run, copy_id: &st
     }
     drop((dest, author));
 
-    let mut cmd = Command::new(&run.claude_exe);
-    cmd.args(run.args(copy_id)).env("GIT_CONFIG_GLOBAL", "/dev/null").env_remove("FLEET_CHAT_NAME").env_remove("FLEETD_KEY_FILE");
+    let mut cmd = claude_command(&run.claude_exe);
+    cmd.args(run.args(copy_id));
     if let Some(home) = &run.config_home {
         crate::sessions_catalog::pin_claude_home(&mut cmd, home);
     }
@@ -666,6 +675,7 @@ fn run_to_first_answer(cmd: &mut Command, stdin: &[u8], timeout: Duration) -> st
     use std::process::Stdio;
     let deadline = Instant::now().checked_add(timeout).ok_or_else(|| std::io::Error::other("unrepresentable fork deadline"))?;
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
+    fleetd_infra::nofile::restore_in_child(cmd);
     let mut child = cmd.spawn()?;
     let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
     let mut stdout = child.stdout.take().ok_or_else(|| std::io::Error::other("no stdout pipe"))?;
@@ -676,17 +686,21 @@ fn run_to_first_answer(cmd: &mut Command, stdin: &[u8], timeout: Duration) -> st
         let _ = pipe_in.write_all(&question);
     });
     let err_reader = std::thread::spawn(move || {
-        let mut err = Vec::new();
-        let _ = stderr.read_to_end(&mut err);
-        err
+        fleetd_infra::dutyio::fold("expert-fork-err", || {
+            let mut err = Vec::new();
+            let _ = stderr.read_to_end(&mut err);
+            err
+        })
     });
     let out_reader = std::thread::spawn(move || {
-        let mut buf = [0u8; 16 << 10];
-        while let Ok(n) = stdout.read(&mut buf) {
-            if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
-                break;
+        fleetd_infra::dutyio::fold("expert-fork-out", || {
+            let mut buf = [0u8; 16 << 10];
+            while let Ok(n) = stdout.read(&mut buf) {
+                if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                    break;
+                }
             }
-        }
+        })
     });
     let (mut out, mut scan, mut answered, mut expired) = (Vec::new(), AnswerScan::default(), false, false);
     loop {
@@ -839,6 +853,13 @@ fn read_stream(out: &[u8]) -> (Option<String>, Option<String>, Value, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// danger: reached-people: a question to an expert ran Claude Code with its telemetry on.
+    #[test]
+    fn claude_code_starts_with_its_telemetry_off() {
+        let done = claude_command("/bin/sh").args(["-c", "echo $DISABLE_TELEMETRY$DO_NOT_TRACK$CLAUDE_CODE_GB_DISK_CACHE_WHEN_TELEMETRY_OFF"]).output().unwrap();
+        assert_eq!(done.stdout, b"111\n");
+    }
 
     fn rec(ts: &str, model: &str, made_1h: i64, made_5m: i64) -> String {
         json!({"type": "assistant", "timestamp": ts, "cwd": "/w", "message": {"model": model, "usage": {"input_tokens": 2, "cache_read_input_tokens": 1000, "cache_creation_input_tokens": made_1h + made_5m,

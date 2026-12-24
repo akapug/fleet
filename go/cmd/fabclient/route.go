@@ -71,7 +71,7 @@ func testFlagTakesValue(flag string) bool {
 	switch flag {
 	case "--client-root", "--repo", "--ref", "--tree", "--project", "--repo-id", "--fabd-repo",
 		"--kind", "--suite", "--cores", "--cores-max", "--cores-exact", "--exact", "--slots", "--memory-gb", "--scratch-gb", "--wall-min",
-		"--input", "--artifact", "--hub-port", "--require", "--serves", "--host", "--exclude-host", "--role", "--strict",
+		"--input", "--artifact", "--hub-port", "--require", "--serves", "--send", "--host", "--exclude-host", "--role", "--strict",
 		"--executor", "--isolated-network", "--isolated-toolchain", "--supersede-key", "--key",
 		"--priority", "--min-core-speed", "--compiler-use",
 		"--again", "--job-id", "--control", "--rerun-since", "--state":

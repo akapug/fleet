@@ -423,14 +423,11 @@ fn read_seat_snap_cached(path: &Path, name: &str) -> Option<(String, SeatSnap)> 
 
 fn sidecars(global: &Path, state_root: &Path) -> Vec<(String, String, PathBuf)> {
     let mut seats: BTreeMap<String, SeatSnap> = BTreeMap::new();
-    for dir in [global.join("seats"), state_root.join("seats")] {
-        let Ok(rd) = fs::read_dir(&dir) else { continue };
-        for entry in rd.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') || !name.ends_with(".json") { continue; }
-            let Some((seat, snap)) = read_seat_snap_cached(&entry.path(), &name) else { continue };
-            seats.insert(seat, snap);
-        }
+    for entry in fs::read_dir(state_root.join("seats")).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || !name.ends_with(".json") { continue; }
+        let Some((seat, snap)) = read_seat_snap_cached(&entry.path(), &name) else { continue };
+        seats.insert(seat, snap);
     }
     let seats_root = global.join("seats");
     let mut by_dir: HashMap<PathBuf, (String, String, PathBuf, bool)> = HashMap::new();
@@ -820,11 +817,11 @@ mod tests {
         let _ = fs::remove_dir_all(&global);
         let state = global.join("state");
         fs::create_dir_all(global.join("seats/.hidden-ok")).unwrap();
-        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(state.join("seats")).unwrap();
         fs::write(global.join("config.yaml"), "port: 1\n").unwrap();
         fs::write(global.join("seats/.hidden-ok/config.yaml"), "port: 1\n").unwrap();
-        fs::write(global.join("seats/up.json"), r#"{"seat": "..", "harness": "claude-proxy"}"#).unwrap();
-        fs::write(global.join("seats/ok.json"), r#"{"seat": ".hidden-ok", "harness": "claude-proxy"}"#).unwrap();
+        fs::write(state.join("seats/up.json"), r#"{"seat": "..", "harness": "claude-proxy"}"#).unwrap();
+        fs::write(state.join("seats/ok.json"), r#"{"seat": ".hidden-ok", "harness": "claude-proxy"}"#).unwrap();
         let got: Vec<String> = sidecars(&global, &state).into_iter().map(|(_, seat, _)| seat).collect();
         let _ = fs::remove_dir_all(&global);
         assert_eq!(got, vec![".hidden-ok".to_owned()]);
@@ -1607,5 +1604,30 @@ mod tests {
             final_len <= SEAT_CACHE_MAX,
             "proxyusage.seen grew past cap ({SEAT_CACHE_MAX}): got {final_len}"
         );
+    }
+}
+
+#[cfg(test)]
+mod live_register_tests {
+    use super::*;
+
+    #[test]
+    fn a_proxy_sidecar_is_named_by_the_live_register_and_no_frozen_record() {
+        let global = std::env::temp_dir().join(format!("frozen-records-usage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&global);
+        let (live, old) = (global.join("fleetd-front/seats"), global.join("seats"));
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::create_dir_all(&old).unwrap();
+        let folder = |name: &str| {
+            let dir = global.join("seats").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("config.yaml"), "port: 1\n").unwrap();
+        };
+        for name in ["livealone", "frozenalone"] { folder(name); }
+        std::fs::write(live.join("livealone.json"), r#"{"seat":"livealone","harness":"claude-proxy"}"#).unwrap();
+        std::fs::write(old.join("frozenalone.json"), r#"{"seat":"frozenalone","harness":"claude-proxy","session":"other"}"#).unwrap();
+        let seats: Vec<String> = sidecars(&global, &global.join("fleetd-front")).into_iter().map(|(_, seat, _)| seat).collect();
+        assert_eq!(seats, ["livealone"]);
+        let _ = std::fs::remove_dir_all(&global);
     }
 }

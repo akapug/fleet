@@ -126,6 +126,12 @@ pub fn children_of(pid: u32) -> Vec<u32> {
     direct_children(Path::new("/proc"), pid)
 }
 
+/// Snapshot only this parent's children (`proc_listchildpids`). Verify parentage and identity before acting on a PID.
+#[cfg(target_os = "macos")]
+pub fn children_of(pid: u32) -> Vec<u32> {
+    direct_children_macos(pid)
+}
+
 /// Direct children the kernel still lists under this process (`/proc/<pid>/task/<tid>/children`).
 fn direct_children(proc_root: &Path, pid: u32) -> Vec<u32> {
     let mut kids = Vec::new();
@@ -958,6 +964,7 @@ pub fn spawn_new_session(cmd: &mut Command) -> io::Result<Child> {
         // SAFETY: `libc::setsid()` is async-signal-safe and takes no pointers or shared state.
         unsafe {
             cmd.pre_exec(|| {
+                crate::nofile::restore_current_process_after_fork();
                 if libc::setsid() == -1 {
                     return Err(io::Error::last_os_error());
                 }
@@ -1460,6 +1467,7 @@ mod macos_proc {
 
     struct MacOsFdVnode {
         mode: u16,
+        openflags: u32,
         path: String,
     }
 
@@ -1897,6 +1905,7 @@ mod macos_proc {
         }
         Ok(MacOsFdVnode {
             mode: info.pvip.vip_vi.vi_stat.vst_mode,
+            openflags: info._pfi.fi_openflags,
             path: c_char_grid_to_string(&info.pvip.vip_path),
         })
     }
@@ -1969,19 +1978,24 @@ mod macos_proc {
 
     /// Resolve the filesystem path of one open vnode file descriptor on macOS.
     pub fn macos_fd_vnode_path(pid: u32, fd: i32) -> io::Result<String> {
+        macos_fd_vnode_path_and_flags(pid, fd).map(|(path, _)| path)
+    }
+
+    /// Resolve the filesystem path and `fi_openflags` (`O_ACCMODE` etc.) of one open vnode descriptor on macOS.
+    pub fn macos_fd_vnode_path_and_flags(pid: u32, fd: i32) -> io::Result<(String, u32)> {
         let vnode = macos_fd_vnode(pid, fd)?;
         if vnode.path.is_empty() {
             return Err(io::Error::new(io::ErrorKind::NotFound, "vnode has no path"));
         }
-        Ok(vnode.path)
+        Ok((vnode.path, vnode.openflags))
     }
 }
 
 #[cfg(target_os = "macos")]
 pub use macos_proc::{
     macos_bsdinfo, macos_cwd, macos_fd_kind, macos_fd_link, macos_fd_vnode_path,
-    macos_list_all_pids, macos_list_pids_for_uid, macos_pid_exists, macos_pidpath,
-    macos_procargs2, macos_vnode_fds, MacOsFdKind, MacOsProcInfo,
+    macos_fd_vnode_path_and_flags, macos_list_all_pids, macos_list_pids_for_uid, macos_pid_exists,
+    macos_pidpath, macos_procargs2, macos_vnode_fds, MacOsFdKind, MacOsProcInfo,
 };
 
 /// uname(2): this machine's (node name, system name, release); None when the call fails.

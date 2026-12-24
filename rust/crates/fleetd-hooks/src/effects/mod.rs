@@ -252,7 +252,6 @@ pub enum EffectError {
     UnknownArg { op: String, arg: String },
     MissingArg { op: String, arg: String },
     InvalidArgType { op: String, arg: String, expected: Arg },
-    UndeclaredByRule { op: String },
 }
 
 impl fmt::Display for EffectError {
@@ -267,9 +266,6 @@ impl fmt::Display for EffectError {
             Self::MissingArg { op, arg } => write!(f, "{op}.args is missing required key {arg:?}"),
             Self::InvalidArgType { op, arg, expected } => {
                 write!(f, "{op}.args.{arg} does not match expected type {expected:?}")
-            }
-            Self::UndeclaredByRule { op } => {
-                write!(f, "rule emitted effect {op:?} not declared in its descriptor")
             }
         }
     }
@@ -372,22 +368,6 @@ fn arg_matches(kind: Arg, val: &Value) -> bool {
         (Arg::Json, _) => true,
         _ => false,
     }
-}
-
-/// Validate a rule's emitted effects against both [`DECLARED_EFFECTS`] and `descriptor_effects`.
-pub fn validate_for_rule(
-    effects: &[HostEffect],
-    descriptor_effects: &[String],
-) -> Result<Vec<ValidatedEffect>, EffectError> {
-    let mut out = Vec::with_capacity(effects.len());
-    for effect in effects {
-        let validated = ValidatedEffect::from_host_effect(effect)?;
-        if !descriptor_effects.iter().any(|name| name == &validated.op) {
-            return Err(EffectError::UndeclaredByRule { op: validated.op });
-        }
-        out.push(validated);
-    }
-    Ok(out)
 }
 
 /// Whether a verdict is a rule's deferral (`not_moved:` reason).

@@ -1,4 +1,4 @@
-//! One thread per admitted connection, call-pool and wait-pool limits from caller settings,
+//! One thread per admitted connection (kept for the next one where the caller asks), call-pool and wait-pool limits from caller settings,
 //! the kernel's word on who dialled (SO_PEERCRED) read on every connection before anything else,
 //! deep socket paths past `sun_path` through `/proc/self/fd`, abandoned-socket cleanup,
 //! `0600` socket permissions, a poll(2)-paced accept loop that never sets the listening socket's
@@ -7,6 +7,7 @@
 
 use crate::peer::{effective_uid, peer_credentials};
 
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fs;
 use std::io;
@@ -259,6 +260,8 @@ pub struct Acceptor {
     turned: OnceLock<TurnHook>,
     /// Admitted calls that ran to their end in the call pool since the acceptor was made: the call pool's progress.
     finished: AtomicU64,
+    /// How many threads whose connection ended wait for the next one ([`Acceptor::keep_threads`]).
+    kept_threads: AtomicUsize,
     /// True once [`Acceptor::spawn_holding`] lent this listener to a child process, so [`Drop`] never shuts it down.
     handed: AtomicBool,
 }
@@ -279,6 +282,65 @@ impl Drop for Looping<'_> {
         let (running, left) = self.0;
         *running.lock().unwrap_or_else(|e| e.into_inner()) = false;
         left.notify_all();
+    }
+}
+
+/// How long a kept thread waits for its next connection before it ends.
+const KEPT_THREAD_IDLE: Duration = Duration::from_secs(10);
+
+type Call = (Arc<AdmissionSlot>, UnixStream);
+
+/// The threads of one accept loop that wait for their next connection. `calls` never holds more than `waiting`, so a
+/// connection handed over always has a waiting thread, and none ever stands behind a call that runs.
+#[derive(Default)]
+struct Kept {
+    waiting: usize,
+    calls: VecDeque<Call>,
+    closed: bool,
+}
+
+#[derive(Default)]
+struct KeptThreads(Mutex<Kept>, Condvar);
+
+impl KeptThreads {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Kept> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Give `call` to a waiting thread, or back when none is free for it.
+    fn hand(&self, call: Call) -> Option<Call> {
+        let mut kept = self.lock();
+        if kept.waiting <= kept.calls.len() {
+            return Some(call);
+        }
+        kept.calls.push_back(call);
+        self.1.notify_one();
+        None
+    }
+
+    /// The next connection for a thread whose last one ended; None ends the thread.
+    fn next(&self, most: usize) -> Option<Call> {
+        let mut kept = self.lock();
+        if kept.closed || kept.waiting >= most {
+            return None;
+        }
+        kept.waiting += 1;
+        let (mut kept, _) = self
+            .1
+            .wait_timeout_while(kept, KEPT_THREAD_IDLE, |k| k.calls.is_empty() && !k.closed)
+            .unwrap_or_else(|e| e.into_inner());
+        kept.waiting -= 1;
+        kept.calls.pop_front()
+    }
+}
+
+/// Ends the waiting threads on every way `serve_draining` returns: they hold the handler, and with it the service.
+struct Close(Arc<KeptThreads>);
+
+impl Drop for Close {
+    fn drop(&mut self) {
+        self.0.lock().closed = true;
+        self.0 .1.notify_all();
     }
 }
 
@@ -311,6 +373,7 @@ impl Acceptor {
             looping: (Mutex::new(false), Condvar::new()),
             turned: OnceLock::new(),
             finished: AtomicU64::new(0),
+            kept_threads: AtomicUsize::new(0),
             handed: AtomicBool::new(false),
         })
     }
@@ -323,6 +386,12 @@ impl Acceptor {
     /// already set.
     pub fn on_turn(&self, turn: impl Fn(&Acceptor) + Send + Sync + 'static) -> bool {
         self.turned.set(Box::new(turn)).is_ok()
+    }
+
+    /// Let up to `most` threads whose connection ended wait a few seconds for the next one, so a steady stream of short
+    /// calls starts no thread each. Only for a handler that leaves nothing in thread-local state. Set it before serving.
+    pub fn keep_threads(&self, most: usize) {
+        self.kept_threads.store(most, Ordering::SeqCst);
     }
 
     /// Every admitted call's place is taken: the next dial is handed to `full`, not to a call.
@@ -371,6 +440,10 @@ impl Acceptor {
         let handle = Arc::new(handle);
         *self.looping.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
         let _looping = Looping(&self.looping);
+        let most = self.kept_threads.load(Ordering::SeqCst);
+        let kept = Arc::new(KeptThreads::default());
+        let _close = Close(Arc::clone(&kept));
+        let mut last_emfile_log: Option<Instant> = None;
         loop {
             if self.closing.load(Ordering::SeqCst) {
                 break;
@@ -391,7 +464,10 @@ impl Acceptor {
                 break;
             }
             let stream = match self.listener.accept() {
-                Ok((stream, _)) => stream,
+                Ok((stream, _)) => {
+                    last_emfile_log = None;
+                    stream
+                }
                 // Another holder of the shared socket took the dial first, or a signal: wait for the next.
                 Err(e)
                     if matches!(
@@ -401,8 +477,17 @@ impl Acceptor {
                 {
                     continue
                 }
+                Err(e) if crate::nofile::is_fd_exhausted(&e) => {
+                    if last_emfile_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
+                        eprintln!("{}", crate::nofile::format_accept_emfile(&self.limits.thread_name, &e));
+                        last_emfile_log = Some(Instant::now());
+                    }
+                    std::thread::sleep(self.tick().max(Duration::from_millis(50)));
+                    continue;
+                }
                 Err(e) => {
                     eprintln!("{}: accept: {e}", self.limits.thread_name);
+                    std::thread::sleep(self.tick());
                     continue;
                 }
             };
@@ -428,11 +513,20 @@ impl Acceptor {
                 park_state: AtomicU8::new(PARK_ACTIVE),
                 peer,
             });
-            let cb = Arc::clone(&handle);
+            let Some(call) = kept.hand((slot, stream)) else {
+                continue;
+            };
+            let (cb, kept) = (Arc::clone(&handle), Arc::clone(&kept));
             let spawned = std::thread::Builder::new()
                 .name(self.limits.thread_name.clone())
                 .stack_size(self.limits.conn_stack_bytes)
-                .spawn(move || cb(slot, stream));
+                .spawn(move || {
+                    let mut call = Some(call);
+                    while let Some((slot, stream)) = call.take() {
+                        cb(slot, stream);
+                        call = kept.next(most);
+                    }
+                });
             if let Err(e) = spawned {
                 eprintln!(
                     "{}: no thread for a connection: {e}",
@@ -600,6 +694,7 @@ impl Acceptor {
         // async-signal-safe, on a descriptor this acceptor holds open for its whole life.
         unsafe {
             cmd.pre_exec(move || {
+                crate::nofile::restore_current_process_after_fork();
                 if fd == LISTEN_FD {
                     let flags = libc::fcntl(fd, libc::F_GETFD);
                     if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
@@ -647,6 +742,7 @@ pub fn exec_holding(cmd: &mut Command, held: &OwnedFd) -> io::Error {
     // dup2 leaves the new descriptor without FD_CLOEXEC.
     unsafe {
         cmd.pre_exec(move || {
+            crate::nofile::restore_current_process_after_fork();
             if libc::dup2(fd, LISTEN_FD) < 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -704,6 +800,39 @@ mod tests {
             stop_poll: Duration::from_millis(10),
             thread_name: "test-conn".into(),
         }
+    }
+
+    /// A thread whose connection ended serves a later one, and a connection never waits behind one that still runs.
+    /// danger: stuck: without it a call can stand in line behind a held one with no thread to take it.
+    #[test]
+    fn a_kept_thread_serves_the_next_connection_and_never_makes_one_wait() {
+        let dir = std::env::temp_dir().join(format!("g5kept-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("kept.sock");
+        let acc = Acceptor::bind(sock.clone(), test_limits(8, 1)).unwrap();
+        acc.keep_threads(2);
+        let (ran, ids) = mpsc::channel();
+        let serving = Arc::clone(&acc);
+        let served = std::thread::spawn(move || {
+            serving.serve(move |_slot, mut stream| {
+                let _ = ran.send(std::thread::current().id());
+                let _ = stream.read(&mut [0u8; 1]);
+            })
+        });
+        let dial = || {
+            let conn = connect(&sock).unwrap();
+            (conn, ids.recv_timeout(HANG).expect("the call started"))
+        };
+        let (_, first) = dial();
+        until("an ended call's thread to serve another", || dial().1 == first);
+        let held: Vec<_> = (0..6).map(|_| dial()).collect();
+        let distinct: std::collections::HashSet<_> = held.iter().map(|(_, id)| *id).collect();
+        assert_eq!(distinct.len(), held.len(), "each held call has a thread of its own");
+        drop(held);
+        acc.stop();
+        served.join().unwrap().unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// The turn hook runs on the accept loop itself: on idle poll strides and on each dial, and never while the loop is

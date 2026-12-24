@@ -88,6 +88,7 @@ pub(crate) fn check(doc: &Value) -> Result<(), FabError> {
     check_records(doc, "")?;
     for doc in [view(doc, 0.0), view(doc, f64::INFINITY)] {
         crate::node_runner::failure_debug(&doc)?;
+        crate::reds_first::rules(Some(&doc))?;
         crate::node_runner::docker_requires_ask(Some(&doc))?;
         if let Some(ci) = doc.get("ci") {
             if !ci.is_object() { return Err(FabError::bad_request("ci must be an object")); }

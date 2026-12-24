@@ -616,6 +616,9 @@ export interface FactTable {
   "lane.spawn_lines": { args: [seat: string]; answer: readonly string[] };
   /** `subagents.resumes(payload)`: a SendMessage wakes a finished child of the session, so it adds a lane. */
   "subagents.resumes": { args: []; answer: boolean };
+  /** The finished helper a message wakes, when it holds `subagent_cap.full_share` of its window: what it held at its last answer
+   * and its seat's window, in tokens; null under that, for a seat no word names and for what did not read. */
+  "subagents.full": { args: [seat: string]; answer: { readonly held: number; readonly window: number } | null };
   /** `subagent_cap.limit_and_source(seat)`: the authorization limit (null uncapped) and which layer said it, or what the
    * read raised. */
   "subagent_cap.limit": { args: [seat: string]; answer: CapLimit };
@@ -1236,6 +1239,8 @@ export interface ClaimsState {
   readonly state: { readonly [resource: string]: Json } | null;
   readonly now_mono: number;
   readonly unreadable: string | null;
+  /** The file the claims are read from; null when the settings that name it do not read. */
+  readonly book: string | null;
 }
 
 /** The names in the table, as a union, so a rule can be held to the declared set. */

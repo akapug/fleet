@@ -343,9 +343,7 @@ impl<'a> Lifecycle<'a> {
         if vendor {
             self.vendor_pane(record, row)?;
         }
-        let resumes = !vendor || (crate::recipe::resume_port(record).is_some()
-            && row.session.as_deref().is_some_and(|held| !held.trim().is_empty() && Some(held) == text(record, "session")));
-        Ok(Some((Birth { pid: row.pid, starttime }, resumes && facts.turn.as_deref().is_some_and(|t| ENDED_TURNS.contains(&t)))))
+        Ok(Some((Birth { pid: row.pid, starttime }, !vendor && facts.turn.as_deref().is_some_and(|t| ENDED_TURNS.contains(&t)))))
     }
 
     fn vendor_pane(&self, record: &Map<String, Value>, row: &Row) -> Result<(), Refused> {

@@ -8,6 +8,7 @@ use fleetd_land::log::{Event, Tail};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, TryLockError};
+use std::time::{Duration, Instant};
 
 /// The most new bytes a draw reads itself; more is read behind it.
 const INLINE_BYTES: u64 = 8 << 20;
@@ -15,6 +16,7 @@ const INLINE_BYTES: u64 = 8 << 20;
 pub(crate) const STILL_READING: &str = "the landing log is still being read";
 /// The newest landings kept of each log, and as many of what was sent back.
 const KEEP: usize = 20_000;
+const SNAPSHOT_EVERY: Duration = Duration::from_secs(60);
 
 /// What one log says, oldest first.
 #[derive(Default)]
@@ -33,10 +35,65 @@ struct Seen {
     why: Option<String>,
 }
 
+/// One followed log's resumable fold: the tail's cursor and the lands it folded, plus when the pair
+/// was last written to [`follow_snapshot`].
+#[derive(Default)]
+struct Work {
+    tail: Tail,
+    lands: Lands,
+    saved: Option<Instant>,
+}
+
 #[derive(Default)]
 struct Followed {
-    work: Mutex<(Tail, Lands)>,
+    work: Mutex<Work>,
     seen: Mutex<Seen>,
+}
+
+impl Followed {
+    /// The state a snapshot left for this log, or a cold one: a missing, torn or foreign snapshot is no state and the next look reads the log whole, as before.
+    fn load(path: &Path) -> Followed {
+        let snap = follow_snapshot(path).and_then(|at| {
+            // fail-open-allow: a snapshot is a cache; none or a torn one reads the log cold, as before.
+            let text = std::fs::read_to_string(&at).ok()?; // fail-open-allow: no snapshot is no state
+            serde_json::from_str::<Snap>(&text).ok() // fail-open-allow: a torn snapshot is no state
+        });
+        let (work, said) = match snap {
+            Some(s) => {
+                let said = Said { landed: s.lands.landed.clone(), back: s.lands.back.clone() };
+                (Work { tail: s.tail, lands: s.lands, saved: None }, said)
+            }
+            None => (Work::default(), Said::default()),
+        };
+        Followed { work: Mutex::new(work), seen: Mutex::new(Seen { said: Arc::new(said), ..Seen::default() }) }
+    }
+}
+
+/// What [`follow_snapshot`] writes: the tail's cursor and the lands it folded, as one document.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Snap {
+    tail: Tail,
+    lands: Lands,
+}
+
+fn follow_snapshot(log: &Path) -> Option<PathBuf> {
+    let folder = log.parent()?;
+    let folder_name = folder.file_name()?.to_str()?;
+    let stem = log.file_stem()?.to_str()?;
+    Some(folder.with_file_name(format!("{folder_name}.{stem}.follow-state")))
+}
+
+/// Writes the followed state whole by one atomic replace: a reader that finds it resumes where this
+/// one stopped; one that finds none, or one that does not read, starts cold as before.
+fn save_snapshot(path: &Path, tail: &Tail, lands: &Lands) -> Result<(), String> {
+    #[derive(serde::Serialize)]
+    struct Ref<'a> {
+        tail: &'a Tail,
+        lands: &'a Lands,
+    }
+    let text = serde_json::to_string(&Ref { tail, lands }).map_err(|e| e.to_string())?;
+    fleetd_infra::fs::replace_atomic(path, text.as_bytes(), fleetd_infra::fs::ReplaceOptions { mode: 0o600 })
+        .map_err(|e| e.to_string())
 }
 
 /// One project's answers and the number of the reading they are from.
@@ -76,47 +133,65 @@ fn follow(log: &Followed, path: &Path) {
         Err(TryLockError::WouldBlock) => return,
     };
     let len = std::fs::metadata(path).map(|m| m.len()).ok();
-    let (tail, lands) = &mut *work;
+    let w = &mut *work;
     let mut delta = Vec::new();
-    let read = tail.fold(path, |e| {
+    let read = w.tail.fold(path, |e| {
         if matches!(e.event, Event::Asked(_) | Event::Through { .. } | Event::Landed(_) | Event::Refused { .. } | Event::TakenOut { .. }) {
             delta.push(e);
         }
     });
-    let anew = match read {
-        Ok((anew, _)) => anew,
+    let (anew, read_bytes) = match read {
+        Ok(got) => got,
         Err(fault) => {
             held(&log.seen).why = Some(fault.0);
             return;
         }
     };
     if anew {
-        *lands = Lands::default();
+        w.lands = Lands::default();
     }
     let changed = anew || !delta.is_empty();
-    lands.add(delta);
-    lands.landed.drain(..lands.landed.len().saturating_sub(KEEP));
-    lands.back.drain(..lands.back.len().saturating_sub(KEEP));
+    w.lands.add(delta);
+    w.lands.landed.drain(..w.lands.landed.len().saturating_sub(KEEP));
+    w.lands.back.drain(..w.lands.back.len().saturating_sub(KEEP));
     let mut seen = held(&log.seen);
     if changed {
-        seen.said = Arc::new(Said { landed: lands.landed.clone(), back: lands.back.clone() });
+        seen.said = Arc::new(Said { landed: w.lands.landed.clone(), back: w.lands.back.clone() });
         seen.turn += 1;
     }
     seen.len = len;
     seen.why = None;
+    drop(seen);
+    // The cursor moved: snapshot the fold so the next start resumes at it instead of reading the
+    // whole log again. A failed write only means the next start reads cold, as before, and the mark
+    // still moves so a failing disk is not written at every look.
+    if read_bytes > 0 && w.saved.is_none_or(|at| at.elapsed() >= SNAPSHOT_EVERY) {
+        if let Some(at) = follow_snapshot(path) {
+            let _ = save_snapshot(&at, &w.tail, &w.lands);
+        }
+        w.saved = Some(Instant::now());
+    }
 }
 
 /// What landed, as the seats ask it (a seat's value and its last land), by the landing's own reader of its logs
 /// (fleetd_land::lands). Bound here so that fleetd-seats and what builds on it alone do not build against the engine.
 pub fn seat_lands(global: &Path) -> fleetd_seats::bodies::Lands {
     let folder = global.join(fleetd_land::lands::FOLDER);
-    let every = Mutex::new(fleetd_land::lands::Every::default());
+    let snap = fleetd_land::lands::snapshot_path(&folder);
+    let kept = Mutex::new((fleetd_land::lands::Every::load(&snap).unwrap_or_default(), None::<Instant>));
     Arc::new(move || {
-        let mut every = held(&every);
-        let why = match every.read(&folder) {
-            Err(fault) => Some(fault.0),
-            Ok(_) => every.logs().next().is_none().then(|| format!("no log of a landing in {}", folder.display())),
+        let mut kept = held(&kept);
+        let (every, saved) = &mut *kept;
+        let (more, why) = match every.read(&folder) {
+            Err(fault) => (false, Some(fault.0)),
+            Ok(more) => (more, every.logs().next().is_none().then(|| format!("no log of a landing in {}", folder.display()))),
         };
+        if more && saved.is_none_or(|at| at.elapsed() >= SNAPSHOT_EVERY) {
+            // A failed write only means the next start reads cold, as before; the mark still moves
+            // so a failing disk is not written at every call.
+            let _ = every.save(&snap);
+            *saved = Some(Instant::now());
+        }
         let landed = every.landed().map(|(_, l)| fleetd_seats::bodies::Land {
             seat: l.author.clone(),
             tip: l.asked.as_ref().map_or(&l.commit, |(tip, _)| tip).to_string(),
@@ -148,7 +223,7 @@ pub(crate) fn read(global: &Path) -> Result<Vec<Project>, (PathBuf, String)> {
     // Every log is asked before the first one not read yet answers for all of them, so their first reads run together.
     let asked: Vec<_> = logs.into_iter()
         .map(|(name, path)| {
-            let log = Arc::clone(held(followed()).entry(path.clone()).or_default());
+            let log = Arc::clone(held(followed()).entry(path.clone()).or_insert_with(|| Arc::new(Followed::load(&path))));
             let len = std::fs::metadata(&path).map_err(|e| (path.clone(), e.to_string()))?.len();
             let read_to = held(&log.seen).len;
             if read_to != Some(len) {
@@ -173,4 +248,106 @@ pub(crate) fn read(global: &Path) -> Result<Vec<Project>, (PathBuf, String)> {
         })
         .collect();
     asked.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::fs;
+
+    /// One asked+landed pair as the land door writes it.
+    fn pair(seq: u64, at: u64, id: &str, tip: &str, merge: &str) -> String {
+        let asked = json!({"id": id, "project": "toy", "author": "s", "author_family": "x",
+            "tip": tip, "base": "c".repeat(40), "asked_at_ms": at});
+        let landed = json!({"change": id, "author": "s",
+            "place": {"commit": merge, "tree": "d".repeat(40), "parent": "c".repeat(40)},
+            "touched": {"paths": [], "parts": [], "dangers": []}, "chosen": [], "asked_at_ms": at, "waited": []});
+        format!("{}\n{}\n",
+            json!({"seq": seq, "at_ms": at, "event": {"asked": asked}}),
+            json!({"seq": seq + 1, "at_ms": at, "event": {"landed": landed}}))
+    }
+
+    /// A temp land folder holding `toy.jsonl` with `rows`, and the log's path.
+    fn folder(tag: &str, rows: &str) -> (PathBuf, PathBuf) {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("engine-lands-{tag}-{}-{nanos}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("toy.jsonl");
+        fs::write(&log, rows).unwrap();
+        (dir, log)
+    }
+
+    fn landed_of(f: &Followed) -> Vec<String> {
+        held(&f.seen).said.landed.iter().map(|l| l.branch.clone()).collect()
+    }
+
+    /// danger: lost-data: a restarted reader that re-reads the whole log, or one whose snapshot resume drops or doubles a landing, answers the console's lands wrong; without this a cold re-read per start ships green.
+    #[test]
+    fn a_restarted_follow_resumes_at_its_snapshot_and_a_bad_one_reads_cold() {
+        let first_rows = pair(1, 1, "lane/a", &"a".repeat(40), &"e".repeat(40));
+        let (dir, log) = folder("resume", &first_rows);
+        let snap = follow_snapshot(&log).expect("a snapshot path");
+
+        // The first process follows the log whole and leaves its state snapshotted.
+        let first = Followed::load(&log);
+        follow(&first, &log);
+        assert_eq!(landed_of(&first), ["lane/a"], "{:?}", held(&first.seen).why);
+        assert!(snap.exists(), "the followed state snapshots for the next start");
+        let saved = serde_json::from_str::<Snap>(&fs::read_to_string(&snap).unwrap()).expect("the snapshot reads");
+        assert_eq!(saved.lands.landed.len(), 1, "the snapshot holds what the log said");
+        let covered = first_rows.len();
+
+        // What the log gains while the reader is down: one more landing. Then everything the
+        // cursor already covered is corrupted in place — same inode, longer file, so no `anew`:
+        // a reader that re-reads the prefix faults on it, one that resumes never meets it.
+        let second_rows = pair(3, 2, "lane/b", &"b".repeat(40), &"f".repeat(40));
+        let mut text = fs::read_to_string(&log).unwrap();
+        text.push_str(&second_rows);
+        fs::write(&log, &text).unwrap();
+        let whole = fs::read(&log).unwrap();
+        let mut corrupt = vec![b'!'; covered];
+        corrupt.extend_from_slice(&whole[covered..]);
+        fs::write(&log, &corrupt).unwrap();
+
+        // The restarted reader resumes at the cursor: its seen already names the first landing
+        // before it folds, and the fold adds only the appended rows.
+        let second = Followed::load(&log);
+        assert_eq!(landed_of(&second), ["lane/a"], "the snapshot's lands answer before the first fold");
+        follow(&second, &log);
+        assert_eq!(landed_of(&second), ["lane/a", "lane/b"], "the resumed fold took only the appended bytes: {:?}", held(&second.seen).why);
+
+        // A torn snapshot is no state: the next look reads the log whole and faults on the
+        // corrupt prefix, as a cold read must.
+        fs::write(&snap, "{not json").unwrap();
+        let cold = Followed::load(&log);
+        follow(&cold, &log);
+        assert!(held(&cold.seen).why.is_some(), "a cold read of the corrupt log faults");
+
+        let _ = fs::remove_file(&snap);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// danger: lost-data: a log replaced under the snapshot (a compaction's rename) that resumes anyway answers landings the new log never wrote and drops the ones it did; without this a stale cursor ships green.
+    #[test]
+    fn a_replaced_log_reads_cold_once() {
+        let rows = pair(1, 1, "lane/a", &"a".repeat(40), &"e".repeat(40));
+        let (dir, log) = folder("inode", &rows);
+        let first = Followed::load(&log);
+        follow(&first, &log);
+        let snap = follow_snapshot(&log).unwrap();
+        assert!(snap.exists());
+
+        let newer = dir.join("toy.jsonl.new");
+        fs::write(&newer, format!("{}{}", rows, pair(3, 2, "lane/b", &"b".repeat(40), &"f".repeat(40)))).unwrap();
+        fs::rename(&newer, &log).unwrap();
+
+        let second = Followed::load(&log);
+        follow(&second, &log);
+        assert_eq!(landed_of(&second), ["lane/a", "lane/b"], "{:?}", held(&second.seen).why);
+
+        let _ = fs::remove_file(&snap);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

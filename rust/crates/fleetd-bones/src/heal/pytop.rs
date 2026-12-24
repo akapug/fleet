@@ -13,8 +13,6 @@ pub struct PyTop {
     /// Module-level `NAME = <string literal>` pairs, in source order (declared_owner/declared_subject read these).
     pub strings: Vec<(String, String)>,
     pub imports: BTreeSet<String>,
-    /// Top-level `class`/`def` spans as (def line, name, end line inclusive), for `enclosing`.
-    spans: Vec<(usize, String, usize)>,
 }
 
 impl PyTop {
@@ -22,16 +20,10 @@ impl PyTop {
     pub fn scan(source: &str) -> PyTop {
         let mut top = PyTop::default();
         let logical = logical_lines(source);
-        let mut open: Option<(usize, String)> = None;
-        for (start, text, top_level) in &logical {
+        for (text, top_level) in &logical {
             let stmt = text.trim();
             if stmt.is_empty() {
                 continue;
-            }
-            // A top-level non-def statement closes the preceding class/def span before it.
-            if *top_level && open.is_some() && def_name(stmt).is_none() {
-                let (s, n) = open.take().unwrap();
-                top.spans.push((s, n, start.saturating_sub(1)));
             }
             for seg in stmt.split(';') {
                 let seg = seg.trim();
@@ -40,11 +32,7 @@ impl PyTop {
                 }
                 if *top_level {
                     if let Some(name) = def_name(seg) {
-                        top.names.insert(name.clone());
-                        if let Some((s, n)) = open.take() {
-                            top.spans.push((s, n, start.saturating_sub(1)));
-                        }
-                        open = Some((*start, name));
+                        top.names.insert(name);
                         continue;
                     }
                     let targets = assign_targets(seg);
@@ -64,14 +52,7 @@ impl PyTop {
                 }
             }
         }
-        if let Some((s, n)) = open {
-            top.spans.push((s, n, usize::MAX));
-        }
         top
-    }
-
-    pub fn enclosing(&self, line: usize) -> Option<&str> {
-        self.spans.iter().find(|(s, _, e)| *s <= line && line <= *e).map(|(_, n, _)| n.as_str())
     }
 }
 
@@ -82,21 +63,17 @@ enum Str {
     Triple { quote: u8, raw: bool },
 }
 
-fn logical_lines(source: &str) -> Vec<(usize, String, bool)> {
-    let mut out: Vec<(usize, String, bool)> = Vec::new();
+fn logical_lines(source: &str) -> Vec<(String, bool)> {
+    let mut out: Vec<(String, bool)> = Vec::new();
     let mut cur = String::new();
-    let mut cur_start = 0usize;
     let mut cur_top = false;
     let mut started = false;
     let mut str_state = Str::None;
     let mut depth = 0i32;
-    let mut line_no = 0usize;
     let mut tail: Vec<char> = Vec::new(); // last emitted chars, for string-prefix detection
     for raw_line in source.split('\n') {
-        line_no += 1;
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         if cur.is_empty() {
-            cur_start = line_no;
             started = false;
             cur_top = false;
         }
@@ -190,12 +167,12 @@ fn logical_lines(source: &str) -> Vec<(usize, String, bool)> {
             cur.clear();
             tail.clear();
             if !text.is_empty() {
-                out.push((cur_start, text, cur_top));
+                out.push((text, cur_top));
             }
         }
     }
     if !cur.trim().is_empty() {
-        out.push((cur_start, cur.trim().to_string(), cur_top));
+        out.push((cur.trim().to_string(), cur_top));
     }
     out
 }
@@ -474,34 +451,5 @@ mod tests {
                 ("RAW_NOTE".to_string(), "keep\\nraw".to_string()),
             ]
         );
-    }
-
-    #[test]
-    fn enclosing_spans_multi_line_class_with_nested_def_and_closes_on_next_top_level() {
-        let src = concat!(
-            "class Foo:\n",         // line 1
-            "    \"\"\"doc\n",      // line 2
-            "    body\"\"\"\n",     // line 3
-            "    x = 1\n",          // line 4
-            "    def bar(self):\n", // line 5
-            "        y = 2\n",      // line 6
-            "        assert y\n",   // line 7
-            "\n",                   // line 8
-            "def baz():\n",         // line 9
-            "    return 42\n",      // line 10
-            "\n",                   // line 11
-            "TOP_CONST = 7\n",      // line 12
-        );
-        let top = PyTop::scan(src);
-        assert!(top.names.contains("Foo"));
-        assert!(top.names.contains("baz"));
-        assert!(!top.names.contains("bar"));
-        for line in 1..=8 {
-            assert_eq!(top.enclosing(line), Some("Foo"), "line {line}");
-        }
-        assert_eq!(top.enclosing(9), Some("baz"));
-        assert_eq!(top.enclosing(10), Some("baz"));
-        assert_eq!(top.enclosing(11), Some("baz"));
-        assert_eq!(top.enclosing(12), None);
     }
 }

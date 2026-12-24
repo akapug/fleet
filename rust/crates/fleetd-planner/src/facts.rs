@@ -7,12 +7,13 @@ use crate::reading::{homed_pools, refill_waste};
 use serde_json::{json, Value};
 
 /// The names this duty answers for the rule host.
-pub const NAMES: [&str; 16] = [
+pub const NAMES: [&str; 17] = [
     "subagent_cap.qualification",
     "subagent_cap.limit",
     "familylanes.share",
     CENSUS,
     RESUMES,
+    FULL,
     PARENT,
     PACE,
     READING,
@@ -62,6 +63,9 @@ pub const CENSUS: &str = "subagents.live";
 
 /// Whether the call's message wakes a finished helper of the calling session (`census::Census::resumes`), read at the call.
 pub const RESUMES: &str = "subagents.resumes";
+
+/// The finished helper the call's message wakes, when it is nearly full (`Resident::nearly_full`): `{held, window}`, else null.
+pub const FULL: &str = "subagents.full";
 
 /// The conversation that spawned the calling one (`census::caller_parent`), read at the call by duty 6's helper.rs.
 pub const PARENT: &str = "subagents.parent";

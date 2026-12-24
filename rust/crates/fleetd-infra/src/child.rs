@@ -42,6 +42,7 @@ fn git_subcommand_label(cmd: &Command) -> Option<&'static str> {
         "blame", "grep", "init", "restore", "rebase", "cherry-pick", "apply", "am", "format-patch", "send-email",
         "merge-base", "update-ref", "symbolic-ref", "show-ref", "check-ref-format", "reflog", "diff-tree", "diff-index",
         "hash-object", "commit-tree", "read-tree", "write-tree", "check-attr", "check-ignore", "archive", "bundle",
+        "patch-id",
     ];
     let mut args = cmd.get_args();
     while let Some(arg) = args.next() {
@@ -394,6 +395,8 @@ impl Reap {
 fn is_etxtbsy(err: &io::Error) -> bool { err.kind() == io::ErrorKind::ExecutableFileBusy || err.raw_os_error() == Some(libc::ETXTBSY) }
 
 fn spawn_retry_until(cmd: &mut Command, deadline: Deadline) -> io::Result<Child> {
+    #[cfg(unix)]
+    crate::nofile::restore_in_bounded_child(cmd);
     loop {
         match cmd.spawn() {
             Ok(child) => return Ok(child),
@@ -450,6 +453,22 @@ pub fn capped(cmd: &mut Command, stdin: Option<&[u8]>, timeout: Duration, cap: u
 }
 
 #[track_caller]
+fn reap_of(cmd: &Command, pending: Option<String>, pid: u32) -> (Reap, Option<(Site, Instant)>) {
+    #[cfg(target_os = "linux")]
+    let io = std::fs::File::open(format!("/proc/{pid}/io")).ok();
+    #[cfg(not(target_os = "linux"))]
+    let _ = pid;
+    let (program, subcommand, batch) = if Path::new(cmd.get_program()).file_name() == Some(OsStr::new("git")) {
+        let verb = git_subcommand_label(cmd);
+        let start = git_started(verb.unwrap_or("other"));
+        ("git".to_owned(), verb.map(str::to_owned), (verb == Some("cat-file")).then_some(start))
+    } else {
+        (cmd.get_program().to_string_lossy().into_owned(), pending, None)
+    };
+    (Reap { program, subcommand, #[cfg(target_os = "linux")] io }, batch)
+}
+
+#[track_caller]
 fn capped_inner(
     cmd: &mut Command,
     stdin: Option<&[u8]>,
@@ -464,21 +483,7 @@ fn capped_inner(
     let child = spawn_retry_until(cmd, retry_deadline)?;
     #[cfg(target_os = "linux")]
     let pidfd = open_pidfd(child.id()); // Readiness gets the last available fd before accounting.
-    #[cfg(target_os = "linux")]
-    let io = std::fs::File::open(format!("/proc/{}/io", child.id())).ok();
-    let (program, subcommand, batch) = if Path::new(cmd.get_program()).file_name() == Some(OsStr::new("git")) {
-        let verb = git_subcommand_label(cmd);
-        let start = git_started(verb.unwrap_or("other"));
-        ("git".to_owned(), verb.map(str::to_owned), (verb == Some("cat-file")).then_some(start))
-    } else {
-        (cmd.get_program().to_string_lossy().into_owned(), pending, None)
-    };
-    let reap = Reap {
-        program,
-        subcommand,
-        #[cfg(target_os = "linux")]
-        io,
-    };
+    let (reap, batch) = reap_of(cmd, pending, child.id());
     let run = || {
         #[cfg(target_os = "linux")]
         if let Ok(pidfd) = pidfd {
@@ -489,6 +494,41 @@ fn capped_inner(
     let (answer, counters) = run()?;
     if let (Some(start), Some(input)) = (batch, stdin) { note_batch(start, cmd, input, &answer); }
     Ok((answer, counters))
+}
+
+/// Pipe `producer`'s stdout directly into `consumer`'s stdin via an OS kernel pipe under one shared `timeout`,
+/// so the parent never reads `producer`'s output stream into its own memory or `/proc/self/io` `rchar`.
+/// Both children lead their own process groups and both are killed on timeout or spawn failure; returns `ok()`
+/// only when both exit zero inside `timeout`.
+#[track_caller]
+pub fn bounded_pipe(producer: &mut Command, consumer: &mut Command, timeout: Duration) -> io::Result<Bounded> {
+    let pending = take_pending_subcommand();
+    let deadline = Deadline::after(timeout).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unrepresentable child deadline"))?;
+    let retry_deadline = Deadline::after(ETXTBSY_RETRY_BUDGET).map_or(deadline, |d| if d.instant() < deadline.instant() { d } else { deadline });
+    producer.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    { use std::os::unix::process::CommandExt; producer.process_group(0); }
+    let mut prod = spawn_retry_until(producer, retry_deadline)?;
+    #[cfg(target_os = "linux")]
+    let prod_pidfd = open_pidfd(prod.id());
+    let (prod_reap, _) = reap_of(producer, pending, prod.id());
+    let Some(prod_out) = prod.stdout.take() else {
+        stop(&mut prod);
+        return Err(io::Error::other("producer stdout pipe missing"));
+    };
+    consumer.stdin(Stdio::from(prod_out)).stdout(Stdio::piped()).stderr(Stdio::piped());
+    { use std::os::unix::process::CommandExt; consumer.process_group(0); }
+    let cons = match spawn_retry_until(consumer, retry_deadline) {
+        Ok(c) => c,
+        Err(e) => { stop(&mut prod); return Err(e); }
+    };
+    #[cfg(target_os = "linux")]
+    let cons_pidfd = open_pidfd(cons.id());
+    let (cons_reap, _) = reap_of(consumer, None, cons.id());
+    #[cfg(target_os = "linux")]
+    if let (Ok(pf), Ok(cf)) = (prod_pidfd, cons_pidfd) {
+        return pipe_poll(prod, pf, prod_reap, cons, cf, cons_reap, deadline);
+    }
+    pipe_threads(prod, prod_reap, cons, cons_reap, deadline)
 }
 
 /// Run a bounded check in a transient user systemd service under `opts.slice` so its child I/O is NOT folded into
@@ -930,6 +970,38 @@ fn set_nonblocking(fd: libc::c_int) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+struct PollSet<const N: usize> {
+    pfds: [libc::pollfd; N],
+    len: usize,
+}
+
+#[cfg(target_os = "linux")]
+impl<const N: usize> PollSet<N> {
+    fn new() -> Self { Self { pfds: [libc::pollfd { fd: -1, events: 0, revents: 0 }; N], len: 0 } }
+    fn push(&mut self, fd: libc::c_int, events: libc::c_short) -> usize {
+        let idx = self.len;
+        self.pfds[idx] = libc::pollfd { fd, events, revents: 0 };
+        self.len += 1;
+        idx
+    }
+    fn opt<F: std::os::fd::AsRawFd>(&mut self, pipe: &Option<F>, events: libc::c_short) -> Option<usize> {
+        pipe.as_ref().map(|p| self.push(p.as_raw_fd(), events))
+    }
+    fn ready(&self, idx: Option<usize>) -> bool { idx.is_some_and(|i| self.pfds[i].revents != 0) }
+    #[allow(unsafe_code)]
+    fn wait(&mut self, rem: Duration) -> io::Result<bool> {
+        let ms = rem.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+        // SAFETY: `pfds[..len]` holds valid pollfd entries for the duration of the syscall.
+        let n = unsafe { libc::poll(self.pfds.as_mut_ptr(), self.len as libc::nfds_t, ms) };
+        if n < 0 {
+            let e = io::Error::last_os_error();
+            return if e.kind() == io::ErrorKind::Interrupted { Ok(false) } else { Err(e) };
+        }
+        Ok(n > 0)
+    }
+}
+
 /// Drain pipes, feed stdin, and wait for child exit in one poll(2) loop on Linux: zero helper threads,
 /// zero 5 ms polling sleeps, while keeping the leader unreaped until its pipes close or the deadline hits.
 #[cfg(target_os = "linux")]
@@ -957,41 +1029,18 @@ fn capped_poll(
     while !exited || out_pipe.is_some() || err_pipe.is_some() || in_pipe.is_some() {
         let rem = deadline.remaining();
         if rem.is_zero() { break; }
-        let mut pfds = [libc::pollfd { fd: -1, events: 0, revents: 0 }; 4];
-        let (mut nfds, mut i_pid, mut i_in, mut i_out, mut i_err) = (0usize, None, None, None, None);
-        if !exited {
-            i_pid = Some(nfds);
-            pfds[nfds] = libc::pollfd { fd: pidfd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-            nfds += 1;
+        let mut set = PollSet::<4>::new();
+        let i_pid = (!exited).then(|| set.push(pidfd.as_raw_fd(), libc::POLLIN));
+        let i_in = set.opt(&in_pipe, libc::POLLOUT);
+        let i_out = set.opt(&out_pipe, libc::POLLIN);
+        let i_err = set.opt(&err_pipe, libc::POLLIN);
+        match set.wait(rem) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(e) => { stop(&mut child); return Err(e); }
         }
-        if let Some(ref p) = in_pipe {
-            i_in = Some(nfds);
-            pfds[nfds] = libc::pollfd { fd: p.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
-            nfds += 1;
-        }
-        if let Some(ref p) = out_pipe {
-            i_out = Some(nfds);
-            pfds[nfds] = libc::pollfd { fd: p.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-            nfds += 1;
-        }
-        if let Some(ref p) = err_pipe {
-            i_err = Some(nfds);
-            pfds[nfds] = libc::pollfd { fd: p.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-            nfds += 1;
-        }
-        let ms = rem.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
-        // SAFETY: `pfds` holds `nfds` valid pollfd entries (nfds <= 4).
-        #[allow(unsafe_code)]
-        let n = unsafe { libc::poll(pfds.as_mut_ptr(), nfds as libc::nfds_t, ms) };
-        if n < 0 {
-            let e = io::Error::last_os_error();
-            if e.kind() == io::ErrorKind::Interrupted { continue; }
-            stop(&mut child);
-            return Err(e);
-        }
-        if n == 0 { continue; }
-        if let Some(i) = i_in.filter(|&i| pfds[i].revents != 0) {
-            if pfds[i].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+        if let Some(i) = i_in.filter(|&i| set.pfds[i].revents != 0) {
+            if set.pfds[i].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
                 in_pipe = None;
             } else if let Some(ref mut p) = in_pipe {
                 loop {
@@ -1005,13 +1054,13 @@ fn capped_poll(
                 }
             }
         }
-        if i_out.is_some_and(|i| pfds[i].revents != 0) {
+        if set.ready(i_out) {
             drain_nonblocking(&mut out_pipe, &mut out, cap, &mut buf);
         }
-        if i_err.is_some_and(|i| pfds[i].revents != 0) {
+        if set.ready(i_err) {
             drain_nonblocking(&mut err_pipe, &mut err, cap, &mut buf);
         }
-        if i_pid.is_some_and(|i| pfds[i].revents != 0) {
+        if set.ready(i_pid) {
             exited = true;
         }
     }
@@ -1052,7 +1101,8 @@ fn capped_threads(
         let bytes = bytes.to_vec();
         std::thread::spawn(move || { let _ = pipe.write_all(&bytes); })
     });
-    let (out, err) = (drain(child.stdout.take(), cap), drain(child.stderr.take(), cap));
+    let prog = Path::new(&reap.program).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| reap.program.clone());
+    let (out, err) = (drain(child.stdout.take(), cap, &prog), drain(child.stderr.take(), cap, &prog));
     let mut exited = false;
     while !deadline.is_expired() {
         match exited_unreaped(&mut child) {
@@ -1075,11 +1125,113 @@ fn capped_threads(
     Ok((Bounded { status: Some(status), out: out.join().unwrap_or_default(), err: err.join().unwrap_or_default() }, counters))
 }
 
-fn drain<R: Read + Send + 'static>(pipe: Option<R>, cap: usize) -> JoinHandle<Vec<u8>> {
+fn finish_pipe(
+    prod: Child,
+    prod_reap: Reap,
+    cons: Child,
+    cons_reap: Reap,
+    cons_out: Vec<u8>,
+    cons_err: Vec<u8>,
+    prod_err: Vec<u8>,
+) -> io::Result<Bounded> {
+    let (prod_status, _) = prod_reap.wait_and_note(prod)?;
+    let (cons_status, _) = cons_reap.wait_and_note(cons)?;
+    if !prod_status.success() {
+        let err = if !prod_err.is_empty() { prod_err } else { cons_err };
+        return Ok(Bounded { status: Some(prod_status), out: Vec::new(), err });
+    }
+    Ok(Bounded { status: Some(cons_status), out: cons_out, err: cons_err })
+}
+
+#[cfg(target_os = "linux")]
+fn pipe_poll(
+    mut prod: Child,
+    prod_pidfd: std::os::fd::OwnedFd,
+    prod_reap: Reap,
+    mut cons: Child,
+    cons_pidfd: std::os::fd::OwnedFd,
+    cons_reap: Reap,
+    deadline: Deadline,
+) -> io::Result<Bounded> {
+    use std::os::fd::AsRawFd;
+    let mut out_pipe = cons.stdout.take();
+    let mut err_pipe = cons.stderr.take();
+    let mut perr_pipe = prod.stderr.take();
+    for fd in [out_pipe.as_ref().map(|p| p.as_raw_fd()), err_pipe.as_ref().map(|p| p.as_raw_fd()), perr_pipe.as_ref().map(|p| p.as_raw_fd())].into_iter().flatten() {
+        if let Err(e) = set_nonblocking(fd) { stop(&mut prod); stop(&mut cons); return Err(e); }
+    }
+    let (mut out, mut err, mut perr) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut prod_exited, mut cons_exited) = (false, false);
+    let mut buf = [0u8; 8192];
+    while !prod_exited || !cons_exited || out_pipe.is_some() || err_pipe.is_some() || perr_pipe.is_some() {
+        let rem = deadline.remaining();
+        if rem.is_zero() { break; }
+        let mut set = PollSet::<5>::new();
+        let i_pp = (!prod_exited).then(|| set.push(prod_pidfd.as_raw_fd(), libc::POLLIN));
+        let i_cp = (!cons_exited).then(|| set.push(cons_pidfd.as_raw_fd(), libc::POLLIN));
+        let i_out = set.opt(&out_pipe, libc::POLLIN);
+        let i_err = set.opt(&err_pipe, libc::POLLIN);
+        let i_perr = set.opt(&perr_pipe, libc::POLLIN);
+        match set.wait(rem) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(e) => { stop(&mut prod); stop(&mut cons); return Err(e); }
+        }
+        if set.ready(i_out) { drain_nonblocking(&mut out_pipe, &mut out, usize::MAX, &mut buf); }
+        if set.ready(i_err) { drain_nonblocking(&mut err_pipe, &mut err, usize::MAX, &mut buf); }
+        if set.ready(i_perr) { drain_nonblocking(&mut perr_pipe, &mut perr, usize::MAX, &mut buf); }
+        if set.ready(i_pp) { prod_exited = true; }
+        if set.ready(i_cp) { cons_exited = true; }
+    }
+    if !prod_exited || !cons_exited || out_pipe.is_some() || err_pipe.is_some() || perr_pipe.is_some() {
+        stop(&mut prod); stop(&mut cons);
+        return Ok(Bounded { status: None, out: Vec::new(), err: Vec::new() });
+    }
+    finish_pipe(prod, prod_reap, cons, cons_reap, out, err, perr)
+}
+
+fn pipe_threads(
+    mut prod: Child,
+    prod_reap: Reap,
+    mut cons: Child,
+    cons_reap: Reap,
+    deadline: Deadline,
+) -> io::Result<Bounded> {
+    let (out, err, perr) = (
+        drain(cons.stdout.take(), usize::MAX, &cons_reap.program),
+        drain(cons.stderr.take(), usize::MAX, &cons_reap.program),
+        drain(prod.stderr.take(), usize::MAX, &prod_reap.program),
+    );
+    let (mut prod_exited, mut cons_exited) = (false, false);
+    while !deadline.is_expired() && (!prod_exited || !cons_exited) {
+        if !prod_exited {
+            match exited_unreaped(&mut prod) { Ok(b) => prod_exited = b, Err(e) => { stop(&mut prod); stop(&mut cons); return Err(e); } }
+        }
+        if !cons_exited {
+            match exited_unreaped(&mut cons) { Ok(b) => cons_exited = b, Err(e) => { stop(&mut prod); stop(&mut cons); return Err(e); } }
+        }
+        if !prod_exited || !cons_exited { std::thread::sleep(POLL.min(deadline.remaining())); }
+    }
+    let mut done = prod_exited && cons_exited;
+    while done && (!out.is_finished() || !err.is_finished() || !perr.is_finished()) {
+        if deadline.is_expired() { done = false; break; }
+        std::thread::sleep(POLL.min(deadline.remaining()));
+    }
+    if !done {
+        stop(&mut prod); stop(&mut cons);
+        return Ok(Bounded { status: None, out: Vec::new(), err: Vec::new() });
+    }
+    finish_pipe(prod, prod_reap, cons, cons_reap, out.join().unwrap_or_default(), err.join().unwrap_or_default(), perr.join().unwrap_or_default())
+}
+
+fn drain<R: Read + Send + 'static>(pipe: Option<R>, cap: usize, prog: &str) -> JoinHandle<Vec<u8>> {
+    let name = format!("child:{prog}");
     std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        if let Some(pipe) = pipe { let _ = pipe.take(u64::try_from(cap).unwrap_or(u64::MAX)).read_to_end(&mut bytes); }
-        bytes
+        crate::dutyio::fold(&name, move || {
+            let mut bytes = Vec::new();
+            if let Some(pipe) = pipe { let _ = pipe.take(u64::try_from(cap).unwrap_or(u64::MAX)).read_to_end(&mut bytes); }
+            bytes
+        })
     })
 }
 
@@ -1250,6 +1402,44 @@ mod tests {
         let fields: Vec<&str> = stat.rsplit_once(") ").unwrap().1.split(' ').collect();
         assert_eq!(fields[2], stat.split(' ').next().unwrap(), "the child leads its own process group: {stat}");
         assert_eq!(cgroup.trim_end(), std::fs::read_to_string("/proc/self/cgroup").unwrap().trim_end(), "the child left its caller's cgroup");
+    }
+
+    // danger: stuck: raising 1024->8192 on the Linux hub must not reintroduce 20-57ms fork() into child::capped on 230 git/min.
+    #[test]
+    fn bounded_child_stays_fork_free_after_linux_1024_nofile_raise() {
+        const CHILD_ENV: &str = "FLEETD_INFRA_NOFILE_1024_NOFORK";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let cur = crate::nofile::current().unwrap();
+            assert_eq!(cur.soft, 1024);
+            let target = 4096u64.min(cur.hard);
+            assert!(target > 1024);
+            assert!(matches!(
+                crate::nofile::raise_soft_limit(target).unwrap(),
+                crate::nofile::RaiseOutcome::Raised { from: 1024, to, .. } if to == target
+            ));
+            let before = forks_on_this_thread();
+            let got = bounded(&mut sh("exit 0"), None, Duration::from_secs(10)).unwrap();
+            assert!(got.ok());
+            assert_eq!(forks_on_this_thread(), before, "child::bounded must stay fork-free on Linux after 1024->raise");
+            // Long-lived/isolated children still restore 1024.
+            let mut iso = sh("ulimit -Sn");
+            crate::isolation::configure_child_isolation(&mut iso, &[], None).unwrap();
+            let out = iso.output().unwrap();
+            assert!(out.status.success());
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "1024");
+            return;
+        }
+        let host = crate::nofile::current().unwrap();
+        if !crate::nofile::is_infinity(host.hard) && host.hard <= 1024 {
+            return;
+        }
+        let out = Command::new("/bin/sh")
+            .args(["-c", "ulimit -Sn 1024 && exec \"$1\" --exact child::tests::bounded_child_stays_fork_free_after_linux_1024_nofile_raise --nocapture", "sh"])
+            .arg(std::env::current_exe().unwrap())
+            .env(CHILD_ENV, "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "stdout={}\nstderr={}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     }
 
     #[test]

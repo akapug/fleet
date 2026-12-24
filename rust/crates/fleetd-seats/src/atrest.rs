@@ -3,7 +3,8 @@ use crate::host::{attended, draft_counts, gate_send, BoxClock, Draft, Gate, Host
 use crate::wake::rest::TurnState;
 use crate::SeatsDuty;
 use serde_json::{json, Map, Value};
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub const ESCAPE: &str = "\u{1b}";
@@ -18,6 +19,34 @@ pub type LiveSubagents = Arc<dyn Fn(&str, &str, f64) -> Result<u64, String> + Se
 /// The planner's count of a Devin session's running subagents over the CLI's own store: the store, the session, the start
 /// of the process that holds it (a head last touched before it died with an earlier run); unread is never zero.
 pub type DevinSubagents = Arc<dyn Fn(&std::path::Path, &str, Option<f64>) -> Result<u64, String> + Send + Sync>;
+
+/// The census's verdict on each subagent transcript under one Claude session's `subagents/` folder
+/// (`fleetd_planner::census::helper_census`): `Ok(rows)`, one `(id, path, verdict)` for each subagent; `Err(why)` = the session
+/// walk did not read -> UNKNOWN. It answers who runs NOW, by live processes: once the process is gone it names nobody who
+/// waited for a shell, so no list of who was cut is made from it (crate::helperdoor `ending`).
+pub type ClaudeHelperRows = Arc<dyn Fn(&Path) -> Result<Vec<(String, PathBuf, HelperVerdict)>, String> + Send + Sync>;
+
+/// One subagent now: running and how, ended (finished, stopped, interrupted or notified), or a tail that did not read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HelperVerdict { Runs(crate::helperdoor::Runs), Ended, Unread }
+
+/// The census's live helper count for one seat of any counted family (Claude, agy, Devin) given its register record,
+/// live process ids, and `/proc` (`fleetd_planner::census::helper_census`). `Err(why)` is UNKNOWN, never 0.
+pub type SeatHelpers = Arc<dyn Fn(&Map<String, Value>, &[i32], &Path) -> Result<usize, String> + Send + Sync>;
+
+/// The census's live Devin subagents by held session (`{session: count}` where `count > 0`) for one seat, given its
+/// register record, live process ids, and `/proc` (`fleetd_planner::census::helper_census`). `Err(why)` is UNKNOWN, never 0.
+pub type DevinSessions = Arc<dyn Fn(&Map<String, Value>, &[i32], &Path) -> Result<BTreeMap<String, u64>, String> + Send + Sync>;
+
+/// THE ONE helper-counting census bound by the front from `fleetd_planner::census::helper_census`:
+/// `helperdoor::living`, `relaunch.rs`, `seatmem::devin_helpers` and `precompute::helpers_of` all ask this reader
+/// instead of walking transcripts or `/proc` independently.
+#[derive(Clone)]
+pub struct HelperCensus {
+    pub claude_rows: ClaudeHelperRows,
+    pub seat_helpers: SeatHelpers,
+    pub devin_sessions: DevinSessions,
+}
 
 /// What one at-rest pass reads and binds: the label its notes name the door by, the pane host (None when the server
 /// binds none), the wait's bound and its name, how long two box reads stand apart (`seats.presence_settle_s`), and the
@@ -88,6 +117,9 @@ fn turn_with(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, now: f64
         return (None, None, format!("{seat}'s process census is incomplete ({why}), so this rest cannot prove the seat is at zero requests"));
     }
     let live: Vec<&crate::census::Row> = census.rows.iter().filter(|r| r.seat.as_deref() == Some(seat) && !r.headless).collect();
+    if let (true, Some(why)) = (live.is_empty(), census.unproven(seat)) {
+        return (None, None, format!("whether {seat} runs is UNKNOWN ({why}), so this rest cannot prove the seat is at zero requests"));
+    }
     if live.is_empty() { return (Some("stopped"), None, "It has no live process, so it makes no requests.".into()); }
     if let Some(node) = record.get("node").and_then(Value::as_str).filter(|n| !n.is_empty() && *n != "local") {
         return (None, None, format!("{seat} has live process(es) on node {node}, and nothing here can read or quiet a turn there, so this \

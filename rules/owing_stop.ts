@@ -116,6 +116,11 @@ export function judge(_facts: Facts, host: Host): Verdict {
   if (held.length === 0) return ABSTAIN;
   const drain = dict(host.fact("seat.fresh_start_drain", seat));
   if (drain !== null && drain["state"] === "draining") return ABSTAIN;
+  const snap: SessionState = host.fact("state.session", RULE);
+  if (typeof snap.version !== "number" || typeof snap.now !== "number") throw new TypeError("state.session is not a SessionState");
+  const said = saidRows(snap.state);
+  const fresh = held.filter((id) => !said.includes(id));
+  if (fresh.length === 0) return ABSTAIN;
   const reading = dict(host.fact("capacity.read", seat));
   if (reading === null) return ABSTAIN;
   // The teammate_note.ts:111 check: the seat's own board row is an always-on family, with room above 0 — the board's
@@ -126,11 +131,6 @@ export function judge(_facts: Facts, host: Host): Verdict {
   const familyOf = (s: Map): string => (text(s["family"]) || text(s["name"])).toLowerCase();
   if (!mates.some((f) => familyOf(ownRow).includes(f))) return ABSTAIN;
   if (!(numberOf(ownRow["room"]) > 0)) return ABSTAIN;
-  const snap: SessionState = host.fact("state.session", RULE);
-  if (typeof snap.version !== "number" || typeof snap.now !== "number") throw new TypeError("state.session is not a SessionState");
-  const said = saidRows(snap.state);
-  const fresh = held.filter((id) => !said.includes(id));
-  if (fresh.length === 0) return ABSTAIN;
   const next = said.slice();
   for (const id of fresh) {
     if (!next.includes(id)) next.push(id);

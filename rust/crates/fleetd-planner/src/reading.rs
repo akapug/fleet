@@ -7,7 +7,7 @@ use crate::capacity::Inputs;
 use crate::modes::{self, family_word, hours, RosterSeat, Spender};
 use crate::pools::{read_pools, vendor_pools, Pool};
 use crate::settings::Settings;
-use crate::{orcaread, stated, tokencost, vendorread};
+use crate::{orcaread, stated, vendorread};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -88,9 +88,9 @@ impl Room {
         let bound = |k: &str| s.number(k).unwrap_or_default() as u64;
         let reader = crate::rooms::ReaderSays::new(|| crate::usageread::reader_says(s, now));
         let max_age = s.number("vendorread.max_age_s").unwrap_or(2400.0);
-        let (published, shared_agy) = match shared {
-            Some(pre) => (pre.published_pools, Some(pre.agy_doc)),
-            None => (read_pools(&s.path(root, "planner.pace_record"), now, bound("planner.pace_record_max_bytes"), max_age, Some(&reader)), None),
+        let (published, shared_agy, shared_register) = match shared {
+            Some(pre) => (pre.published_pools, Some(pre.agy_doc), Some(pre.raw_register)),
+            None => (read_pools(&s.path(root, "planner.pace_record"), now, bound("planner.pace_record_max_bytes"), max_age, Some(&reader)), None, None),
         };
         let pane = orcaread::pools(orcaread::load(root, s).as_ref(), s, now);
         let vendor = match vendorread::load(root, s) {
@@ -136,8 +136,12 @@ impl Room {
                     .collect()
             }
         };
-        // A pane-host account no seat ever drew is not a pool (offboard.rs): read the register only when the setting is on.
-        let register = s.flag("capacity.hide_unused_accounts").then(|| crate::capacity::read_register_with_front(root, s).ok()).flatten();
+        // A pane-host account no seat ever drew is not a pool (offboard.rs): reuse the round's register when shared,
+        // else read the register only when the setting is on.
+        let register = match shared_register {
+            Some(pre) => pre,
+            None => s.flag("capacity.hide_unused_accounts").then(|| crate::capacity::read_register_with_front(root, s).ok()).flatten(),
+        };
         let named: Vec<String> = vendor.0.iter().chain(stated.iter()).filter_map(|r| r["name"].as_str().map(str::to_owned)).collect();
         let (pane_rooms, unused_accounts) = crate::offboard::drop_unused(pane.0, register.as_ref(), &named, s);
         let pane = (pane_rooms, pane.1);
@@ -565,11 +569,11 @@ pub fn lane_places(global: &Path) -> fleetd_tasks::resident::lanecap::Places {
         let s = Settings::load(&global)?;
         let dir = s.path(&global, "planner.slots_dir");
         let max = s.number("planner.slots_memo_max_bytes").unwrap_or_default() as u64;
-        let px = crate::ceilings::parked_x(&s);
         let mut out = BTreeMap::new();
         for seat in seats {
             let Some(memo) = memo_at(&crate::pace::memo_path(&dir, seat), max).ok().flatten() else { continue };
             let (Some(running), Some(effective)) = (memo.running, memo.cap.as_i64()) else { continue };
+            let px = crate::ceilings::parked_x(&s, Some(seat), memo.family.as_deref());
             out.insert(seat.clone(), fleetd_tasks::resident::lanecap::SeatPlaces {
                 project: memo.project.unwrap_or_else(|| "-".to_string()),
                 taken: crate::ceilings::taken_of(effective, running, memo.waiting, px),
@@ -598,10 +602,6 @@ fn model_family(record: &Value, root: &Path, s: &Settings, cards: &Cards) -> Res
     Ok(record["family"].as_str().filter(|f| !f.is_empty()).or(native.then_some("anthropic")).map(|f| family_word(f, s)))
 }
 
-pub fn seat_family(record: &Value, root: &Path, s: &Settings) -> Result<Option<String>, String> {
-    model_family(record, root, s, &Mutex::new(BTreeMap::new()))
-}
-
 /// The provider cards one look read, by provider.
 type Cards = Mutex<BTreeMap<String, Result<Option<crate::pace::Families>, String>>>;
 
@@ -619,7 +619,7 @@ pub fn read(inputs: &Inputs, room: &Room, root: &Path, seat: &str, census: &Valu
 }
 
 /// Hosted `capacity.read(seat)` for `rules/capacity_note.ts`: identical to [`read`] on every field
-/// retained by [`crate::facts::capacity_note_read`], omitting the unused `tokens_of` file read.
+/// retained by [`crate::facts::capacity_note_read`].
 pub(crate) fn read_for_capacity_note(
     inputs: &Inputs,
     room: &Room,
@@ -635,7 +635,7 @@ pub(crate) fn read_for_capacity_note(
     };
     let look = Look::new(inputs, room, root, s, now, None);
     let mut out = look.seat(seat, census, now);
-    let shared = look.shared_without_tokens(now);
+    let shared = look.shared();
     for key in ["pools", "seats_room"] {
         out.insert(key.into(), shared[key].clone());
     }
@@ -652,8 +652,8 @@ pub fn read_with(inputs: &Inputs, room: &Room, root: &Path, seat: &str, census: 
     };
     let look = Look::new(inputs, room, root, s, now, look);
     let mut out = look.seat(seat, census, now);
-    let shared = look.shared(now);
-    for key in ["pools", "seats_room", "tokens"] {
+    let shared = look.shared();
+    for key in ["pools", "seats_room"] {
         out.insert(key.into(), shared[key].clone());
     }
     out.insert("modes".into(), json!(look.modes.values().map(modes::Mode::to_json).collect::<Vec<_>>()));
@@ -758,13 +758,8 @@ impl<'a> Look<'a> {
     }
 
     /// The seat-independent half over this look's fresh memos (`shared_half`).
-    fn shared(&self, now: f64) -> Value {
-        shared_half_opt(&self.fresh, self.inputs, self.room, self.root, self.s, now, true)
-    }
-
-    /// The seat-independent half without reading `tokencost-usage.json` (for callers that discard `tokens`).
-    fn shared_without_tokens(&self, now: f64) -> Value {
-        shared_half_opt(&self.fresh, self.inputs, self.room, self.root, self.s, now, false)
+    fn shared(&self) -> Value {
+        shared_half(&self.fresh, self.inputs, self.room, self.s)
     }
 
     /// One seat's own half over this look: `seat`, `running`, `limit`, `limit_why`, `own`, `family_lanes`, `mode`,
@@ -821,12 +816,6 @@ pub(crate) fn judge(inputs: &Inputs, room: &Room, prev: Result<&BTreeMap<String,
     modes::judge_with_lanes(pools, &spenders, roster.as_deref(), prev, &inputs.budgets, Some(room.lane_samples.as_ref()), s, now, Some(unread))
 }
 
-fn tokens_of(root: &Path, s: &Settings, now: f64) -> Value {
-    let home = json!({"global_dir": root.to_string_lossy()});
-    let max_bytes = s.number("planner.pace_record_max_bytes").unwrap_or(4_194_304.0) as u64;
-    tokencost::read_home(&home, now, max_bytes.max(1 << 20), Some(&tokencost::setting_of(s)))
-}
-
 pub fn refused_of(inputs: &Inputs, seat: &str) -> Option<String> {
     let record = inputs.register.as_ref().ok()?.get(seat)?.record.as_ref()?;
     fleetd_seats::lifecycle::admission_reason(record).ok().flatten()
@@ -836,8 +825,8 @@ pub fn refused_of(inputs: &Inputs, seat: &str) -> Option<String> {
 /// Counts place-taking helpers (`ceilings::taken_of`, or working helpers when uncapped) rather than all alive helpers,
 /// matching `lane-capacity.jsonl`'s `window_avg` unit so `modes::per_lane`'s fallback stays continuous below `wl.avg = 1.0`.
 pub fn spenders<'a>(memos: &[&'a Memo], refused: &'a [Option<String>], s: &Settings) -> Vec<Spender<'a>> {
-    let px = crate::ceilings::parked_x(s);
     memos.iter().zip(refused).map(|(m, r)| {
+        let px = crate::ceilings::parked_x(s, Some(&m.name), m.family.as_deref());
         let running = m.running.map(|run| match m.cap.as_i64() {
             Some(eff) => crate::ceilings::taken_of(eff, run, m.waiting, px),
             None if px <= 1.0 => run.max(0),
@@ -1365,7 +1354,7 @@ pub(crate) fn line_with_wall(reading: &Value, wall: Option<&str>) -> String {
 
 pub const NATIVE_SHARED_FILE: &str = "native-capacity-shared.json";
 const NATIVE_CAPACITY_MAX: u64 = 4 << 20;
-const SHARED_KEYS: [&str; 4] = ["pools", "seats_room", "hub", "tokens"];
+const SHARED_KEYS: [&str; 3] = ["pools", "seats_room", "hub"];
 const SEAT_KEYS: [&str; 9] = ["seat", "running", "limit", "limit_why", "limit_bound", "own", "family_lanes", "meter", "mode"];
 
 pub fn native_shared_path(out_dir: &Path) -> PathBuf { out_dir.join(NATIVE_SHARED_FILE) }
@@ -1424,29 +1413,16 @@ pub fn roster_rows(chat_dir: &Path, max_bytes: u64) -> Result<Map<String, Value>
     }
 }
 
-/// The seat-independent half of `read` computed once per look (`pools`, `seats_room`, `hub`, `tokens`).
-pub fn shared_read(inputs: &Inputs, room: &Room, root: &Path, now: f64) -> Value {
+/// The seat-independent half of `read` computed once per look (`pools`, `seats_room`, `hub`).
+pub fn shared_read(inputs: &Inputs, room: &Room, now: f64) -> Value {
     let Ok(s) = &inputs.settings else {
-        return json!({"pools": {"rooms": null, "why": "settings unread"}, "seats_room": {"count": null, "state": "UNKNOWN"}, "hub": {}, "tokens": {}});
+        return json!({"pools": {"rooms": null, "why": "settings unread"}, "seats_room": {"count": null, "state": "UNKNOWN"}, "hub": {}});
     };
-    shared_half(&room.fresh(s, now), inputs, room, root, s, now)
+    shared_half(&room.fresh(s, now), inputs, room, s)
 }
 
-/// The seat-independent half (`pools`, `seats_room`, `hub`, `tokens`) over `fresh` memos: the token-cost record is read here,
-/// once a look.
-fn shared_half(fresh: &Result<Vec<&Memo>, (&'static str, String)>, inputs: &Inputs, room: &Room, root: &Path, s: &Settings, now: f64) -> Value {
-    shared_half_opt(fresh, inputs, room, root, s, now, true)
-}
-
-fn shared_half_opt(
-    fresh: &Result<Vec<&Memo>, (&'static str, String)>,
-    inputs: &Inputs,
-    room: &Room,
-    root: &Path,
-    s: &Settings,
-    now: f64,
-    include_tokens: bool,
-) -> Value {
+/// The seat-independent half (`pools`, `seats_room`, `hub`) over `fresh` memos.
+fn shared_half(fresh: &Result<Vec<&Memo>, (&'static str, String)>, inputs: &Inputs, room: &Room, s: &Settings) -> Value {
     let roster = fresh.is_ok().then(|| spend_roster(inputs, room, s)).flatten();
     // Each seat's liveness is duty 2's verdict word, asked once per look over every fresh memo's seat (the rows, and the
     // spawn guard that reads them). A look with no bound verdicts reader says why in each row, never "dead".
@@ -1474,8 +1450,7 @@ fn shared_half_opt(
         Ok(p) => json!({"rooms": p.iter().map(room_json).collect::<Vec<_>>(), "why": null}),
         Err(why) => json!({"rooms": null, "why": why}),
     };
-    let tokens = if include_tokens { tokens_of(root, s, now) } else { Value::Null };
-    json!({"pools": pools, "seats_room": seats_room, "hub": {}, "tokens": tokens})
+    json!({"pools": pools, "seats_room": seats_room, "hub": {}})
 }
 
 /// What this process last wrote (or last read back unchanged) at each native capacity path: the file's identity then (device, inode, size, mtime, ctime), its `at` and `seq`, and a digest of the rest.
@@ -1493,11 +1468,59 @@ fn written() -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, Written>> {
     WRITTEN.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+/// Normalize pure clock-drifting fields before computing `publish_doc`'s unchanged digest:
+/// - removes stamp keys (`at`, `seq`, `modes_evaluations`),
+/// - converts relative `reset_h` / `pace_reset_h` countdowns inside `pools.rooms` and `reading.own.rooms`
+///   to their absolute reset epoch minute (`round((at + h * 3600) / 60)`) so an unchanged reset deadline
+///   does not force atomic rewrites every round while an actual reset-time shift writes immediately,
+/// - normalizes `tokens.age_s` and the ticking `measured <N>s ago` clause in `tokens.why` when `tokens.at`
+///   is already present in the digest.
+fn normalize_publish_digest(doc: &mut Map<String, Value>, at: f64) {
+    doc.remove("at");
+    doc.remove("seq");
+    doc.remove("modes_evaluations");
+    let norm_rooms = |rooms: &mut Value| {
+        let Some(arr) = rooms.as_array_mut() else { return };
+        for room in arr {
+            let Some(obj) = room.as_object_mut() else { continue };
+            for key in ["reset_h", "pace_reset_h"] {
+                if let Some(h) = obj.get(key).and_then(Value::as_f64).filter(|h| h.is_finite()) {
+                    let abs_min = ((at + h * 3600.0) / 60.0).round() as i64;
+                    obj.insert(key.into(), json!(abs_min));
+                }
+            }
+        }
+    };
+    if let Some(rooms) = doc.get_mut("pools").and_then(|p| p.get_mut("rooms")) {
+        norm_rooms(rooms);
+    }
+    if let Some(rooms) = doc
+        .get_mut("reading")
+        .and_then(|r| r.get_mut("own"))
+        .and_then(|o| o.get_mut("rooms"))
+    {
+        norm_rooms(rooms);
+    }
+    if let Some(tokens) = doc.get_mut("tokens").and_then(Value::as_object_mut) {
+        if tokens.get("at").and_then(Value::as_f64).is_some_and(f64::is_finite) {
+            tokens.remove("age_s");
+            if let Some(why) = tokens.get("why").and_then(Value::as_str).map(str::to_owned) {
+                if let Some(head_end) = why.find("measured ") {
+                    let after = &why[head_end + "measured ".len()..];
+                    let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+                    if digits > 0 && after[digits..].starts_with("s ago") {
+                        let normalized = format!("{}measured <age>{}", &why[..head_end], &after[digits..]);
+                        tokens.insert("why".into(), Value::String(normalized));
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn publish_doc(path: &Path, doc: &Map<String, Value>, now: f64, seq: i64, max_age_s: f64) -> Result<bool, String> {
-    // The look's burn-modes evaluation count is a stamp like at and seq (it moves on every look), so an unchanged look
-    // still writes nothing.
     let mut same = doc.clone();
-    same.remove("modes_evaluations");
+    normalize_publish_digest(&mut same, now);
     let digest = fleetd_infra::crypto::sha256_hex(&fleetd_infra::json::encode(&Value::Object(same.clone())).map_err(|e| e.to_string())?);
     let id = file_id(path);
     let held = written().get(path).filter(|w| id == Some(w.id)).map(|w| (Some(w.at), Some(w.seq), w.digest == digest));
@@ -1507,9 +1530,7 @@ fn publish_doc(path: &Path, doc: &Map<String, Value>, now: f64, seq: i64, max_ag
             Ok((bytes, _)) => match fleetd_infra::json::decode::<Value>(&bytes) {
                 Ok(Value::Object(mut existing)) => {
                     let (at, eseq) = (existing.get("at").and_then(Value::as_f64), existing.get("seq").and_then(Value::as_i64));
-                    existing.remove("at");
-                    existing.remove("seq");
-                    existing.remove("modes_evaluations");
+                    normalize_publish_digest(&mut existing, at.unwrap_or(now));
                     let unchanged = existing == same;
                     if let (Some(id), Some(at), Some(eseq), true) = (id, at, eseq, unchanged) {
                         written().insert(path.to_path_buf(), Written { id, at, seq: eseq, digest: digest.clone() });
@@ -1549,8 +1570,8 @@ pub fn publish_native_all(inputs: &Inputs, room: &Room, root: &Path, seats: &[St
     let seq = seq.unwrap_or((now * 1_000_000.0) as i64);
     let look = inputs.settings.as_ref().ok().map(|s| Look::new(inputs, room, root, s, now, None));
     let shared = match &look {
-        Some(look) => look.shared(now),
-        None => shared_read(inputs, room, root, now),
+        Some(look) => look.shared(),
+        None => shared_read(inputs, room, now),
     };
     let mut sdoc = Map::from_iter([("v".into(), json!(1)), ("max_age_s".into(), json!(max_age_s))]);
     for k in SHARED_KEYS { sdoc.insert(k.into(), shared[k].clone()); }
@@ -1576,7 +1597,7 @@ pub fn publish_native_all(inputs: &Inputs, room: &Room, root: &Path, seats: &[St
 }
 
 fn read_fresh_native_doc(path: &Path, now: f64) -> Result<Map<String, Value>, String> {
-    let (bytes, _) = fleetd_infra::fs::read_no_follow(path, NATIVE_CAPACITY_MAX, false).map_err(|e| format!("{}: {e}", path.display()))?;
+    let bytes = fleetd_infra::filecache::read_bounded(path, NATIVE_CAPACITY_MAX).map_err(|e| format!("{}: {e}", path.display()))?;
     let Value::Object(doc) = fleetd_infra::json::decode::<Value>(&bytes).map_err(|e| format!("{}: {e}", path.display()))? else {
         return Err(format!("{}: not a JSON object", path.display()));
     };
@@ -1712,8 +1733,8 @@ pub use fleetd_tasks::resident::idleseat::SeatHeadroom;
 /// The idle-seat wake's headroom (duty 8's `Headroom`): each seat's free lanes, running helpers and effective cap off
 /// the shared read, 0 for a seat whose API-credit key is gated (crate::apicredit), and any expiring API credit unlocked
 /// for end-of-cycle drain (`drain_usd`).
-pub fn headroom(inputs: &Inputs, room: &Room, root: &Path, now: f64) -> Result<std::collections::BTreeMap<String, SeatHeadroom>, String> {
-    let mut out = seat_headroom(&shared_read(inputs, room, root, now))?;
+pub fn headroom(inputs: &Inputs, room: &Room, now: f64) -> Result<std::collections::BTreeMap<String, SeatHeadroom>, String> {
+    let mut out = seat_headroom(&shared_read(inputs, room, now))?;
     credit_headroom(&mut out, &inputs.credit, &inputs.register);
     Ok(out)
 }
@@ -1940,7 +1961,7 @@ mod v1_tests {
 
         let inputs = Inputs::load(&dir, now);
         let room = Room::load(&dir, &inputs.settings, now);
-        let full = headroom(&inputs, &room, &dir, now).unwrap();
+        let full = headroom(&inputs, &room, now).unwrap();
         let fast = headroom_at(&dir, now).unwrap();
         assert_eq!(fast, full);
         assert_eq!(
@@ -2180,7 +2201,7 @@ mod v1_tests {
             ("demo-gemini-unbound", json!({"seat": "demo-gemini-unbound", "family": "gemini-agy", "project": "proj-main"})),
             ("demo-codex", json!({"seat": "demo-codex", "family": "codex", "project": "proj-main"})),
             ("proj-a-claude", json!({"seat": "proj-a-claude", "family": "anthropic", "project": "proj-a"})),
-            ("fleet-claude", json!({"seat": "fleet-claude", "family": "anthropic", "project": "proj-main"})),
+            ("fleet-demopb-claude", json!({"seat": "fleet-demopb-claude", "family": "anthropic", "project": "proj-main"})),
         ] {
             std::fs::write(seats_dir.join(format!("{seat}.json")), rec.to_string()).unwrap();
         }
@@ -2226,7 +2247,7 @@ mod v1_tests {
         assert!(pa_wall.contains("team-a-claude spent"), "{pa_wall}");
 
         // 5. Non-homed Claude seat: gets claude max pool only, NOT team-a-claude!
-        let r_cl = read(&inputs, &room, &dir, "fleet-claude", &census, now);
+        let r_cl = read(&inputs, &room, &dir, "fleet-demopb-claude", &census, now);
         assert_eq!(wall(&r_cl), None, "non-homed claude seat must not be walled by foreign homed pool: {r_cl}");
         let cl_names: Vec<&str> = r_cl["own"]["rooms"].as_array().unwrap()
             .iter().filter_map(|r| r["name"].as_str()).collect();
@@ -2433,6 +2454,135 @@ mod v1_tests {
         let holds = make_inputs(true);
         let rollback = look_modes(&holds, &make_room(4, 3, 0.8), now).unwrap();
         assert_eq!(rollback["codex"].per_lane, Some(1.0));
+    }
+
+    #[test]
+    fn settled_planner_state_records_hit_cache() {
+        let dir = std::env::temp_dir().join(format!("planner-state-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = dir.join(".state");
+        std::fs::create_dir_all(&state).unwrap();
+        let pad = "p".repeat(16_384);
+        let stated_p = state.join("usage-stated.jsonl");
+        let vendor_p = state.join("vendor-usage.json");
+        let longtail_p = state.join("longtail-usage.json");
+        std::fs::write(&stated_p, format!("{}\n", json!({"family": "zai", "account": "a", "window": "5h", "used_pct": 10, "read_at": 1_700_000_000, "note": pad}))).unwrap();
+        std::fs::write(&vendor_p, json!({"v": 1, "providers": {}, "pad": pad}).to_string()).unwrap();
+        std::fs::write(&longtail_p, json!({"v": 1, "families": {}, "pad": pad}).to_string()).unwrap();
+        let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(5));
+
+        let s = Settings::empty();
+        let _ = crate::stated::load_at(&stated_p);
+        let _ = crate::vendorread::load(&dir, &s);
+        let _ = crate::orcaread::load(&dir, &s);
+
+        #[cfg(target_os = "linux")]
+        {
+            let rchar = || -> u64 {
+                std::fs::read_to_string("/proc/thread-self/io")
+                    .ok()
+                    .and_then(|t| t.lines().find_map(|l| l.strip_prefix("rchar:")?.trim().parse().ok()))
+                    .unwrap_or(0)
+            };
+            let before = rchar();
+            for _ in 0..10 {
+                assert_eq!(crate::stated::load_at(&stated_p).0.len(), 1);
+                assert!(crate::vendorread::load(&dir, &s).unwrap().is_some());
+                assert!(crate::orcaread::load(&dir, &s).is_some());
+                    }
+            let delta = rchar().saturating_sub(before);
+            assert!(delta < 65_536, "10 settled planner reads must hit cache (read {delta} bytes)");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// danger: stuck: ticking reset_h/pace_reset_h/tokens.age_s defeats publish_doc unchanged check and rewrites all native-capacity files every round
+    #[test]
+    fn publish_native_all_skips_rewrite_when_only_clock_drifts() {
+        let dir = std::env::temp_dir().join(format!("g5-pub-clock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = dir.join(".state");
+        let seats_dir = dir.join("fleetd-front").join("seats");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&seats_dir).unwrap();
+        std::fs::write(
+            seats_dir.join("alpha.json"),
+            json!({"seat": "alpha", "family": "anthropic", "harness": "claude-native"}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            state.join("tokencost-usage.json"),
+            json!({"v": 1, "at": 1_000_000_000.0, "accounts": []}).to_string(),
+        )
+        .unwrap();
+        let reset_at_1 = 1_750_000_000.0 + 36_000.0;
+        let write_pace = |reset_at: f64| {
+            std::fs::write(
+                state.join("even-pace.json"),
+                json!({
+                    "v": 5,
+                    "ts": 1_750_000_000.0,
+                    "fresh_until": 1_750_010_000.0,
+                    "families": {},
+                    "pools": [{
+                        "name": "anthropic pool",
+                        "family": "anthropic",
+                        "scope": "shared",
+                        "state": "AHEAD",
+                        "quota_known": true,
+                        "remaining_pct": 75.0,
+                        "capacity_pct": 100.0,
+                        "next_reset_at": reset_at,
+                        "ts": 1_750_000_000.0
+                    }]
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+        write_pace(reset_at_1);
+        let out_dir = dir.join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let seats = vec!["alpha".to_owned()];
+
+        let t1 = 1_750_000_010.0;
+        let (inputs1, shared1) = Inputs::load_with_shared(&dir, t1);
+        let room1 = Room::load_with_shared(&dir, &inputs1.settings, t1, shared1);
+        let paths = publish_native_all(&inputs1, &room1, &dir, &seats, t1, &out_dir, 120.0, Some(1)).unwrap();
+        let shared_path = native_shared_path(&out_dir);
+        let seat_path = &paths["alpha"];
+        let read_json = |p: &Path| -> Value { serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap() };
+        let s1 = read_json(&shared_path);
+        assert!(s1["pools"]["rooms"][0]["reset_h"].as_f64().is_some(), "fixture must produce a real reset_h: {s1}");
+        assert_eq!(s1["at"].as_f64(), Some(t1));
+        assert_eq!(read_json(seat_path)["at"].as_f64(), Some(t1));
+
+        // 10s later (< max_age_s / 2 = 60s), same next_reset_at: only clock-drifting reset_h/pace_reset_h/tokens.age_s moved.
+        let t2 = t1 + 10.0;
+        let (inputs2, shared2) = Inputs::load_with_shared(&dir, t2);
+        let room2 = Room::load_with_shared(&dir, &inputs2.settings, t2, shared2);
+        publish_native_all(&inputs2, &room2, &dir, &seats, t2, &out_dir, 120.0, Some(2)).unwrap();
+        assert_eq!(read_json(&shared_path)["at"].as_f64(), Some(t1), "shared file must not rewrite when only clock-drifting fields ticked");
+        assert_eq!(read_json(seat_path)["at"].as_f64(), Some(t1), "seat file must not rewrite when only clock-drifting reset_h ticked");
+
+        // Actual next_reset_at change (+2h) at t3 (< 60s): MUST rewrite immediately.
+        write_pace(reset_at_1 + 7200.0);
+        let t3 = t1 + 20.0;
+        let (inputs3, shared3) = Inputs::load_with_shared(&dir, t3);
+        let room3 = Room::load_with_shared(&dir, &inputs3.settings, t3, shared3);
+        publish_native_all(&inputs3, &room3, &dir, &seats, t3, &out_dir, 120.0, Some(3)).unwrap();
+        assert_eq!(read_json(&shared_path)["at"].as_f64(), Some(t3), "shared file must rewrite when reset_at actually changed");
+        assert_eq!(read_json(seat_path)["at"].as_f64(), Some(t3), "seat file must rewrite when reset_at actually changed");
+
+        // Past max_age_s / 2 (t3 + 61s): MUST refresh even with unchanged inputs.
+        let t4 = t3 + 61.0;
+        let (inputs4, shared4) = Inputs::load_with_shared(&dir, t4);
+        let room4 = Room::load_with_shared(&dir, &inputs4.settings, t4, shared4);
+        publish_native_all(&inputs4, &room4, &dir, &seats, t4, &out_dir, 120.0, Some(4)).unwrap();
+        assert_eq!(read_json(&shared_path)["at"].as_f64(), Some(t4), "shared file must refresh past max_age_s / 2");
+        assert_eq!(read_json(seat_path)["at"].as_f64(), Some(t4), "seat file must refresh past max_age_s / 2");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
 }

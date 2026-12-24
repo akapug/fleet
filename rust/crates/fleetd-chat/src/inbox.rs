@@ -226,16 +226,7 @@ impl Pending<'_> {
             }
             let Some(rc) = recipient_for(m, is_dm, &me, &names, &keys).map(|rc| on_roster(rc, &me, &keys)) else { continue };
             let acks = acks_by_room.entry(room.clone()).or_insert_with(|| {
-                let (acts, _f) = crate::pending::ack_acts_shared(self.store, &room);
-                let mut map = BTreeMap::new();
-                for x in acts.iter() {
-                    let sender = canonical(get(x, "from")).unwrap_or_default();
-                    let state = x.get("ackstate").and_then(Value::as_str).unwrap_or("done").to_string();
-                    for a in crate::render::ack_ids(x) {
-                        map.insert((a, sender.clone()), state.clone());
-                    }
-                }
-                map
+                crate::pending::ack_states_by_sender(self.store, &room).0
             });
             let mut row_faults = Vec::new();
             let st = self.consume_state(m, owe, &rc, acks, &mut memo, failed, &mut row_faults);

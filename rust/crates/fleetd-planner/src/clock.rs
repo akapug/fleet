@@ -43,6 +43,15 @@ impl Clock {
         self.zone.day_end(y, m, d).map(|t| t as f64)
     }
 
+    /// An instant as the owner says it: `Sat 11:00 PM PST`.
+    pub fn said(&self, t: f64) -> String {
+        const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+        let t = t.floor() as i64;
+        let (y, m, d) = self.zone.date_at(t);
+        let day = DAYS[time::days_from_civil(y, m, d).rem_euclid(7) as usize];
+        format!("{day} {} {}", self.zone.clock_12h(t), self.zone.abbr_at(t))
+    }
+
     /// The owner-zone date at `self.now`, as YYYY-MM-DD.
     pub fn today(&self) -> String {
         let (y, m, d) = self.zone.date_at(self.now.floor() as i64);

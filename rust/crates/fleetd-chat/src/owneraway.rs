@@ -11,6 +11,10 @@ use std::path::{Path, PathBuf};
 pub const MARKER_NAME: &str = "owner-away";
 pub const OWNER_RAILS: [&str; 3] = ["web", "tui", "telegram"];
 pub const PROMPT_DOOR_PREFIX: &str = "owner-prompt:";
+/// `away.PROMPT_VERBS`: the key that spells the words the owner may declare or lift with, and the shipped words (`away.prompt_verbs`).
+pub const PROMPT_VERBS_KEY: &str = "away.prompt_verbs";
+pub const LIFT_VERB: &str = "/back";
+pub const PROMPT_VERBS: [&str; 3] = ["/away", "/afk", "/back"];
 const LINE_MAX_BYTES: u64 = 4096;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -74,6 +78,14 @@ pub fn split_declarer(line: Option<&str>) -> (Option<String>, Option<String>) {
         return (Some(name.trim().to_owned()), Some(via.trim().to_owned()));
     }
     ((!line.is_empty()).then(|| line.to_owned()), None)
+}
+
+pub fn verb_of(text: &str, verbs: &[String]) -> Option<String> {
+    const PUNCT: &str = ".,;:!?()[]{}<>\"'`*~";
+    verbs.iter().find(|verb| {
+        text.split_whitespace()
+            .any(|word| word.trim_matches(|c: char| PUNCT.contains(c) || c.is_whitespace()) == verb.as_str())
+    }).cloned()
 }
 
 pub fn is_owner_rail(door: &str, prompt_prefix: &str) -> bool {

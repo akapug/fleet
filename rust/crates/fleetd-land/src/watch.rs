@@ -4,11 +4,12 @@
 //! A part is judged by the work it shows, never by a round that ended: one listing and one round can last longer than any
 //! limit that is of use here, so whoever is at a long step says so meanwhile ([Busy]).
 
-use crate::behind::{NO_ROUND, PART, SILENT};
+use crate::behind::{NO_ROUND, OWN, PART, SILENT};
 use crate::clocks::Clocks;
 use crate::desk::branch_of;
 use crate::kinds::{Answer, Change, ChangeId, Check, Oid, Refusal, TestId};
 use crate::log::{Ended, Entry, Event, Line as Row, Log};
+use crate::readers::{counts, enough, Reader};
 use crate::seams::Time;
 use crate::take_out::has_said_all;
 use std::collections::{HashMap, HashSet};
@@ -165,6 +166,7 @@ pub fn left(rows: &[Entry], now_ms: u64, after_ms: u64) -> Vec<(u64, &Change, &R
     // By branch: what was asked last, and since when it is refused and nobody has read it.
     type Last<'a> = (&'a Change, Option<(u64, &'a Refusal)>);
     let mut last: HashMap<&str, Last> = HashMap::new();
+    let mut reads: HashMap<&Oid, Vec<Reader>> = HashMap::new();
     for e in rows {
         match &e.event {
             Event::Asked(c) => drop(last.insert(branch_of(&c.id), (c, None))),
@@ -175,8 +177,10 @@ pub fn left(rows: &[Entry], now_ms: u64, after_ms: u64) -> Vec<(u64, &Change, &R
             }
             Event::Landed(l) => drop(last.remove(branch_of(&l.change))),
             Event::Through { change, .. } => drop(last.remove(branch_of(change))),
-            Event::Read { tip, family, .. } => {
-                for (_, no) in last.values_mut().filter(|(c, _)| c.tip == *tip && !family.eq_ignore_ascii_case(&c.author_family)) {
+            Event::Read { tip, by, family } => {
+                let all = reads.entry(tip).or_default();
+                all.push((by.clone(), family.clone()));
+                for (_, no) in last.values_mut().filter(|(c, _)| c.tip == *tip && counts(by, family, &c.author, &c.author_family) && enough(&c.author, &c.author_family, all)) {
                     *no = None;
                 }
             }
@@ -259,6 +263,8 @@ fn git(store: &Path, args: &[&str], input: &[u8]) -> Option<Vec<u8>> {
 /// Incremental state for [`silent`]: folds [`Entry`] rows one by one without retaining the log.
 #[derive(Default)]
 pub(crate) struct SilentState {
+    /// The runner said last that the project runs its own tests: none is owed here.
+    own_tests: bool,
     heads: Vec<(Oid, u64)>,
     at: HashMap<Oid, usize>,
     none_chosen: usize,
@@ -308,6 +314,7 @@ impl SilentState {
                 self.behind.done(e.at_ms);
             }
             Event::Beat { part, did, .. } if part == PART => {
+                self.own_tests = did == OWN;
                 self.behind.says(e.at_ms, did);
                 if went_round(did) {
                     self.rounds.push(e.at_ms);
@@ -368,11 +375,11 @@ impl SilentState {
         if let Some(since) = self.open_asks.values().min() {
             name("enter", *since, format!("{} changes were asked and have no answer", self.open_asks.len()));
         }
-        if self.none_chosen >= NONE_CHOSEN {
+        if self.none_chosen >= NONE_CHOSEN && !self.own_tests {
             name("choose", self.none_since, format!("no test was chosen for the last {} changes", self.none_chosen));
         }
         // The oldest head that is newer than every head a test was asked on. A runner at work on an older one comes to it.
-        let waits = self.heads.get(self.asked.map_or(0, |n| n + 1));
+        let waits = self.heads.get(self.asked.map_or(0, |n| n + 1)).filter(|_| !self.own_tests);
         if let Some((_, landed)) = waits {
             let n = self.heads.len() - self.asked.map_or(0, |n| n + 1);
             name("behind", self.behind.last_ms.max(*landed), format!("{n} heads stand on main and no test was asked on any of them"));

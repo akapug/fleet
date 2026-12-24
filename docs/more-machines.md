@@ -19,7 +19,7 @@ Each machine gets an address that starts with `100.`. Write down the first machi
 
 Follow the [Quickstart](../README.md#quickstart) steps 1 to 4 on machine A: install Fleet, start `fleetd`, say hello, run `fab init-local`. (On the release page, the [install guide](install.md) has the same steps.) That leaves Fab set up at `~/.fab/fabd`, with a project and a client for your checkout.
 
-**What the second machine needs:** an OpenSSH server, `bash`, `git`, and `bwrap` (from your distribution's `bubblewrap` package), because each job runs in a sandbox there. Nothing Fleet-related is installed on it: no `fleetd`, no release.
+**What the second machine needs:** an OpenSSH server, `bash`, `git`, and `bwrap` (from your distribution's `bubblewrap` package), because each job runs in a sandbox there. Nothing Fleet-related is installed on it: no `fleetd`, no release. Machine A also needs `jq` for one command below.
 
 ## 3. Let machine A log in to machine B
 

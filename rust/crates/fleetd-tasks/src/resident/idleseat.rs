@@ -187,22 +187,6 @@ pub(crate) fn parse_undercap_waiting_row_ids(text: &str) -> Option<BTreeSet<Stri
     Some(out)
 }
 
-fn undercap_obligation_row_ids(obligation_id: &str) -> BTreeSet<String> {
-    let mut ids = BTreeSet::new();
-    let Some(rest) = obligation_id.strip_prefix(IDLE_SEAT_CAP_PREFIX) else {
-        return ids;
-    };
-    let key = format!("bones/{obligation_id}");
-    ids.insert(fleetd_chat::post::keyed_id("bones", &key));
-    if let Some((prefix, wake_us)) = rest.rsplit_once('@') {
-        if let Some((seat, _since_us)) = prefix.split_once('@') {
-            let legacy_key = format!("bones/{IDLE_SEAT_CAP_PREFIX}{seat}@{wake_us}");
-            ids.insert(fleetd_chat::post::keyed_id("bones", &legacy_key));
-        }
-    }
-    ids
-}
-
 impl BlockerAcks {
     pub fn from_store(store: fleetd_chat::store::ChatStore) -> Self {
         Self { store }
@@ -259,16 +243,6 @@ impl BlockerAcks {
     /// Alias for [`Self::stretch_blocked`]: whether `seat` answered (`blocked` or `done`) any row ID in `wake_row_ids`.
     pub fn stretch_answered(&self, seat: &str, wake_row_ids: &BTreeSet<String>) -> Result<bool, String> {
         self.stretch_blocked(seat, wake_row_ids)
-    }
-
-    /// Whether an `idle-seat-cap/...` obligation has already been answered (`blocked` or `done`) by `owner`
-    /// in the chat ack ledger (checked against both current `@<since>@<wake>` and legacy `@<wake>` row keys).
-    pub fn obligation_answered(&self, owner: &str, obligation_id: &str) -> Result<bool, String> {
-        let row_ids = undercap_obligation_row_ids(obligation_id);
-        if row_ids.is_empty() {
-            return Ok(false);
-        }
-        self.stretch_blocked(owner, &row_ids)
     }
 
     /// Whether `seat`'s DM room holds a non-cleared `bones` under-cap wake DM whose latest ack from `seat`
@@ -1230,7 +1204,7 @@ mod idleseat_zero_clone_tests {
         {
             let ix = resolve_idle_index(&rows_fn, &mut cache, true, |rows, stale| {
                 builds += 1;
-                IdleIndex::build_maps(rows, stale)
+                IdleIndex::build_maps(rows, stale, |_| false)
             })
             .expect("first build must succeed");
             assert_eq!(builds, 1);
@@ -1246,7 +1220,7 @@ mod idleseat_zero_clone_tests {
         {
             let ix = resolve_idle_index(&rows_fn, &mut cache, true, |rows, stale| {
                 builds += 1;
-                IdleIndex::build_maps(rows, stale)
+                IdleIndex::build_maps(rows, stale, |_| false)
             })
             .expect("cached hit must succeed");
             assert_eq!(builds, 1, "unchanged Arc<ViewMap> must not rebuild IdleIndex");
@@ -1257,7 +1231,7 @@ mod idleseat_zero_clone_tests {
         {
             let ix = resolve_idle_index(&rows_fn, &mut cache, false, |rows, stale| {
                 builds += 1;
-                IdleIndex::build_maps(rows, stale)
+                IdleIndex::build_maps(rows, stale, |_| false)
             })
             .expect("stale-flag flip must rebuild");
             assert_eq!(builds, 2);
@@ -1278,7 +1252,7 @@ mod idleseat_zero_clone_tests {
         {
             let ix = resolve_idle_index(&rows_fn, &mut cache, false, |rows, stale| {
                 builds += 1;
-                IdleIndex::build_maps(rows, stale)
+                IdleIndex::build_maps(rows, stale, |_| false)
             })
             .expect("new Arc after drop must rebuild");
             assert_eq!(builds, 3, "new Arc<ViewMap> must invalidate cache even after prior Arc dropped");
@@ -1289,7 +1263,7 @@ mod idleseat_zero_clone_tests {
         *current.lock().unwrap() = Err("fold unavailable".to_owned());
         assert!(resolve_idle_index(&rows_fn, &mut cache, false, |rows, stale| {
             builds += 1;
-            IdleIndex::build_maps(rows, stale)
+            IdleIndex::build_maps(rows, stale, |_| false)
         })
         .is_none());
         assert_eq!(builds, 3);
@@ -1297,7 +1271,7 @@ mod idleseat_zero_clone_tests {
         *current.lock().unwrap() = Ok(Arc::clone(&shared2));
         assert!(resolve_idle_index(&rows_fn, &mut cache, false, |rows, stale| {
             builds += 1;
-            IdleIndex::build_maps(rows, stale)
+            IdleIndex::build_maps(rows, stale, |_| false)
         })
         .is_some());
         assert_eq!(builds, 4);
@@ -1390,54 +1364,5 @@ mod hardening_tests {
 
         let non_undercap = "[ACT] @worker you have read Listening with no claimed rows for 5 min.";
         assert!(parse_undercap_waiting_row_ids(non_undercap).is_none());
-    }
-
-    #[test]
-    fn obligation_answered_matches_done_and_blocked_not_withdrawn() {
-        let dir = std::env::temp_dir().join(format!("g5-idleseat-ob-ans-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let store = fleetd_chat::store::ChatStore::new(dir.join("chat"), dir.clone());
-        store.ensure_dirs().unwrap();
-        let acks = BlockerAcks::from_store(store.clone());
-
-        let ob_id = "idle-seat-cap/acme-worker-a@1797528293633913@1797529317723605";
-        let expected_rid = fleetd_chat::post::keyed_id("bones", &format!("bones/{ob_id}"));
-        assert!(!acks.obligation_answered("acme-worker-a", ob_id).unwrap());
-
-        let room = fleetd_chat::store::dm_room("acme-worker-a");
-        let keys = vec![expected_rid.clone()];
-        fleetd_chat::pending::record(
-            &store,
-            &room,
-            &fleetd_chat::pending::Act {
-                seat: "acme-worker-a",
-                keys: &keys,
-                state: "done",
-                session: Some("3f3444ad"),
-                note: Some("evidence: reply 4adf3a6b0964"),
-                evidence: None,
-            },
-        )
-        .unwrap();
-        assert!(acks.obligation_answered("acme-worker-a", ob_id).unwrap());
-        assert!(!acks.obligation_answered("acme-worker-a", "stack/other-1").unwrap());
-
-        fleetd_chat::pending::record(
-            &store,
-            &room,
-            &fleetd_chat::pending::Act {
-                seat: "acme-worker-a",
-                keys: &keys,
-                state: "withdrawn",
-                session: Some("3f3444ad"),
-                note: None,
-                evidence: None,
-            },
-        )
-        .unwrap();
-        assert!(!acks.obligation_answered("acme-worker-a", ob_id).unwrap());
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

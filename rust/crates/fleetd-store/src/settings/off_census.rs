@@ -15,7 +15,7 @@ const OWED: &str = "OWED";
 const OWED_BY: &str = "2026-11-18";
 const SWEEP_BY: &str = "2026-12-03";
 
-const UNTIL_GRANDFATHERED: [(&str, &str); 35] = [
+const UNTIL_GRANDFATHERED: &[(&str, &str)] = &[
     ("alive.statusline", "2026-12-15"),
     ("away.ending_enforced", "2026-12-15"),
     ("away.ending_mode", "2026-12-15"),
@@ -47,7 +47,6 @@ const UNTIL_GRANDFATHERED: [(&str, &str); 35] = [
     ("service:fab.learn_clamp_lists", "2026-12-15"),
     ("service:node.autosleep_enabled", "2026-12-15"),
     ("service:queue.supersede_running", "2026-12-15"),
-    ("service:steps.reuse_enabled", "2026-12-15"),
     ("subagent_cap.waiting_holds_lane", "2026-12-15"),
     ("tools.foreground_auto_background", "2026-12-15"),
     ("trash.reap_apply", "2026-12-15"),

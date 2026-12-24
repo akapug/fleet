@@ -1,5 +1,23 @@
 // The charts under a pointer (crate::nodes_page): one line and one readout for every open track, a drag to zoom, a double
 // press to leave the zoom. The page works without this; it only reads the values each path carries (data-v).
+// The boxes he opened also stay in this browser: an address naming none brings them back, one naming some wins.
+{
+  const q = new URLSearchParams(location.search);
+  const keep = open => { try { localStorage.setItem("nodes.open", open); } catch {} };
+  let had;
+  try { had = localStorage.getItem("nodes.open"); } catch {}
+  if (q.has("open")) keep(q.get("open"));
+  else if (had) {
+    q.set("open", had);
+    document.documentElement.style.visibility = "hidden";
+    location.replace("?" + q + location.hash);
+  }
+  // A link of the page itself that names no box is a close. The menu's links are outside main, and bring them back.
+  addEventListener("click", e => {
+    const a = e.target.closest?.("main a");
+    if (a?.pathname === "/nodes") keep(new URLSearchParams(a.search).get("open") || "");
+  });
+}
 {
   const all = s => document.querySelectorAll(s);
   let box, from;

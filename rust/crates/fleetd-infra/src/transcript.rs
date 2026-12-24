@@ -19,11 +19,21 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Error, ErrorKind, Read, Seek, SeekFrom};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 /// `seats.transcript_tail_bytes`'s shipped default: how much of a transcript's end a reader that holds no settings reads.
 pub const TAIL_BYTES: usize = 64 * 1024;
 const MODEL_MEMO_CAP: usize = 2048;
+/// Shared bounded cache for decoded tails of packed (`.jsonl.zst`) transcripts so every crate
+/// (`fleetd-seats`, `fleetd-console`, `fleetd-bones`, `fleetd-store`, `fleetd-infra`) shares one
+/// decompression per unchanged `.zst` instead of re-decompressing hundreds of MB on every call.
+const PACKED_TAIL_CACHE_MAX_BYTES: u64 = 32 << 20;
+const PACKED_TAIL_CACHE_MAX_PATHS: usize = 256;
+const PACKED_TAIL_WINDOW_CAP: u64 = 4 << 20;
+/// For large `.zst` files (>= 4 MiB compressed), retain at least 1 MiB (`OBSERVED_TAIL`) on the
+/// first decode so a 256 KiB tail read followed by a 1 MiB observed-context read never decodes twice.
+const PACKED_LARGE_ZST_BYTES: u64 = 4 << 20;
+const PACKED_LARGE_MIN_STORE: u64 = 1 << 20;
 
 
 #[derive(Default)]
@@ -33,6 +43,90 @@ struct ModelMemo {
 }
 
 static MODEL_MEMO: LazyLock<Mutex<ModelMemo>> = LazyLock::new(|| Mutex::new(ModelMemo::default()));
+
+#[derive(Clone)]
+struct PackedTailEntry {
+    packed_stamp: FileStamp,
+    plain_stamp: Option<FileStamp>,
+    compressed_bytes: u64,
+    total_len: u64,
+    window: Arc<[u8]>,
+    seq: u64,
+}
+
+#[derive(Default)]
+struct PackedTailCache {
+    seq: u64,
+    bytes: u64,
+    entries: HashMap<PathBuf, PackedTailEntry>,
+}
+
+static PACKED_TAIL_CACHE: LazyLock<Mutex<PackedTailCache>> =
+    LazyLock::new(|| Mutex::new(PackedTailCache::default()));
+
+/// Stamp pair `(packed_stamp, plain_stamp)` for cache lookup/validation. Returns `None` when no
+/// regular packed file exists or when the plain sibling is a non-file / unreadable (bypass cache).
+fn packed_stamps(plain: &Path, packed: &Path) -> Option<(FileStamp, Option<FileStamp>, u64)> {
+    if !is_packed(packed) {
+        return None;
+    }
+    let packed_meta = std::fs::symlink_metadata(packed).ok()?;
+    if !packed_meta.file_type().is_file() {
+        return None;
+    }
+    let plain_stamp = match std::fs::symlink_metadata(plain) {
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Ok(m) if m.file_type().is_file() => Some(FileStamp::from_meta(&m)),
+        _ => return None,
+    };
+    Some((FileStamp::from_meta(&packed_meta), plain_stamp, packed_meta.len()))
+}
+
+fn evict_packed_tail(packed: &Path) {
+    let mut cache = PACKED_TAIL_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(gone) = cache.entries.remove(packed) {
+        cache.bytes = cache.bytes.saturating_sub(gone.window.len() as u64);
+    }
+}
+
+fn store_packed_tail(packed: &Path, mut entry: PackedTailEntry) {
+    let new_bytes = entry.window.len() as u64;
+    if new_bytes > PACKED_TAIL_CACHE_MAX_BYTES {
+        return;
+    }
+    let mut cache = PACKED_TAIL_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    cache.seq = cache.seq.wrapping_add(1);
+    entry.seq = cache.seq;
+    if let Some(old) = cache.entries.remove(packed) {
+        cache.bytes = cache.bytes.saturating_sub(old.window.len() as u64);
+    }
+    while cache.bytes + new_bytes > PACKED_TAIL_CACHE_MAX_BYTES
+        || cache.entries.len() >= PACKED_TAIL_CACHE_MAX_PATHS
+    {
+        // Cost-aware LRU: among the older half of entries (or all entries if <= 2), evict the one
+        // with the smallest compressed `.zst` first so tiny cold files never evict 200-650 MB ones.
+        let mut by_age: Vec<(u64, u64, PathBuf)> = cache
+            .entries
+            .iter()
+            .map(|(k, e)| (e.seq, e.compressed_bytes, k.clone()))
+            .collect();
+        if by_age.is_empty() {
+            break;
+        }
+        by_age.sort_unstable_by_key(|(seq, _, _)| *seq);
+        let pool = (by_age.len() / 2).max(1);
+        let victim = by_age[..pool]
+            .iter()
+            .min_by_key(|(seq, comp, _)| (*comp, *seq))
+            .map(|(_, _, p)| p.clone());
+        let Some(victim) = victim else { break };
+        if let Some(gone) = cache.entries.remove(&victim) {
+            cache.bytes = cache.bytes.saturating_sub(gone.window.len() as u64);
+        }
+    }
+    cache.bytes += new_bytes;
+    cache.entries.insert(packed.to_path_buf(), entry);
+}
 
 /// `transcripts.SESSION`: `[A-Za-z0-9_-]+`, so a session id is one path component and never a way out of `projects/*/`.
 pub fn session_id(s: &str) -> bool {
@@ -248,14 +342,80 @@ pub fn tail(path: &Path, max: u64) -> std::io::Result<(Vec<u8>, bool)> {
 /// The last `max` bytes of a transcript and how many it holds in all. A packed one is decoded past, never written
 /// out: with [`open_own`], a new front wrote every idle seat's packed session to the disk to read 256 KiB of each.
 pub fn tail_and_length(path: &Path, max: u64) -> std::io::Result<(Vec<u8>, u64)> {
+    let plain = plain_name(path);
+    let packed = packed_name(&plain);
+    let before = packed_stamps(&plain, &packed);
+    if let Some((ps, pls, _)) = before {
+        let hit = {
+            let mut cache = PACKED_TAIL_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+            cache.seq = cache.seq.wrapping_add(1);
+            let seq = cache.seq;
+            cache
+                .entries
+                .get_mut(&packed)
+                .filter(|e| {
+                    e.packed_stamp == ps
+                        && e.plain_stamp == pls
+                        && (e.window.len() as u64 >= max || e.window.len() as u64 == e.total_len)
+                })
+                .map(|e| {
+                    e.seq = seq;
+                    (Arc::clone(&e.window), e.total_len)
+                })
+        };
+        if let Some((window, total_len)) = hit {
+            let want = (max.min(total_len) as usize).min(window.len());
+            return Ok((window[window.len() - want..].to_vec(), total_len));
+        }
+    }
     let source = Source::of(path)?;
-    let Source::Plain(plain) = &source else { return last(source.reader()?, max) };
-    let mut file = open_regular(plain)?;
-    let length = file.metadata()?.len();
-    file.seek(SeekFrom::Start(length.saturating_sub(max)))?;
-    let mut held = Vec::new();
-    file.take(length.min(max)).read_to_end(&mut held)?;
-    Ok((held, length))
+    match &source {
+        Source::Plain(plain_path) => {
+            if before.is_some() {
+                evict_packed_tail(&packed);
+            }
+            let mut file = open_regular(plain_path)?;
+            let length = file.metadata()?.len();
+            file.seek(SeekFrom::Start(length.saturating_sub(max)))?;
+            let mut held = Vec::new();
+            file.take(length.min(max)).read_to_end(&mut held)?;
+            Ok((held, length))
+        }
+        Source::Packed(p) | Source::Joined(p, _) => {
+            let decode_max = match before {
+                Some((_, _, comp)) if max <= PACKED_TAIL_WINDOW_CAP && comp >= PACKED_LARGE_ZST_BYTES => {
+                    max.max(PACKED_LARGE_MIN_STORE)
+                }
+                _ => max,
+            };
+            let (held, total_len) = match last(source.reader()?, decode_max) {
+                Ok(v) => v,
+                Err(e) => {
+                    evict_packed_tail(p);
+                    return Err(e);
+                }
+            };
+            if let (Some((ps, pls, comp)), Some((aps, apls, _))) = (before, packed_stamps(&plain, p)) {
+                if ps == aps && pls == apls {
+                    let keep = held.len().min(PACKED_TAIL_WINDOW_CAP as usize);
+                    let window = Arc::from(&held[held.len() - keep..]);
+                    store_packed_tail(
+                        p,
+                        PackedTailEntry {
+                            packed_stamp: ps,
+                            plain_stamp: pls,
+                            compressed_bytes: comp,
+                            total_len,
+                            window,
+                            seq: 0,
+                        },
+                    );
+                }
+            }
+            let want = (max.min(total_len) as usize).min(held.len());
+            Ok((held[held.len() - want..].to_vec(), total_len))
+        }
+    }
 }
 
 /// The last `max` bytes of `source` and how many it held, holding at most those and one read (1 MiB) at a time.
@@ -1003,6 +1163,57 @@ mod tests {
             assert!(now.0 > was.0, "a cleaner cannot tell that the session was resumed");
             assert_eq!((now.1, now.2), (was.1, was.2));
         }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// danger: lost-data: a stale packed transcript tail cache would hide newly appended plain rows or rewritten .zst content, while missing cache hits re-decompress multi-hundred-MB .zst transcripts per call.
+    #[test]
+    fn packed_tail_and_length_caches_unchanged_zst_and_invalidates_on_change() {
+        let (home, plain, packed) = project("packed-cache");
+        let whole = rows(50_000);
+        assert!(whole.len() > 4 * 1024 * 1024);
+        std::fs::write(&packed, stated_frame(&whole)).unwrap();
+
+        let (t1, len1) = tail_and_length(&packed, 262_144).unwrap();
+        assert_eq!(len1, whole.len() as u64);
+        assert_eq!(t1, &whole[whole.len() - 262_144..]);
+
+        #[cfg(target_os = "linux")]
+        {
+            let rchar = || {
+                std::fs::read_to_string("/proc/thread-self/io")
+                    .unwrap()
+                    .lines()
+                    .find_map(|l| l.strip_prefix("rchar: ")?.parse::<u64>().ok())
+                    .unwrap()
+            };
+            let before = rchar();
+            let (t2, len2) = tail_and_length(&packed, 262_144).unwrap();
+            let (t3, cut3) = tail(&plain, 262_144).unwrap();
+            let (t4, len4) = tail_and_length(&packed, 1 << 20).unwrap();
+            let delta = rchar().saturating_sub(before);
+            assert_eq!((t2, len2), (t1.clone(), len1));
+            assert_eq!((t3, cut3), (t1, true));
+            assert_eq!(len4, len1);
+            assert_eq!(t4, &whole[whole.len() - (1 << 20)..]);
+            assert!(
+                delta < 16_384,
+                "warm packed tail reads (256 KiB, plain alias, 1 MiB OBSERVED_TAIL) must not re-decompress the .zst; read {delta} B"
+            );
+        }
+
+        let newer = b"{\"row\":\"joined-after-cache\"}\n";
+        std::fs::write(&plain, newer).unwrap();
+        let (tj, lenj) = tail_and_length(&packed, 256).unwrap();
+        assert_eq!(lenj, whole.len() as u64 + newer.len() as u64);
+        assert!(tj.ends_with(newer), "plain twin appended beside cached .zst must invalidate");
+
+        std::fs::remove_file(&plain).unwrap();
+        let smaller = rows(20);
+        std::fs::write(&packed, stated_frame(&smaller)).unwrap();
+        let (ts, lens) = tail_and_length(&packed, 262_144).unwrap();
+        assert_eq!(lens, smaller.len() as u64);
+        assert_eq!(ts, smaller);
         let _ = std::fs::remove_dir_all(&home);
     }
 

@@ -4,7 +4,6 @@
 package main
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -22,7 +21,6 @@ import (
 const (
 	gcCallTimeout   = 35 * time.Minute
 	wakeCallTimeout = 10 * time.Minute
-	diskCallTimeout = 7 * time.Minute
 )
 
 const helpText = `fab: run a test or any command on a node, in a git checkout's tree, through fabd.
@@ -45,7 +43,6 @@ const helpText = `fab: run a test or any command on a node, in a git checkout's 
                           a research window books its cards and N cores; the whole node takes --whole WHY
   fab gc HOST [DAYS] [--own-connection]   a node's old refs, logs, results and idle targets; FAB_GC_DRY=1 says what it would do
                          --own-connection uses a private gateway connection, never a shared master; it does not make GC dry
-  fab disk [--apply] [--json]   this node's disk duty: the door's policy, its auto_apply arm, the last pass
   fab wake HOST           power a node on and wait for ssh
   fab want LABEL CORES    outside work waits for CORES free cores (0 withdraws); a LABEL naming a node keeps CORES of its
                           claim capacity from every new fab job (running ones finish) until withdrawn or it lapses
@@ -63,13 +60,17 @@ const helpText = `fab: run a test or any command on a node, in a git checkout's 
 // jobFlags closes fab --help and each job verb's own page.
 const jobFlags = `job flags:
   --repo DIR --ref REF --tree SHA     the snapshot, and a check that it is this tree
+                                      with no --ref the folder goes as it stands: fab names the files git does not track
+  --send FILE                         such a file stays when its name reads as a secret's (.env, *.key) or it is on the
+                                      never-track list; this sends it all the same; repeatable, from the repository's top
   --patch FILE|-                      REF (else HEAD) plus this diff, one commit made with no checkout; --tree checks it
   --again JOB [-- COMMAND]            JOB's commit, tree and command again, held to the node that ran it
   --key K | --job-id K                a rerun with the same key is the same job
   --cores N|MIN:MAX|auto|all [--exact WHY] --cores-max N --cores-exact N --memory-gb G --scratch-gb G --wall-min M
                                       N is the useful most: fabd starts it on what is free, from a least it sets per job
                                       class (fab.cores_min_share); MIN:MAX names the least; --exact WHY: exactly N, WHY recorded
-  --require KIND=VALUE --min-core-speed DECIMAL   what the job needs: capability goes here, never in --host
+  --require KIND=VALUE --min-core-speed DECIMAL   what the job needs: capability goes here, never in --host;
+                                      FAB_REQUIRE=KIND=VALUE[,KIND=VALUE] adds to it, for every job of the shell
   --host NODE [--strict WHY]          a PREFERENCE, NOT A PIN: past node.pin_patience_s (60 s) on a full node it runs
                                       on the best node that fits, and the job's placement_note says "ran on X, not
                                       NODE"; a recipe that needs NODE (a node cache,
@@ -728,80 +729,6 @@ func cmdGc(argv []string) int {
 	}
 	fmt.Print(fabd.Str(reply["report"]))
 	return int(fabd.NumInt(reply["exit_code"]))
-}
-
-// cmdDisk is `fab disk [--apply] [--json]`: this node fabd's own disk duty
-// (fleet/639) — the door-rendered policy, its auto_apply arm, the last turn and
-// the last pass's report summary. --apply runs one pass now; it acts only while
-// the policy arms it, and the answer says when the pass is still running.
-func cmdDisk(argv []string) int {
-	binding, err := nodeBinding(&argv)
-	if err != nil {
-		return die(err.Error())
-	}
-	asJSON, argv := flag(argv, "--json")
-	apply, argv := flag(argv, "--apply")
-	if len(argv) != 0 {
-		return die("fab disk: unknown argument '" + argv[0] + "'; usage: fab disk [--apply] [--json]")
-	}
-	var reply map[string]any
-	if apply {
-		reply, err = fabd.Call(binding, proto.Request{Op: "disk.run", Fields: map[string]any{"apply": true}}, "", diskCallTimeout)
-	} else {
-		reply, err = fabd.Call(binding, proto.Request{Op: "disk.status", Fields: map[string]any{}}, "", diskCallTimeout)
-	}
-	if err != nil {
-		return answerErr(err)
-	}
-	if asJSON {
-		raw, _ := json.Marshal(map[string]any{"disk": reply["disk"], "running": reply["running"], "turn": reply["turn"]})
-		fmt.Println(string(raw))
-		return 0
-	}
-	disk, _ := reply["disk"].(map[string]any)
-	policy := "present"
-	if !fabd.Truthy(disk["policy_present"]) {
-		why := fabd.Str(disk["policy_error"])
-		if why == "" {
-			why = "no answer"
-		}
-		policy = "ABSENT (" + why + ")"
-	}
-	auto := "off"
-	if fabd.Truthy(disk["auto_apply"]) {
-		auto = "ON"
-	}
-	busy := "no"
-	if fabd.Truthy(disk["busy"]) {
-		busy = "yes"
-	}
-	fmt.Printf("disk duty: policy %s, auto_apply %s, busy %s\n", policy, auto, busy)
-	if last, ok := disk["last"].(map[string]any); ok && fabd.NumInt(last["at"]) > 0 {
-		line := fmt.Sprintf("  last turn %s: level=%s mode=%s",
-			time.Unix(fabd.NumInt(last["at"]), 0).UTC().Format("2006-01-02T15:04:05Z"),
-			fabd.Str(last["level"]), fabd.Str(last["mode"]))
-		if e := fabd.Str(last["error"]); e != "" {
-			line += " error=" + e
-		}
-		fmt.Println(line)
-	}
-	if rep, ok := disk["last_report"].(map[string]any); ok && len(rep) > 0 {
-		stamp := "?"
-		if fabd.NumInt(rep["time"]) > 0 {
-			stamp = time.Unix(fabd.NumInt(rep["time"]), 0).UTC().Format("2006-01-02T15:04:05Z")
-		}
-		fmt.Printf("  last report %s: level=%s mode=%s actions=%d plan=%d kept=%d failures=%d alarms=%d\n",
-			stamp, fabd.Str(rep["level"]), fabd.Str(rep["mode"]),
-			fabd.NumInt(rep["actions"]), fabd.NumInt(rep["plan"]), fabd.NumInt(rep["kept"]),
-			fabd.NumInt(rep["failures"]), fabd.NumInt(rep["alarms"]))
-	}
-	if turn := fabd.Str(reply["turn"]); turn != "" {
-		fmt.Printf("  turn: %s\n", turn)
-	}
-	if fabd.Truthy(reply["running"]) {
-		fmt.Println("  a pass is still running; fab disk shows it when it lands")
-	}
-	return 0
 }
 
 func cmdWake(argv []string) int {

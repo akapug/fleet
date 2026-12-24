@@ -394,6 +394,34 @@ pub fn value_error(
 }
 
 pub fn write_error(key: &str, value: &Value, entry: &Value) -> Option<String> {
+    write_error_against(key, None, value, entry)
+}
+
+pub fn write_error_against(
+    key: &str,
+    current: Option<&Value>,
+    value: &Value,
+    entry: &Value,
+) -> Option<String> {
+    if key == super::rungs::RUNGS_KEY {
+        if let Value::Array(items) = value {
+            let standing: Vec<&str> = current
+                .and_then(val::as_list)
+                .map(|xs| xs.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let added = items
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|w| !standing.contains(w));
+            let missing = super::rungs::unknown_rungs(added);
+            if !missing.is_empty() {
+                return Some(format!(
+                    "{key} names rung(s) without a rule file: {} (every rung must have a rule in rules/files.txt)",
+                    missing.join(", ")
+                ));
+            }
+        }
+    }
     if entry.get("full_sha").is_some() {
         if let Value::Str(text) = value {
             if !text.is_empty() && !is_full_sha(text) {

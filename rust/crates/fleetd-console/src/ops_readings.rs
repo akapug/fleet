@@ -1,0 +1,1652 @@
+
+use crate::backing::{read_cached_bounded_bytes, PageData, ReadError};
+use crate::live::LocalOp;
+use crate::render::esc;
+use fleetd_infra::fs::read_no_follow;
+use serde_json::{json, Map, Value};
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+const FILE_CAP: u64 = 8 << 20;
+const GIT_TIMEOUT: Duration = Duration::from_secs(10);
+const GIT_CAP: usize = 1 << 20;
+
+const JOB_DUE_GRACE_S: f64 = 60.0;
+const FOLLOW_ENABLED_KEY: &str = "release.follow.enabled";
+const RELEASE_REPO_KEY: &str = "release.follow.repo";
+const RELEASE_PROOF_MAX_AGE_KEY: &str = "goal.main.release_proof_max_age_h";
+const CONSOLE_PASS_KEY: &str = "bones.goal.console_pass_file";
+const CONSOLE_PASS_DEFAULT: &str = "staging/console-pass.json";
+const CONSOLE_WALK_WIDTHS_KEY: &str = "bones.goal.console_walk_widths";
+const CONSOLE_WALK_WIDTHS_DEFAULT: &[&str] = &["1440", "1024", "390"];
+const CONSOLE_WALK_MAX_RELEASES_BEHIND_KEY: &str = "bones.goal.console_walk_max_releases_behind";
+const REBOOT_ACCEPTANCE_REL_PATH: &str = ".state/reboot-acceptance/latest.json";
+const REBOOT_ACCEPTANCE_SCHEMA_V: u64 = 1;
+const REBOOT_ACCEPTANCE_MAX_AGE_S: f64 = 30.0 * 86400.0;
+const REBOOT_ACCEPTANCE_TELL_AGE_S: f64 = 7.0 * 86400.0;
+const REBOOT_ACCEPTANCE_FUTURE_SKEW_S: f64 = 300.0;
+
+/// Shipped bar defaults for live operational readings on `/health`, `/landed`, and `/health?tab=release`.
+pub(crate) const BAR_DEFAULTS: [(&str, f64); 12] = [
+    ("goal.bar.app_psi_max_pct", 5.0),
+    ("goal.bar.due_jobs_no_run_max", 0.0),
+    ("goal.bar.unmounted_watches_max", 0.0),
+    ("goal.main.red_minutes_24h_max", 30.0),
+    ("goal.bar.main_cover_min_pct", 90.0),
+    ("goal.main.lands_per_day_min", 1.0),
+    ("goal.bar.release_ahead_max", 0.0),
+    ("goal.main.release_proof_max_age_h", 26.0),
+    ("goal.bar.vm_boot_max_age_h", 6.0),
+    ("stack.hub.resident_growth_mb_h", 200.0),
+    ("stack.hub.births_per_s_bar", 150.0),
+    ("stack.land.p50_max_min", 5.0),
+];
+
+/// Host roots for operational readings. Production uses [`Sources::live`]; tests plant isolated roots.
+#[derive(Clone, Debug)]
+pub struct Sources {
+    pub global: PathBuf,
+    pub proc_root: PathBuf,
+    pub proc_self: PathBuf,
+    pub cgroup_root: PathBuf,
+    pub home: Option<PathBuf>,
+}
+
+impl Sources {
+    pub fn live(global: &Path) -> Self {
+        let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+        Self {
+            global: global.to_path_buf(),
+            proc_root: PathBuf::from("/proc"),
+            proc_self: PathBuf::from("/proc/self"),
+            cgroup_root: PathBuf::from("/sys/fs/cgroup"),
+            home: env("HOME"),
+        }
+    }
+}
+
+fn unknown(why: impl Into<String>) -> Value {
+    json!({"state": "UNKNOWN", "why": why.into()})
+}
+
+fn is_unknown(v: &Value) -> bool {
+    v.get("state").and_then(Value::as_str) == Some("UNKNOWN")
+}
+
+fn known(v: &Value) -> Option<&Value> {
+    (!v.is_null() && !is_unknown(v)).then_some(v)
+}
+
+fn clip(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}
+
+fn s<'a>(v: &'a Value, k: &str) -> &'a str {
+    v.get(k).and_then(Value::as_str).unwrap_or("")
+}
+
+fn why_of(v: &Value) -> Option<String> {
+    v.get("why").and_then(Value::as_str).map(str::to_owned)
+}
+
+fn is_hex(s: &str, min: usize, max: usize) -> bool {
+    (min..=max).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn read_uncached_text(path: &Path, cap: u64) -> Result<String, String> {
+    read_no_follow(path, cap, false)
+        .map(|(b, _)| String::from_utf8_lossy(&b).into_owned())
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn load_settings(src: &Sources) -> Result<Map<String, Value>, String> {
+    let path = src.global.join("settings.json");
+    match read_cached_bounded_bytes(&path, FILE_CAP as usize) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("parse error: {}: {e}", path.display())),
+        Err(ReadError::NotFound) => Ok(Map::new()),
+        Err(e) => Err(format!("{} unread: {e}", path.display())),
+    }
+}
+
+pub(crate) fn bars(settings: Option<&Map<String, Value>>, now: f64) -> Map<String, Value> {
+    BAR_DEFAULTS
+        .iter()
+        .map(|&(key, default)| {
+            let v = settings
+                .and_then(|m| fleetd_infra::settings_until::over(m, key, now))
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(default);
+            (key.to_owned(), json!(v))
+        })
+        .collect()
+}
+
+pub(crate) fn bar(bars: Option<&Value>, key: &str) -> f64 {
+    bars.and_then(|b| b.get(key)).and_then(Value::as_f64).unwrap_or_else(|| {
+        BAR_DEFAULTS.iter().find(|(k, _)| *k == key).map_or(0.0, |(_, d)| *d)
+    })
+}
+
+pub(crate) fn keyed(mut reading: Value, key: &str, value: Value) -> Value {
+    if let Some(o) = reading.as_object_mut() {
+        o.insert("leg".into(), json!(true));
+        o.insert("bar_key".into(), json!(key));
+        o.insert("bar_value".into(), value);
+    }
+    reading
+}
+
+pub(crate) fn leg(mut reading: Value) -> Value {
+    if let Some(o) = reading.as_object_mut() {
+        o.insert("leg".into(), json!(true));
+    }
+    reading
+}
+
+fn reading(label: &str, value: Value, ok: Value, basis: &str, why: Option<String>, bar: Option<&str>) -> Value {
+    let mut r = json!({"label": label, "value": value, "ok": ok, "basis": basis});
+    if let Some(b) = bar {
+        r["bar"] = json!(b);
+    }
+    if r["value"].is_null() {
+        r["why"] = json!(why.unwrap_or_else(|| "unread".into()));
+    }
+    r
+}
+
+pub(crate) fn expand_path(raw: &str, src: &Sources) -> PathBuf {
+    let g_str = src.global.to_string_lossy();
+    let f_str = src.global.parent().unwrap_or(&src.global).to_string_lossy();
+    let replaced = raw.replace("{global}", &g_str).replace("{fleet}", &f_str);
+    if replaced == "~" {
+        src.home.clone().unwrap_or_else(|| PathBuf::from("~"))
+    } else if let (Some(rest), Some(h)) = (replaced.strip_prefix("~/"), &src.home) {
+        h.join(rest)
+    } else {
+        PathBuf::from(replaced)
+    }
+}
+
+/// Resolve the live release SHA from `<proc_self>/exe` (`.../releases/<sha>/bin/fleetd`) if present.
+pub(crate) fn live_release_sha(src: &Sources) -> Option<String> {
+    let exe = std::fs::read_link(src.proc_self.join("exe")).ok()?;
+    let comps: Vec<String> = exe.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+    for w in comps.windows(2) {
+        if w[0] == "releases" && is_hex(&w[1], 7, 40) {
+            return Some(w[1].to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn resolve_repo_path(src: &Sources, settings: Option<&Map<String, Value>>, now: f64) -> Option<PathBuf> {
+    let raw = settings
+        .and_then(|m| fleetd_infra::settings_until::over(m, RELEASE_REPO_KEY, now))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let p = expand_path(raw, src);
+    p.join(".git").exists().then_some(p)
+}
+
+fn origin_main(repo: &Path) -> Result<(String, String), String> {
+    let gitdir = repo.join(".git");
+    let loose = gitdir.join("refs/remotes/origin/main");
+    if let Ok(bytes) = read_cached_bounded_bytes(&loose, 4096) {
+        let sha = String::from_utf8_lossy(&bytes).trim().to_owned();
+        if is_hex(&sha, 40, 40) {
+            return Ok((sha, format!("{}", loose.display())));
+        }
+    }
+    let packed = gitdir.join("packed-refs");
+    match fleetd_infra::revlist_cache::lookup_packed_ref_status(&gitdir, "refs/remotes/origin/main") {
+        fleetd_infra::revlist_cache::PackedRefStatus::Resolved(sha) if is_hex(&sha, 40, 40) => {
+            Ok((sha, format!("{} refs/remotes/origin/main", packed.display())))
+        }
+        _ => Err(format!("origin/main unread under {}", gitdir.display())),
+    }
+}
+
+fn run_git(repo: &Path, args: &[&str]) -> Result<(Option<i32>, String), String> {
+    let mut cmd = Command::new("git");
+    cmd.args(["-C"]).arg(repo).args(args).env("GIT_CONFIG_GLOBAL", "/dev/null");
+    let out = fleetd_infra::child::capped(&mut cmd, None, GIT_TIMEOUT, GIT_CAP)
+        .map_err(|e| format!("git {}: {e}", args.first().copied().unwrap_or("")))?;
+    let text = if out.out.is_empty() {
+        out.err_text()
+    } else {
+        out.out_text()
+    };
+    Ok((out.code(), text))
+}
+
+fn query_lines(op: Option<&LocalOp>, words: &[&str]) -> Result<(String, Option<String>), String> {
+    let mut lines = query_all_lines(op, words)?.into_iter();
+    let first = lines.next().filter(|s| !s.is_empty()).ok_or("empty query answer")?;
+    Ok((first, lines.next()))
+}
+
+fn query_all_lines(op: Option<&LocalOp>, words: &[&str]) -> Result<Vec<String>, String> {
+    let op = op.ok_or("console has no in-process query binding")?;
+    let reply = op(fleetd_infra::duty::WORDS_OP, Map::from_iter([("words".into(), json!(words))]))?;
+    if reply["rc"].as_i64() != Some(0) {
+        return Err(clip(reply["notes"][0].as_str().unwrap_or("query failed or missing exit status"), 200));
+    }
+    let lines: Vec<String> = reply["lines"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    if lines.is_empty() {
+        return Err("empty query answer".into());
+    }
+    Ok(lines)
+}
+
+fn parse_stack_item<'a>(lines: &'a [String], layer: &str, target: &str) -> Result<(&'a str, &'a str, Option<&'a str>), String> {
+    let mut in_layer = false;
+    for line in lines {
+        if line.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+            in_layer = line.split_whitespace().nth(1) == Some(layer);
+            continue;
+        }
+        if !in_layer || !line.starts_with("    ") {
+            continue;
+        }
+        let body = line.trim_start();
+        let Some((state, after_state)) = body.split_once(char::is_whitespace) else { continue };
+        let after_state = after_state.trim_start();
+        let Some(after_item) = after_state.strip_prefix(target) else { continue };
+        if !after_item.is_empty() && !after_item.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let tail = after_item.trim();
+        let (text, bar) = match tail.rsplit_once("  (bar ") {
+            Some((msg, b)) => match b.strip_suffix(')') {
+                Some(inner) => (msg.trim_end(), Some(inner)),
+                None => (tail, None),
+            },
+            None => (tail, None),
+        };
+        return Ok((state, text, bar));
+    }
+    Err(format!("fleet q stack {layer} layer had no '{target}' item"))
+}
+
+fn stack_reading(stack: &Result<Vec<String>, String>, layer: &str, item: &str, label: &str, default_bar: &str) -> Value {
+    let basis = format!("fleet q stack ({layer} layer: {item})");
+    let lines = match stack {
+        Ok(lines) => lines,
+        Err(why) => return reading(label, Value::Null, Value::Null, &basis, Some(clip(why, 240)), Some(default_bar)),
+    };
+    match parse_stack_item(lines, layer, item) {
+        Ok(("ok", text, bar)) => reading(label, Value::from(text), Value::from(true), &basis, None, bar.or(Some(default_bar))),
+        Ok(("broken", text, bar)) => reading(label, Value::from(text), Value::from(false), &basis, None, bar.or(Some(default_bar))),
+        Ok(("unmeasured", text, bar)) => reading(label, Value::Null, Value::Null, &basis, Some(clip(text, 240)), bar.or(Some(default_bar))),
+        Ok((other, text, bar)) => reading(
+            label,
+            Value::Null,
+            Value::Null,
+            &basis,
+            Some(clip(&format!("unexpected stack state '{other}': {text}"), 240)),
+            bar.or(Some(default_bar)),
+        ),
+        Err(why) => reading(label, Value::Null, Value::Null, &basis, Some(clip(&why, 240)), Some(default_bar)),
+    }
+}
+
+// ------------------------------------------------------------------ Health readings (moved from Gates 1 & 2)
+
+fn own_cgroup(src: &Sources) -> Result<String, String> {
+    let text = read_uncached_text(&src.proc_self.join("cgroup"), 65536)?;
+    text.lines()
+        .find_map(|l| l.strip_prefix("0::"))
+        .map(|p| p.trim().to_owned())
+        .ok_or_else(|| "no unified (0::) line in the process's cgroup file".to_owned())
+}
+
+fn user_manager_dir(cgroup: &str) -> Option<String> {
+    let parts: Vec<&str> = cgroup.split('/').collect();
+    let at = parts.iter().position(|p| p.starts_with("user@") && p.ends_with(".service"))?;
+    Some(parts[..=at].join("/"))
+}
+
+fn read_hub_psi(src: &Sources) -> Value {
+    let app = own_cgroup(src)
+        .ok()
+        .and_then(|c| user_manager_dir(&c))
+        .map(|m| src.cgroup_root.join(m.trim_start_matches('/')).join("app.slice"));
+    let mut out = json!({});
+    for kind in ["cpu", "memory"] {
+        let got = app
+            .as_ref()
+            .ok_or_else(|| "this process is under no user@ manager cgroup".to_owned())
+            .and_then(|a| read_uncached_text(&a.join(format!("{kind}.pressure")), 4096))
+            .and_then(|t| {
+                let line = t.lines().find(|l| l.starts_with("some ")).ok_or("no 'some' line")?.to_owned();
+                let kv: HashMap<&str, f64> = line
+                    .split_whitespace()
+                    .skip(1)
+                    .filter_map(|x| x.split_once('='))
+                    .filter_map(|(k, v)| Some((k, v.parse().ok()?)))
+                    .collect();
+                Ok::<(f64, f64), String>((*kv.get("avg300").ok_or("no avg300")?, *kv.get("avg10").ok_or("no avg10")?))
+            });
+        match got {
+            Ok((a300, a10)) => {
+                out[format!("app_{kind}_some_avg300")] = json!(a300);
+                out[format!("app_{kind}_some_avg10")] = json!(a10);
+            }
+            Err(e) => out[format!("app_{kind}_why")] = json!(format!("{kind}.pressure unread: {e}")),
+        }
+    }
+    out["basis"] = json!(format!(
+        "{}/{{cpu,memory}}.pressure 'some' avg300 (%)",
+        app.map(|a| a.display().to_string()).unwrap_or_else(|| "app.slice".into())
+    ));
+    out
+}
+
+fn job_enabled_setting<'a>(j: &'a Value, name: &str) -> Option<(&'a str, Option<bool>)> {
+    if let Some(k) = j.get("enabled_setting").and_then(Value::as_str) {
+        let default_on = match k {
+            "export.follow_enabled" => Some(false),
+            FOLLOW_ENABLED_KEY => Some(true),
+            _ => None,
+        };
+        return Some((k, default_on));
+    }
+    match name {
+        "pass:incidents" => Some(("incidents.enabled", Some(true))),
+        "pass:gc" => Some(("gcloop.enabled", Some(true))),
+        "pass:tierguard" => Some(("tierguard.enabled", Some(true))),
+        "kernel:sub:outbound-watch" | "kernel:remedy:outbound-dm" => Some(("bones.outbound.enabled", Some(true))),
+        "kernel:tick:seat-health" | "kernel:sub:seat-health-page" => Some(("bones.seathealth.enabled", Some(true))),
+        "kernel:tick:idle-seat" | "kernel:sub:idle-seat-wake" => Some(("bones.idleseat.enabled", Some(true))),
+        "kernel:tick:sensors" | "kernel:sub:sensor-disagree" => Some(("sensors.enabled", Some(true))),
+        "kernel:sub:unearned" | "kernel:sub:drift-bar" => Some(("heal.enabled", Some(true))),
+        "release_follow" => Some((FOLLOW_ENABLED_KEY, Some(true))),
+        "export_follow" => Some(("export.follow_enabled", Some(false))),
+        _ => None,
+    }
+}
+
+fn resolve_job_enabled<'a>(
+    j: &'a Value,
+    name: &str,
+    settings: Option<&Map<String, Value>>,
+    now: f64,
+) -> (Option<&'a str>, Option<bool>) {
+    let known = job_enabled_setting(j, name);
+    let enabled = match known {
+        Some((key, default_on)) => match settings {
+            Some(m) => {
+                let catalog = fleetd_store::settings::catalog::Catalog::shipped_fleet_arc();
+                let over = fleetd_infra::settings_until::over(m, key, now).or_else(|| {
+                    let was = catalog.keys.get(key)?.get("was")?;
+                    let arr = fleetd_store::settings::val::to_serde(was);
+                    arr.as_array()?
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .find_map(|old| fleetd_infra::settings_until::over(m, old, now))
+                });
+                over.and_then(Value::as_bool)
+                    .or(default_on)
+                    .or_else(|| j.get("enabled").and_then(Value::as_bool))
+            }
+            None => j.get("enabled").and_then(Value::as_bool).or(default_on),
+        },
+        None => j.get("enabled").and_then(Value::as_bool),
+    };
+    (known.map(|(k, _)| k), enabled)
+}
+
+fn eval_due_jobs_no_run(jobs: &[Value], settings: Option<&Map<String, Value>>, now: f64, grace_s: f64) -> Vec<String> {
+    let mut bad = Vec::new();
+    for j in jobs {
+        let name = s(j, "job");
+        let kind = s(j, "kind");
+        if matches!(kind, "kernel-clock" | "kernel-settle") {
+            continue;
+        }
+        let interval_disabled = j.get("interval_disabled").and_then(Value::as_bool).unwrap_or(false);
+        let (_, enabled) = resolve_job_enabled(j, name, settings, now);
+        if interval_disabled || enabled == Some(false) {
+            continue;
+        }
+        if kind == "systemd-timer" {
+            if s(j, "state") == "not-loaded" {
+                bad.push(format!("{name} (not-loaded)"));
+            }
+            continue;
+        }
+        let mounted = j.get("mounted").and_then(Value::as_bool).unwrap_or(false);
+        let runs = j.get("runs").and_then(Value::as_u64).unwrap_or(0);
+        if !mounted || runs > 0 {
+            continue;
+        }
+        let due_at = j.get("due_at_s").and_then(Value::as_f64);
+        let period_s = j.get("period_s").and_then(Value::as_f64);
+        let mounted_at = j.get("mounted_at_s").and_then(Value::as_f64);
+        let inputs_n = j.get("inputs_count").and_then(Value::as_u64).unwrap_or(0);
+        let has_setting = j.get("setting").and_then(Value::as_str).is_some_and(|st| !st.is_empty());
+        let overdue = match due_at {
+            Some(d) => now > d + grace_s,
+            None => mounted_at.zip(period_s).is_some_and(|(m, p)| p > 0.0 && now > m + p + grace_s),
+        };
+        let no_trigger_periodic = matches!(kind, "kernel-tick" | "resident-pass" | "kernel-source")
+            && inputs_n == 0
+            && due_at.is_none()
+            && has_setting;
+        if overdue {
+            bad.push(format!("{name} (due, 0 runs)"));
+        } else if no_trigger_periodic {
+            bad.push(format!("{name} (no trigger, 0 runs)"));
+        }
+    }
+    bad
+}
+
+fn eval_enabled_watches_not_mounted(jobs: &[Value], settings: Option<&Map<String, Value>>, now: f64) -> Vec<String> {
+    let mut bad = Vec::new();
+    for j in jobs {
+        let name = s(j, "job");
+        let sched = s(j, "schedule");
+        let state = s(j, "state");
+        if sched == "dropped" || sched == "served" || state.starts_with("dropped") || state.starts_with("served") {
+            continue;
+        }
+        let (setting_key, enabled) = resolve_job_enabled(j, name, settings, now);
+        let Some(key) = setting_key else { continue };
+        if enabled != Some(true) {
+            continue;
+        }
+        let mounted = j.get("mounted").and_then(Value::as_bool).unwrap_or(false);
+        if !mounted {
+            bad.push(format!("{name} ({key}=true, not mounted)"));
+            continue;
+        }
+        let kind = s(j, "kind");
+        let runs = j.get("runs").and_then(Value::as_u64).unwrap_or(0);
+        let inputs_n = j.get("inputs_count").and_then(Value::as_u64).unwrap_or(0);
+        let due_at = j.get("due_at_s").and_then(Value::as_f64);
+        if kind == "kernel-tick" && sched == "kernel" && runs <= 1 && inputs_n == 0 && due_at.is_none() {
+            bad.push(format!("{name} ({key}=true, hollow mount)"));
+        }
+    }
+    bad
+}
+
+fn read_jobs_guard(op: Option<&LocalOp>, settings: Option<&Map<String, Value>>, now: f64) -> Value {
+    let raw = match query_lines(op, &["jobs", "list", "--json"]) {
+        Ok((line, _)) => line,
+        Err(why) => return unknown(format!("fleet jobs list --json unread: {why}")),
+    };
+    let doc: Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(e) => return unknown(format!("fleet jobs list --json malformed: {e}")),
+    };
+    let Some(jobs) = doc.get("jobs").and_then(Value::as_array) else {
+        return unknown("fleet jobs list --json missing jobs array");
+    };
+    let due_bad = eval_due_jobs_no_run(jobs, settings, now, JOB_DUE_GRACE_S);
+    let unm_bad = eval_enabled_watches_not_mounted(jobs, settings, now);
+    let summarize = |kind: &str, items: &[String]| -> String {
+        if items.is_empty() {
+            format!("0 {kind}")
+        } else {
+            let shown: Vec<&str> = items.iter().take(6).map(String::as_str).collect();
+            format!("{} {kind}: {}", items.len(), shown.join(", "))
+        }
+    };
+    json!({
+        "due_no_run_n": due_bad.len(),
+        "due_no_run_summary": summarize("due with no run", &due_bad),
+        "unmounted_watches_n": unm_bad.len(),
+        "unmounted_watches_summary": summarize("enabled watch(es) not mounted", &unm_bad),
+        "basis": "fleet jobs list --json (in-process) + settings",
+    })
+}
+
+/// Host saturation and daemon-guard readings owned by `/health` (moved from Gates 1 & 2).
+pub(crate) fn read_health_readings(src: &Sources, op: Option<&LocalOp>, now: f64) -> Vec<Value> {
+    let settings = load_settings(src).ok();
+    let bar_map = Value::Object(bars(settings.as_ref(), now));
+    let b = |k: &str| bar(Some(&bar_map), k);
+    let mut out = Vec::new();
+
+    let hub = read_hub_psi(src);
+    let psi_max = b("goal.bar.app_psi_max_pct");
+    for (label, field, why) in [
+        ("app.slice cpu PSI some avg300 %", "app_cpu_some_avg300", "app_cpu_why"),
+        ("app.slice memory PSI some avg300 %", "app_memory_some_avg300", "app_memory_why"),
+    ] {
+        let v = hub[field].clone();
+        let ok = v.as_f64().map_or(Value::Null, |x| Value::from(x <= psi_max));
+        out.push(keyed(
+            reading(
+                label,
+                v,
+                ok,
+                s(&hub, "basis"),
+                hub.get(why).and_then(Value::as_str).map(str::to_owned),
+                Some(&format!("at most {psi_max} %")),
+            ),
+            "goal.bar.app_psi_max_pct",
+            json!(psi_max),
+        ));
+    }
+
+    let stack = query_all_lines(op, &["q", "stack"]);
+    let births_bar = b("stack.hub.births_per_s_bar");
+    out.push(keyed(
+        stack_reading(&stack, "hub", "task births", "task births (fleet q stack)", &format!("< {births_bar}/s")),
+        "stack.hub.births_per_s_bar",
+        json!(births_bar),
+    ));
+    let growth_bar = b("stack.hub.resident_growth_mb_h");
+    out.push(keyed(
+        stack_reading(
+            &stack,
+            "hub",
+            "resident memory growth",
+            "resident memory growth (fleet q stack)",
+            &format!("< {growth_bar} MB/h"),
+        ),
+        "stack.hub.resident_growth_mb_h",
+        json!(growth_bar),
+    ));
+
+    let jg = read_jobs_guard(op, settings.as_ref(), now);
+    let due_max = b("goal.bar.due_jobs_no_run_max");
+    let unm_max = b("goal.bar.unmounted_watches_max");
+    if let Some(j) = known(&jg) {
+        let due_n = j["due_no_run_n"].as_u64().unwrap_or(0);
+        out.push(keyed(
+            reading(
+                "due jobs with no run",
+                j["due_no_run_summary"].clone(),
+                Value::from(due_n as f64 <= due_max),
+                s(j, "basis"),
+                None,
+                Some(&format!("at most {due_max} due jobs with no run")),
+            ),
+            "goal.bar.due_jobs_no_run_max",
+            json!(due_max),
+        ));
+        let unm_n = j["unmounted_watches_n"].as_u64().unwrap_or(0);
+        out.push(keyed(
+            reading(
+                "enabled watches not mounted",
+                j["unmounted_watches_summary"].clone(),
+                Value::from(unm_n as f64 <= unm_max),
+                s(j, "basis"),
+                None,
+                Some(&format!("at most {unm_max} enabled watches not mounted")),
+            ),
+            "goal.bar.unmounted_watches_max",
+            json!(unm_max),
+        ));
+    } else {
+        out.push(keyed(
+            reading("due jobs with no run", Value::Null, Value::Null, "fleet jobs list --json", why_of(&jg), Some(&format!("at most {due_max}"))),
+            "goal.bar.due_jobs_no_run_max",
+            json!(due_max),
+        ));
+        out.push(keyed(
+            reading("enabled watches not mounted", Value::Null, Value::Null, "fleet jobs list --json", why_of(&jg), Some(&format!("at most {unm_max}"))),
+            "goal.bar.unmounted_watches_max",
+            json!(unm_max),
+        ));
+    }
+    out
+}
+
+// ------------------------------------------------------------------ Land readings (moved from Gate 5)
+
+fn main_day(line: &str) -> Option<(u32, u32)> {
+    let (red, rest) = line.strip_prefix("over 24h: red ")?.split_once(" min in ")?;
+    let (episodes, rest) = rest.split_once(" episode(s), unknown ")?;
+    let (unknown, rest) = rest.split_once(" min, covered ")?;
+    let covered = rest.strip_suffix(" of 1440 min")?;
+    let count = |s: &str| s.bytes().all(|b| b.is_ascii_digit()).then(|| s.parse::<u32>().ok()).flatten();
+    count(episodes)?;
+    let (red, unknown, covered) = (count(red)?, count(unknown)?, count(covered)?);
+    (covered <= 1440 && red.checked_add(unknown)? <= covered).then_some((red, covered))
+}
+
+fn red_budget(summary: Result<Option<&str>, &str>, bar_map: &Value) -> Value {
+    let max = bar(Some(bar_map), "goal.main.red_minutes_24h_max");
+    let cover_pct = bar(Some(bar_map), "goal.bar.main_cover_min_pct");
+    let day = summary.ok().flatten().and_then(main_day);
+    let ok = day.and_then(|(red, covered)| {
+        let within = f64::from(red) <= max;
+        (!within || f64::from(covered) * 100.0 >= cover_pct * 1440.0).then_some(within)
+    });
+    let coverage = day.map_or_else(|| "coverage unread".into(), |(_, covered)| format!("covered {covered} of 1440 min"));
+    keyed(
+        reading(
+            &format!("main red minutes, last 24 h ({coverage})"),
+            json!(day.map(|(red, _)| red)),
+            json!(ok),
+            "fleet q main",
+            Some(clip(summary.err().unwrap_or("missing or invalid 24 h coverage"), 200)),
+            Some(&format!("<= {max} min a day (red budget); pass needs {cover_pct}% coverage")),
+        ),
+        "goal.main.red_minutes_24h_max",
+        json!(max),
+    )
+}
+
+/// Main and land delivery readings owned by `/landed` (moved from Gate 5).
+pub(crate) fn read_land_readings(src: &Sources, op: Option<&LocalOp>, now: f64) -> Vec<Value> {
+    let settings = load_settings(src).ok();
+    let bar_map = Value::Object(bars(settings.as_ref(), now));
+    let mut out = Vec::new();
+
+    let main_q = query_lines(op, &["q", "main"]);
+    let red = red_budget(main_q.as_ref().map(|(_, day)| day.as_deref()).map_err(String::as_str), &bar_map);
+    let main_head = main_q.map(|(head, _)| head);
+    let (state, ok) = match main_head.as_deref() {
+        Ok(line) if line.starts_with("main green at ") => (json!("GREEN"), json!(true)),
+        Ok(line) if line.starts_with("main RED since ") => (json!("RED"), json!(false)),
+        _ => (Value::Null, Value::Null),
+    };
+    let main_green = ok.clone();
+    out.push(leg(reading(
+        "main now (fleet q main)",
+        state,
+        ok,
+        "fleet q main",
+        Some(clip(&main_head.unwrap_or_else(|why| why), 200)),
+        Some("green"),
+    )));
+
+    let lands = query_lines(op, &["q", "lands", "--json"]).and_then(|(line, _)| {
+        let v: Value = serde_json::from_str(&line).map_err(|e| format!("invalid lands JSON: {e}"))?;
+        if v["hours"].as_f64() != Some(24.0) {
+            return Err("expected a 24 h lands window".into());
+        }
+        Ok(v)
+    });
+    let doc = lands.as_ref().unwrap_or(&Value::Null);
+    let rec = &doc["recovery"];
+    let minutes = |v: &Value| v.as_f64().filter(|m| m.is_finite() && *m >= 0.0);
+    let recovery = minutes(&rec["p50_min"])
+        .zip(minutes(&rec["p90_min"]))
+        .zip(rec["completed_episodes"].as_u64())
+        .filter(|&((p50, p90), n)| rec["status"] == "ok" && n > 0 && p90 >= p50);
+    let view = settings.as_ref().map(|m| fleetd_infra::settings_until::until_view(m, now));
+    let limit = |key: &str, default: f64| match view.as_ref()?.get(key) {
+        None => Some(default),
+        Some(v) => minutes(v).filter(|m| *m <= 10_080.0),
+    };
+    let rec_bars = limit("goal.main.recovery_p50_min_max", 30.0).zip(limit("goal.main.recovery_p90_min_max", 120.0));
+    let judged_min = limit("goal.main.recovery_judged_min", 10.0).map(|m| m as u64);
+    let zero_red = rec["status"] == "ok"
+        && rec["completed_episodes"] == json!(0)
+        && rec["open_episodes"] == json!(0)
+        && rec["judged_lands"].as_u64().unwrap_or(0) >= judged_min.unwrap_or(u64::MAX)
+        && main_green == json!(true);
+    let why = |reason: &Value, fallback: &str| {
+        Some(clip(lands.as_ref().err().map(String::as_str).or_else(|| reason.as_str()).unwrap_or(fallback), 240))
+    };
+    let rec_value = match recovery.map(|((p50, p90), n)| format!("p50 {p50:.1} min, p90 {p90:.1} min over {n} red episode(s)")) {
+        Some(v) => Some(v),
+        None if zero_red => Some(format!("0 red episodes over {} judged lands", rec["judged_lands"].as_u64().unwrap_or(0))),
+        None => None,
+    };
+    let rec_grade = match recovery.zip(rec_bars).map(|(((p50, p90), _), (a, b))| p50 <= a && p90 <= b) {
+        Some(g) => Some(g),
+        None if zero_red => Some(true),
+        None => None,
+    };
+    let mut rec_row = leg(reading(
+        "recovery p50 / p90, 24 h (fleet q lands)",
+        json!(rec_value),
+        rec_grade.map_or(Value::Null, Value::from),
+        "fleet q lands --json (24 h)",
+        why(&rec["why"], if rec["completed_episodes"] == 0 { "no completed red episodes" } else { "recovery percentiles unread" }),
+        Some(&rec_bars.map_or_else(|| "bars unread".into(), |(a, b)| format!("p50 <= {a} min, p90 <= {b} min"))),
+    ));
+    rec_row["bar_key"] = json!(["goal.main.recovery_p50_min_max", "goal.main.recovery_p90_min_max"]);
+    rec_row["bar_value"] = json!(rec_bars.map(|(a, b)| [a, b]));
+    out.push(rec_row);
+    out.push(red);
+
+    let stack = query_all_lines(op, &["q", "stack"]);
+    let p50_bar = bar(Some(&bar_map), "stack.land.p50_max_min");
+    out.push(keyed(
+        stack_reading(&stack, "land", "ask to main, half of 24h", "ask to main, half of 24h (fleet q stack)", &format!("< {p50_bar}m")),
+        "stack.land.p50_max_min",
+        json!(p50_bar),
+    ));
+
+    let lands_min = bar(Some(&bar_map), "goal.main.lands_per_day_min");
+    let n24 = doc.get("landed").and_then(Value::as_u64);
+    out.push(keyed(
+        reading(
+            "lands on main, last 24 h",
+            n24.map_or(Value::Null, |n| json!(n)),
+            n24.map_or(Value::Null, |n| Value::from(n as f64 >= lands_min)),
+            "fleet q lands --json (24 h): the landing engine's own log",
+            lands.as_ref().err().map(|e| clip(e, 240)),
+            Some(&format!("at least {lands_min} a day")),
+        ),
+        "goal.main.lands_per_day_min",
+        json!(lands_min),
+    ));
+    out
+}
+
+// ------------------------------------------------------------------ Release readings (moved from Gates 5, 8, 9, 10)
+
+fn read_release_proof(src: &Sources, settings: Option<&Map<String, Value>>, release: Option<&str>, now: f64) -> Value {
+    const ROOT_KEY: &str = "release.follow.estate_root";
+    let Some(release) = release else { return unknown("the served release is unread") };
+    let catalog = fleetd_store::settings::catalog::Catalog::shipped_fleet_arc();
+    let default = catalog.default_of(ROOT_KEY);
+    let Some(raw) = settings
+        .and_then(|m| m.get(ROOT_KEY))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| default.and_then(|v| v.as_str().map(str::to_owned)))
+    else {
+        return unknown(format!("{ROOT_KEY} is unread"));
+    };
+    let path = expand_path(&raw, src).join("release-proof.jsonl");
+    let body = match read_cached_bounded_bytes(&path, FILE_CAP as usize) {
+        Ok(b) => b,
+        Err(ReadError::NotFound) => Default::default(),
+        Err(e) => return unknown(format!("{} unread: {e}", path.display())),
+    };
+    let (mut verdict, mut paged) = (None, false);
+    for row in String::from_utf8_lossy(&body)
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|r| r["release"] == release)
+    {
+        match row["end"].as_str() {
+            Some("paged") => paged = true,
+            Some("pass" | "red" | "none") => (verdict, paged) = (Some(row), false),
+            _ => {}
+        }
+    }
+    let age_h = verdict.as_ref().and_then(|r| r["at"].as_f64()).map(|at| (now - at).max(0.0) / 3600.0);
+    json!({"state": "ok", "release": release, "path": path.display().to_string(), "paged": paged, "age_h": age_h,
+        "end": verdict.as_ref().map(|r| r["end"].clone())})
+}
+
+fn release_proof_reading(proof: &Value, max_age_h: f64) -> Value {
+    let bar = format!("green at most {max_age_h} h old, or red with its page delivered");
+    let basis = "the release follower's release-proof.jsonl rows for the served release";
+    let label = "staging proof of the served release";
+    if is_unknown(proof) {
+        return keyed(reading(label, Value::Null, Value::Null, basis, why_of(proof), Some(&bar)), RELEASE_PROOF_MAX_AGE_KEY, json!(max_age_h));
+    }
+    let age = proof["age_h"].as_f64();
+    let (value, ok) = match (proof["end"].as_str(), age) {
+        (Some("pass"), Some(h)) => (format!("green, {h:.1} h old"), h <= max_age_h),
+        (Some("red"), _) if proof["paged"] == true => ("red, paged".to_owned(), true),
+        (Some("red"), _) => ("red, nobody paged".to_owned(), false),
+        (Some(_), _) => ("ended with no verdict".to_owned(), false),
+        (None, _) => ("never ran".to_owned(), false),
+    };
+    keyed(reading(label, Value::from(value), Value::from(ok), basis, None, Some(&bar)), RELEASE_PROOF_MAX_AGE_KEY, json!(max_age_h))
+}
+
+fn parse_width_word(v: &Value) -> Option<String> {
+    match v {
+        Value::Number(n) => n.as_u64().map(|x| x.to_string()),
+        Value::String(s) => {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_owned())
+        }
+        _ => None,
+    }
+}
+
+fn parse_required_widths(v: Option<&Value>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_uniq = |w: String| {
+        if !out.contains(&w) {
+            out.push(w);
+        }
+    };
+    match v {
+        Some(Value::Array(arr)) => {
+            for item in arr {
+                if let Some(w) = parse_width_word(item) {
+                    push_uniq(w);
+                }
+            }
+        }
+        Some(Value::String(s)) => {
+            for part in s.split_whitespace() {
+                push_uniq(part.to_owned());
+            }
+        }
+        _ => {}
+    }
+    if out.is_empty() {
+        CONSOLE_WALK_WIDTHS_DEFAULT.iter().map(|w| (*w).to_owned()).collect()
+    } else {
+        out
+    }
+}
+
+fn error_count(v: Option<&Value>) -> u64 {
+    match v {
+        Some(Value::Number(n)) => n.as_u64().unwrap_or(0),
+        Some(Value::Array(a)) => a.len() as u64,
+        Some(Value::Bool(b)) => u64::from(*b),
+        Some(Value::Object(m)) => m
+            .values()
+            .map(|x| match x {
+                Value::Number(n) => n.as_u64().unwrap_or(0),
+                Value::Array(a) => a.len() as u64,
+                Value::Bool(b) => u64::from(*b),
+                Value::String(s) if !s.trim().is_empty() => 1,
+                _ => 0,
+            })
+            .sum(),
+        _ => 0,
+    }
+}
+
+fn inspect_walk_pages(pages: &Value, issues: &mut Vec<String>) {
+    let mut bad = Vec::new();
+    let mut check_one = |fallback: &str, p: &Map<String, Value>| {
+        if p.get("exempt").and_then(Value::as_bool) == Some(true) {
+            return;
+        }
+        let name = p
+            .get("page")
+            .or_else(|| p.get("path"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback);
+        if let Some(st) = p.get("status").and_then(Value::as_u64).filter(|&st| st != 200) {
+            bad.push(format!("{name} HTTP {st}"));
+        }
+        let ce = error_count(p.get("console_errors")) + error_count(p.get("page_errors"));
+        if ce > 0 {
+            bad.push(format!("{name} {ce} console error(s)"));
+        }
+    };
+    match pages {
+        Value::Array(arr) => {
+            for p in arr {
+                if let Some(obj) = p.as_object() {
+                    check_one("?", obj);
+                }
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                if let Some(obj) = v.as_object() {
+                    check_one(k, obj);
+                }
+            }
+        }
+        _ => {}
+    }
+    if !bad.is_empty() {
+        let shown: Vec<String> = bad.iter().take(4).cloned().collect();
+        let extra = if bad.len() > 4 { format!(" (+{} more)", bad.len() - 4) } else { String::new() };
+        issues.push(format!("page defect(s): {}{extra}", shown.join(", ")));
+    }
+}
+
+fn releases_behind_in_journal(global: &Path, walked: &str, live: &str) -> Option<u64> {
+    let sha_eq = |a: &str, b: &str| {
+        let (al, bl) = (a.trim().to_ascii_lowercase(), b.trim().to_ascii_lowercase());
+        al.len() >= 7 && bl.len() >= 7 && (al == bl || al.starts_with(&bl) || bl.starts_with(&al))
+    };
+    if sha_eq(walked, live) {
+        return Some(0);
+    }
+    let fleet_artifacts = global.join("artifacts/fleet");
+    let mut cands = vec![fleet_artifacts.join("journal.jsonl")];
+    if let Ok(entries) = std::fs::read_dir(&fleet_artifacts) {
+        let mut subdirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+        subdirs.sort();
+        for dir in subdirs {
+            let p = dir.join("journal.jsonl");
+            if p.is_file() && !cands.contains(&p) {
+                cands.push(p);
+            }
+        }
+    }
+    for path in cands {
+        let Ok(bytes) = read_cached_bounded_bytes(&path, FILE_CAP as usize) else { continue };
+        let mut releases: Vec<String> = Vec::new();
+        for line in String::from_utf8_lossy(&bytes).lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let Ok(Value::Object(row)) = serde_json::from_str::<Value>(line) else { continue };
+            let action = row.get("action").and_then(Value::as_str).unwrap_or("");
+            let chan = row.get("channel").and_then(Value::as_str).unwrap_or("production");
+            if action != "restart-complete" || (chan != "production" && chan != "prod") {
+                continue;
+            }
+            let Some(sha) = row
+                .get("commit")
+                .or_else(|| row.get("to_sha"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| s.len() >= 7)
+            else {
+                continue;
+            };
+            if !releases.last().is_some_and(|prev| sha_eq(prev, sha)) {
+                releases.push(sha.to_owned());
+            }
+        }
+        let live_idx = releases.iter().rposition(|s| sha_eq(s, live));
+        let walked_idx = releases.iter().rposition(|s| sha_eq(s, walked));
+        if let (Some(li), Some(wi)) = (live_idx, walked_idx) {
+            if li >= wi {
+                return Some((li - wi) as u64);
+            }
+        }
+    }
+    None
+}
+
+fn read_console_pass_reading(src: &Sources, repo: Option<&Path>, live_release: Option<&str>, settings: Option<&Map<String, Value>>) -> Value {
+    let settings_map = settings.cloned().unwrap_or_default();
+    let raw = settings_map
+        .get(CONSOLE_PASS_KEY)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let widths_required = parse_required_widths(settings_map.get(CONSOLE_WALK_WIDTHS_KEY));
+    let bar = format!(
+        "all required widths walked ({}), majors_open == 0, matching live release",
+        widths_required.join(", ")
+    );
+    let (expanded, source) = match raw {
+        Some(val) => (expand_path(val, src), CONSOLE_PASS_KEY.to_owned()),
+        None => (PathBuf::from(CONSOLE_PASS_DEFAULT), format!("default {CONSOLE_PASS_DEFAULT}")),
+    };
+    let path = if expanded.is_absolute() {
+        expanded
+    } else if let Some(r) = repo {
+        r.join(&expanded)
+    } else {
+        src.global.join(&expanded)
+    };
+    let bytes = match read_cached_bounded_bytes(&path, FILE_CAP as usize) {
+        Ok(b) => b,
+        Err(ReadError::NotFound) => {
+            return keyed(
+                reading(
+                    "console walk",
+                    Value::Null,
+                    Value::Null,
+                    &source,
+                    Some(format!("console-pass receipt missing at {}", path.display())),
+                    Some(&bar),
+                ),
+                CONSOLE_WALK_WIDTHS_KEY,
+                json!(widths_required),
+            );
+        }
+        Err(e) => {
+            return keyed(
+                reading(
+                    "console walk",
+                    Value::Null,
+                    Value::Null,
+                    &source,
+                    Some(format!("console-pass receipt unreadable at {}: {e}", path.display())),
+                    Some(&bar),
+                ),
+                CONSOLE_WALK_WIDTHS_KEY,
+                json!(widths_required),
+            );
+        }
+    };
+    let Ok(Value::Object(doc)) = serde_json::from_slice::<Value>(&bytes) else {
+        return keyed(
+            reading("console walk", Value::Null, Value::Null, &source, Some(format!("{} is not valid JSON object", path.display())), Some(&bar)),
+            CONSOLE_WALK_WIDTHS_KEY,
+            json!(widths_required),
+        );
+    };
+    let (Some(agent), Some(detail)) = (doc.get("agent").and_then(Value::as_object), doc.get("detail").and_then(Value::as_object)) else {
+        return keyed(
+            reading("console walk", Value::Null, Value::Null, &source, Some("missing agent or detail object".into()), Some(&bar)),
+            CONSOLE_WALK_WIDTHS_KEY,
+            json!(widths_required),
+        );
+    };
+    let Some(walked) = detail.get("walked").and_then(Value::as_object) else {
+        return keyed(
+            reading("console walk", Value::Null, Value::Null, &source, Some("missing detail.walked".into()), Some(&bar)),
+            CONSOLE_WALK_WIDTHS_KEY,
+            json!(widths_required),
+        );
+    };
+    let Some(majors_open) = agent.get("majors_open").and_then(Value::as_u64) else {
+        return keyed(
+            reading("console walk", Value::Null, Value::Null, &source, Some("missing numeric agent.majors_open".into()), Some(&bar)),
+            CONSOLE_WALK_WIDTHS_KEY,
+            json!(widths_required),
+        );
+    };
+
+    let release = walked.get("release").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    let date = agent.get("date").and_then(Value::as_str).unwrap_or("?");
+    let pages = walked.get("pages").and_then(Value::as_u64).map(|n| n.to_string()).unwrap_or_else(|| "?".into());
+    let findings_arr = detail.get("findings").and_then(Value::as_array);
+    let findings = agent.get("findings").and_then(Value::as_u64).or_else(|| findings_arr.map(|a| a.len() as u64)).unwrap_or(0);
+    let max_behind = settings_map
+        .get(CONSOLE_WALK_MAX_RELEASES_BEHIND_KEY)
+        .and_then(|v| v.as_u64().or_else(|| v.as_i64().and_then(|x| u64::try_from(x).ok())))
+        .unwrap_or(0);
+    let matches_live = match (release.as_deref(), live_release) {
+        (Some(w), Some(live)) => {
+            let (wl, ll) = (w.to_ascii_lowercase(), live.to_ascii_lowercase());
+            Some(wl.len() >= 7 && ll.len() >= 7 && (ll.starts_with(&wl) || wl.starts_with(&ll)))
+        }
+        _ => None,
+    };
+    let releases_behind = match (release.as_deref(), live_release, matches_live) {
+        (_, _, Some(true)) => Some(0),
+        (Some(w), Some(live), Some(false)) if max_behind > 0 => releases_behind_in_journal(&src.global, w, live),
+        _ => None,
+    };
+    let stale_vs_live = match (matches_live, releases_behind) {
+        (Some(true), _) => Some(false),
+        (Some(false), Some(n)) if n <= max_behind => Some(false),
+        (Some(false), _) => Some(true),
+        (None, _) => None,
+    };
+    let mut issues = Vec::new();
+    if release.is_none() {
+        issues.push("walked release missing".into());
+    }
+    let mut widths_walked = Vec::new();
+    if let Some(Value::Object(b)) = walked.get("browser") {
+        match b.get("widths") {
+            Some(Value::Array(arr)) => {
+                for w in arr.iter().filter_map(parse_width_word) {
+                    if !widths_walked.contains(&w) {
+                        widths_walked.push(w);
+                    }
+                }
+            }
+            Some(Value::Object(map)) => {
+                for (k, v) in map {
+                    let w = k.trim().to_owned();
+                    if !w.is_empty() && !widths_walked.contains(&w) {
+                        widths_walked.push(w.clone());
+                    }
+                    if let Some(obj) = v.as_object() {
+                        if obj.get("ok").and_then(Value::as_bool) == Some(false) {
+                            issues.push(format!("browser width {w} failed"));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        if b.get("ok").and_then(Value::as_bool) == Some(false) {
+            issues.push("browser.ok is false".into());
+        }
+        if let Some(bpages) = b.get("pages") {
+            inspect_walk_pages(bpages, &mut issues);
+        }
+    } else {
+        issues.push("browser leg absent".into());
+    }
+    let missing: Vec<String> = widths_required.iter().filter(|req| !widths_walked.contains(req)).cloned().collect();
+    if !missing.is_empty() {
+        issues.push(format!("missing required width(s): {}", missing.join(", ")));
+    }
+    if majors_open > 0 {
+        issues.push(format!("majors_open={majors_open}"));
+    }
+    if let Some(dp) = detail.get("pages") {
+        inspect_walk_pages(dp, &mut issues);
+    }
+    let (verdict, ok) = if !issues.is_empty() {
+        ("FAIL", false)
+    } else if stale_vs_live == Some(true) {
+        ("STALE", false)
+    } else {
+        ("PASS", true)
+    };
+    let rel12 = release.as_deref().map(|x| clip(x, 12)).unwrap_or_else(|| "?".into());
+    let summary = match verdict {
+        "PASS" => format!("PASS: widths [{}], {pages} pages, {findings} findings, {majors_open} majors_open (release {rel12}, {date})", widths_walked.join(", ")),
+        "STALE" => format!("STALE: walked {rel12} != live {} (widths [{}], {pages} pages, {date})", clip(live_release.unwrap_or("?"), 12), widths_walked.join(", ")),
+        _ => format!("FAIL: {} (release {rel12}, {date})", issues.join("; ")),
+    };
+    let mut r = reading("console walk", Value::from(summary), Value::from(ok), &path.display().to_string(), None, Some(&bar));
+    if !ok {
+        r["why"] = json!(if issues.is_empty() { format!("stale release: walked {rel12} != live {}", clip(live_release.unwrap_or("?"), 12)) } else { issues.join("; ") });
+    }
+    keyed(r, CONSOLE_WALK_WIDTHS_KEY, json!(widths_required))
+}
+
+/// Read ENOENT, and nothing else: a path that cannot be read is not an absent one.
+fn absent(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// A red reading whose drill has no subject here reads "not set up": neither passed nor failed.
+fn not_set_up_when_red(r: &mut Value, why: &str) {
+    if r["ok"] == json!(false) {
+        r["value"] = json!(format!("not set up: {why}"));
+        r["ok"] = Value::Null;
+        r["unset"] = json!(true);
+        r.as_object_mut().map(|o| o.remove("why"));
+    }
+}
+
+/// Any drain receipt on file, the latest one or an older one, or a node's drain record.
+fn drain_ever_run(global: &Path) -> bool {
+    if !absent(&global.join(".state/node-drain")) {
+        return true;
+    }
+    let latest = fleetd_seats::fleetdrain::latest_path(global);
+    let Some(dir) = latest.parent() else { return true };
+    match std::fs::read_dir(dir) {
+        Ok(entries) => entries.flatten().any(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.contains(".json") && !name.ends_with(".lock")
+        }),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+/// Some boot-ready receipt on file says that boot came up hands-free: this machine was set up for it.
+fn ever_hands_free(global: &Path) -> bool {
+    match std::fs::read_dir(global.join(".state/boot-ready")) {
+        Ok(entries) => entries.flatten().any(|e| {
+            read_cached_bounded_bytes(&e.path(), 65536)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .is_some_and(|d| d["ok"] == json!(true))
+        }),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+fn read_boot_epoch(proc_root: &Path) -> Option<f64> {
+    let text = read_uncached_text(&proc_root.join("stat"), 65536).ok()?;
+    text.lines()
+        .find_map(|l| l.strip_prefix("btime "))
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|&v| v.is_finite() && v > 0.0)
+}
+
+fn read_reboot_acceptance_reading(src: &Sources, now: f64) -> Value {
+    const BAR: &str = "scripts/reboot-acceptance PASS after a real reboot of this machine (failed == 0, no_dm == false, of this boot, <= 30 days, boot setup unchanged)";
+    let path = src.global.join(REBOOT_ACCEPTANCE_REL_PATH);
+    let path_str = path.display().to_string();
+    let bytes = match read_cached_bounded_bytes(&path, FILE_CAP as usize) {
+        Ok(b) => b,
+        Err(ReadError::NotFound) => {
+            let mut r = leg(reading("reboot-acceptance", Value::Null, Value::Null, &path_str, Some(format!("reboot-acceptance receipt missing at {path_str}")), Some(BAR)));
+            if path.parent().is_some_and(absent) {
+                r["value"] = json!("not set up: scripts/reboot-acceptance never ran here");
+                r["unset"] = json!(true);
+            }
+            return r;
+        }
+        Err(e) => {
+            return leg(reading("reboot-acceptance", Value::Null, Value::Null, &path_str, Some(format!("reboot-acceptance receipt unreadable: {e}")), Some(BAR)));
+        }
+    };
+    let Ok(Value::Object(doc)) = serde_json::from_slice::<Value>(&bytes) else {
+        return leg(reading("reboot-acceptance", Value::Null, Value::Null, &path_str, Some("parse error: not a JSON object".into()), Some(BAR)));
+    };
+    let (Some(schema_v), Some(receipt_ok), Some(ts_utc), Some(mode), Some(failed_n), Some(checks)) = (
+        doc.get("schema_version").and_then(Value::as_u64),
+        doc.get("ok").and_then(Value::as_bool),
+        doc.get("ts_utc").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()),
+        doc.get("mode").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()),
+        doc.get("failed").and_then(Value::as_u64),
+        doc.get("checks").and_then(Value::as_array),
+    ) else {
+        return leg(reading("reboot-acceptance", Value::Null, Value::Null, &path_str, Some("parse error: missing required fields".into()), Some(BAR)));
+    };
+    if schema_v != REBOOT_ACCEPTANCE_SCHEMA_V {
+        return leg(reading("reboot-acceptance", Value::Null, Value::Null, &path_str, Some(format!("schema_version {schema_v}, want {REBOOT_ACCEPTANCE_SCHEMA_V}")), Some(BAR)));
+    }
+    let Some(ts_epoch) = fleetd_infra::time::UtcTimestamp::parse_rfc3339(ts_utc).map(|u| u.as_unix_f64()) else {
+        return leg(reading("reboot-acceptance", Value::Null, Value::Null, &path_str, Some("ts_utc is not RFC 3339".into()), Some(BAR)));
+    };
+    let no_dm = doc.get("no_dm").and_then(Value::as_bool).unwrap_or(false);
+    let passed_n = doc.get("passed").and_then(Value::as_u64).unwrap_or(0);
+    let elapsed = doc.get("elapsed_s").and_then(Value::as_u64).map(|n| n.to_string()).unwrap_or_else(|| "?".into());
+    let rel12 = doc
+        .get("booted")
+        .and_then(|b| b.get("release"))
+        .or_else(|| doc.get("release_sha"))
+        .and_then(Value::as_str)
+        .map(|x| clip(x, 12))
+        .unwrap_or_else(|| "?".into());
+
+    let mut issues = Vec::new();
+    if failed_n > 0 {
+        issues.push(format!("{failed_n} check(s) failed"));
+    } else if !receipt_ok {
+        issues.push("receipt ok=false".into());
+    } else if checks.is_empty() {
+        issues.push("no checks recorded".into());
+    }
+    if no_dm {
+        issues.push(format!("{mode} ran with --no-dm"));
+    }
+
+    let boot_epoch = read_boot_epoch(&src.proc_root);
+    let proof_age_s = now - boot_epoch.map_or(ts_epoch, |b| b.min(ts_epoch));
+    let mut stale = Vec::new();
+    if boot_epoch.is_some_and(|b| ts_epoch < b) {
+        stale.push("receipt predates current host boot".into());
+    }
+    if proof_age_s > REBOOT_ACCEPTANCE_MAX_AGE_S {
+        stale.push(format!("last proven restart is {:.0} days ago (max 30)", (proof_age_s / 86400.0).floor()));
+    } else if ts_epoch > now + REBOOT_ACCEPTANCE_FUTURE_SKEW_S {
+        stale.push("receipt ts_utc is in the future".into());
+    }
+    stale.extend(fleetd_seats::bootproof::unproven(doc.get("booted"), &src.global, &src.proc_root));
+
+    let (verdict, ok) = if !issues.is_empty() {
+        ("FAIL", false)
+    } else if !stale.is_empty() {
+        ("STALE", false)
+    } else {
+        ("PASS", true)
+    };
+    let summary = match verdict {
+        "PASS" => {
+            let note = if proof_age_s >= REBOOT_ACCEPTANCE_TELL_AGE_S {
+                format!("; last real reboot {:.0} days ago", (proof_age_s / 86400.0).floor())
+            } else {
+                String::new()
+            };
+            format!("PASS: {mode} {passed_n} passed, 0 failed in {elapsed}s (release {rel12}, {ts_utc}{note})")
+        }
+        "STALE" => format!("STALE: {} ({mode}, {passed_n} passed, {failed_n} failed, release {rel12}, {ts_utc})", stale.join("; ")),
+        _ => format!("FAIL: {} ({mode}, release {rel12}, {ts_utc})", issues.join("; ")),
+    };
+    let mut r = leg(reading("reboot-acceptance", Value::from(summary), Value::from(ok), &path_str, None, Some(BAR)));
+    if !ok {
+        r["why"] = json!(if !issues.is_empty() { issues.join("; ") } else { stale.join("; ") });
+    }
+    r
+}
+
+fn read_release_vs_main_reading(repo: Option<&Path>, live_release: Option<&str>, max_ahead: f64) -> Value {
+    let bar_txt = format!("ahead at most {max_ahead}: the live release is a main commit (minted), not a hot-swap");
+    let (Some(repo), Some(rel)) = (repo, live_release) else {
+        let why = if live_release.is_none() { "served release unread" } else { "release.follow.repo not set or not a git checkout" };
+        return keyed(reading("live release vs main", Value::Null, Value::Null, "git rev-list", Some(why.into()), Some(&bar_txt)), "goal.bar.release_ahead_max", json!(max_ahead));
+    };
+    let Ok((main_sha, basis)) = origin_main(repo) else {
+        return keyed(reading("live release vs main", Value::Null, Value::Null, "git rev-list", Some("origin/main unread".into()), Some(&bar_txt)), "goal.bar.release_ahead_max", json!(max_ahead));
+    };
+    let range = format!("{main_sha}...{rel}");
+    match run_git(repo, &["rev-list", "--left-right", "--count", &range]) {
+        Ok((Some(0), text)) => {
+            let mut parts = text.split_whitespace();
+            let behind = parts.next().and_then(|x| x.parse::<u64>().ok());
+            let ahead = parts.next().and_then(|x| x.parse::<u64>().ok());
+            match (behind, ahead) {
+                (Some(b), Some(a)) => keyed(
+                    reading(
+                        &format!("live release {}: behind / ahead of main", clip(rel, 12)),
+                        Value::from(format!("{b} / {a}")),
+                        Value::from(a as f64 <= max_ahead),
+                        &basis,
+                        None,
+                        Some(&bar_txt),
+                    ),
+                    "goal.bar.release_ahead_max",
+                    json!(max_ahead),
+                ),
+                _ => keyed(reading("live release vs main", Value::Null, Value::Null, &basis, Some("malformed rev-list output".into()), Some(&bar_txt)), "goal.bar.release_ahead_max", json!(max_ahead)),
+            }
+        }
+        Ok((code, text)) => keyed(
+            reading("live release vs main", Value::Null, Value::Null, &basis, Some(format!("rev-list exited {code:?}: {}", clip(text.trim(), 120))), Some(&bar_txt)),
+            "goal.bar.release_ahead_max",
+            json!(max_ahead),
+        ),
+        Err(why) => keyed(reading("live release vs main", Value::Null, Value::Null, &basis, Some(why), Some(&bar_txt)), "goal.bar.release_ahead_max", json!(max_ahead)),
+    }
+}
+
+/// Release, public-export hygiene, and recovery readings owned by `/health?tab=release`
+/// (moved from Gates 5, 8, 9, and 10).
+pub(crate) fn read_release_readings(src: &Sources, seats: Option<&PageData>, now: f64) -> Vec<Value> {
+    let settings = load_settings(src).ok();
+    let bar_map = Value::Object(bars(settings.as_ref(), now));
+    let live_rel = live_release_sha(src);
+    let repo = resolve_repo_path(src, settings.as_ref(), now);
+    let main_sha = repo.as_deref().and_then(|r| origin_main(r).ok().map(|(s, _)| s));
+
+    let mut out = Vec::new();
+    // 1. Live release vs main & staging proof (from Gate 5)
+    out.push(read_release_vs_main_reading(
+        repo.as_deref(),
+        live_rel.as_deref(),
+        bar(Some(&bar_map), "goal.bar.release_ahead_max"),
+    ));
+    let proof = read_release_proof(src, settings.as_ref(), live_rel.as_deref(), now);
+    let mut staging = release_proof_reading(&proof, bar(Some(&bar_map), RELEASE_PROOF_MAX_AGE_KEY));
+    // A drill that was never set up here is not a failed one: no follower repo named and no proof file written.
+    let follows = settings.as_ref().is_none_or(|m| {
+        fleetd_infra::settings_until::over(m, RELEASE_REPO_KEY, now).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
+    });
+    if !follows && proof["path"].as_str().is_some_and(|p| absent(Path::new(p))) {
+        not_set_up_when_red(&mut staging, "no release follower here (release.follow.repo is empty, no proof was ever written)");
+    }
+    out.push(staging);
+
+    // 2. Console walk (from Gate 8)
+    out.push(read_console_pass_reading(src, repo.as_deref(), live_rel.as_deref(), settings.as_ref()));
+
+    // 3. Export follow, naive-agent review, public flip (from Gate 9)
+    let (export_follow, naive_review) = crate::console_board_g9::read_gate9(
+        src,
+        repo.as_deref(),
+        None,
+        live_rel.as_deref(),
+        main_sha.as_deref(),
+        &[],
+        now,
+    );
+    let mut g9_map = Map::new();
+    g9_map.insert("export".into(), export_follow);
+    g9_map.insert("naive_review".into(), naive_review);
+    out.extend(crate::console_board_g9::gate9_readings(&g9_map));
+
+    // 4. Whole-hub drain, hands-free boot, reboot-acceptance, VM boot, seat culture (from Gate 10)
+    let hub_drain = crate::console_board_g10::read_hub_drain(&src.global, &src.proc_root);
+    let node_drain = crate::console_board_g10::read_node_drain(&src.global);
+    let mut drain = crate::console_board_g10::gate10_drain_reading(&hub_drain, &node_drain);
+    if !drain_ever_run(&src.global) {
+        not_set_up_when_red(&mut drain, "no drain was ever run here");
+    }
+    out.push(drain);
+
+    let boot_ready = crate::console_board_g10::read_boot_ready(&src.global, &src.proc_root);
+    let mut boot = crate::console_board_g10::gate10_boot_ready_reading(&boot_ready);
+    if !ever_hands_free(&src.global) {
+        not_set_up_when_red(&mut boot, "no boot of this machine was ever hands-free");
+    }
+    out.push(boot);
+
+    out.push(read_reboot_acceptance_reading(src, now));
+
+    let vm_max_age_h = bar(Some(&bar_map), crate::console_board_g10::VM_BOOT_MAX_AGE_KEY);
+    let under = |earlier: &str, live: &str| {
+        let Some(r) = repo.as_deref() else { return Err("release.follow.repo not set".into()) };
+        fleetd_infra::revlist_cache::is_ancestor(r, earlier, live, || match run_git(r, &["merge-base", "--is-ancestor", earlier, live])? {
+            (Some(0), _) => Ok(true),
+            (Some(1), _) => Ok(false),
+            (code, said) => Err(format!("merge-base exited {code:?}: {}", clip(said.trim(), 120))),
+        })
+    };
+    let vm_boot = crate::console_board_g10::read_vm_boot(&src.global, live_rel.as_deref(), vm_max_age_h, now, &under);
+    out.push(leg(crate::console_board_g10::vm_boot_reading(&vm_boot, vm_max_age_h)));
+
+    let culture = crate::console_board_g10::read_seat_culture(seats);
+    out.push(crate::console_board_g10::gate10_culture_reading(&culture));
+
+    out
+}
+
+// ------------------------------------------------------------------ Shared HTML table renderer
+
+fn short_val(v: &Value) -> String {
+    match v {
+        Value::Null => "unread".into(),
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// Render a list of operational readings as one phone-friendly HTML table:
+/// Reading, Status pill (`PASS`/`FAIL`/`UNKNOWN`/`OWNER'S CALL`), Value, Bar (with setting key).
+pub(crate) fn draw_readings_table(readings: &[Value]) -> String {
+    if readings.is_empty() {
+        return "<p class=\"sub\">No readings bound.</p>".into();
+    }
+    let mut rows = String::new();
+    for r in readings {
+        let label = s(r, "label");
+        let owners_act = r.get("owner") == Some(&Value::Bool(true));
+        let (tone, word) = match r.get("ok").and_then(Value::as_bool) {
+            None if r.get("unset") == Some(&Value::Bool(true)) => ("", "NOT SET UP"),
+            Some(true) => ("ok", "PASS"),
+            Some(false) => ("bad", "FAIL"),
+            None if owners_act => ("", "OWNER'S CALL"),
+            None => ("warn", "UNKNOWN"),
+        };
+        let val = if r["value"].is_null() {
+            r.get("why").and_then(Value::as_str).unwrap_or("unread").to_owned()
+        } else {
+            short_val(&r["value"])
+        };
+        let bar_text = match (r.get("bar_key"), r.get("bar").and_then(Value::as_str)) {
+            (Some(Value::String(k)), Some(b)) if !b.is_empty() => format!("{b} ({k})"),
+            (Some(Value::String(k)), _) => k.clone(),
+            (_, Some(b)) if !b.is_empty() => b.to_owned(),
+            _ => "—".into(),
+        };
+        let _ = write!(
+            rows,
+            "<tr><td data-l=\"Reading\"><b>{}</b></td><td data-l=\"State\"><span class=\"pill {tone}\">{word}</span></td><td data-l=\"Value\">{}</td><td data-l=\"Bar\">{}</td></tr>",
+            esc(label),
+            esc(&clip(&val, 260)),
+            esc(&clip(&bar_text, 180)),
+        );
+    }
+    format!("<div class=\"scroll\"><table class=\"readings\"><thead><tr><th>Reading</th><th>State</th><th>Value</th><th>Bar</th></tr></thead><tbody>{rows}</tbody></table></div>")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn health_readings_report_psi_and_jobs_against_their_bars() {
+        let root = std::env::temp_dir().join(format!("ops-readings-health-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cg = root.join("cg");
+        let app = cg.join("user.slice/user-1000.slice/user@1000.service/app.slice");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(root.join("proc/self")).unwrap();
+        std::fs::write(
+            root.join("proc/self/cgroup"),
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/fleetd.service\n",
+        )
+        .unwrap();
+        std::fs::write(app.join("cpu.pressure"), "some avg10=1.00 avg60=2.00 avg300=4.50 total=100\n").unwrap();
+        std::fs::write(app.join("memory.pressure"), "some avg10=0.00 avg60=0.10 avg300=0.25 total=10\n").unwrap();
+        let src = Sources {
+            global: root.join("global"),
+            proc_root: root.join("proc"),
+            proc_self: root.join("proc/self"),
+            cgroup_root: cg,
+            home: Some(root.clone()),
+        };
+        let op: LocalOp = std::sync::Arc::new(|_, req| {
+            let words = fleetd_infra::duty::words(&req).unwrap_or_default().join(" ");
+            if words == "jobs list --json" {
+                return Ok(fleetd_infra::duty::CliAnswer::out(
+                    0,
+                    vec![json!({"jobs": [{"job": "pass:gc", "kind": "resident-pass", "mounted": true, "runs": 3}]}).to_string()],
+                )
+                .to_value());
+            }
+            Err("unbound".into())
+        });
+        let rows = read_health_readings(&src, Some(&op), 1_800_000_000.0);
+        let find = |lbl: &str| rows.iter().find(|r| r["label"] == json!(lbl)).unwrap_or_else(|| panic!("missing {lbl} in {rows:?}"));
+        assert_eq!(find("app.slice cpu PSI some avg300 %")["ok"], json!(true));
+        assert_eq!(find("app.slice memory PSI some avg300 %")["ok"], json!(true));
+        assert_eq!(find("due jobs with no run")["ok"], json!(true));
+        assert_eq!(find("enabled watches not mounted")["ok"], json!(true));
+        let html = draw_readings_table(&rows);
+        assert!(html.contains("app.slice cpu PSI some avg300 %") && html.contains("PASS") && html.contains("goal.bar.app_psi_max_pct"), "{html}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // danger: false-green: a drill that was set up and failed would read "not set up".
+    #[test]
+    fn a_drill_never_set_up_is_not_red_and_one_that_was_stays_red() {
+        let root = std::env::temp_dir().join(format!("ops-readings-drills-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let global = root.join("global");
+        let put = |path: PathBuf, text: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        put(root.join("proc/sys/kernel/random/boot_id"), "boot-now\n");
+        put(root.join("proc/sys/kernel/hostname"), "box\n");
+        put(root.join("proc/stat"), "btime 1797240000\n");
+        std::fs::create_dir_all(root.join("proc/self")).unwrap();
+        std::os::unix::fs::symlink("/x/releases/abcdef123456/fleetd", root.join("proc/self/exe")).unwrap();
+        // What fleetd itself writes at a first start on a box without linger.
+        let not_hands_free = r#"{"schema_version":1,"boot_id":"boot-now","btime":1797240000,"ts_utc":"2026-12-14T12:00:00Z","ready_at":1797240010.0,"uptime_s":10.0,"pid":1,"start_ticks":1,"crypttab_absent":true,"linger_enabled":false,"hands_free":false,"ok":false}"#;
+        put(global.join(".state/boot-ready/latest.json"), not_hands_free);
+        let src = Sources {
+            global: global.clone(),
+            proc_root: root.join("proc"),
+            proc_self: root.join("proc/self"),
+            cgroup_root: root.join("cg"),
+            home: Some(root.clone()),
+        };
+        let labels = ["staging proof of the served release", "a drain before the power-down", "hands-free hub boot", "reboot-acceptance"];
+        let read = || {
+            let rows = read_release_readings(&src, None, 1_797_250_000.0);
+            labels.map(|l| rows.iter().find(|r| r["label"] == json!(l)).cloned().unwrap_or_else(|| panic!("missing {l} in {rows:?}")))
+        };
+
+        for r in read() {
+            assert!(r["ok"].is_null() && r["unset"] == json!(true), "a fresh box: {r}");
+        }
+        assert!(draw_readings_table(&read()).contains("NOT SET UP"));
+
+        // Set up and late or failed: a proof file with no row for this release, an old drain receipt and no latest one,
+        // a boot that once was hands-free, a reboot-acceptance directory that lost its receipt.
+        put(global.join("artifacts/fleet").join(["ge", "n5"].concat()).join("release-proof.jsonl"), "");
+        put(global.join("fleet_drain/seat-1.json"), "{}");
+        put(global.join(".state/boot-ready/boot-before.json"), r#"{"ok":true}"#);
+        std::fs::create_dir_all(global.join(".state/reboot-acceptance")).unwrap();
+        let [staging, drain, boot, reboot] = read();
+        for r in [&staging, &drain, &boot] {
+            assert_eq!(r["ok"], json!(false), "{r}");
+        }
+        assert!(reboot["unset"].is_null(), "{reboot}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn land_readings_grade_main_recovery_and_throughput() {
+        let root = std::env::temp_dir().join(format!("ops-readings-land-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let global = root.join("global");
+        std::fs::create_dir_all(&global).unwrap();
+        let src = Sources {
+            global,
+            proc_root: root.join("proc"),
+            proc_self: root.join("proc/self"),
+            cgroup_root: root.join("cg"),
+            home: Some(root.clone()),
+        };
+        let op: LocalOp = std::sync::Arc::new(|_, req| {
+            let words = fleetd_infra::duty::words(&req).unwrap_or_default().join(" ");
+            if words == "q main" {
+                return Ok(fleetd_infra::duty::CliAnswer::out(
+                    0,
+                    vec![
+                        "main green at abc1234".into(),
+                        "over 24h: red 0 min in 0 episode(s), unknown 0 min, covered 1440 of 1440 min".into(),
+                    ],
+                )
+                .to_value());
+            }
+            if words == "q lands --json" {
+                return Ok(fleetd_infra::duty::CliAnswer::out(
+                    0,
+                    vec![json!({
+                        "hours": 24, "landed": 3,
+                        "recovery": {"status": "ok", "completed_episodes": 0, "open_episodes": 0, "judged_lands": 12}
+                    }).to_string()],
+                )
+                .to_value());
+            }
+            if words == "q stack" {
+                return Ok(fleetd_infra::duty::CliAnswer::out(
+                    0,
+                    vec!["land: ask to main, half of 24h: 4.5m".into()],
+                )
+                .to_value());
+            }
+            Err(format!("unbound {words}"))
+        });
+        let now = 1_800_000_000.0;
+        let rows = read_land_readings(&src, Some(&op), now);
+        let find = |lbl: &str| rows.iter().find(|r| r["label"] == json!(lbl)).unwrap_or_else(|| panic!("missing {lbl} in {rows:?}"));
+        assert_eq!(find("main now (fleet q main)")["ok"], json!(true));
+        assert_eq!(find("main red minutes, last 24 h (covered 1440 of 1440 min)")["ok"], json!(true));
+        assert_eq!(find("recovery p50 / p90, 24 h (fleet q lands)")["ok"], json!(true));
+        assert_eq!(find("lands on main, last 24 h")["ok"], json!(true));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn land_readings_count_is_the_q_lands_answer() {
+        let root = std::env::temp_dir().join(format!("ops-readings-landcount-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src = Sources {
+            global: root.join("global"),
+            proc_root: root.join("proc"),
+            proc_self: root.join("proc/self"),
+            cgroup_root: root.join("cg"),
+            home: Some(root.clone()),
+        };
+        std::fs::create_dir_all(&src.global).unwrap();
+        let op: LocalOp = std::sync::Arc::new(|_, req| {
+            let words = fleetd_infra::duty::words(&req).unwrap_or_default().join(" ");
+            match words.as_str() {
+                "q main" => Ok(fleetd_infra::duty::CliAnswer::out(0, vec!["main green at abc1234".into()]).to_value()),
+                "q lands --json" => Ok(fleetd_infra::duty::CliAnswer::out(
+                    0,
+                    vec![json!({
+                        "hours": 24, "landed": 37,
+                        "recovery": {"status": "ok", "completed_episodes": 0, "open_episodes": 0, "judged_lands": 40}
+                    }).to_string()],
+                )
+                .to_value()),
+                "q stack" => Ok(fleetd_infra::duty::CliAnswer::out(
+                    0,
+                    vec!["land: ask to main, half of 24h: 4.5m".into()],
+                )
+                .to_value()),
+                _ => Err(format!("unbound {words}")),
+            }
+        });
+        let rows = read_land_readings(&src, Some(&op), 1_800_000_000.0);
+        let find = |lbl: &str| rows.iter().find(|r| r["label"] == json!(lbl)).unwrap_or_else(|| panic!("missing {lbl} in {rows:?}"));
+        let count = find("lands on main, last 24 h");
+        assert_eq!(count["value"], json!(37), "{count}");
+        assert_eq!(count["ok"], json!(true), "{count}");
+        assert!(s(count, "basis").contains("fleet q lands"), "{count}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

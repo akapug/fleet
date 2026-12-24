@@ -29,8 +29,6 @@ fn safe_duration_secs(secs: f64, lo: f64, hi: f64) -> Duration {
 }
 const SPEC_FILENAME: &str = "front.route.owner.json";
 const UNREADABLE_HOLD: &str = "wall-hold deadline is unreadable; the gate cannot be reopened on a guess";
-const VENDOR_DAILY_WALL_RE: &str =
-    r"(?i)free (?:usage )?limit reached|FreeUsageLimitError|you(?:'|\u{2019})?ve used today(?:'|\u{2019})?s free messages|quota exhausted";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FrontSpec {
@@ -119,13 +117,6 @@ pub struct HoldRecord {
     pub freeze_token: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since: Option<f64>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct ParsedWall {
-    pub at: f64,
-    pub pool_at: Option<f64>,
-    pub vendor_at: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -245,120 +236,6 @@ pub fn save_hold(path: &Path, hold: &HoldRecord) -> Result<(), String> {
     replace_atomic(path, &bytes, ReplaceOptions { mode: 0o600 }).map_err(|e| format!("hold write: {e}"))
 }
 
-
-fn parse_duration_s(raw: &str) -> Option<f64> {
-    let s = raw.trim();
-    if s.is_empty() { return None; }
-    let b = s.as_bytes();
-    let (mut i, mut total, mut matched, mut stage) = (0usize, 0u64, false, 0u8);
-    while i < b.len() {
-        while i < b.len() && b[i].is_ascii_whitespace() { i += 1; }
-        if i >= b.len() { break; }
-        let start = i;
-        while i < b.len() && b[i].is_ascii_digit() { i += 1; }
-        if i == start || i >= b.len() { return None; }
-        let n: u64 = s[start..i].parse().ok()?;
-        let (u_stage, mult) = match b[i].to_ascii_lowercase() {
-            b'd' => (1, 86_400), b'h' => (2, 3_600), b'm' => (3, 60), b's' => (4, 1), _ => return None,
-        };
-        if u_stage <= stage { return None; }
-        stage = u_stage;
-        total = total.checked_add(n.checked_mul(mult)?)?;
-        matched = true;
-        i += 1;
-    }
-    matched.then_some(total as f64)
-}
-
-fn has_window_word(low: &str) -> bool {
-    if ["daily", "weekly", "monthly", "billing cycle"].iter().any(|w| low.contains(w)) { return true; }
-    ["-hour", "-day", "-week", "-month"].iter().any(|sfx| {
-        let mut from = 0;
-        while let Some(pos) = low[from..].find(sfx) {
-            let idx = from + pos;
-            if idx > 0 && low.as_bytes()[idx - 1].is_ascii_digit() { return true; }
-            from = idx + sfx.len();
-        }
-        false
-    })
-}
-
-fn parse_conductor_cooldown(low: &str, observed_at: f64) -> Option<ParsedWall> {
-    let tail = &low[low.find("are in cooldown:")? + "are in cooldown:".len()..];
-    let r_rest = &tail[tail.find("reason=")? + "reason=".len()..];
-    let r_end = r_rest.find(|c: char| !c.is_ascii_alphabetic() && c != '_').unwrap_or(r_rest.len());
-    if &r_rest[..r_end] != "quota" { return None; }
-    let after = &r_rest[r_end..];
-    let rem_rest = &after[after.find("remaining=")? + "remaining=".len()..];
-    let rem_end = rem_rest.find(|c: char| !matches!(c, '0'..='9' | 'd' | 'h' | 'm' | 's')).unwrap_or(rem_rest.len());
-    let at = observed_at + parse_duration_s(&rem_rest[..rem_end])?;
-    Some(ParsedWall { at, pool_at: Some(at), vendor_at: None })
-}
-
-fn find_vendor_reset_s(said: &str) -> Option<f64> {
-    let low = said.to_ascii_lowercase();
-    let mut from = 0;
-    while let Some(pos) = low[from..].find("reset") {
-        let mut idx = from + pos + 5;
-        if low.as_bytes().get(idx) == Some(&b's') { idx += 1; }
-        if let Some(after_in) = low[idx..].trim_start().strip_prefix("in") {
-            if after_in.starts_with(char::is_whitespace) {
-                let d = after_in.trim_start();
-                let end = d.find(|c: char| !matches!(c, '0'..='9' | 'd' | 'h' | 'm' | 's')).unwrap_or(d.len());
-                if let Some(secs) = parse_duration_s(&d[..end]) { return Some(secs); }
-            }
-        }
-        from += pos + 5;
-    }
-    None
-}
-
-pub fn wall_of(text: &str, observed_at: f64) -> Option<ParsedWall> { wall_of_in_zone(text, observed_at, None) }
-
-fn wall_of_in_zone(text: &str, observed_at: f64, zone: Option<&str>) -> Option<ParsedWall> {
-    if !observed_at.is_finite() { return None; }
-    let low = text.to_ascii_lowercase();
-    if let Some(cond) = parse_conductor_cooldown(&low, observed_at) { return Some(cond); }
-    if low.contains("local refusal") || low.contains("nothing sent upstream") {
-        let needle = "cooling down (reset in ";
-        let after = &low[low.find(needle)? + needle.len()..];
-        let close = after.find(')')?;
-        let pool_s = parse_duration_s(&after[..close])?;
-        let is_rate = low.contains("rate limit") || low.contains("per minute") || low.contains("too many requests");
-        let is_balance = low.contains("insufficient balance") || low.contains("insufficient credit") || low.contains("out of credits");
-        if (is_rate && !has_window_word(&low)) || is_balance { return None; }
-        let pool_at = observed_at + pool_s;
-        let mut vendor_at = None;
-        if let Some(le_pos) = after[close + 1..].find("(last error:") {
-            let mut said = after[close + 1 + le_pos + "(last error:".len()..].trim_start();
-            let mut age_s = Some(0.0);
-            if let Some(ac) = said.strip_prefix("cached ") {
-                if let Some(ago) = ac.find(" ago:") {
-                    age_s = parse_duration_s(&ac[..ago]);
-                    said = ac[ago + 5..].trim_start();
-                }
-            }
-            if let Some(age) = age_s {
-                if let Some(vs) = find_vendor_reset_s(said) { vendor_at = Some(observed_at - age + vs); }
-            }
-        }
-        let at = vendor_at.map_or(pool_at, |v| pool_at.max(v));
-        return Some(ParsedWall { at, pool_at: Some(pool_at), vendor_at });
-    }
-    match crate::health::dated_wait(text, observed_at, zone) {
-        (Some(at), None) if at.is_finite() && at > observed_at => {
-            return Some(ParsedWall { at, pool_at: None, vendor_at: Some(at) });
-        }
-        (None, Some(_)) => return None,
-        _ => {}
-    }
-    let reset = crate::health::pane_reset(text, observed_at, Some(VENDOR_DAILY_WALL_RE), zone, None);
-    if let Some(at) = reset.at.filter(|at| !reset.passed && at.is_finite() && *at > observed_at) {
-        return Some(ParsedWall { at, pool_at: None, vendor_at: Some(at) });
-    }
-    None
-}
-
 // -------------------------------------------------------------------------------------------------
 // Freeze custody backend (cgroup v2 + `<global>/.state/<freeze_record_dir>/<seat>.json`).
 // -------------------------------------------------------------------------------------------------
@@ -378,7 +255,12 @@ const WALL_NOTE: crate::notes::Ask<'static> = crate::notes::Ask {
 };
 
 /// The native freezer: [`crate::freezer`]'s one writer, with the front's own deadman word (`pid:<pid>:wallfront`).
-pub struct NativeFreezer;
+/// `proc_root` is where it reads which processes no freeze of this home may hold: `/proc`, or the duty's own.
+pub struct NativeFreezer { pub proc_root: PathBuf }
+
+impl Default for NativeFreezer {
+    fn default() -> Self { Self { proc_root: PathBuf::from("/proc") } }
+}
 
 impl Freezer for NativeFreezer {
     fn read(&self, global_dir: &Path, freeze_dir: &str, seat: &str) -> Result<Option<FreezeRecord>, String> {
@@ -387,7 +269,13 @@ impl Freezer for NativeFreezer {
 
     fn freeze(&self, spec: &FrontSpec, until: f64, reason: &str, now: f64) -> Result<Option<FreezeRecord>, String> {
         let deadman = format!("pid:{}:wallfront", std::process::id());
-        match crate::freezer::freeze_noted(&spec.knobs(), &spec.seat, until, reason, None, &deadman, &crate::freezer::Target::Slice, &WALL_NOTE, false, now)? {
+        let knobs = spec.knobs();
+        // Read now, never from a held census: a process that joined the slice since would be frozen unseen.
+        let foreign = if crate::freezer::has_slice(&knobs, &spec.seat) {
+            let options = crate::duty::register_at(&spec.global_dir(), &spec.state_root).walk_options();
+            crate::census::walk(&crate::census::RealProc { root: self.proc_root.clone() }, &options).untouchable()
+        } else { Vec::new() };
+        match crate::freezer::freeze_noted(&knobs, &spec.seat, until, reason, None, &deadman, &crate::freezer::Target::Slice { foreign: &foreign }, &WALL_NOTE, false, now)? {
             crate::freezer::Froze::Froze(rec) => Ok(Some(rec)),
             crate::freezer::Froze::NoTarget(_) => Ok(None),
         }
@@ -1061,13 +949,10 @@ impl Front {
             drop(reader);
             let now = self.clock.now();
             let text = String::from_utf8_lossy(&body);
-            let parsed = match self.spec.vendor_zone() {
-                Some(z) => wall_of_in_zone(&text, now, Some(&z)),
-                None => wall_of(&text, now),
-            };
+            let parsed = crate::health::wall_of(&text, now, self.spec.vendor_zone().as_deref());
             if let Some(wall) = parsed {
-                if now < wall.at && wall.at.is_finite() {
-                    self.hold(wall.at);
+                if now < wall {
+                    self.hold(wall);
                     done_probe();
                     if preclaimed_probe { return Ok(None); }
                     continue;
@@ -1194,7 +1079,7 @@ impl WallfrontManager {
     }
 
     pub fn native(pager: Option<Arc<dyn LeadPager>>) -> Self {
-        Self::new(crate::clock::system(), Arc::new(NativeFreezer))
+        Self::new(crate::clock::system(), Arc::new(NativeFreezer::default()))
             .with_continue(Some(Arc::new(NativeContinueWaker)), pager)
     }
 
@@ -1207,14 +1092,23 @@ impl WallfrontManager {
         listener.set_nonblocking(true).map_err(|e| format!("nonblocking: {e}"))?;
         let (front_bg, stop_bg) = (Arc::clone(&front), Arc::clone(&stop));
         let accept_thread = thread::spawn(move || {
+            let mut last_emfile_log: Option<std::time::Instant> = None;
             while !stop_bg.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        last_emfile_log = None;
                         let f = Arc::clone(&front_bg);
                         thread::spawn(move || f.handle_connection(stream));
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(10)),
+                    Err(e) if fleetd_infra::nofile::is_fd_exhausted(&e) => {
+                        if last_emfile_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
+                            eprintln!("{}", fleetd_infra::nofile::format_accept_emfile("wallfront", &e));
+                            last_emfile_log = Some(std::time::Instant::now());
+                        }
+                        thread::sleep(Duration::from_millis(50));
+                    }
                     Err(_) => break,
                 }
             }

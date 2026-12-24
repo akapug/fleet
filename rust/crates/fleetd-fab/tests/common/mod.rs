@@ -29,6 +29,12 @@ pub fn every_kind(columns: Value) -> Value {
     }).collect()
 }
 
+/// Put `used` in the book as job `job_id`'s end reading: what a node reports when a job ends.
+pub fn record_job_use(svc: &FabService, used: Value) -> Result<(), FabError> {
+    let target = used["scratch_target"].as_str().map(|t| fleetd_fab::compiler_use::ScratchTarget::parse(t).expect("scratch_target"));
+    svc.engine().report_job_resources(used["job_id"].as_str().expect("job_id"), used["memory_bytes"].as_u64(), used["scratch_bytes"].as_u64(), target)
+}
+
 /// Every kind counts a start the node's reading saw as ramped (`ramp_s` 0).
 pub fn no_ramp() -> Value { every_kind(json!({ "ramp_s": 0 })) }
 
@@ -240,6 +246,7 @@ pub fn runner_config(root: &str, ssh: &Path) -> fleetd_fab::node_runner::NodeRun
         docker_slice: "fab-docker.slice".into(),
         browsers_dir: ".cache/ms-playwright".into(),
         capability_probes: String::new(),
+        node_min_free_gb: fleetd_fab::DEFAULT_NODE_MIN_FREE_GB,
     }
 }
 

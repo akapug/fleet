@@ -189,7 +189,7 @@ pub struct TokenSeat {
     pub has_work: Read<bool>,
     pub rerouted: Read<bool>,
     /// Whether the seat is at rest right now, as the beacon census's own rest word reads it
-    /// (`fleetd_seats::wake::policy::census_rest_word`, the one word `fleetd_chat::board_beacons` and the capacity
+    /// (`fleetd_seats::wake::policy::census_rest_word`, the one word the beacon census and the capacity
     /// board both read): `Known(true)` rested, `Known(false)` awake, `Unread` why. A resting seat is out of the
     /// tokens layer's judgement, as `comms_row` has always left one out; a seat that is awake and matches no pool
     /// stays UNKNOWN.
@@ -293,6 +293,9 @@ pub struct CommsSeat {
     /// is not deaf: its rows reach it at its next tool call, so a DEAF wake path says nothing is wrong while it works.
     /// A seat between turns keeps the DEAF verdict as it is.
     pub in_a_turn: Read<bool>,
+    /// The reset its wall stated (the seat record's wall episode): until then it owes nothing, and a row's age counts
+    /// from there. None is no stated wall, so a sick seat is still named.
+    pub walled_until: Option<f64>,
 }
 
 /// The `comms` layer: one sensor over every live seat's wake path and its addressed rows.
@@ -313,11 +316,16 @@ pub fn comms_row(seats: &[CommsSeat], set: &NeedsSettings, now: f64) -> LayerRow
                     Judged::Broken(format!("{} DEAF (no live beacon)", s.seat))
                 }
             }
+            // The census's other unreachable words. UNPROVEN stays its own: neither an all-clear nor a break.
+            Read::Known(w) if matches!(w.as_str(), "DEAF-IN-EFFECT" | "MISROUTED" | "VACANT") => {
+                Judged::Broken(format!("{} {w} (a row will not reach it)", s.seat))
+            }
+            Read::Known(w) if w == "UNPROVEN" => Judged::Unmeasured(format!("{} wake path UNPROVEN", s.seat)),
             Read::Known(_) => Judged::Ok,
             Read::Unread(why) => Judged::Unmeasured(format!("{} wake path {why}", s.seat)),
         });
         judged.push(match &s.oldest_unanswered_at {
-            Read::Known(Some((at, id))) if now - at > set.unanswered_max_s => {
+            Read::Known(Some((at, id))) if now - s.walled_until.map_or(*at, |until| at.max(until)) > set.unanswered_max_s => {
                 Judged::Broken(format!("{} owes an addressed row unanswered {} (row {id})", s.seat, span_words(now - at)))
             }
             Read::Known(_) => Judged::Ok,

@@ -40,6 +40,40 @@ pub struct Conf {
     /// How long a room may be silent before the ordinary jobs are asked too, while the log has no time of such a check in a
     /// room. Else it is twice the usual time, and at least `free_ms`.
     pub silent_ms: u64,
+    /// How many rooms of a box are asked at once. None: every room that calls.
+    #[serde(default)]
+    pub follow: Option<Follow>,
+}
+
+/// So many rooms of one box are asked at once: `lowest` at first, one more (to `highest`) each time that a room there says it
+/// had the cores for it while somebody stood in line, and fewer when one says the box had none left. The job starts at least `highest` rooms on a box; one that is not asked only waits. An answer
+/// with no word of the cores changes nothing, and a box that has said nothing of them for [Conf::silent_ms] has `lowest`.
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub struct Follow {
+    pub lowest: usize,
+    pub highest: usize,
+    /// The free cores one more room needs.
+    #[serde(default = "room_cores")]
+    pub cores: f64,
+}
+
+/// Nine of ten type checks used no more cores than this, the middle one about 4 (job_3f13b97ef237, 8 cores a room).
+fn room_cores() -> f64 {
+    5.0
+}
+
+/// So many rooms a box with `open` of them is to have, after one of its `busy` rooms said `free` cores: one more while somebody
+/// stands in line and the cores for it were free, and with not a core to spare at once one less than are at work. How many are
+/// at work says nothing of a box with cores free: they end at other times than the one that answers.
+fn rooms_for(f: Follow, open: usize, busy: usize, free: f64, stands: bool) -> usize {
+    let new = if free < 1.0 {
+        open.min(busy.saturating_sub(1))
+    } else if free >= f.cores && stands {
+        open.saturating_add(1)
+    } else {
+        open
+    };
+    new.clamp(f.lowest, f.highest)
 }
 
 /// What the rooms stand beside.
@@ -52,6 +86,8 @@ pub struct Others {
     /// Read once, for the usual time of a check in a room.
     pub log: Arc<Rows>,
     pub tell: Tell,
+    /// Whether a change stands in line before it has asked here.
+    pub stands: Box<dyn Fn() -> bool + Send + Sync>,
 }
 
 /// Where a line for the reader of the engine goes.
@@ -65,6 +101,7 @@ pub struct Far {
     /// Who is asked when the rooms give no answer.
     jobs: Arc<dyn Run>,
     tell: Tell,
+    stands: Box<dyn Fn() -> bool + Send + Sync>,
     usual: Mutex<Usual>,
     /// By commit: where its checks run now, or what they wait for.
     now: Mutex<BTreeMap<Oid, String>>,
@@ -92,8 +129,6 @@ struct Mode {
 struct Shared {
     free: Mutex<Rooms>,
     back: Condvar,
-    /// Every open line holds one of these.
-    open: Arc<()>,
     /// The one who asks is ending: the job is called off and nothing is asked again.
     over: Arc<AtomicBool>,
 }
@@ -106,19 +141,45 @@ struct Rooms {
     wait: BTreeMap<(u8, u64), BTreeSet<String>>,
     came: u64,
     /// The boxes a room ever called from.
-    boxes: BTreeSet<String>,
+    boxes: BTreeMap<String, Site>,
+}
+
+/// One box.
+struct Site {
+    /// Every open line from there holds one of these.
+    lines: Arc<()>,
+    /// So many of them are asked at once.
+    open: usize,
+    /// When a room there last said what was free.
+    read_ms: u64,
+}
+
+impl Site {
+    fn lines(&self) -> usize {
+        Arc::strong_count(&self.lines) - 1
+    }
 }
 
 impl Rooms {
+    /// The rooms of a box that are being asked now.
+    fn busy(&self, on: &str) -> usize {
+        let free = self.lines.iter().filter(|line| line.on == on).count();
+        self.boxes.get(on).map_or(0, |site| site.lines().saturating_sub(free))
+    }
+
     /// Which free room this one takes now: the longest free one of those that will do and that nobody before it takes.
     fn of(&self, me: &(u8, u64)) -> Option<usize> {
         let mut left: Vec<usize> = (0..self.lines.len()).collect();
+        let mut more: BTreeMap<&str, usize> = self.boxes.iter().map(|(on, site)| (on.as_str(), site.open.saturating_sub(self.busy(on)))).collect();
         for (who, not_on) in &self.wait {
-            let at = left.iter().position(|n| !not_on.contains(&self.lines[*n].on));
+            let at = left.iter().position(|n| !not_on.contains(&self.lines[*n].on) && more.get(self.lines[*n].on.as_str()).is_some_and(|more| *more > 0));
             if who == me {
                 return at.map(|at| left[at]);
             }
             if let Some(at) = at {
+                if let Some(more) = more.get_mut(self.lines[left[at]].on.as_str()) {
+                    *more -= 1;
+                }
                 left.remove(at);
             }
         }
@@ -166,6 +227,9 @@ struct Said1 {
     ms: u64,
     core_ms: u64,
     said: String,
+    /// The cores of the box that were free while this was checked.
+    #[serde(default)]
+    free: Option<f64>,
 }
 
 /// What comes back for one question.
@@ -241,7 +305,11 @@ const WORD: u64 = 256;
 impl Far {
     /// Starts the rooms and does not wait for them.
     pub fn open(conf: Conf, project: project::Now, git: Arc<Merger>, others: Others) -> Result<Arc<Self>, Fault> {
-        let Others { run: jobs, time, over, log, tell } = others;
+        let Others { run: jobs, time, over, log, tell, stands } = others;
+        if let Some(f) = conf.follow.filter(|f| f.lowest == 0 || f.lowest > f.highest || f.cores.is_nan() || f.cores <= 0.0) {
+            return Err(Fault(format!("rooms.follow needs 1 <= lowest <= highest and cores above 0: {f:?}")));
+        }
+        let first = conf.follow.map_or(usize::MAX, |f| f.lowest);
         let usual = Mutex::new(Usual::of(&log, &conf.runner)?);
         let said = |e: std::io::Error| Fault(format!("the rooms can not be started: {e}"));
         std::fs::create_dir_all(&conf.dir).map_err(said)?;
@@ -259,9 +327,10 @@ impl Far {
                     if shared.over.load(Ordering::SeqCst) {
                         return;
                     }
-                    if let Some(line) = greet(call, &word, &held(&has), &shared.open) {
+                    let has = held(&has).clone();
+                    let site = |on: &str| held(&shared.free).boxes.entry(on.to_owned()).or_insert_with(|| Site { lines: Arc::default(), open: first, read_ms: 0 }).lines.clone();
+                    if let Some(line) = greet(call, &word, &has, site) {
                         let mut free = held(&shared.free);
-                        free.boxes.insert(line.on.clone());
                         free.lines.push_back(line);
                         shared.back.notify_all();
                     }
@@ -286,7 +355,7 @@ impl Far {
                 }
             });
         }
-        Ok(Arc::new(Self { conf, project, git, time, jobs, tell, usual, now: Mutex::default(), second: Mutex::default(), shared, n: AtomicU64::new(0) }))
+        Ok(Arc::new(Self { conf, project, git, time, jobs, tell, stands, usual, now: Mutex::default(), second: Mutex::default(), shared, n: AtomicU64::new(0) }))
     }
 
     fn stopped(&self, stop: Option<&AtomicBool>) -> bool {
@@ -297,6 +366,7 @@ impl Far {
     /// `until_ms: None` takes a room only when one is free at once and never waits.
     fn line(&self, until_ms: Option<u64>, turn: u8, not_on: &BTreeSet<String>, stop: Option<&AtomicBool>) -> Option<Line> {
         let mut free = held(&self.shared.free);
+        self.age(&mut free);
         free.came += 1;
         let me = (turn, free.came);
         free.wait.insert(me, not_on.clone());
@@ -307,7 +377,7 @@ impl Far {
             if let Some(n) = free.of(&me) {
                 break free.lines.remove(n);
             }
-            if !free.boxes.is_empty() && free.boxes.is_subset(not_on) {
+            if !free.boxes.is_empty() && free.boxes.keys().all(|on| not_on.contains(on)) {
                 break None;
             }
             let Some(until_ms) = until_ms else {
@@ -400,6 +470,35 @@ impl Far {
         second.said.join().ok()
     }
 
+    /// A box that has said nothing for long has its lowest number again.
+    fn age(&self, rooms: &mut Rooms) {
+        let Some(f) = self.conf.follow else { return };
+        for (on, site) in rooms.boxes.iter_mut().filter(|(_, site)| site.open > f.lowest) {
+            if self.time.now_ms().saturating_sub(site.read_ms) > self.conf.silent_ms {
+                (self.tell)(&format!("rooms on {on}: {} -> {}: nothing was heard of its cores for {} ms", site.open, f.lowest, self.conf.silent_ms));
+                site.open = f.lowest;
+            }
+        }
+    }
+
+    /// A room of this box has answered, and said this of its cores. Before it goes back, so that it counts as working.
+    fn read_cores(&self, on: &str, free: Option<f64>) {
+        // A check of under a second says nothing of the cores: the number stays, and [Self::age] lets it sink.
+        let (Some(f), Some(free)) = (self.conf.follow, free) else { return };
+        // Asked before the rooms are held: who stands at the door may ask for their number meanwhile.
+        let stands = (self.stands)();
+        let mut rooms = held(&self.shared.free);
+        let (stands, busy, read_ms) = (stands || !rooms.wait.is_empty(), rooms.busy(on), self.time.now_ms());
+        let Some(site) = rooms.boxes.get_mut(on) else { return };
+        let (old, new) = (site.open, rooms_for(f, site.open, busy, free, stands));
+        (site.open, site.read_ms) = (new, read_ms);
+        drop(rooms);
+        if new != old {
+            (self.tell)(&format!("rooms on {on}: {old} -> {new} of {}..{}: {free:.1} cores were free there beside {busy} at work, a room needs {}", f.lowest, f.highest, f.cores));
+            self.shared.back.notify_all();
+        }
+    }
+
     fn back(&self, line: Line) {
         held(&self.shared.free).lines.push_back(line);
         self.shared.back.notify_all();
@@ -414,6 +513,7 @@ impl Far {
         }
         let (now, longest) = (self.time.now_ms(), said.iter().map(|s| s.ms).max().unwrap_or(0));
         let mut proofs = Vec::new();
+        let free = said.iter().find_map(|s| s.free);
         for (ask, said) in asks.iter().zip(said) {
             let (job, kept) = self.keep(place, &ask.check, &said.said);
             let answer = match said.code {
@@ -436,6 +536,7 @@ impl Far {
             held(&self.usual).took(&p.check, p.ended_ms - p.started_ms);
         }
         line.has = place.commit.clone();
+        self.read_cores(&line.on, free);
         self.back(line);
         Ok(proofs)
     }
@@ -612,14 +713,18 @@ impl Run for Arc<Far> {
     fn at(&self, commit: &Oid) -> Option<String> {
         held(&self.now).get(commit).cloned()
     }
-    /// The rooms that are there, free or not. With none the ordinary jobs are asked, and they have no number.
+    /// The rooms that are asked at once, free or not. With none the ordinary jobs are asked, and they have no number.
     fn at_once(&self) -> Option<usize> {
-        Some(Arc::strong_count(&self.shared.open) - 1).filter(|n| *n > 0)
+        let mut rooms = held(&self.shared.free);
+        self.age(&mut rooms);
+        Some(rooms.boxes.values().map(|site| site.lines().min(site.open)).sum()).filter(|n| *n > 0)
     }
     /// Never while no room is there: the ordinary jobs hold up nobody.
     fn full(&self) -> bool {
+        let there = self.at_once().is_some();
         let free = held(&self.shared.free);
-        self.at_once().is_some() && (free.lines.is_empty() || !free.wait.is_empty())
+        let none = free.lines.iter().all(|line| free.boxes.get(&line.on).is_none_or(|site| free.busy(&line.on) >= site.open));
+        there && (none || !free.wait.is_empty())
     }
     fn usual_ms(&self, check: &Check) -> Option<u64> {
         held(&self.usual).ms(check)
@@ -675,7 +780,7 @@ fn talk(line: &mut Line, place: &Place, checks: &[Vec<String>], pack: &[u8], lef
 }
 
 /// A caller that says the word, and then a known box, is a room. Unnamed or unknown rooms are refused.
-fn greet(call: TcpStream, word: &str, has: &Oid, open: &Arc<()>) -> Option<Line> {
+fn greet(call: TcpStream, word: &str, has: &Oid, open: impl FnOnce(&str) -> Arc<()>) -> Option<Line> {
     call.set_read_timeout(Some(Duration::from_secs(10))).ok()?;
     call.set_nodelay(true).ok()?;
     let mut hear = BufReader::new(call.try_clone().ok()?);
@@ -684,7 +789,7 @@ fn greet(call: TcpStream, word: &str, has: &Oid, open: &Arc<()>) -> Option<Line>
     let mut said = said.split_whitespace();
     let ok = said.next() == Some(word);
     let on = said.next().and_then(crate::take_out::box_of)?;
-    (ok && said.next().is_none()).then(|| Line { on: on.to_owned(), say: call, hear, has: has.clone(), _open: open.clone() })
+    (ok && said.next().is_none()).then(|| Line { on: on.to_owned(), say: call, hear, has: has.clone(), _open: open(on) })
 }
 
 /// Runs the job until it ends by itself or the rooms are not wanted any more.
@@ -784,12 +889,13 @@ mod tests {
         let told: Arc<Mutex<Vec<String>>> = Arc::default();
         let tell = told.clone();
         let far = Arc::new(Far {
-            conf: Conf { start: Vec::new(), dir: dir.clone(), runner: "rooms".into(), again_ms: 1, free_ms: FREE_MS, silent_ms: 2 * FREE_MS },
+            conf: Conf { start: Vec::new(), dir: dir.clone(), runner: "rooms".into(), again_ms: 1, free_ms: FREE_MS, silent_ms: 2 * FREE_MS, follow: None },
             project: project::fixed(project),
             git: Arc::new(Merger::new(repo)),
             time: clock,
             jobs: jobs.clone(),
             tell: Box::new(move |what| held(&tell).push(what.into())),
+            stands: Box::new(|| false),
             usual: Mutex::default(),
             now: Mutex::default(),
             second: Mutex::default(),
@@ -810,10 +916,9 @@ mod tests {
             let door = TcpListener::bind(("127.0.0.1", 0)).unwrap();
             let mut room = TcpStream::connect(door.local_addr().unwrap()).unwrap();
             room.write_all(format!("word {on}\n").as_bytes()).unwrap();
-            let line = greet(door.accept().unwrap().0, "word", &self.head, &self.far.shared.open).unwrap();
-            let mut free = held(&self.far.shared.free);
-            free.boxes.insert(line.on.clone());
-            free.lines.push_back(line);
+            let site = |on: &str| held(&self.far.shared.free).boxes.entry(on.to_owned()).or_insert_with(|| Site { lines: Arc::default(), open: usize::MAX, read_ms: 0 }).lines.clone();
+            let line = greet(door.accept().unwrap().0, "word", &self.head, site).unwrap();
+            held(&self.far.shared.free).lines.push_back(line);
             room
         }
 
@@ -860,6 +965,21 @@ mod tests {
     fn answer(room: &mut BufReader<TcpStream>, code: Option<i32>, said: &str) {
         let one = serde_json::json!({"code": code, "ms": 1, "core_ms": 1, "said": said});
         room.get_mut().write_all(format!("{}\n", serde_json::json!([one, one])).as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn a_room_with_no_word_of_free_cores_leaves_the_number_until_the_silence_bound() {
+        let mut toy = toy("noword", 1);
+        Arc::get_mut(&mut toy.far).unwrap().conf.follow = Some(Follow { lowest: 1, highest: 4, cores: 5.0 });
+        let _room = toy.room();
+        let open = || held(&toy.far.shared.free).boxes["one"].open;
+        held(&toy.far.shared.free).boxes.get_mut("one").unwrap().open = 3;
+        toy.far.read_cores("one", Some(2.0));
+        toy.far.read_cores("one", None);
+        assert_eq!(open(), 3);
+        toy.jobs.0 .0.fetch_add(4 * FREE_MS, Ordering::SeqCst);
+        toy.far.age(&mut held(&toy.far.shared.free));
+        assert_eq!(open(), 1);
     }
 
     #[test]
@@ -1122,7 +1242,7 @@ mod tests {
         let say = |hello: &str| {
             let mut room = TcpStream::connect(door.local_addr().unwrap()).unwrap();
             room.write_all(hello.as_bytes()).unwrap();
-            greet(door.accept().unwrap().0, "word", &toy.head, &Arc::default())
+            greet(door.accept().unwrap().0, "word", &toy.head, |_| Arc::default())
         };
         for bad in ["word\n", "word   \n", "word unknown\n", "word fab\n", "word one two\n", "wrong alpha\n"] {
             assert!(say(bad).is_none(), "expected refusal for {bad:?}");

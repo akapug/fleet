@@ -7,7 +7,7 @@ import (
 
 func TestLostFooterWithoutPlacementStillNamesWithdrawalHost(t *testing.T) {
 	t.Setenv(UnknownExitEnv, "90")
-	nodeOf := regexp.MustCompile(`\bLOG: ([A-Za-z0-9][A-Za-z0-9._-]*):~/fab/logs/`)
+	nodeOf := regexp.MustCompile(`\bLOG: ([A-Za-z0-9][A-Za-z0-9._-]*):fabd/`)
 	for _, node := range []string{"", "node-b"} {
 		want := node
 		if want == "" {

@@ -430,6 +430,63 @@ pub(super) fn seat_key(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Re
     })
 }
 
+/// Said when the pane no longer shows what the page showed him.
+const CHANGED: &str = "The question has changed. Nothing was chosen.";
+
+impl SeatsDuty {
+    pub fn choose_in_pane(&self, call: &Call<'_>, seat: &str, id: &str, choice: &str) -> Result<String, String> {
+        use crate::cliprompt::{answer, asking, asks, choices, guarding, stands_on, Answer, DOWN, UP};
+        use crate::host::Settings as _;
+        if let Err(ans) = require_manage(self, call, "fleet seat key", Some(seat)) {
+            return Err([ans.lines, ans.notes].concat().join(" "));
+        }
+        let held = self.health.get().ok_or(CHANGED)?;
+        let _one = held.choosing();
+        if held.chosen(id) { return Err("This was answered already. Nothing more was typed.".to_owned()); }
+        let shown = held.pane_questions()?.waiting.into_iter().find(|q| q.seat == seat && q.id() == id)
+            .filter(|q| q.choices.iter().any(|c| c.offered && c.label == choice)).ok_or(CHANGED)?;
+        let record = self.register().get_map(seat).ok().flatten().ok_or(CHANGED)?;
+        let handle = record.get("handle").and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or(CHANGED)?.to_owned();
+        let pane_host = record.get("pane_host").and_then(Value::as_str).map(str::to_owned);
+        let host = resolve_host(self, pane_host.as_deref(), "key")?;
+        let hs = DutyHostSettings { global: &self.global_dir, state_root: &self.state_root };
+        let rows = guarding(&hs);
+        let stands = |screen: &str| asking(screen, &rows).filter(|p| asks(screen, p) == shown.words && choices(screen, p) == shown.choices).cloned();
+        let bound = || {
+            self.register().get_map(seat).ok().flatten().is_some_and(|r| {
+                r.get("handle").and_then(Value::as_str) == Some(handle.as_str())
+                    && r.get("pane_host").and_then(Value::as_str) == pane_host.as_deref()
+            })
+        };
+        let read = || {
+            if !bound() { return Err(CHANGED.to_owned()); }
+            let screen = host.tail(&handle, self.pane_tail_lines()).map_err(|_| "Its window did not read. Nothing was chosen.".to_owned())?;
+            if stands(&screen).is_some() { Ok(screen) } else { Err(CHANGED.to_owned()) }
+        };
+        let mut prompt = stands(&read()?).ok_or(CHANGED)?;
+        prompt.answer = Some(Answer::Option(choice.to_owned()));
+        let entered = std::cell::Cell::new(false);
+        let send = |key: &str| {
+            let name = match key { DOWN => "down", UP => "up", _ => "enter" };
+            if name == "enter" {
+                if !stands_on(&read()?, &prompt, choice) { return Err(CHANGED.to_owned()); }
+                held.note_chosen(id);
+                entered.set(true);
+            }
+            let said = seat_key(self, call, &[seat.to_owned(), name.to_owned()]).map_err(|r| r.detail.unwrap_or_else(|| r.reason.to_owned()))?;
+            if said.rc == 0 { Ok(()) } else { Err([said.lines, said.notes].concat().join(" ")) }
+        };
+        let mut sleep = |s: f64| { if s > 0.0 { std::thread::sleep(fleetd_infra::time::safe_duration_secs(s)); } };
+        match answer(&prompt, hs.number("seats.pane_busy_s").unwrap_or(10.0), &read, &send, &mut sleep) {
+            Ok(()) if read().is_ok() => Ok(format!("{choice:?} was sent, and the window of {seat} still shows the question. Look there.")),
+            Ok(()) => Ok(format!("{seat} has your answer: {choice}.")),
+            Err(why) if entered.get() => Err(format!("It is not known whether {seat} took {choice:?}. Look in its window. ({why})")),
+            Err(why) if why.contains(CHANGED) => Err(CHANGED.to_owned()),
+            Err(why) => Err(format!("Nothing was chosen: {why}")),
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "seat_key_tests.rs"]
 mod seat_key_tests;

@@ -317,7 +317,7 @@ fn once_behind(key: String, work: impl FnOnce() + Send + 'static) {
     let taken = Taken(busy, key);
     let _ = std::thread::Builder::new().name("lanes-read-behind".into()).spawn(move || {
         let _taken = taken;
-        work();
+        fleetd_infra::dutyio::fold("lanes-read-behind", work);
     });
 }
 

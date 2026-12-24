@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 import type { On, SessionCompactArgs, SessionMessage } from 'claude-code'
-import { bounded, notPublished, pacific } from './register'
+import { bounded, factsCard, notPublished, pacific } from './register'
 
 const WORDS = Array.from({ length: 373 }, (_, i) => `  - [w${i} 2026-12-02T00:00:00Z]: owner word ${i} ${'x'.repeat(880)}`)
 const CARRY = ['[fleet power-compact verbatim]', 'OWNER WORDS (provenance-qualified verbatim, newest first):', ...WORDS].join('\n')
@@ -16,13 +16,14 @@ const conversation = Array.from({ length: 60 }, (_, i) => turn(i)).flat()
 const auto = { trigger: 'auto', messages: conversation } as unknown as SessionCompactArgs
 
 // The engine beneath the plugin: core keeps the last 2 turns behind its summary, as Claude Code keeps a tail.
-function engine(on: On, opts: { dir?: string; carry?: string | null; threshold?: number; tailPct?: string; coreAfter?: number; facts?: unknown; scope?: string; skip?: string; keptCarry?: string } = {}) {
+function engine(on: On, opts: { dir?: string; carry?: string | null; threshold?: number; tailPct?: string; coreAfter?: number; facts?: unknown; scope?: string; skip?: string; keptCarry?: string; helper?: string } = {}) {
   const writes: Record<string, string> = {}
   const env: Record<string, string | undefined> = {
     FLEET_CARRY_DIR: 'dir' in opts ? opts.dir : '/state/powercompact',
     FLEET_CARRY_TAIL_PCT: opts.tailPct,
     FLEET_CHAT_NAME: 'me',
     FLEET_FACTS_SCOPE: opts.scope,
+    get FLEET_HELPER_AGENT() { return opts.helper },
   }
   on('session.id', () => ({ value: 's-1' }))
   on('clock.now', () => ({ value: Date.parse('2026-12-03T01:51:00Z') }))
@@ -272,6 +273,18 @@ test('every compaction carries the fleet facts card: seat.facts as a table, stam
   expect(text.includes('same pool: review-a + review-b')).toBe(true)
   expect(text.indexOf('| me |')).toBeLessThan(text.indexOf('| review-a |'))
   expect(text.lastIndexOf('FLEET FACTS (computed')).toBeGreaterThan(text.indexOf('\n[fleet power-compact verbatim]\nOWNER WORDS'))
+})
+
+test('a headless helper gets no table of seats; a seat gets the same message with the table, byte for byte', async ($, on) => {
+  const opts = { facts: FACTS, helper: 'helper-me-task-1' as string | undefined }
+  engine(on, opts)
+  const helper = await $.session.compact(auto)
+  opts.helper = undefined
+  const seat = await $.session.compact(auto)
+  const text = helper.messages?.[1]?.text ?? ''
+  expect(text.startsWith('[fleet carry, in the compaction itself]')).toBe(true)
+  expect(text.includes('FLEET FACTS')).toBe(false)
+  expect(seat.messages?.[1]?.text).toBe(`${text}\n\n${factsCard(FACTS, 'me', '/state/rulehost/seat-facts.json')}`)
 })
 
 test('until seat.facts is published, the card reads UNKNOWN in every field and says why, never a guess', async ($, on) => {

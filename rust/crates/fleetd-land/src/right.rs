@@ -6,7 +6,8 @@
 //! Entry.root beside the change and fills Change.project from Entry.project.
 //!
 //! What was judged is what is published: push to Entry.url and Entry.branch by that address, never by a remote's name.
-//! No network here. Whether a repository is private is what the registry pass last read from the forge.
+//! Whether a repository is private is what the registry pass last read from the forge; for a key's own checkout without a
+//! fresh visibility record, asks the remote once without credentials whether it answers publicly.
 
 use crate::kinds::Readers;
 use fleetd_infra::child::{bounded, QUIET_GIT};
@@ -14,6 +15,7 @@ use fleetd_infra::routeread::common_gitdir;
 use fleetd_store::registry_publish::visibility;
 use fleetd_store::registry_read::{to_json, Registry};
 use fleetd_store::settings::{catalog::Catalog, products::Product, scoped, val};
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs::canonicalize;
 use std::os::unix::ffi::OsStrExt;
@@ -22,6 +24,18 @@ use std::process::Command;
 use std::time::Duration;
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Result of asking a remote address once, with zero credentials, whether it answers publicly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnonProbe {
+    /// The remote answered without a login: it is public.
+    Public,
+    /// The remote asked for a login or hid a private repository behind 401/403/404.
+    NeedsLogin,
+    /// The remote gave no usable answer (timeout, DNS/connect failure, 5xx, tool error).
+    NoAnswer(String),
+}
 
 /// Who asks, as the front proved it from the key.
 pub struct Caller<'a> {
@@ -44,6 +58,11 @@ pub struct Facts<'a> {
     pub trunk: TrunkOf<'a>,
     /// owner/repo of a plain GitHub address, None for any other.
     pub slug: &'a dyn Fn(&str) -> Option<String>,
+    /// Anonymous reach probe for a key's own checkout when no fresh visibility record exists.
+    /// When `None`, [`probe_anonymous`] is used.
+    pub anon_probe: Option<&'a dyn Fn(&str) -> AnonProbe>,
+    /// The setting seats.native_family: the family of a seat on Claude Code's own login whose record leaves it out.
+    pub native: &'a dyn Fn() -> Option<String>,
     /// Seconds since 1970.
     pub now: f64,
 }
@@ -86,28 +105,29 @@ pub fn may(to: To, who: &Caller, folder: &Path, facts: &Facts) -> Result<Entry, 
     let settings = Product::fleet(facts.global, Some(facts.fab_home), Catalog::shipped_fleet_arc());
     let unread = |e: String| no(format!("{e}, so no project is known. Next: fleet projects"));
     let registry = Registry::new(&facts.global.join("registry.json"), &facts.fab_home.join("_global/registry-authored.json")).map_err(unread)?;
-    let mut claims = claims(&registry, &common).map_err(unread)?;
-    if claims.len() > 1 {
-        let names: Vec<&str> = claims.iter().map(|(k, _)| k.as_str()).collect();
-        return Err(no(format!("{} projects claim it ({}). Next: fleet projects forget the wrong ones", names.len(), names.join(", "))));
-    }
-    let claim = claims.pop();
+    let claims = claims(&registry, &common).map_err(unread)?;
+    // fail-open-allow: rows that do not read name nobody, and then two folders stay two claims
+    let rows = settings.lookup("land.next.projects", None).and_then(|(v, _)| val::as_list(&v).map(|l| l.iter().filter_map(|w| Some(w.as_str()?.split_once('=')?.0.trim().to_owned())).collect()));
+    let claim = one_claim(claims, &rows.unwrap_or_default()).map_err(|names| no(format!("{} projects claim it ({}). Next: fleet projects forget the wrong ones", names.len(), names.join(", "))))?;
     // The key's own checkout is its own only while the list gives this repository to no other folder.
+    let elsewhere = own.is_some();
     let is_own = own.filter(|root| repository(root).as_ref() == Some(&common) && claim.as_ref().is_none_or(|(_, p)| p == root));
     if is_own.is_none() && !who.teams {
         return Err(no("this key was issued for its own repository only. Next: hand the change to a seat of that project".into()));
     }
     let own_one = is_own.is_some();
     let (project, root) = match (is_own, claim) {
-        (Some(root), claim) => (claim.map(|(key, _)| key), root),
+        (Some(root), claim) => (claim.and_then(|(keys, _)| keys.into_iter().next()), root),
         (None, None) => return Err(no("no registered project has it. Next: fleet projects add CHECKOUT --apply".into())),
-        (None, Some((key, root))) => {
+        (None, Some((keys, root))) => {
             // A list or a team that does not read names nobody.
             let reads = to == To::Read(Readers::Fleet);
-            if !reads && !scoped::memberships(Some(&registry), who.name, &|k| scoped::lookup_from_product(&settings, k)).contains(&key) {
+            let member = scoped::memberships(Some(&registry), who.name, &|k| scoped::lookup_from_product(&settings, k));
+            // Every name of the claim must name the seat: a name one writes for oneself lets into nothing.
+            if let Some(key) = keys.iter().find(|key| !reads && !member.contains(*key)) {
                 return Err(no(format!("the team of {key} does not name {}. Next: fleet team {key} shows who leads it and the line that adds the seat", who.name)));
             }
-            (Some(key), root)
+            (keys.into_iter().next(), root)
         }
     };
     // Both folders are proven, the key's own checkout too: a seat can write its own .git to point into another repository.
@@ -115,19 +135,56 @@ pub fn may(to: To, who: &Caller, folder: &Path, facts: &Facts) -> Result<Entry, 
         return Err(no("the folder is not a worktree Git itself registered there. Next: fab work claim LANE in the project, and land from there".into()));
     }
 
-    let (remote, branch) = (facts.trunk)(&root).map_err(|e| no(format!("{e}. Next: land by a merge there")))?;
+    // The key may; what is wrong from here on is the project's. Where the key lands helps only when that is another checkout.
+    let no = |why: String| if elsewhere && !own_one { no(why) } else { format!("{}: {why}", folder.display()) };
+    let (remote, branch) = (facts.trunk)(&root).map_err(|e| {
+        let next = if e.contains("Next") { String::new() } else { format!(". Next: git -C {} config --local --get-regexp '^fab.trunk' shows what it declares", root.display()) };
+        no(e + &next)
+    })?;
     let urls = git(&root, &["remote", "get-url", "--push", "--all", "--", &remote]).unwrap_or_default();
     let mut urls = urls.split(|b| *b == b'\n').filter_map(|u| std::str::from_utf8(u).ok()).filter(|u| !u.is_empty());
     let (Some(url), None) = (urls.next(), urls.next()) else {
         return Err(no(format!("remote {remote} has not exactly one push address. Next: git remote -v in {}", root.display())));
     };
+    let slug = (facts.slug)(url);
+    let target = slug
+        .clone()
+        .or_else(|| http_clean_url(url))
+        .unwrap_or_else(|| "owner/repo".to_owned());
+    let refuse_public = || {
+        Err(no(format!(
+            "{url} is public and a public push is the owner's yes. Next: fleet settings set judge.outward_allowed --add {target} --because TEXT"
+        )))
+    };
+    let refuse_unread = || {
+        Err(no(format!(
+            "nothing fresh says {url} is private. Next: wait for the registry pass, or allow it with: fleet settings set judge.outward_allowed --add {target} --because TEXT"
+        )))
+    };
     match reach(url, facts, &settings) {
         Reach::Inside => {}
-        Reach::Unread if own_one => {}
-        Reach::Public => return Err(no(format!("{url} is public and a public push is the owner's yes. Next: he adds owner/repo to judge.outward_allowed"))),
-        Reach::Unread => return Err(no(format!("nothing fresh says {url} is private. Next: wait for the registry pass, or the owner adds owner/repo to judge.outward_allowed"))),
+        Reach::Public => return refuse_public(),
+        Reach::Unread if own_one => match own_probe_target(url, slug.as_deref()) {
+            OwnReach::OwnHost => {}
+            OwnReach::Unread => return refuse_unread(),
+            OwnReach::Probe(probe_url) => {
+                let probe = facts.anon_probe.unwrap_or(&probe_anonymous);
+                match probe(&probe_url) {
+                    AnonProbe::NeedsLogin => {}
+                    AnonProbe::Public => return refuse_public(),
+                    AnonProbe::NoAnswer(why) => {
+                        return Err(no(format!(
+                            "could not reach {url} to check whether it is public ({why}). Next: retry once reachable, or allow it with: fleet settings set judge.outward_allowed --add {target} --because TEXT"
+                        )));
+                    }
+                }
+            }
+        },
+        Reach::Unread => return refuse_unread(),
     }
     let url = url.to_owned();
+    // Asked in a folder below, the change is still the whole lane's, and git fetches only from its top.
+    let lane = top.to_path_buf();
     Ok(Entry { project, root, lane, remote, branch, url })
 }
 
@@ -138,8 +195,8 @@ pub fn checkout(project: &str, facts: &Facts) -> Result<PathBuf, String> {
     projects[project]["path"].as_str().map(PathBuf::from).ok_or_else(|| format!("the project list names no checkout of {project}. Next: fleet projects"))
 }
 
-/// The model family a seat runs on, from the record the front keeps of it. A team's word for it is not asked: teams and
-/// records name one family by two words, and two words would pass for two families.
+/// The model family a seat reads with, from the record the front keeps of it: Claude for a Claude model, whoever bills it.
+/// A team's word for it is not asked: teams and records name one family by two words, and two would pass for two families.
 pub fn family_of(seat: &str, facts: &Facts) -> Option<String> {
     if seat.starts_with('.') || seat.contains('/') {
         return None;
@@ -148,7 +205,9 @@ pub fn family_of(seat: &str, facts: &Facts) -> Option<String> {
     // fail-open-allow: a record that is not there or does not read names no family, and no family is never another one
     let (text, _) = fleetd_infra::fs::read_no_follow(&record, 1 << 20, false).ok()?;
     let record: serde_json::Value = serde_json::from_slice(&text).ok()?;
-    record["family"].as_str().map(str::trim).filter(|f| !f.is_empty()).map(str::to_owned)
+    let own_login = matches!(record["harness"].as_str().map(str::trim), Some("claude" | "claude-native"));
+    let native = || own_login.then(|| (facts.native)()).flatten().filter(|f| !crate::readers::is_unknown(f));
+    fleetd_infra::seatfamily::reading_family(seat, record.as_object()?).map(str::to_owned).or_else(native)
 }
 
 pub const USAGE: &str = "usage: fleet land may [FOLDER]\nMay this seat put a change of FOLDER (here, when none is named) onto that repository's main, and where it would go. Reads only.";
@@ -172,6 +231,18 @@ fn claims(registry: &Registry, common: &Path) -> Result<Vec<(String, PathBuf)>, 
     let at = |rec: &serde_json::Value| rec["path"].as_str().and_then(|p| canonicalize(p).ok());
     let here = projects.iter().filter_map(|(key, rec)| Some((key.clone(), at(rec)?)));
     Ok(here.filter(|(_, path)| repository(path).as_deref() == Some(common)).collect())
+}
+
+/// The one claim out of them, with its names; Err: the names that claim the repository against each other. Names of one
+/// folder are one claim. Where land.next.projects names one of them, that one alone is it: the other folders are copies.
+fn one_claim(all: Vec<(String, PathBuf)>, rows: &BTreeSet<String>) -> Result<Option<(Vec<String>, PathBuf)>, Vec<String>> {
+    let named: Vec<_> = all.iter().filter(|(key, _)| rows.contains(key)).collect();
+    let of: Vec<_> = if named.is_empty() { all.iter().collect() } else { named };
+    let Some((_, root)) = of.first().copied() else { return Ok(None) };
+    if (of.len() > 1 && rows.contains(&of[0].0)) || of.iter().any(|(_, path)| path != root) {
+        return Err(all.iter().map(|(key, _)| key.clone()).collect());
+    }
+    Ok(Some((of.iter().map(|(key, _)| key.clone()).collect(), root.clone())))
 }
 
 /// Is top a checkout of common as Git finds it from inside folder: the main one, or a worktree whose registration
@@ -198,17 +269,145 @@ enum Reach {
     Unread,
 }
 
+enum OwnReach {
+    OwnHost,
+    Probe(String),
+    Unread,
+}
+
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    s.get(..prefix.len()).filter(|h| h.eq_ignore_ascii_case(prefix)).map(|_| &s[prefix.len()..])
+}
+
+/// For an `http://` or `https://` URL, return the URL with scheme lowercased and any `userinfo@` stripped.
+pub fn http_clean_url(url: &str) -> Option<String> {
+    let (scheme, rest) = strip_prefix_ci(url, "https://")
+        .map(|r| ("https", r))
+        .or_else(|| strip_prefix_ci(url, "http://").map(|r| ("http", r)))?;
+    let (authority, tail) = match rest.split_once('/') {
+        Some((a, p)) => (a, Some(p)),
+        None => (rest, None),
+    };
+    let hostport = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    if hostport.is_empty() {
+        return None;
+    }
+    Some(match tail {
+        Some(p) => format!("{scheme}://{hostport}/{p}"),
+        None => format!("{scheme}://{hostport}"),
+    })
+}
+
+/// Extract `(host, path)` from an SSH URL (`ssh://[user@]host[:port]/path`) or SCP-style address (`[user@]host:path`).
+fn ssh_host_and_path(url: &str) -> Option<(String, &str)> {
+    if let Some(rest) = strip_prefix_ci(url, "ssh://") {
+        let (authority, path) = rest.split_once('/')?;
+        let hostport = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        let host = if let Some(inner) = hostport.strip_prefix('[') {
+            inner.split_once(']')?.0
+        } else {
+            hostport.split_once(':').map_or(hostport, |(h, _)| h)
+        };
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        return (!host.is_empty()).then_some((host, path));
+    }
+    if url.contains("://") || url.starts_with('/') || url.starts_with('.') {
+        return None;
+    }
+    let (before, path) = url.split_once(':')?;
+    if before.is_empty() || before.contains('/') || path.is_empty() {
+        return None;
+    }
+    let host = before.rsplit_once('@').map_or(before, |(_, h)| h);
+    let host = host.trim_matches(['[', ']']).trim_end_matches('.').to_ascii_lowercase();
+    (!host.is_empty()).then_some((host, path))
+}
+
+fn own_probe_target(url: &str, slug: Option<&str>) -> OwnReach {
+    if let Some(slug) = slug {
+        return OwnReach::Probe(format!("https://github.com/{slug}.git"));
+    }
+    if let Some(clean) = http_clean_url(url) {
+        return OwnReach::Probe(clean);
+    }
+    if let Some((host, path)) = ssh_host_and_path(url) {
+        let public_host = match host.as_str() {
+            "github.com" | "www.github.com" | "ssh.github.com" => Some("github.com"),
+            "gitlab.com" | "www.gitlab.com" => Some("gitlab.com"),
+            "bitbucket.org" | "www.bitbucket.org" => Some("bitbucket.org"),
+            "codeberg.org" | "www.codeberg.org" => Some("codeberg.org"),
+            "git.sr.ht" => Some("git.sr.ht"),
+            _ => None,
+        };
+        if let Some(forge) = public_host {
+            return OwnReach::Probe(format!("https://{forge}/{}", path.trim_start_matches('/')));
+        }
+        return OwnReach::OwnHost;
+    }
+    OwnReach::Unread
+}
+
+/// Ask `probe_url` once via `git ls-remote` with zero credentials and a bounded timeout.
+pub fn probe_anonymous(probe_url: &str) -> AnonProbe {
+    let mut cmd = Command::new("git");
+    cmd.args(QUIET_GIT)
+        .args(["-c", "credential.helper=", "-c", "core.askPass=", "-c", "http.extraHeader=", "ls-remote", "--heads", "--", probe_url])
+        .current_dir("/");
+    for name in [
+        "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX",
+        "GIT_CONFIG", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_ASKPASS", "SSH_ASKPASS",
+        "HOME", "XDG_CONFIG_HOME", "NETRC",
+    ] {
+        cmd.env_remove(name);
+    }
+    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C");
+    let ran = match bounded(&mut cmd, None, PROBE_TIMEOUT) {
+        Ok(ran) => ran,
+        Err(e) => return AnonProbe::NoAnswer(format!("could not run git ls-remote: {e}")),
+    };
+    if !ran.finished() {
+        return AnonProbe::NoAnswer(format!("timed out after {}s", PROBE_TIMEOUT.as_secs()));
+    }
+    if ran.ok() {
+        return AnonProbe::Public;
+    }
+    let err = String::from_utf8_lossy(&ran.err);
+    let low = err.to_ascii_lowercase();
+    if low.contains("could not read username")
+        || low.contains("could not read password")
+        || low.contains("authentication failed")
+        || low.contains("returned error: 401")
+        || low.contains("returned error: 403")
+        || low.contains("returned error: 404")
+        || low.contains("repository not found")
+        || (low.contains("repository '") && low.contains("' not found"))
+    {
+        return AnonProbe::NeedsLogin;
+    }
+    let why = err.lines().find(|l| !l.trim().is_empty()).unwrap_or("no answer").trim().to_owned();
+    AnonProbe::NoAnswer(why)
+}
+
 fn reach(url: &str, facts: &Facts, settings: &Product) -> Reach {
     if let Some(path) = url.strip_prefix("file://").or(Some(url)).filter(|p| p.starts_with('/')) {
         // A folder of this machine that hands on to nobody.
         let ends = git(Path::new(path), &["remote"]).is_some_and(|out| out.is_empty());
         return if ends { Reach::Inside } else { Reach::Unread };
     }
-    let Some(slug) = (facts.slug)(url) else { return Reach::Unread };
     let set = |key| settings.lookup(key, None).map(|(value, _)| value);
-    let named = |key| set(key).as_ref().and_then(val::as_list).is_some_and(|l| l.iter().any(|w| w.as_str().is_some_and(|w| w.eq_ignore_ascii_case(&slug))));
+    let named = |key, needle: &str| set(key).as_ref().and_then(val::as_list).is_some_and(|l| l.iter().any(|w| w.as_str().is_some_and(|w| w.eq_ignore_ascii_case(needle))));
+    let Some(slug) = (facts.slug)(url) else {
+        if http_clean_url(url).is_some_and(|clean| named("judge.outward_allowed", &clean)) {
+            return Reach::Inside;
+        }
+        return Reach::Unread;
+    };
     // Only a bare owner/repo is a standing yes to a push; the dated words need the owner's card, which is not read here.
-    if named("judge.outward_allowed") {
+    if named("judge.outward_allowed", &slug) {
         return Reach::Inside;
     }
     let ttl = set("judge.visibility_private_ttl_s").as_ref().and_then(val::as_i64).and_then(|n| u64::try_from(n).ok());
@@ -217,7 +416,7 @@ fn reach(url: &str, facts: &Facts, settings: &Product) -> Reach {
     let doc = file.and_then(|f| visibility::read(&f).ok().flatten()).map(|(_, doc)| doc).filter(|doc| doc["version"] == 1);
     let repos = doc.as_ref().and_then(|doc| doc["repos"].as_object());
     let rows: Vec<_> = repos.into_iter().flatten().filter(|(k, _)| k.eq_ignore_ascii_case(&slug)).map(|(_, row)| row).collect();
-    if named("judge.public_repos") || rows.iter().any(|r| r["visibility"] == "public") {
+    if named("judge.public_repos", &slug) || rows.iter().any(|r| r["visibility"] == "public") {
         Reach::Public
     } else if !rows.is_empty() && rows.iter().all(|r| visibility::fresh_private(r, facts.now, ttl)) {
         Reach::Inside

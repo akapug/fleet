@@ -9,7 +9,6 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
-use fleetd_infra::json;
 use serde_json::{Map, Value};
 
 #[cfg(test)]
@@ -54,6 +53,7 @@ pub mod hubcost;
 pub mod inject;
 pub mod localread;
 mod inject_format;
+pub mod payload;
 pub mod pinned;
 pub mod pinnedlane;
 pub mod plancases;
@@ -79,8 +79,12 @@ pub mod strip;
 pub mod tailmeter;
 pub mod transcript_tail;
 pub mod verbs;
+pub mod watchrenew;
 #[cfg(test)]
 mod away_inject_27_tests;
+#[cfg(test)]
+#[path = "test_call.rs"]
+mod call;
 #[cfg(test)]
 mod hook_p95_cure_tests;
 
@@ -213,7 +217,6 @@ use facts::truthy;
 
 #[derive(Debug)]
 pub enum InputError {
-    Payload(json::Error),
     EventMismatch,
 }
 
@@ -221,7 +224,7 @@ pub enum InputError {
 #[derive(Clone, Debug)]
 pub struct Call {
     event: Event,
-    payload: Object,
+    payload: payload::Payload,
     peer_environ: Option<PeerEnviron>,
     /// A SessionStart's caller, read natively from the whole peer environment before the call is evaluated
     /// ([`sessionstart::Caller`]); the `sessionstart.answer` fact reads it, hosted code sees only what that fact answers.
@@ -265,8 +268,9 @@ impl fmt::Debug for PeerEnviron {
 }
 
 impl Call {
-    pub fn decode(event: Event, payload: &[u8]) -> Result<Self, InputError> {
-        let payload: Object = json::decode(payload).map_err(InputError::Payload)?;
+    /// The call over a payload already read, which it shares and never copies.
+    pub fn new(event: Event, payload: impl Into<payload::Payload>) -> Result<Self, InputError> {
+        let payload = payload.into();
         if let Some(name) = payload.get("hook_event_name").filter(|name| truthy(name)) {
             if name.as_str() != Some(event.as_str()) {
                 return Err(InputError::EventMismatch);
@@ -321,8 +325,13 @@ impl Call {
         self
     }
 
+    /// The helper this call speaks for, when it is one (`Main`/`Untold` callers read None).
+    pub(crate) fn helper(&self) -> Option<&str> {
+        self.helper.as_deref()
+    }
+
     /// The payload the hosted rules and their facts read: the call's own, with a helper's id where they look for it.
-    pub(crate) fn rule_payload(&self) -> Object {
+    pub(crate) fn rule_payload(&self) -> payload::Payload {
         let mut payload = self.payload.clone();
         if let Some(id) = &self.helper {
             payload.insert("agent_id".into(), Value::String(id.clone()));
@@ -407,7 +416,7 @@ impl Call {
         self.event
     }
 
-    pub fn payload(&self) -> &Object {
+    pub fn payload(&self) -> &payload::Payload {
         &self.payload
     }
 }

@@ -417,9 +417,6 @@ impl PageCache {
         hidden
     }
 
-    /// Claim the off-request fill of `key`; `None` while another holds it.
-    pub(crate) fn claim_fill(&self, key: &str) -> Option<u64> { lock(&self.state).claim(key) }
-
     /// Release an in-flight fill claim on cancellation or unwind without replacing the held entry.
     pub fn cancel_fill(&self, key: &str, claim: u64) {
         let mut st = lock(&self.state);
@@ -686,6 +683,7 @@ struct DrawSample {
     stamp_s: f64,
     queued_ms: Option<f64>,
     gauge: bool,
+    cold_fill: bool,
 }
 
 /// Walk slice inside `PageTiming`.
@@ -713,6 +711,14 @@ pub struct PageTiming {
     pub start_grace_s: f64,
     pub first_at: Option<f64>,
     pub last_at: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub second_ms: Option<f64>,
+    /// Draws that ran the hold's cold fill inline (kept out of `draws`/`p50_ms`/`p95_ms`, counted here).
+    #[serde(default)]
+    pub cold_fills: usize,
+    /// p95 over the cold-fill draws' walls in the window — what a cold-fill draw waits for.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub cold_fill_p95_ms: Option<f64>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub walks: Vec<WalkTiming>,
 }
@@ -745,6 +751,7 @@ pub(crate) struct PageWindowSamples {
     pub(crate) cold_ms: Option<f64>,
     pub(crate) warmup: usize,
     pub(crate) stale: usize,
+    pub(crate) cold_fills: usize,
     /// Seconds since the newest held draw (warm, start-grace or expired), so an empty window still says how old its last sample is.
     pub(crate) newest_age_s: Option<f64>,
 }
@@ -770,12 +777,12 @@ impl PageMetrics {
 
     pub fn started_at_s(&self) -> f64 { lock(&self.state).started_at_s }
 
-    pub fn note_page_wall(&self, key: &str, spent_ms: f64, queued_ms: Option<f64>, gauge: bool) {
-        self.note_page_wall_at(key, spent_ms, queued_ms, gauge, now_unix_s());
+    pub fn note_page_wall(&self, key: &str, spent_ms: f64, queued_ms: Option<f64>, gauge: bool, cold_fill: bool) {
+        self.note_page_wall_at(key, spent_ms, queued_ms, gauge, now_unix_s(), cold_fill);
     }
 
     /// Deterministic timestamped variant for tests and callers with an explicit clock sample.
-    pub fn note_page_wall_at(&self, key: &str, spent_ms: f64, queued_ms: Option<f64>, gauge: bool, stamp_s: f64) {
+    pub fn note_page_wall_at(&self, key: &str, spent_ms: f64, queued_ms: Option<f64>, gauge: bool, stamp_s: f64, cold_fill: bool) {
         let mut st = lock(&self.state);
         let cap = st.timings_window;
         if st.all_timings.len() >= cap { st.all_timings.pop_front(); }
@@ -783,7 +790,7 @@ impl PageMetrics {
         if st.cold_ms.contains_key(key) {
             let queue = st.samples.entry(key.to_owned()).or_default();
             if queue.len() >= cap { queue.pop_front(); }
-            queue.push_back(DrawSample { wall_ms: spent_ms, stamp_s, queued_ms, gauge });
+            queue.push_back(DrawSample { wall_ms: spent_ms, stamp_s, queued_ms, gauge, cold_fill });
         } else {
             st.cold_ms.insert(key.to_owned(), round1(spent_ms));
             st.samples.entry(key.to_owned()).or_default();
@@ -840,6 +847,7 @@ impl PageMetrics {
                 out.newest_age_s = Some(out.newest_age_s.map_or(age, |a: f64| a.min(age)));
                 if s.stamp_s >= started && s.stamp_s < started + grace { out.warmup += 1; }
                 else if window > 0.0 && now_s - s.stamp_s > window { out.stale += 1; }
+                else if s.cold_fill { out.cold_fills += 1; }
                 else { out.warm_ms.push(s.wall_ms); }
             }
         }
@@ -870,13 +878,15 @@ impl PageMetrics {
         let walk_starts: Vec<f64> = st.walks.iter().map(|(at, _)| *at).collect();
         let mut out = BTreeMap::new();
         for (key, samples) in &st.samples {
-            let (mut warm, mut warmup, mut stale, mut queued, mut warm_stamps, mut walked) =
-                (Vec::new(), Vec::new(), 0usize, Vec::new(), Vec::new(), Vec::<(f64, f64)>::new());
+            let (mut warm, mut warmup, mut stale, mut cold_fill_walls, mut queued, mut warm_stamps, mut walked) =
+                (Vec::new(), Vec::new(), 0usize, Vec::new(), Vec::new(), Vec::new(), Vec::<(f64, f64)>::new());
             for s in samples {
                 if s.stamp_s >= started && s.stamp_s < started + grace {
                     warmup.push(s.wall_ms);
                 } else if window > 0.0 && now_s - s.stamp_s > window {
                     stale += 1;
+                } else if s.cold_fill {
+                    cold_fill_walls.push(s.wall_ms);
                 } else {
                     warm.push(s.wall_ms);
                     warm_stamps.push(s.stamp_s);
@@ -906,7 +916,11 @@ impl PageMetrics {
                 stale, queue_p95_ms: (!queued.is_empty()).then(|| pct(&queued, 0.95).map(round1)).flatten(),
                 at: now_s, window_s: window, start_grace_s: grace,
                 first_at: warm_stamps.iter().copied().reduce(f64::min),
-                last_at: warm_stamps.iter().copied().reduce(f64::max), walks,
+                last_at: warm_stamps.iter().copied().reduce(f64::max),
+                second_ms: second_largest(&warm),
+                cold_fills: cold_fill_walls.len(),
+                cold_fill_p95_ms: (!cold_fill_walls.is_empty()).then(|| pct(&cold_fill_walls, 0.95).map(round1)).flatten(),
+                walks,
             });
         }
         out
@@ -1091,6 +1105,13 @@ fn pct(samples: &[f64], q: f64) -> Option<f64> {
 }
 
 fn round1(x: f64) -> f64 { (x * 10.0).round() / 10.0 }
+
+fn second_largest(warm: &[f64]) -> Option<f64> {
+    if warm.len() < 2 { return None; }
+    let mut ranked = warm.to_vec();
+    ranked.sort_by(|a, b| b.total_cmp(a));
+    Some(round1(ranked[1]))
+}
 
 pub(crate) use fleetd_infra::time::now_epoch as now_unix_s;
 
@@ -1380,7 +1401,7 @@ mod heap_census_tests {
         assert_eq!(hide_calls.load(Ordering::SeqCst), 2);
 
         // Background SWR fill with precomputed hidden view serves unsigned hits with 0 foreground hides.
-        let claim = cache.claim_fill("whispers").expect("claim fill");
+        let claim = lock(&cache.state).claim("whispers").expect("claim fill");
         let fresh = Held::from(make("fresh two words"));
         let pre = run_hide(&fresh);
         assert!(cache.finish_fill_with_hidden("whispers".into(), claim, fresh, Some(pre)));
@@ -1392,5 +1413,31 @@ mod heap_census_tests {
         // Forgetting drops both primary and hidden bytes back to 0.
         cache.forget(&["whispers"]);
         assert_eq!(memo_bytes(&cache), 0);
+    }
+
+    #[test]
+    fn cold_fill_draws_are_counted_apart_from_warm_samples() {
+        let metrics = PageMetrics::new(64);
+        let started = metrics.started_at_s();
+        let settings = ConsoleSettings { page_start_grace_s: 0.0, page_window_s: 1800.0, ..Default::default() };
+        // First-ever draw -> cold_ms; then warm draws 26,26,26,330; then one cold-fill draw at 700.
+        metrics.note_page_wall_at("whispers", 5000.0, Some(0.0), false, started, true);
+        for (i, wall) in [26.0, 26.0, 26.0, 330.0].into_iter().enumerate() {
+            metrics.note_page_wall_at("whispers", wall, Some(0.0), false, started + 10.0 + i as f64, false);
+        }
+        metrics.note_page_wall_at("whispers", 700.0, Some(0.0), false, started + 20.0, true);
+        let times = metrics.page_times_at(&settings, started + 30.0);
+        let t = times.get("whispers").expect("whispers timing");
+        assert_eq!(t.cold_ms, Some(5000.0));
+        assert_eq!(t.draws, 4, "the cold-fill draw is not a warm draw: {t:?}");
+        assert_eq!(t.p50_ms, Some(26.0));
+        assert_eq!(t.p95_ms, Some(330.0), "nearest-rank p95 of 4 warm draws is the max");
+        assert_eq!(t.second_ms, Some(26.0), "the corroborating second-slowest warm draw");
+        assert_eq!(t.cold_fills, 1);
+        assert_eq!(t.cold_fill_p95_ms, Some(700.0));
+
+        let win = metrics.warm_samples_at("whispers", &settings, started + 30.0);
+        assert_eq!(win.warm_ms.len(), 4);
+        assert_eq!(win.cold_fills, 1);
     }
 }

@@ -6,7 +6,7 @@
 // The carrier is this binary (`fabclient wait-carrier SOCKET`), one per key, door, project and release, started by the
 // first follow that finds none. It puts the followed jobs side by side on as few streams as fabd's width allows, one held
 // wait a job, so fabd is asked when a job is first followed, when it changed and when a wait's timeout ends, and never
-// polled. Follows reach it on a unix socket in the control directory, the private directory the shared ssh masters live in,
+// polled. A followed log goes through beside them, one held read a follower, each at its own byte. Follows reach it on a unix socket in the control directory, the private directory the shared ssh masters live in,
 // and speak job.wait.mux to it; it answers only its own user. It reaches fabd exactly as a follow does, with the same key
 // through the same door, and fabd still judges every wait. A follow with no carrier to talk to, or a fabd that answers a
 // stream's waits one after another, waits on a channel of its own, as before.
@@ -37,11 +37,12 @@ import (
 const WaitCarrierVerb = "wait-carrier"
 
 const (
-	carrierJobs = 4096                  // the waits one follower's stream may hold
-	carrierRest = time.Second           // a job nobody waits for is let go after this: a follow asks again right after an answer
-	carrierSole = 5 * time.Minute       // how long a fabd that holds no waits side by side is taken at its word
-	carrierDial = 20 * time.Millisecond // between two looks for a carrier that is starting
-	carrierSays = 10 * time.Second      // a carrier that does not say hello within this is passed by
+	carrierJobs   = 4096                  // the waits one follower's stream may hold
+	carrierRest   = time.Second           // a job nobody waits for is let go after this: a follow asks again right after an answer
+	carrierSole   = 5 * time.Minute       // how long a fabd that holds no waits side by side is taken at its word
+	carrierDial   = 20 * time.Millisecond // between two looks for a carrier that is starting
+	codeNoLogWait = "NO_LOG_WAIT"         // what a carrier says for a fabd that holds no log reads
+	carrierSays   = 10 * time.Second      // a carrier that does not say hello within this is passed by
 )
 
 // carrierExe is the fabclient beside this program, the one binary that carries waits, or "" where none stands. The kept
@@ -202,7 +203,7 @@ func serveCarrier(path string, spec carrierSpec) error {
 	pool := &waitPool{ctx: ctx, project: spec.Project, door: spec.Door, opening: make(chan struct{}, 1), streams: map[*pooledStream]bool{}}
 	defer pool.close()
 	defer cancel()
-	c := &carrier{ctx: ctx, project: spec.Project, ask: pool.wait, conns: map[*carrierConn]bool{}, jobs: map[string]*carriedJob{}, left: time.Now()}
+	c := &carrier{ctx: ctx, project: spec.Project, ask: pool.wait, log: pool.held, conns: map[*carrierConn]bool{}, jobs: map[string]*carriedJob{}, left: time.Now()}
 	go func() {
 		for {
 			conn, err := listener.Accept()
@@ -295,6 +296,12 @@ func (p *waitPool) room() *pooledStream {
 
 // wait is fabd's answer once job leaves the revision seen, ends, or the wait's timeout passes.
 func (p *waitPool) wait(ctx context.Context, job string, seen any) (map[string]any, error) {
+	return p.held(ctx, Request{Op: "job.wait", Fields: map[string]any{
+		"project": p.project, "job": job, "seen_revision": seen, "timeout_ms": waitTimeoutMS}})
+}
+
+// held is fabd's answer to one read that it holds on a stream.
+func (p *waitPool) held(ctx context.Context, request Request) (map[string]any, error) {
 	s, err := p.place(ctx)
 	if err != nil {
 		return nil, err
@@ -304,8 +311,7 @@ func (p *waitPool) wait(ctx context.Context, job string, seen any) (map[string]a
 		s.used--
 		p.mu.Unlock()
 	}()
-	return s.stream.wait(ctx, Request{Op: "job.wait", Fields: map[string]any{
-		"project": p.project, "job": job, "seen_revision": seen, "timeout_ms": waitTimeoutMS}})
+	return s.stream.wait(ctx, request)
 }
 
 func (p *waitPool) close() {
@@ -320,6 +326,7 @@ type carrier struct {
 	ctx     context.Context
 	project string
 	ask     func(ctx context.Context, job string, seen any) (map[string]any, error)
+	log     func(ctx context.Context, request Request) (map[string]any, error)
 
 	mu     sync.Mutex
 	conns  map[*carrierConn]bool
@@ -380,7 +387,7 @@ func (c *carrier) serve(conn net.Conn) {
 		return
 	}
 	c.conns[f] = true
-	features := []string{WaitMuxFeature, WaitMuxFollowFeature}
+	features := []string{WaitMuxFeature, WaitMuxFollowFeature, LogWaitFeature}
 	if time.Now().Before(c.sole) {
 		features = []string{}
 	}
@@ -399,6 +406,13 @@ func (c *carrier) serve(conn net.Conn) {
 	}
 	f.send(map[string]any{"ok": true, "max_jobs": carrierJobs})
 	conn.SetDeadline(time.Time{})
+	ctx, end := context.WithCancel(c.ctx)
+	defer end()
+	type read struct {
+		ctx context.Context
+		end context.CancelFunc
+	}
+	logs := map[int64]read{}
 	for {
 		frame, err := readDoc(conn)
 		if err != nil {
@@ -417,12 +431,57 @@ func (c *carrier) serve(conn net.Conn) {
 			}
 			timeout := time.Duration(min(max(NumInt(frame["timeout_ms"]), 0), waitTimeoutMS)) * time.Millisecond
 			time.AfterFunc(timeout, func() { c.tell(job, func(one *carrierWait) bool { return one == w }) })
+		case "log":
+			maps.DeleteFunc(logs, func(_ int64, r read) bool { return r.ctx.Err() != nil })
+			var r read
+			r.ctx, r.end = context.WithCancel(ctx)
+			logs[id] = r
+			go func() {
+				defer r.end()
+				c.readLog(r.ctx, f, id, frame)
+			}()
 		case "cancel":
+			if r, ok := logs[id]; ok {
+				r.end()
+				continue
+			}
 			c.drop(func(w *carrierWait) bool { return w.on == f && w.id == any(id) })
 		default:
 			return
 		}
 	}
+}
+
+// readLog passes one held log read on to fabd and its answer back. A fabd that gives none costs this follower its stream,
+// so that it decides itself how long to ask again, from the byte it holds.
+func (c *carrier) readLog(ctx context.Context, f *carrierConn, id int64, frame map[string]any) {
+	fields := map[string]any{"project": c.project}
+	for _, k := range logWaitFields {
+		if v, ok := frame[k]; ok && k != "project" {
+			fields[k] = v
+		}
+	}
+	reply, err := c.log(ctx, Request{Op: "job.log", Fields: fields})
+	var full waitMuxAnswer
+	var refused *Refused
+	if errors.As(err, &full) {
+		refused = full.Refused
+	} else if errors.Is(err, errNoLogWait) || errors.Is(err, errNoHeldWaits) {
+		refused = &Refused{Code: codeNoLogWait, Detail: err.Error()}
+	} else {
+		errors.As(err, &refused)
+	}
+	switch {
+	case ctx.Err() != nil:
+		return
+	case refused != nil:
+		reply = map[string]any{"ok": false, "error": refused.Code, "detail": refused.Detail}
+	case err != nil:
+		f.conn.Close()
+		return
+	}
+	reply["id"] = id
+	f.send(reply)
 }
 
 func (c *carrier) leave(f *carrierConn) {

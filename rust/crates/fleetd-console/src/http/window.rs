@@ -226,7 +226,7 @@ impl Console {
         // operation as a personal device, but carries server-assigned provenance.
         let response = match (path, &self.decisions, &self.chat) {
             (VERDICT, Some(store), _) => {
-                let (status, body) = store.verdict_route(fields, By::Owner(WINDOW_DOOR));
+                let (status, body) = store.verdict_route(fields, By::Owner(WINDOW_DOOR), None);
                 HttpResponse::json(status, body)
             }
             ("/api/owner/react", _, Some(chat)) => {

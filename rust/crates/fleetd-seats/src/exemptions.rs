@@ -277,14 +277,24 @@ pub struct TimedWord {
     pub lapsed: bool,
     pub set: Option<SetBy>,
     hours: f64,
+    /// The instant `end` falls at (a date-only end: the owner zone's day end).
+    at: f64,
+    hour: String,
+}
+
+fn owner_hour(zone: &Zone, at: f64) -> String {
+    let t = at.floor() as i64;
+    let rem = (t + zone.offset_at(t)).rem_euclid(86_400);
+    format!("{:02}:{:02} {}", rem / 3600, (rem % 3600) / 60, zone.abbr_at(t))
 }
 
 impl TimedWord {
     pub fn line(&self) -> String {
+        let at = format_until_iso(self.at).filter(|iso| *iso != self.end).map_or_else(String::new, |iso| format!(" at {iso}"));
         let when = if self.lapsed {
-            format!("lapsed {} ({:.0} h ago): it grants nothing now", self.end, self.hours)
+            format!("lapsed {}{at} ({:.0} h ago): it grants nothing now", self.end, self.hours)
         } else {
-            format!("expiring {} (in {:.0} h)", self.end, self.hours)
+            format!("expiring {}{at} (in {:.0} h), {} owner time", self.end, self.hours, self.hour)
         };
         let set = match &self.set {
             Some(s) => {
@@ -299,39 +309,51 @@ impl TimedWord {
 
     pub fn to_json(&self) -> Value {
         json!({
-            "key": self.key, "word": self.word, "seat": self.seat, "end": self.end, "lapsed": self.lapsed,
+            "key": self.key, "word": self.word, "seat": self.seat, "end": self.end, "ends_at": format_until_iso(self.at),
+            "lapsed": self.lapsed,
             "set": self.set.as_ref().map(|s| json!({"ts": s.ts, "who": s.who, "why": s.why, "until": s.until})),
         })
     }
 }
 
-/// The review's whole reading: the off-words under review and the seat words whose end is near.
+/// The review's whole reading: the off-words under review, the seat words whose end is near, and the dated words whose
+/// name is no seat under the same windows.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Reading {
     pub exemptions: Vec<Exemption>,
     pub timed: Vec<TimedWord>,
+    /// The dated words near their end whose name is no seat (`seat` holds that name): a family, provider, pool or login
+    /// word, under the same windows as `timed`. The capacity board prints them; no seat's doctor check reads them.
+    pub dated: Vec<TimedWord>,
 }
 
 /// A word's end as an instant: a bare date (`YYYY-MM-DD`) stands through the END of that day in the owner's zone
 /// (`zone.day_end`, the planner clock's reading), the day the cap words pass; a full instant (RFC3339/ISO) is read
-/// as written, UTC. None for text that is neither.
+/// as written, UTC; a word clause's compact stamp (`YYYYMMDDTHHMM[Z]`, the form `capacity.mode_words` words carry) reads
+/// as UTC ([`time::basic_instant`], the one reader of that grammar). None for text that is none of these.
 fn until_instant(end: &str, zone: &Zone) -> Option<f64> {
-    if let Some((y, m, d)) = time::parse_date(end.trim()) {
+    let end = end.trim();
+    if let Some((y, m, d)) = time::parse_date(end) {
         return zone.day_end(y, m, d).map(|t| t as f64);
     }
-    parse_until_str(end)
+    parse_until_str(end).or_else(|| time::basic_instant(end))
 }
 
-/// Every seat word with an end in the raw override map: a word's own `:valid_until=`, or the end of the key's `--until`
-/// dose over a seat-keyed key's words (a lapsed dose the clock has not yet written back still names its words). In a
-/// seat-keyed key every word's name is a seat; elsewhere the name must be a seat the estate knows. -> (key, word, seat, end).
-fn ended_words(overrides: &Map<String, Value>, estate: &Estate, zone: &Zone) -> Vec<(String, String, String, String, f64)> {
+/// One dated word: (key, word, name, end as written, the instant it falls at, whether its name is a seat).
+type Ended = (String, String, String, String, f64, bool);
+
+/// Every word with an end in the raw override map: a word's own `:valid_until=` or `:until=`, or the end of the key's
+/// `--until` dose over a seat-keyed key's words (a lapsed dose the clock has not yet written back still names its words).
+/// In a seat-keyed key every word's name is a seat; elsewhere the name is a seat when the estate knows it, and any other
+/// name (a family, provider, pool or login word) is kept as no seat's. -> (key, word, name, end, at, a seat's).
+fn ended_words(overrides: &Map<String, Value>, estate: &Estate, zone: &Zone) -> Vec<Ended> {
     let mut out = Vec::new();
     for (key, value) in overrides.iter().filter(|(k, _)| k.as_str() != RECORDS) {
         for word in value.as_array().into_iter().flatten().filter_map(Value::as_str) {
-            if let Some((name, end)) = word_end(word).filter(|(n, _)| seat_keyed(key) || estate.knows(n)) {
+            if let Some((name, end)) = word_end(word) {
                 if let Some(at) = until_instant(&end, zone) {
-                    out.push((key.clone(), word.to_owned(), name, end, at));
+                    let seat = seat_keyed(key) || estate.knows(&name);
+                    out.push((key.clone(), word.to_owned(), name, end, at, seat));
                 }
             }
         }
@@ -342,22 +364,24 @@ fn ended_words(overrides: &Map<String, Value>, estate: &Estate, zone: &Zone) -> 
         for word in dose.get("value").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
             let name = word.split([':', '=']).next().unwrap_or("").trim();
             if !name.is_empty() && name != "*" && word_end(word).is_none() {
-                out.push((key.clone(), word.to_owned(), name.to_owned(), end.clone(), at));
+                out.push((key.clone(), word.to_owned(), name.to_owned(), end.clone(), at, true));
             }
         }
     }
     out
 }
 
-/// The seat words whose end is near (the caller kept those inside the lookback and the notice), each lapsed or expiring,
-/// with the ledger row that wrote it.
-fn timed(ended: Vec<(String, String, String, String, f64)>, set_by: &BTreeMap<(String, String), SetBy>, now: f64) -> Vec<TimedWord> {
+/// The words whose end is near (the caller kept those inside the lookback and the notice), each lapsed or expiring,
+/// with the ledger row that wrote it and the hour its end falls at on the owner's clock.
+fn timed(ended: Vec<Ended>, set_by: &BTreeMap<(String, String), SetBy>, zone: &Zone, now: f64) -> Vec<TimedWord> {
     ended
         .into_iter()
-        .map(|(key, word, seat, end, at)| TimedWord {
+        .map(|(key, word, seat, end, at, _)| TimedWord {
             set: set_by.get(&(key.clone(), word.clone())).cloned(),
             lapsed: at <= now,
             hours: (now - at).abs() / 3600.0,
+            hour: owner_hour(zone, at),
+            at,
             key,
             word,
             seat,
@@ -587,15 +611,19 @@ pub fn read_estate(
         Err(e) => return Err(format!("{} did not read ({e})", path.display())),
     };
     let estate = Estate::read(global, recorded)?;
-    let ended: Vec<_> = ended_words(&overrides, &estate, &rules.zone)
+    let (ended, dated): (Vec<Ended>, Vec<Ended>) = ended_words(&overrides, &estate, &rules.zone)
         .into_iter()
-        .filter(|(.., at)| *at > now - rules.lookback_days * DAY_S && *at <= now + rules.notice_h * 3600.0)
-        .collect();
+        .filter(|(.., at, _)| *at > now - rules.lookback_days * DAY_S && *at <= now + rules.notice_h * 3600.0)
+        .partition(|(.., seat)| *seat);
     let mut keys: BTreeSet<String> = off_words(&until_view(&overrides, now), &estate).into_iter().map(|(k, _, _)| k).collect();
-    keys.extend(ended.iter().map(|(k, ..)| k.clone()));
+    keys.extend(ended.iter().chain(&dated).map(|(k, ..)| k.clone()));
     if keys.is_empty() {
         return Ok(Reading::default());
     }
     let set_by = setters(&global.join(LEDGER), &keys)?;
-    Ok(Reading { exemptions: review(&overrides, &set_by, &estate, units, rules, now), timed: timed(ended, &set_by, now) })
+    Ok(Reading {
+        exemptions: review(&overrides, &set_by, &estate, units, rules, now),
+        timed: timed(ended, &set_by, &rules.zone, now),
+        dated: timed(dated, &set_by, &rules.zone, now),
+    })
 }

@@ -361,11 +361,17 @@ pub(crate) fn read_git_push_words(ctx: &LiveFactContext) -> Result<Value, String
 }
 
 pub(crate) fn find_git_dir(start: &str) -> Option<String> {
+    find_checkout(start).map(|(_, gitdir)| gitdir)
+}
+
+/// The checkout `start` lies in: its top folder and its git dir. The two are apart in a worktree, whose `.git` is a
+/// file naming `<main>/.git/worktrees/<name>`: the git dir's parent is no checkout there.
+pub(crate) fn find_checkout(start: &str) -> Option<(String, String)> {
     let mut cur = PathBuf::from(start);
     loop {
         let dot = cur.join(".git");
         if let Ok(meta) = fs::symlink_metadata(&dot) {
-            if meta.is_dir() { return dot.to_str().map(str::to_string); }
+            if meta.is_dir() { return Some((cur.to_str()?.to_string(), dot.to_str()?.to_string())); }
             if meta.is_file() {
                 if let Some(target) = fleetd_infra::fs::read_regular(&dot)
                     .ok()
@@ -373,7 +379,7 @@ pub(crate) fn find_git_dir(start: &str) -> Option<String> {
                     .and_then(|t| t.trim().strip_prefix("gitdir:").map(|s| s.trim().to_string()))
                 {
                     let resolved = if target.starts_with('/') { target } else { cur.join(target).to_string_lossy().into_owned() };
-                    return realpath(&resolved).ok().or(Some(resolved));
+                    return Some((cur.to_str()?.to_string(), realpath(&resolved).unwrap_or(resolved)));
                 }
             }
         }
@@ -2418,12 +2424,13 @@ fn read_claims_state(ctx: &LiveFactContext) -> Result<Value, String> {
     let now = ctx.now_epoch;
     let settings = match fleetd_tasks::settings::Settings::load(&ctx.global_dir) {
         Ok(s) => s,
-        Err(why) => return Ok(json!({ "state": null, "now_mono": now, "unreadable": why })),
+        Err(why) => return Ok(json!({ "state": null, "now_mono": now, "unreadable": why, "book": null })),
     };
     let book = fleetd_tasks::custody::Book::open(&ctx.global_dir, &settings);
+    let at = book.path().to_string_lossy();
     let mut grants = match book.read() {
         Ok(g) => g,
-        Err(why) => return Ok(json!({ "state": null, "now_mono": now, "unreadable": why })),
+        Err(why) => return Ok(json!({ "state": null, "now_mono": now, "unreadable": why, "book": at })),
     };
     grants.now = now;
     let mut state = Map::new();
@@ -2437,7 +2444,7 @@ fn read_claims_state(ctx: &LiveFactContext) -> Result<Value, String> {
         }
         state.insert(resource.to_string(), Value::Object(row));
     }
-    Ok(json!({ "state": state, "now_mono": now, "unreadable": null }))
+    Ok(json!({ "state": state, "now_mono": now, "unreadable": null, "book": at }))
 }
 
 pub(crate) fn fab_nodes_path(ctx: &LiveFactContext) -> PathBuf {

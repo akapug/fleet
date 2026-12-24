@@ -17,7 +17,7 @@ struct Spec {
     producers: &'static [&'static str],
 }
 
-const REGISTRY: [Spec; 14] = [
+const REGISTRY: [Spec; 13] = [
     Spec { name: "headline", key: "away.ending_mode", on_str: Some("headline"), producers: &["hooks:away"] },
     Spec { name: "stop_ending", key: "away.ending_enforced", on_str: None, producers: &["hooks:away"] },
     Spec { name: "notifications", key: "alive.notifications", on_str: None, producers: &["owner-notify"] },
@@ -31,7 +31,6 @@ const REGISTRY: [Spec; 14] = [
     Spec { name: "actuators.repeat_ask", key: "actuators.repeat_ask.enabled", on_str: None, producers: &["actuators:learn"] },
     Spec { name: "actuators.friction", key: "actuators.friction.enabled", on_str: None, producers: &["actuators:learn"] },
     Spec { name: "actuators.compaction", key: "actuators.compaction.enabled", on_str: None, producers: &["hooks:compaction"] },
-    Spec { name: "actuators.recovery", key: "actuators.recovery.enabled", on_str: None, producers: &["bones:feedback"] },
 ];
 
 fn spec(name: &str) -> Option<&'static Spec> { REGISTRY.iter().find(|s| s.name == name) }
@@ -147,10 +146,9 @@ pub fn seat_toggle(global: &Path, caps: Option<&BTreeSet<String>>, who: &str, ar
 
 fn serve(product: &Product, caps: Option<&BTreeSet<String>>, who: &str, name: Option<&str>, action: &str, because: Option<&str>) -> CliAnswer {
     let usage = |why: &str| CliAnswer::refuse(2, format!("{why}\n{USAGE}"));
-    let defaults = product.cat.entry("judge.rungs").and_then(|e| e.get("default")).and_then(val::as_list).unwrap_or_default();
     if let Some(rung) = name.and_then(hook_member) {
-        // Every listed rule the release carries, also one it ships off the list (the description of judge.rungs names this door).
-        if !defaults.iter().any(|v| v.as_str() == Some(rung)) && !fleetd_hooks::chains::is_listed_rung(rung) {
+        // Every listed rule the release carries, also one it ships off the list; a name without a rule is refused.
+        if !fleetd_hooks::chains::is_listed_rung(rung) {
             return CliAnswer::refuse(2, "unknown toggle".into());
         }
     }

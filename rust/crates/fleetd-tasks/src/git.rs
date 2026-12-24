@@ -1,5 +1,5 @@
 
-use fleetd_infra::child::bounded;
+use fleetd_infra::child::{bounded, bounded_pipe};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -86,6 +86,27 @@ impl Git {
         for name in how.unset { cmd.env_remove(name); }
         for (name, value) in how.env { cmd.env(name, value); }
         self.exec(cmd, args, how)
+    }
+
+    /// Pipe a read-only `producer` git command's stdout directly into `consumer`'s stdin via OS kernel pipe,
+    /// so large diffs (e.g. `git log -p | git patch-id`) never enter the front's memory or `rchar`.
+    pub fn pipe_read(&self, dir: &Path, producer: &[&str], consumer: &[&str]) -> Ran {
+        let global = std::env::var_os("GIT_CONFIG_GLOBAL");
+        let mut prod = command(dir, producer, false, global.as_deref());
+        prod.env("GIT_OPTIONAL_LOCKS", "0");
+        let mut cons = command(dir, consumer, false, global.as_deref());
+        cons.env("GIT_OPTIONAL_LOCKS", "0");
+        #[cfg(test)]
+        THREAD_GIT_EXECS.with(|c| c.set(c.get() + 2));
+        let got = match bounded_pipe(&mut prod, &mut cons, self.timeout) {
+            Ok(got) => got,
+            Err(e) => return Ran { code: -1, out: String::new(), err: format!("git did not run: {e}") },
+        };
+        let err = match got.code() {
+            Some(_) => got.err_text(),
+            None => format!("git {} | {} did not finish in {}s", producer.first().unwrap_or(&""), consumer.first().unwrap_or(&""), self.timeout.as_secs()),
+        };
+        Ran { code: got.code().unwrap_or(-1), out: got.out_text().trim().to_owned(), err: err.trim().to_owned() }
     }
 
     fn exec(&self, mut cmd: Command, args: &[&str], how: How) -> Ran {

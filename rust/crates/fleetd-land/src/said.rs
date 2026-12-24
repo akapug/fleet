@@ -28,8 +28,20 @@ pub(crate) fn faults(words: &str) -> String {
 
 /// Whether one of the words is one of these files. A command may run in a folder of the project, or above it.
 pub(crate) fn names_a_file_of(said: &str, paths: &BTreeSet<String>) -> bool {
+    paths.iter().any(|p| names_path(said, p))
+}
+
+/// Whether `said` names this one file: a word of it that is the path or its end. A command may run in a folder of the
+/// project, or above it.
+pub(crate) fn names_path(said: &str, path: &str) -> bool {
     let ends = |long: &str, short: &str| long.strip_suffix(short).is_some_and(|before| before.is_empty() || before.ends_with('/'));
-    said.split(|c: char| c.is_whitespace() || "\"'`(),;<>[]:".contains(c)).map(|w| w.trim_start_matches("./")).filter(|w| w.contains(['.', '/'])).any(|w| paths.iter().any(|p| ends(p, w) || ends(w, p)))
+    said.split(|c: char| c.is_whitespace() || "\"'`(),;<>[]:".contains(c)).map(|w| w.trim_start_matches("./")).filter(|w| w.contains(['.', '/'])).any(|w| ends(path, w) || ends(w, path))
+}
+
+/// Whether a job's words can be read per test: panic blocks, `=== RUN`/`--- FAIL:` blocks. Without one of these every red
+/// of a batched job would read the same whole-log reason, so its lines are counted as they are.
+pub(crate) fn scoped(log: &str) -> bool {
+    log.contains(" panicked at ") || log.contains("=== RUN ") || log.contains("--- FAIL: ")
 }
 
 /// The names in a text: words of three letters or more, whatever the language.
@@ -66,7 +78,7 @@ pub(crate) fn is_noise(trimmed: &str) -> bool {
     if trimmed.is_empty() || !trimmed.bytes().any(|b| b.is_ascii_alphanumeric()) {
         return true;
     }
-    if ["fabd-node: ", "fab: ", "{\"test\":", "crate: ", "Compiling ", "Checking ", "Finished ", "Running ", "Doc-tests ", "Blocking waiting for file lock", "note: run with `RUST_BACKTRACE=", "test result: ", "=== RUN ", "=== PAUSE ", "=== CONT ", "--- FAIL: ", "--- PASS: ", "--- SKIP: "]
+    if ["fabd-node: ", "fab: ", "fab-run: ", "{\"test\":", "crate: ", "Compiling ", "Checking ", "Finished ", "Running ", "Doc-tests ", "Blocking waiting for file lock", "note: run with `RUST_BACKTRACE=", "test result: ", "=== RUN ", "=== PAUSE ", "=== CONT ", "--- FAIL: ", "--- PASS: ", "--- SKIP: "]
         .iter()
         .any(|p| trimmed.starts_with(p))
     {
@@ -88,6 +100,73 @@ pub(crate) fn is_noise(trimmed: &str) -> bool {
         return true;
     }
     trimmed.starts_with("test ") && (trimmed.ends_with(" ... ok") || trimmed.ends_with(" ... FAILED") || trimmed.ends_with(" ... ignored"))
+}
+
+/// What a person needs of the output of a test command that failed, whatever the language.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Red {
+    /// The tests it names as failed, each once.
+    pub tests: Vec<String>,
+    /// Its last lines that say something.
+    pub last: Vec<String>,
+    /// The job of fab it says it ran in.
+    pub job: Option<String>,
+}
+
+/// So many last lines: a traceback or a comparison, with what stands around it.
+const LAST: usize = 12;
+
+pub(crate) fn red(out: &str) -> Red {
+    let plain = |l: &str| l.strip_prefix("| ").unwrap_or(l).chars().filter(|c| !c.is_control() || *c == '\t').collect::<String>().trim_end().to_owned();
+    let lines: Vec<String> = out.lines().map(plain).filter(|l| !l.trim().is_empty()).collect();
+    let mut tests: Vec<String> = Vec::new();
+    for name in lines.iter().filter_map(|l| failed(l.trim())) {
+        if !tests.iter().any(|had| had.ends_with(name)) {
+            tests.push(name.to_owned());
+        }
+    }
+    // Where a test broke is no news to the engine, which folds equal reds, and the first thing its author asks.
+    let dots = |l: &str| l.bytes().all(|b| b".FEsSxX".contains(&b)); // a letter a test
+    let useful: Vec<&String> = lines.iter().filter(|l| !(is_noise(l.trim()) || tallies(l) || dots(l.trim())) || l.contains("' panicked at ")).collect();
+    // Only fab spoke: then the fault is in what it says.
+    let useful = if useful.is_empty() { lines.iter().collect() } else { useful };
+    let last = useful[useful.len().saturating_sub(LAST)..].iter().map(|l| (*l).clone()).collect();
+    let job = lines.iter().rev().find_map(|l| l.strip_prefix("fab: job ")?.split([':', ' ']).next().filter(|j| j.starts_with("job_")));
+    Red { tests, last, job: job.map(str::to_owned) }
+}
+
+/// What npm says of itself, node's counts, and go's packages that passed or have no tests.
+fn tallies(line: &str) -> bool {
+    ["npm notice", "npm warn", "\u{2139} ", "ok  \t"].iter().any(|p| line.starts_with(p)) || line.contains("[no test files]")
+}
+
+/// A failed command in one line: the tests it names, else its last lines that say something.
+pub fn spoken(out: &str) -> String {
+    let red = red(out);
+    let (few, of) = if red.tests.is_empty() { (&red.last[red.last.len().saturating_sub(3)..], " / ") } else { (&red.tests[..red.tests.len().min(3)], ", ") };
+    let said = few.iter().map(|l| truncate_chars(l.trim(), 160)).collect::<Vec<_>>().join(of);
+    if red.tests.len() > few.len() { format!("{said} and {} more", red.tests.len() - few.len()) } else { said }
+}
+
+/// The test that a runner's line names as failed: cargo, go, unittest, pytest, TAP, node, jest and vitest.
+fn failed(line: &str) -> Option<&str> {
+    if let Some(name) = line.strip_prefix("test ").and_then(|l| l.strip_suffix(" ... FAILED")) {
+        return Some(name);
+    }
+    if let Some(rest) = line.strip_prefix("--- FAIL: ") {
+        return rest.split_whitespace().next();
+    }
+    if let Some(rest) = line.strip_prefix("not ok ") {
+        return rest.split_once(" - ").map(|(_, name)| name);
+    }
+    let by_mark = |mark: &str| line.strip_prefix(mark).map(str::trim).filter(|name| !name.is_empty() && !name.ends_with(':'));
+    if let Some(name) = ["\u{2715} ", "\u{2716} ", "\u{d7} "].into_iter().find_map(by_mark) {
+        return Some(name);
+    }
+    let rest = ["FAIL: ", "ERROR: ", "FAILED ", "ERROR "].into_iter().find_map(|mark| line.strip_prefix(mark))?;
+    let pytest = || rest.split(" - ").next().filter(|name| name.contains("::"));
+    let unittest = || (line.contains(": ") && rest.contains(" (") && rest.ends_with(')')).then_some(rest);
+    unittest().or_else(pytest)
 }
 
 /// The runner's own tally of a part it ran: `<prefix>: <n> answers in <n> s`, with the `| ` a tell puts on it (`scripts/land-tests`
@@ -142,6 +221,11 @@ pub(crate) fn truncate_chars(text: &str, max: usize) -> String {
     if text.chars().count() <= max { text.to_owned() } else { text.chars().take(max).collect() }
 }
 
+fn is_id(word: &str) -> bool {
+    let hex = word.strip_prefix("job_").unwrap_or(word);
+    hex.len() >= 8 && hex.bytes().all(|b| b.is_ascii_hexdigit()) && hex.bytes().any(|b| b.is_ascii_digit())
+}
+
 /// Why a test was red: the line that says it, with numbers folded, and the words of it. Numbers, times and whole paths are none,
 /// so two reds that differ in nothing else are one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,8 +238,17 @@ impl Reason {
     fn of(lines: &[&str], place: &str) -> Option<Self> {
         let first = lines.first()?;
         let plain = |l: &&str| l.split_whitespace().filter(|w| !w.trim_start_matches(|c: char| !c.is_alphanumeric() && c != '/').starts_with('/')).collect::<Vec<_>>().join(" ");
-        let words = names(&lines.iter().map(plain).chain([place.to_owned()]).collect::<Vec<_>>().join(" "));
-        (!words.is_empty()).then(|| Self { line: truncate_chars(&fold_numbers(first.trim()), MAX_LINE_CHARS), words })
+        let mut words = names(&lines.iter().map(plain).chain([place.to_owned()]).collect::<Vec<_>>().join(" "));
+        // A job or commit id is another one in every run.
+        words.retain(|w| !is_id(w));
+        // A line that ends in a colon only announces: its words stand on the line below, and the line a red is told by
+        // holds it too, so what it names reaches both the words that are said and the choice of suspects.
+        let below = lines.get(1).map(|l| l.trim()).filter(|l| !l.is_empty());
+        let said = match (first.trim_end().ends_with(':'), below) {
+            (true, Some(next)) => format!("{} {next}", first.trim()),
+            _ => first.trim().to_owned(),
+        };
+        (!words.is_empty()).then(|| Self { line: truncate_chars(&fold_numbers(&said), MAX_LINE_CHARS), words })
     }
 }
 

@@ -915,7 +915,8 @@ enum ProbeSpec {
     Pass(&'static str),
     Tick(&'static str),
     File {
-        fab: bool,
+        /// Beside the live release link (the release follower's estate), else under the fab home.
+        beside_live: bool,
         path: &'static str,
         field: &'static str,
         every_setting: &'static str,
@@ -927,15 +928,15 @@ fn catalogue_probe(name: &str) -> ProbeSpec {
     match name {
         "autofold" => ProbeSpec::Pass("autofold"),
         "release-canary" | "release-follow" => ProbeSpec::File {
-            fab: true,
-            path: ".state/release-follow/last-decision.json",
-            field: "epoch",
+            beside_live: true,
+            path: fleetd_infra::release_flips::STATE,
+            field: "/last/at",
             every_setting: "releasefollow.every",
         },
         "node-follow" => ProbeSpec::File {
-            fab: true,
+            beside_live: false,
             path: ".state/release-follow/nodes.json",
-            field: "epoch",
+            field: "/epoch",
             every_setting: "releasefollow.every",
         },
         "seat-wake" => ProbeSpec::Tick("seat-wake"),
@@ -1111,22 +1112,20 @@ impl Loops {
                 }
             }
             ProbeSpec::File {
-                fab,
+                beside_live,
                 path,
                 field,
                 every_setting,
             } => {
                 let every = values.get(every_setting).and_then(parse_setting_secs);
-                let root = if fab {
-                    self.fab.as_deref()
-                } else {
-                    Some(self.global.as_path())
-                };
+                let link = crate::threads::settings_from(values.clone())("bones.threads.release_link");
+                let live = link.as_ref().and_then(Value::as_str).map(|raw| crate::threads::expand(raw, &self.global, self.fab.as_deref()));
+                let root = if beside_live { live.as_deref().and_then(Path::parent) } else { self.fab.as_deref() };
                 let Some(root) = root else {
                     return ProbeReading {
                         last_at: None,
                         every_s: every,
-                        why: Some("no fab home is known".to_string()),
+                        why: Some("no home of its record is known".to_string()),
                         has_spec: true,
                         dropped: None,
                     };
@@ -1135,7 +1134,7 @@ impl Loops {
                 match fleetd_infra::fs::read_regular(&where_).and_then(|b| {
                     decode::<Value>(&b).map_err(|e| std::io::Error::other(e.to_string()))
                 }) {
-                    Ok(doc) => match doc.get(field).and_then(Value::as_f64) {
+                    Ok(doc) => match doc.pointer(field).and_then(Value::as_f64) {
                         Some(epoch) => ProbeReading {
                             last_at: Some(epoch),
                             every_s: every,
@@ -1222,18 +1221,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         let global = tmp.join("global");
         let fab = tmp.join("fab");
-        let dir = fab.join(".state/release-follow");
+        let dir = global.join("estate");
         std::fs::create_dir_all(&global).unwrap();
         std::fs::create_dir_all(&dir).unwrap();
 
         let outside = tmp.join("outside.json");
-        std::fs::write(&outside, r#"{"epoch": 1700000123.0}"#).unwrap();
+        std::fs::write(&outside, r#"{"last": {"at": 1700000123}}"#).unwrap();
 
-        let probe_file = dir.join("last-decision.json");
+        let probe_file = dir.join("follow-state.json");
         symlink(&outside, &probe_file).unwrap();
 
         let loops = Loops::new(global, Some(fab), LoopsSettings::default(), None);
-        let values = Map::new();
+        let values = Map::from_iter([("bones.threads.release_link".to_owned(), Value::from("{global}/estate/live"))]);
 
         // Symlink must be refused (fail closed), never followed to read `outside.json`.
         let sym = loops.read_probe(catalogue_probe("release-follow"), &values, None, &[]);
@@ -1261,7 +1260,7 @@ mod tests {
 
         // Regular file must succeed.
         std::fs::remove_dir(&probe_file).unwrap();
-        std::fs::write(&probe_file, r#"{"epoch": 1700000123.0}"#).unwrap();
+        std::fs::write(&probe_file, r#"{"last": {"at": 1700000123}}"#).unwrap();
         let ok = loops.read_probe(catalogue_probe("release-follow"), &values, None, &[]);
         assert_eq!(ok.last_at, Some(1700000123.0));
         assert!(ok.why.is_none(), "regular file must have no error: {ok:?}");

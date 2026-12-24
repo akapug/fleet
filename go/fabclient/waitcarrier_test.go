@@ -1,10 +1,14 @@
 package fabclient
 
 import (
+	"bytes"
+	"encoding/base64"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -23,6 +27,8 @@ type carrierDoor struct {
 	held     map[string]int
 	finished map[string]bool
 	cut      func() bool // drop this stream now
+	reads    []map[string]any
+	log      func(frame map[string]any) map[string]any // the answer to a log read, or nil to drop its stream
 }
 
 const carrierWidth = 16
@@ -60,6 +66,20 @@ func newCarrierDoor(t *testing.T, idle int) *carrierDoor {
 				continue
 			}
 			job := Str(frame["job"])
+			if frame["op"] == "log" {
+				d.mu.Lock()
+				d.reads = append(d.reads, frame)
+				answer := d.log(frame)
+				d.mu.Unlock()
+				if answer == nil {
+					return // this fabd restarts
+				}
+				answer["id"] = frame["id"]
+				write.Lock()
+				WriteFrame(conn, okReply(answer))
+				write.Unlock()
+				continue
+			}
 			cancelled := make(chan struct{})
 			cancels[id] = cancelled
 			d.mu.Lock()
@@ -400,5 +420,48 @@ func TestBothClientsNameACarrierAlike(t *testing.T) {
 	got := carrierPath(&Binding{Project: "proj", Gateway: b.Gateway}, "/release/bin/fabclient")
 	if want := fmt.Sprintf("%s/wait-81a7632ab0f1c5c1-04b6509c41023dce", controlDir()); got != want {
 		t.Fatalf("carrier path %s, want %s", got, want)
+	}
+}
+
+// A followed log comes through the carrier on the one stream it holds, and is whole across a fabd that drops it: read on
+// from the byte reached, with nothing written twice. That it cannot be read for a while is said beside it, once. A fabd
+// that holds no log reads is followed page by page.
+// danger: false-green: a red line lost or doubled at a restart is one the landing engine never reads
+func TestAFollowedLogIsWholeAcrossARestart(t *testing.T) {
+	const whole = "one\ntwo\nred\n"
+	d := newCarrierDoor(t, 1)
+	d.features = append(d.features, LogWaitFeature)
+	step := 0
+	d.log = func(frame map[string]any) map[string]any {
+		at := NumInt(frame["offset"])
+		say := func(to int, more map[string]any) map[string]any {
+			reply := map[string]any{"text": base64.StdEncoding.EncodeToString([]byte(whole[at:to])), "next": to, "attempt": "att_a", "state": "RUNNING", "ended": false}
+			maps.Copy(reply, more)
+			return reply
+		}
+		step++
+		switch step {
+		case 1:
+			return say(4, nil)
+		case 2:
+			return nil
+		case 3, 4:
+			return say(4, map[string]any{"unread": "its node has not answered for 20 s"})
+		case 5:
+			return say(8, nil)
+		}
+		return say(len(whole), map[string]any{"ended": true, "job": jobDoc("FAILED", map[string]any{"job_id": carrierJob(1), "exit_code": 7})})
+	}
+	var out, said bytes.Buffer
+	b := *d.binding
+	code, err := FollowLog(&b, "proj", carrierJob(1), 0, &out, &said)
+	if err != nil || code != 7 || out.String() != whole {
+		t.Fatalf("exit %d (%v), printed %q; said %q", code, err, out.String(), said.String())
+	}
+	if n := strings.Count(said.String(), "cannot be read now"); n != 1 || !strings.Contains(said.String(), "is read again") {
+		t.Fatalf("said %q", said.String())
+	}
+	if d.bridges.Load() != 2 {
+		t.Fatalf("%d starts at the door, want one and one after the restart", d.bridges.Load())
 	}
 }

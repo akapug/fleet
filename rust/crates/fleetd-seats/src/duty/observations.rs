@@ -131,6 +131,7 @@ fn program_fact(seat: &str, bound: &str, record: &Map<String, Value>, census: &c
     // A process under a former name of it may be its own (`Census::names_unproven`): UNKNOWN here as in crate::gather, never gone.
     if let Some(why) = census.names_unproven.get(bound) { return (crate::Fact::Unknown, Some(why.clone())); }
     if !census.complete() { return (crate::Fact::Unknown, Some(census_gap(census))); }
+    if let Some(why) = census.unproven(bound) { return (crate::Fact::Unknown, Some(why)); }
     let ended = ended_process(proc_root, record);
     match seen_live(seat, bound, census, chat_dir, proc_root, ended.as_ref(), pass, now) {
         None => (prog, ended.map(|e| e.why).or(why)),
@@ -225,7 +226,7 @@ fn mark_elsewhere(facts: &mut crate::state::Facts, seat: &str, bound: &str, src:
     let file_settings = FileSettings { map: &map, state_root: src.state_root };
     let settings: &dyn crate::host::Settings = match src.fact_settings { Some(s) => s, None => &file_settings };
     let names = [seat, bound];
-    super::guestdoor::elsewhere(facts, settings.get(super::guestdoor::SESSIONS_KEY).ok(), &names, now, || match src.chat_dir {
+    super::guestdoor::elsewhere(facts, settings.get(super::guestdoor::SESSIONS_KEY).ok(), &names, src.global_dir, now, || match src.chat_dir {
         Some(dir) => newest_beat(dir, &names),
         None => Err("this reader has no chat store".to_owned()),
     });
@@ -275,6 +276,19 @@ pub(crate) fn proven_ended(proc_root: &Path, rec: &Map<String, Value>) -> bool {
 fn orphaned(proc_root: &Path, pid: i32) -> bool {
     let mut at = pid;
     for _ in 0..32 {
+        #[cfg(target_os = "macos")]
+        if proc_root == Path::new("/proc") {
+            let Ok(at_u32) = u32::try_from(at) else { return false };
+            let Some((comm, ppid)) = fleetd_infra::proc::process_comm_and_ppid(at_u32) else { return false };
+            if at != pid && matches!(comm.as_str(), "launchd" | "systemd") { return true; }
+            if at != pid && !crate::census::SHELL_COMMS.contains(&comm.as_str()) && !FLEET_COMMS.contains(&comm.as_str()) { return false; }
+            if ppid > 1 {
+                let Ok(next) = i32::try_from(ppid) else { return false };
+                at = next;
+                continue;
+            }
+            return true;
+        }
         let Some(text) = crate::wake::read::read_regular(&proc_root.join(at.to_string()).join("stat")).ok().flatten().and_then(|b| String::from_utf8(b).ok()) else { return false };
         let Some((head, tail)) = text.rsplit_once(')') else { return false };
         let comm = head.split_once('(').map_or("", |(_, comm)| comm);
@@ -293,6 +307,15 @@ fn orphaned(proc_root: &Path, pid: i32) -> bool {
 /// after a restart, every record's start is), or its pid no longer carries the recorded birth identity. A live process
 /// in its pane may overrule this - see [`hookless_pane_program`], which asks for it.
 fn recorded_gone(proc_root: &Path, rec: &Map<String, Value>) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    let boot = if proc_root == Path::new("/proc") {
+        fleetd_infra::proc::host_boot_epoch()
+    } else {
+        crate::wake::read::read_regular(&proc_root.join("stat")).ok().flatten()
+            .and_then(|b| String::from_utf8(b).ok())
+            .and_then(|s| s.lines().find_map(|l| l.strip_prefix("btime ").and_then(|t| t.trim().parse::<f64>().ok())))
+    };
+    #[cfg(not(target_os = "macos"))]
     let boot = crate::wake::read::read_regular(&proc_root.join("stat")).ok().flatten()
         .and_then(|b| String::from_utf8(b).ok())
         .and_then(|s| s.lines().find_map(|l| l.strip_prefix("btime ").and_then(|t| t.trim().parse::<f64>().ok())));
@@ -862,8 +885,9 @@ fn facts_and_pane(seat: &str, bound: &str, record: &Map<String, Value>, census: 
     if let Some(down) = crate::wake::rest::down_of(record) {
         facts.stopped = crate::Fact::Bool(true);
         facts.details.insert("stopped".into(), crate::wake::rest::describe_down(&down));
-    } else if matches!(record.get("stopped"), Some(Value::Bool(true))) {
+    } else if let Some(stop) = crate::wake::rest::stop_words(record) {
         facts.stopped = crate::Fact::Bool(true);
+        facts.details.insert("stop".into(), stop);
     } else {
         facts.stopped = rest_fact;
         if let Some(w) = rest_why { facts.details.insert("stopped".into(), w); }
@@ -904,6 +928,10 @@ fn fill_not_running_facts(
     skip_unreported_saved: bool,
     facts: &mut crate::state::Facts,
 ) {
+    // Said of a seat no live set names too: it reads stopped, not merely saved.
+    if let Some(stop) = crate::wake::rest::stop_words(record) {
+        facts.details.insert("stop".into(), stop);
+    }
     match pass.live_sets() {
         Some(live_sets) => {
             facts.expected = crate::Fact::Bool(live_sets.sets.iter().any(|n| n.contains(seat)));
@@ -924,7 +952,7 @@ fn fill_not_running_facts(
         if let Some(down) = crate::wake::rest::down_of(record) {
             facts.stopped = crate::Fact::Bool(true);
             facts.details.insert("stopped".into(), crate::wake::rest::describe_down(&down));
-        } else if matches!(record.get("stopped"), Some(Value::Bool(true))) {
+        } else if facts.details.contains_key("stop") {
             facts.stopped = crate::Fact::Bool(true);
         } else {
             let rest_dir = pass.rest_dir();
@@ -1443,10 +1471,27 @@ impl SeatsDuty {
         self.programs_over(seats, &self.walk_options(), self.walk_census())
     }
 
+    /// Each seat's program fact against a caller-supplied `census` and `proc_root`, over ONE
+    /// `FactPass`, ONE `LiveCache`, ONE `RosterView`, and ONE lineage read — skipping transcript,
+    /// saved/settings, live-set, archive, listener, turn, and line reads that only full verdicts need.
+    pub fn programs_with_census(
+        &self,
+        seats: &[String],
+        census: &crate::census::Census,
+        proc_root: &Path,
+    ) -> std::collections::BTreeMap<String, Result<String, String>> {
+        let walk_opts = crate::census::WalkOptions { state_dir: Some(self.state_root.clone()), ..Default::default() };
+        self.programs_over_with_proc(seats, &walk_opts, census, proc_root)
+    }
+
     fn programs_over(&self, seats: &[String], walk_opts: &crate::census::WalkOptions, census: crate::census::Census) -> std::collections::BTreeMap<String, Result<String, String>> {
+        self.programs_over_with_proc(seats, walk_opts, &census, &self.proc_root)
+    }
+
+    fn programs_over_with_proc(&self, seats: &[String], walk_opts: &crate::census::WalkOptions, census: &crate::census::Census, proc_root: &Path) -> std::collections::BTreeMap<String, Result<String, String>> {
         let register = self.register();
         let now = UtcTimestamp::now().map_or(0.0, UtcTimestamp::as_unix_f64);
-        let src = self.sources();
+        let src = Sources { proc_root, ..self.sources() };
         let mut pass = FactPass::new(&self.global_dir, &self.state_root);
         // Lazy: non-hookless or running seats never read pane_list_max_age_s or touch a pane host.
         let quiet: std::cell::OnceCell<DutyPanes<'_>> = std::cell::OnceCell::new();
@@ -1460,14 +1505,14 @@ impl SeatsDuty {
             let word = match self.resolve_record_with_lineage(&register, seat, &roster, &lineage) {
                 Ok(Some((bound, record))) => {
                     let mut facts = crate::state::Facts::default();
-                    let (prog, why) = program_fact(seat, &bound, &record, &census, src, &mut pass, now);
+                    let (prog, why) = program_fact(seat, &bound, &record, census, src, &mut pass, now);
                     facts.program = prog;
                     if let Some(why) = why { facts.details.insert("program".into(), why); }
                     if facts.program != crate::Fact::word(crate::state::RUNNING)
                         && record.get("harness").and_then(Value::as_str).is_some_and(|h| crate::recipe::hookless(h, Some(&record)))
                     {
                         let max_age = pass.pane_list_max_age_s();
-                        hookless_pane_program(quiet.get_or_init(|| DutyPanes::with_max_age(src, now, None, max_age)), &pane_cache, &record, &bound, &census, src.proc_root, &mut facts);
+                        hookless_pane_program(quiet.get_or_init(|| DutyPanes::with_max_age(src, now, None, max_age)), &pane_cache, &record, &bound, census, src.proc_root, &mut facts);
                     }
                     match facts.program {
                         crate::Fact::Word(word) => Ok(word),
@@ -1477,23 +1522,27 @@ impl SeatsDuty {
                 Ok(None) => {
                     let named = named.get_or_init(|| {
                         let names = seats.iter().cloned().collect();
-                        let proc = crate::census::RealProc { root: self.proc_root.clone() };
-                        match self.named_env.lock() {
-                            Ok(guard) => {
-                                let mut snap = guard.clone();
-                                drop(guard);
-                                let res = crate::census::named_processes_cached(&proc, &names, walk_opts, &mut snap);
-                                if res.is_ok() {
-                                    if let Ok(mut g) = self.named_env.lock() {
-                                        *g = snap;
+                        let proc = crate::census::RealProc { root: proc_root.to_path_buf() };
+                        if proc_root == self.proc_root {
+                            match self.named_env.lock() {
+                                Ok(guard) => {
+                                    let mut snap = guard.clone();
+                                    drop(guard);
+                                    let res = crate::census::named_processes_cached(&proc, &names, walk_opts, &mut snap);
+                                    if res.is_ok() {
+                                        if let Ok(mut g) = self.named_env.lock() {
+                                            *g = snap;
+                                        }
                                     }
+                                    res
                                 }
-                                res
+                                Err(_) => crate::census::named_processes(&proc, &names, walk_opts),
                             }
-                            Err(_) => crate::census::named_processes(&proc, &names, walk_opts),
+                        } else {
+                            crate::census::named_processes(&proc, &names, walk_opts)
                         }
                     });
-                    let (prog, why) = unrecorded_program(seat, named, &census, src, &mut pass, now);
+                    let (prog, why) = unrecorded_program(seat, named, census, src, &mut pass, now);
                     match prog {
                         crate::Fact::Word(word) => Ok(word),
                         _ => Err(why.unwrap_or_else(|| "the program fact did not read".to_owned())),
@@ -1551,14 +1600,37 @@ impl SeatsDuty {
         self.verdict_with_panes(seat, census, proc_root, false)
     }
 
+    /// Pass-scoped scratch state for [`Self::verdict_lazy_with_pass`]: shares settings, pane list, live-set and
+    /// archive caches across every seat in a read-only sweep (e.g. `gc_loop::seat_archive`), dropped when the pass ends.
+    pub fn verdict_lazy_pass(&self) -> VerdictPass<'_> {
+        VerdictPass(FactPass::new(&self.global_dir, &self.state_root))
+    }
+
+    /// Pass-shared lazy verdict classifier matching [`Self::verdict_lazy_with`], reusing `pass` across seats in one
+    /// sweep so settings, panes, live sets and archive books are read once per pass instead of once per seat.
+    pub fn verdict_lazy_with_pass(
+        &self,
+        seat: &str,
+        census: &crate::census::Census,
+        proc_root: &Path,
+        pass: &mut VerdictPass<'_>,
+    ) -> Result<(crate::state::Verdict, crate::state::Facts), String> {
+        let (bound, record) = self.resolve_record(&self.register(), seat).map_err(|e| format!("the register did not read: {e}"))?.ok_or_else(|| "no seat record".to_owned())?;
+        Ok(verdict_facts_with_proc(seat, &bound, &record, census, Sources { proc_root, ..self.sources() }, &mut pass.0, false))
+    }
+
     /// Lazy verdict classifier matching [`Self::verdict_with`]'s `(Verdict, Facts)` on every fact consulted by
     /// `Facts::classify()` (including `facts.saved` on non-running states and `facts.details["listener"]` on running
     /// states), skipping transcript/hook/pane reads on non-running, parked, archived, and retired seats. Callers that
     /// also read `facts.saved`/`facts.settings` on running seats (e.g. `wall.rs`) must keep calling `verdict_with`.
     pub fn verdict_lazy_with(&self, seat: &str, census: &crate::census::Census, proc_root: &Path) -> Result<(crate::state::Verdict, crate::state::Facts), String> {
-        let (bound, record) = self.resolve_record(&self.register(), seat).map_err(|e| format!("the register did not read: {e}"))?.ok_or_else(|| "no seat record".to_owned())?;
-        let mut pass = FactPass::new(&self.global_dir, &self.state_root);
-        Ok(verdict_facts_with_proc(seat, &bound, &record, census, Sources { proc_root, ..self.sources() }, &mut pass, false))
+        let mut pass = self.verdict_lazy_pass();
+        self.verdict_lazy_with_pass(seat, census, proc_root, &mut pass)
+    }
+
+    /// [`Self::verdict_lazy_with`] over this duty's own `proc_root`, reusing a caller-provided `census`.
+    pub fn verdict_lazy_in(&self, seat: &str, census: &crate::census::Census) -> Result<(crate::state::Verdict, crate::state::Facts), String> {
+        self.verdict_lazy_with(seat, census, &self.proc_root)
     }
 
     pub(crate) fn fact_pass(&self) -> FactPass<'_> {
@@ -1782,9 +1854,9 @@ impl SeatsDuty {
     }
 
     pub(crate) fn session_turn(&self, session: &str, now: f64, record: &Map<String, Value>) -> (Option<&'static str>, String) {
-        let idle_owing_s = read_setting(&self.global_dir, "seats.idle_owing_s").and_then(|v| v.as_f64()).filter(|s| s.is_finite()).unwrap_or(600.0);
-        let hook_recent_s = read_setting(&self.global_dir, "seats.hook_recent_s").and_then(|v| v.as_f64()).filter(|s| s.is_finite()).unwrap_or(300.0);
-        let tail_bytes = read_setting(&self.global_dir, "seats.transcript_tail_bytes").and_then(|v| v.as_u64()).unwrap_or(262_144);
+        let idle_owing_s = read_setting(&self.global_dir, "seats.idle_owing_s").and_then(|v| v.as_f64()).filter(|s| s.is_finite()).unwrap_or_else(|| super::settings::shipped_num("seats.idle_owing_s"));
+        let hook_recent_s = read_setting(&self.global_dir, "seats.hook_recent_s").and_then(|v| v.as_f64()).filter(|s| s.is_finite()).unwrap_or_else(|| super::settings::shipped_num("seats.hook_recent_s"));
+        let tail_bytes = read_setting(&self.global_dir, "seats.transcript_tail_bytes").and_then(|v| v.as_u64()).unwrap_or_else(|| super::settings::shipped_num("seats.transcript_tail_bytes") as u64);
         let working_write_s = read_setting(&self.global_dir, crate::working::WORKING_WRITE_S).and_then(|v| v.as_f64()).filter(|s| s.is_finite())
             .unwrap_or(crate::working::WORKING_WRITE_DEFAULT_S);
         crate::gather::session_hook_turn(&self.global_dir, session, now, record, idle_owing_s, hook_recent_s, tail_bytes, working_write_s)
@@ -1861,15 +1933,18 @@ impl SeatsDuty {
     }
 
     pub fn agy_live(&self, seat: &str, record: &Map<String, Value>) -> Result<Option<(String, String)>, String> {
-        let census = self.walk_census();
+        self.agy_live_with(seat, record, &self.walk_census())
+    }
+
+    /// [`Self::agy_live`] against a caller-supplied fresh process `census` (e.g. one pass-scoped walk in autoswitch).
+    pub fn agy_live_with(&self, seat: &str, record: &Map<String, Value>, census: &crate::census::Census) -> Result<Option<(String, String)>, String> {
         let text = |k: &str| record.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
         let recorded = record.get("session_pid").and_then(Value::as_i64);
-        let pids: BTreeSet<i32> = census.rows.iter().filter(|r| !r.child && !r.headless)
+        let pids: BTreeSet<i32> = census.rows.iter().filter(|r| !r.child && !r.headless && !census.stranger(r.pid))
             .filter(|r| r.seat.as_deref() == Some(seat) || (text("handle").is_some() && r.pane.as_deref() == text("handle")) || recorded == Some(i64::from(r.pid)))
             .map(|r| r.pid).collect();
         match pids.len() {
-            0 if census.complete() => Ok(None),
-            0 => Err("the process census did not read complete, so it cannot prove absence".to_owned()),
+            0 => census.absence(seat).map(|()| None).map_err(|why| format!("{why}, so it cannot prove absence")),
             1 => crate::census::agy_presence(&self.proc_root, *pids.iter().next().unwrap_or(&0)).map(Some),
             n => Err(format!("the seat has {n} possible processes")),
         }
@@ -1900,6 +1975,9 @@ pub struct BeaconFacts {
     pub turn: crate::Fact,
     pub turn_detail: Option<String>,
 }
+
+/// Pass-scoped scratch state shared across every seat of one lazy verdict sweep (`gc_loop::seat_archive`).
+pub struct VerdictPass<'a>(FactPass<'a>);
 
 /// Pass-scoped scratch state shared across every seat of one beacon census pass (dropped when the pass ends).
 pub struct BeaconFactsPass {

@@ -317,6 +317,26 @@ pub fn strptime_head_epoch(text: &str) -> Option<i64> {
     strptime_epoch(&text[..end])
 }
 
+pub fn basic_instant(u: &str) -> Option<f64> {
+    let b = u.as_bytes();
+    let sec_at = match b.len() {
+        14 if b[13] == b'Z' => None,
+        16 if b[15] == b'Z' => Some(13),
+        _ => return None,
+    };
+    if b[8] != b'T' {
+        return None;
+    }
+    let n = |r: std::ops::Range<usize>| u.get(r).filter(|t| t.bytes().all(|c| c.is_ascii_digit()))?.parse::<i64>().ok();
+    let (h, mi) = (n(9..11)?, n(11..13)?);
+    let (y, mo, d) = parse_date(&format!("{}-{}-{}", u.get(0..4)?, u.get(4..6)?, u.get(6..8)?))?;
+    let sec = match sec_at {
+        Some(at) => n(at..at + 2)?,
+        None => 0,
+    };
+    (h <= 23 && mi <= 59 && sec <= 59).then(|| (days_from_civil(y, mo, d) * DAY + h * 3600 + mi * 60 + sec) as f64)
+}
+
 pub fn parse_ts_epoch(text: &str) -> Option<f64> {
     let stamp = text.trim();
     let stamp = stamp.strip_suffix('Z').unwrap_or(stamp);

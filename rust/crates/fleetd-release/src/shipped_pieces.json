@@ -138,13 +138,13 @@
     },
     "fab-release": {
       "kind": "plug-in",
-      "doc": "nightly release target selection, fleet 0.1's nightly run, recorded status and user-timer installation, the release follow's timer pass, the export follow's timer pass that re-exports the live release, and the console follow's post-flip walk",
+      "doc": "the daily pass that prepares the next public release, the release follow's timer pass, the export follow's timer pass that re-exports the live release, and the console follow's post-flip walk",
       "needs": [
         "work",
         "fabd"
       ],
       "settings": [
-        "releasenightly",
+        "releasedaily",
         "releasefollow",
         "exportfollow",
         "consolefollow"
@@ -447,7 +447,7 @@
     },
     "calibration": {
       "kind": "plug-in",
-      "doc": "rule calibration: label each firing by what the seat did next and tune the rule, on the resident's clock behind calibrate.enabled",
+      "doc": "rule calibration: label each firing by what the seat did next and tune the rule, on the fleet-calibrate timer, which a release installs while calibrate.enabled is on",
       "needs": [
         "guidance"
       ],
@@ -717,13 +717,7 @@
       ],
       "routes": [
         "fab work"
-      ],
-      "members": {
-        "judge.rungs": [
-          "lease-expiry",
-          "lease-lost"
-        ]
-      }
+      ]
     },
     "task": {
       "kind": "plug-in",
@@ -788,7 +782,7 @@
     },
     "bones": {
       "kind": "plug-in",
-      "doc": "fleetd's kernel (docs/bones.md): an event log over existing records' cursors, named projections and views read by `fleet q` (waits, trace), edge-triggered subscriptions that wake a seat through one keyed DM row, obligations with remedies and a recorded outcome, replay; lands, main, main-red -> fix-red, lanes from cv, the pulse line; self-healing (each check and rule measured against what it catches, unearned ones to the lead); precompute's flags kept fresh and forced, and `fleet precompute` status and refresh over the same refresher; the helper pool (an idle helper seat takes the next pooled row on its own)",
+      "doc": "fleetd's kernel (docs/bones.md): an event log over existing records' cursors, named projections and views read by `fleet q` (waits, trace), edge-triggered subscriptions that wake a seat through one keyed DM row, obligations with remedies and a recorded outcome, replay; lands, main, main-red -> fix-red, lanes from cv, the pulse line; self-healing (each check and rule measured against what it catches, unearned ones to the lead); precompute's flags kept fresh and forced, and `fleet precompute` status and refresh over the same refresher",
       "needs": [
         "fleetd",
         "land"
@@ -802,8 +796,7 @@
         "heal.",
         "pressurewatch.",
         "stack.",
-        "sensors.",
-        "helperpool."
+        "sensors."
       ],
       "routes": [
         "fleet q",

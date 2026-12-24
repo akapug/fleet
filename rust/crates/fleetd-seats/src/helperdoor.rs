@@ -24,6 +24,7 @@ use fleetd_infra::transcript::{in_folder, open_own};
 use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
+use crate::atrest::HelperVerdict;
 
 pub const WAIT_S: &str = "seats.restart_helpers_wait_s";
 pub const CUT_S: &str = "seats.restart_helpers_cut_s";
@@ -40,8 +41,8 @@ const TAIL_MAX: u64 = 64 * 1024 * 1024;
 /// What one look reads of its start: the brief is its first message.
 const HEAD_BYTES: u64 = 256 * 1024;
 const BRIEF_MAX: usize = 60_000;
-/// The tools a helper is started with (fleetd-hooks holds::DELEGATION_TOOLS).
-const SPAWNS: [&str; 3] = ["Agent", "Task", "Workflow"];
+/// The tools a helper is started with (fleetd-hooks holds::DELEGATION_TOOLS, and Devin's).
+const SPAWNS: [&str; 4] = ["Agent", "Task", "Workflow", crate::seathooks::DEVIN_SPAWN];
 
 /// The door's three bounds, in seconds.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -79,6 +80,18 @@ pub enum Fate {
     Unread,
 }
 
+/// How a helper runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Runs {
+    #[default]
+    Working,
+    /// Its turn ended and only its own background shell still runs, which dies with the process.
+    Shell,
+    /// It wrote nothing for `subagent_cap.live_max_age_s` (a permission question, a long call): the board leaves it out.
+    Silent,
+}
+
 /// One helper, as Claude Code's own files name it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Helper {
@@ -99,6 +112,8 @@ pub struct Helper {
     /// Its last words.
     pub note: Option<String>,
     pub told_at: Option<f64>,
+    #[serde(default)]
+    pub runs: Runs,
     pub fate: Fate,
 }
 
@@ -354,41 +369,170 @@ fn helper(parts: &[PathBuf], id: &str, meta: &Value) -> Helper {
         job: calls.iter().rev().take(20).find_map(|c| job_in(&c.get("input").map(Value::to_string).unwrap_or_default())),
         note: note.map(|t| crate::pytext::clip(t.trim(), 400)),
         told_at: None,
+        runs: Runs::Working,
         fate: Fate::Running,
     }
 }
 
-/// THE ONE READER of the helpers of a session that have not ended: each `agent-<id>.meta.json` under `dir` not marked
-/// finished whose transcript was written since `since`. It reads the same whether their process runs, was ended or died.
-/// `dirs`: the session's own folder, then that of a session this process left in place, whose helpers run on there
-/// ([`folders`]); a helper that stands in both is read in the first. One that has written nothing yet is dated by its meta.
-/// One whose last record is an interruption was stopped by a person or its parent; the harness leaves its meta unfinished.
-pub fn living(dirs: &[PathBuf], since: f64) -> Reading {
+/// The census reader `helperdoor::living_with` asks for each Claude `subagents/` folder (`fleetd_planner::census`).
+pub type SubagentCensus = crate::atrest::ClaudeHelperRows;
+
+/// THE ONE READER of the helpers of a session that have not ended. It answers two questions, by `census`:
+/// - WHO RUNS NOW, of a live process: `census.rs` gives each folder's subagent verdicts (ordinary transcripts, Workflow
+///   children, background-shell holders, `end_turn`, `<task-notification>`, interrupts), named from `agent-<id>.meta.json`;
+///   any folder, transcript or meta file that does not read is UNKNOWN.
+/// - WHO WAS CUT, of a process that is gone or about to be ([`ending`]; None): Claude Code's files alone, as a verdict made
+///   from live processes calls everyone who waited for a shell ended.
+pub fn living(dirs: &[PathBuf], since: f64, census: Option<&SubagentCensus>) -> Reading {
     let mut seen = BTreeSet::new();
     let mut found = Reading::default();
     for dir in dirs {
-        for (id, meta) in metas(dir, &mut found.unread) {
-            if !seen.insert(id.clone()) || meta.as_ref().is_some_and(finished) { continue; }
-            let parts = parts(dirs, &id);
-            let file = dir.join(format!("agent-{id}.meta.json"));
-            let written = match parts.iter().map(|p| tail_of(p)).collect::<io::Result<Vec<_>>>() {
-                Ok(all) if interrupted(&all) => continue,
-                Ok(all) => all.iter().flatten().filter_map(epoch).reduce(f64::max),
-                Err(why) => { found.unread.push(format!("the transcript of {id} ({why})")); continue }
-            };
-            let at = written.or_else(|| {
-                let made = std::fs::metadata(&file).and_then(|m| m.modified()).ok()?;
-                made.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs_f64())
-            });
-            // An earlier process's, and counted then.
-            if at.is_some_and(|at| at < since) { continue; }
-            match meta {
-                Some(meta) => found.helpers.push(helper(&parts, &id, &meta)),
-                None => found.unread.push(file.display().to_string()),
+        let Some(reader) = census else {
+            for (id, meta) in metas(dir, &mut found.unread) {
+                if !seen.insert(id.clone()) || meta.as_ref().is_some_and(finished) { continue; }
+                collect_meta_helper(dirs, dir, since, id, meta, None, &mut found);
             }
+            continue;
+        };
+        let mut verdicts: std::collections::BTreeMap<String, (PathBuf, HelperVerdict)> = std::collections::BTreeMap::new();
+        match reader(dir) {
+            Ok(rows) => {
+                for (id, path, running) in rows {
+                    verdicts.insert(id, (path, running));
+                }
+            }
+            Err(why) => {
+                found.unread.push(format!("{} ({why})", dir.display()));
+                continue;
+            }
+        }
+        let mut dir_metas: std::collections::BTreeMap<String, Option<Value>> = std::collections::BTreeMap::new();
+        for (id, meta) in metas(dir, &mut found.unread) {
+            dir_metas.insert(id, meta);
+        }
+        for (id, (path, verdict)) in &verdicts {
+            if !seen.insert(id.clone()) { continue; }
+            if never_began(&parts(dirs, id)) { continue; }
+            let file = dir.join(format!("agent-{id}.meta.json"));
+            match verdict {
+                // One not written since this process began is an earlier process's, whatever it holds.
+                HelperVerdict::Unread if modified(path).is_some_and(|at| at < since) => {}
+                HelperVerdict::Unread => found.unread.push(format!("the transcript of {id} did not read")),
+                HelperVerdict::Ended => {
+                    // Census proved it ended; a torn meta file for a recent helper is still unread (fail closed).
+                    if matches!(dir_metas.get(id), Some(None)) {
+                        let at = tail_of(path).ok().and_then(|all| all.iter().filter_map(epoch).reduce(f64::max));
+                        if !at.is_some_and(|at| at < since) {
+                            found.unread.push(file.display().to_string());
+                        }
+                    }
+                }
+                HelperVerdict::Runs(runs) => {
+                    let parts_vec = {
+                        let p = parts(dirs, id);
+                        if p.is_empty() { vec![path.clone()] } else { p }
+                    };
+                    let named = |meta: &Value| Helper { runs: *runs, ..helper(&parts_vec, id, meta) };
+                    let written = match parts_vec.iter().map(|p| tail_of(p)).collect::<io::Result<Vec<_>>>() {
+                        Ok(all) => all.iter().flatten().filter_map(epoch).reduce(f64::max),
+                        Err(why) => { found.unread.push(format!("the transcript of {id} ({why})")); continue }
+                    };
+                    let at = written.or_else(|| modified(&file).or_else(|| modified(path)));
+                    // An earlier process's, and counted then.
+                    if at.is_some_and(|at| at < since) { continue; }
+                    match dir_metas.get(id) {
+                        Some(Some(meta)) => found.helpers.push(named(meta)),
+                        Some(None) => found.unread.push(file.display().to_string()),
+                        None => {
+                            let side_meta = path.with_extension("meta.json");
+                            let meta_val = match fleetd_infra::fs::read_regular(&side_meta) {
+                                Err(why) if why.kind() == io::ErrorKind::NotFound => Some(json!({})),
+                                read => read.ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()),
+                            };
+                            match meta_val {
+                                Some(meta) => found.helpers.push(named(&meta)),
+                                None => found.unread.push(side_meta.display().to_string()),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Handle metas not present in `verdicts`: torn metas, brand-new helpers whose .jsonl has not appeared yet,
+        // or folded/copied sessions whose transcript stands in another session folder. An unfinished one whose transcript
+        // stands here without a verdict is UNKNOWN, never nobody, unless an earlier process wrote it.
+        for (id, meta) in dir_metas {
+            if !seen.insert(id.clone()) || meta.as_ref().is_some_and(finished) { continue; }
+            let own_transcript = dir.join(format!("agent-{id}.jsonl"));
+            if let Ok(st) = std::fs::symlink_metadata(&own_transcript) {
+                if st.file_type().is_file() {
+                    let at = tail_of(&own_transcript).ok().and_then(|all| all.iter().filter_map(epoch).reduce(f64::max));
+                    if !at.is_some_and(|at| at < since) {
+                        found.unread.push(match meta {
+                            Some(_) => format!("the census gave no verdict on {id}"),
+                            None => dir.join(format!("agent-{id}.meta.json")).display().to_string(),
+                        });
+                    }
+                    continue;
+                }
+            }
+            collect_meta_helper(dirs, dir, since, id, meta, Some(reader), &mut found);
         }
     }
     found
+}
+
+/// How long a transcript nothing was ever said in may rest before it is no helper.
+const NEVER_BEGAN_S: f64 = 3600.0;
+
+/// A FILE NOBODY WAS EVER BRIEFED IN IS NO HELPER. It holds records, none a turn of the user or the helper, and the
+/// newest is old; a file not there yet or not read is not judged by this.
+fn never_began(parts: &[PathBuf]) -> bool {
+    let mut newest: Option<f64> = None;
+    for part in parts {
+        let (Ok(head), Ok(tail)) = (first_records(part), tail_of(part)) else { return false };
+        let spoke = |r: &Value| matches!(r.get("type").and_then(Value::as_str), Some("user" | "assistant"));
+        if head.iter().chain(&tail).any(spoke) { return false; }
+        newest = tail.iter().filter_map(epoch).chain(newest).reduce(f64::max);
+    }
+    newest.is_some_and(|at| crate::record::now_epoch() - at > NEVER_BEGAN_S)
+}
+
+fn collect_meta_helper(
+    dirs: &[PathBuf],
+    dir: &Path,
+    since: f64,
+    id: String,
+    meta: Option<Value>,
+    reader: Option<&SubagentCensus>,
+    found: &mut Reading,
+) {
+    let parts_vec = parts(dirs, &id);
+    if never_began(&parts_vec) { return; }
+    let mut runs = Runs::Working;
+    if let (Some(reader), Some(other_dir)) = (reader, parts_vec.last().and_then(|p| p.parent()).filter(|p| *p != dir)) {
+        if let Ok(other_rows) = reader(other_dir) {
+            if let Some((_, _, verdict)) = other_rows.into_iter().find(|(oid, _, _)| oid == &id) {
+                match verdict {
+                    HelperVerdict::Ended => return,
+                    HelperVerdict::Unread => { found.unread.push(format!("the transcript of {id} did not read")); return }
+                    HelperVerdict::Runs(how) => runs = how,
+                }
+            }
+        }
+    }
+    let file = dir.join(format!("agent-{id}.meta.json"));
+    let written = match parts_vec.iter().map(|p| tail_of(p)).collect::<io::Result<Vec<_>>>() {
+        Ok(all) if interrupted(&all) => return,
+        Ok(all) => all.iter().flatten().filter_map(epoch).reduce(f64::max),
+        Err(why) => { found.unread.push(format!("the transcript of {id} ({why})")); return }
+    };
+    let at = written.or_else(|| modified(&file));
+    if at.is_some_and(|at| at < since) { return; }
+    match meta {
+        Some(meta) => found.helpers.push(Helper { runs, ..helper(&parts_vec, &id, &meta) }),
+        None => found.unread.push(file.display().to_string()),
+    }
 }
 
 /// What one look found: the helpers known to run, and what did not read and so may hide one more.
@@ -398,6 +542,18 @@ pub struct Reading { pub helpers: Vec<Helper>, pub unread: Vec<String> }
 impl Reading {
     /// Why it cannot say who runs, in the words every reader of a seat's background work holds on (crate::relaunchqueue).
     pub fn unknown(&self) -> Option<String> { unknown(&self.unread) }
+    /// Every file read and none names a helper that runs.
+    pub fn idle(&self) -> bool { self.helpers.is_empty() && self.unread.is_empty() }
+}
+
+fn modified(path: &Path) -> Option<f64> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()?.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs_f64())
+}
+
+/// The helpers that are counted here and not on the board, in words; empty when there is none.
+pub fn silent(helpers: &[Helper]) -> String {
+    let quiet: Vec<String> = helpers.iter().filter(|h| h.fate == Fate::Running && h.runs == Runs::Silent).map(|h| format!("{} ({})", h.what, h.id)).collect();
+    if quiet.is_empty() { String::new() } else { format!(", {} of them silent for longer than the board looks back (subagent_cap.live_max_age_s), so not counted there: {}", quiet.len(), quiet.join(", ")) }
 }
 
 fn unknown(unread: &[String]) -> Option<String> {
@@ -436,7 +592,7 @@ fn interrupted(parts: &[Vec<Value>]) -> bool {
 // writes: <the agent's claude home>/projects/*/<its session>/subagents, its own cut helpers only; asked fleet seat relaunch
 fn carry(dirs: &[PathBuf], since: f64) -> std::io::Result<()> {
     let Some((own, left)) = dirs.split_first() else { return Ok(()) };
-    for h in living(dirs, since).helpers {
+    for h in living(dirs, since, None).helpers {
         let meta = own.join(format!("agent-{}.meta.json", h.id));
         let whole = own.join(format!("agent-{}.jsonl", h.id));
         let parts = parts(dirs, &h.id);
@@ -592,9 +748,9 @@ fn wrote(transcript: &Path) -> io::Result<Option<f64>> { tail_of(transcript).map
 /// The restart of `seat` is asked: its record stands from here, and no new helper starts. Asking again keeps the first
 /// ask's clock and who was told, in another session of the same process too. A record of an earlier restart is replaced, its helpers that never came back carried into
 /// this one.
-#[allow(clippy::too_many_arguments)] // the seat, its session's folder, who asks, the bounds and the clock
-pub fn open(records_dir: &Path, seat: &str, session: &str, dirs: &[PathBuf], since: f64, ask: Ask<'_>, knobs: Knobs, now: f64) -> Result<Door, String> {
-    let running = living(dirs, since);
+#[allow(clippy::too_many_arguments)] // the seat, its session's folder, who asks, the bounds, clock and census
+pub fn open(records_dir: &Path, seat: &str, session: &str, dirs: &[PathBuf], since: f64, ask: Ask<'_>, knobs: Knobs, now: f64, census: Option<&SubagentCensus>) -> Result<Door, String> {
+    let running = living(dirs, since, census);
     change(records_dir, seat, |was| {
         // An ask whose queue is gone was dropped: the next one starts its own clock.
         let stands = was.as_ref().is_some_and(|d| d.of(session, dirs) && d.stands(records_dir, now));
@@ -635,23 +791,23 @@ fn merge(door: &mut Door, Reading { helpers: running, unread }: Reading) {
 /// The door's look: `Due` once none runs or both bounds are past, else what it waits on; `Unread` when they are past and its
 /// helpers' files did not all read. `busy`: other background work of the seat still runs (a shell); it is waited for by the
 /// first bound alone, as nobody can be told.
-pub fn step(records_dir: &Path, seat: &str, dirs: &[PathBuf], busy: bool, knobs: Knobs, now: f64) -> Result<Step, String> {
+pub fn step(records_dir: &Path, seat: &str, dirs: &[PathBuf], busy: bool, knobs: Knobs, now: f64, census: Option<&SubagentCensus>) -> Result<Step, String> {
     change(records_dir, seat, |was| {
         let Some(mut door) = was else { return (None, Step::Due) };
         if !door.coming() { return (Some(door), Step::Due); }
-        let running = living(dirs, door.since);
+        let running = living(dirs, door.since, census);
         merge(&mut door, running);
         let left = door.helpers.iter().filter(|h| h.fate == Fate::Running).count();
         if left > 0 && door.phase == Phase::Wait && now >= door.until {
             (door.phase, door.until) = (Phase::Cut, now + knobs.cut_s);
         }
-        let unread = unknown(&door.unread);
+        let (unread, quiet) = (unknown(&door.unread), silent(&door.helpers));
         let step = match door.phase {
             _ if left == 0 && now < door.until && (unread.is_some() || busy && door.phase == Phase::Wait) => Step::Waits(format!("{}it is waited for until {} ({WAIT_S})", unread.map(|why| format!("{why}; ")).unwrap_or_default(), clock(door.until))),
             _ if left == 0 && unread.is_none() => Step::Due,
             _ if left == 0 => Step::Unread(unread.unwrap_or_default()),
-            Phase::Wait => Step::Waits(format!("{left} helper(s) of it run; they may end by themselves until {} ({WAIT_S})", clock(door.until))),
-            _ if now < door.until => Step::Waits(format!("{left} helper(s) of it run; each is told to commit and note where it is, until {} ({CUT_S})", clock(door.until))),
+            Phase::Wait => Step::Waits(format!("{left} helper(s) of it run{quiet}; they may end by themselves until {} ({WAIT_S})", clock(door.until))),
+            _ if now < door.until => Step::Waits(format!("{left} helper(s) of it run{quiet}; each is told to commit and note where it is, until {} ({CUT_S})", clock(door.until))),
             _ => unread.map_or(Step::Due, Step::Unread),
         };
         (Some(door), step)
@@ -660,18 +816,33 @@ pub fn step(records_dir: &Path, seat: &str, dirs: &[PathBuf], busy: bool, knobs:
 
 /// The list as the seat's end leaves it, writing nothing: what still ran is cut with the process. With no record standing
 /// (a crash, `fleet seat stop`, a drain of the whole fleet) it is made from the same files, so no end needs its own list.
+/// It is asked when the process is gone, so it takes no census ([`living`]). What the last look saw run and the files cannot
+/// show stays on it: one that waited for its own shell, and a Workflow's child, which has no meta in the folder.
 pub fn ending(was: Option<Door>, seat: &str, session: &str, dirs: &[PathBuf], since: f64, now: f64) -> Door {
     let mut door = match was {
         Some(d) if d.session == session && d.phase == Phase::Stopped || d.of(session, dirs) && d.coming() => Door { session: session.to_owned(), ..d },
         was => Door::asked(was, seat, session, "the end of its process", since, now),
     };
     if door.phase != Phase::Stopped {
-        let running = living(dirs, door.since);
-        merge(&mut door, running);
+        let mut cut = living(dirs, door.since, None);
+        let seen = |h: &&Helper| h.fate == Fate::Running && !cut.helpers.iter().any(|c| c.id == h.id) && (h.runs == Runs::Shell || !judged(dirs, &h.id));
+        let kept: Vec<Helper> = door.helpers.iter().filter(seen).cloned().collect();
+        cut.helpers.extend(kept);
+        merge(&mut door, cut);
         for h in &mut door.helpers { if h.fate == Fate::Running { h.fate = Fate::Cut; } }
         (door.phase, door.until) = (Phase::Stopped, now);
     }
     door
+}
+
+/// Whether the files alone say that `id`, which [`living`] did not find running, has ended: its meta was there to be read, or
+/// a Workflow's child (`<flow>/<id>`) is finished or interrupted by its own.
+fn judged(dirs: &[PathBuf], id: &str) -> bool {
+    let Some((flow, child)) = id.split_once('/') else { return dirs.iter().any(|dir| dir.join(format!("agent-{id}.meta.json")).exists()) };
+    dirs.iter().map(|dir| dir.join("workflows").join(flow)).any(|dir| {
+        let meta = fleetd_infra::fs::read_regular(&dir.join(format!("agent-{child}.meta.json"))).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        meta.as_ref().is_some_and(finished) || tail_of(&dir.join(format!("agent-{child}.jsonl"))).is_ok_and(|all| interrupted(&[all]))
+    })
 }
 
 /// The queued restart was taken back: its record goes, unless a node's drain still asks. -> the helpers that were told to stop
@@ -756,7 +927,7 @@ pub fn tally(door: &Door) -> String {
     let all = door.helpers.len();
     let names = |fate: Fate| door.helpers.iter().filter(|h| h.fate == fate).map(|h| format!("{} ({})", h.what, h.id)).collect::<Vec<_>>().join(", ");
     let line = match door.phase {
-        Phase::Wait | Phase::Cut => format!("restart asked at {} by {}: {all} helper(s), {} finished, {} still run; no new one starts until it is back", clock(door.asked_at), door.by, n(Fate::Finished), n(Fate::Running)),
+        Phase::Wait | Phase::Cut => format!("restart asked at {} by {}: {all} helper(s), {} finished, {} still run{}; no new one starts until it is back", clock(door.asked_at), door.by, n(Fate::Finished), n(Fate::Running), silent(&door.helpers)),
         Phase::Stopped => format!("stopped with {all} helper(s): {} finished, {} cut, to be continued when it is back", n(Fate::Finished), n(Fate::Cut)),
         Phase::Started | Phase::Done => {
             let (open, lost) = (n(Fate::Cut), n(Fate::Lost));
@@ -831,7 +1002,7 @@ pub fn first_turn(door: &Door, records_dir: &Path) -> Option<String> {
 /// The Claude Code seat whose record names pane `handle` and how many helpers it runs, or None when it runs none: a verb
 /// that ends a pane by its bare handle refuses it, as it could neither wait for them nor tell them. Err says what did not
 /// read, so that whether helpers run there is UNKNOWN: it refuses that too.
-pub fn in_pane(records_dir: &Path, handle: &str) -> Result<Option<(String, usize)>, String> {
+pub fn in_pane(records_dir: &Path, handle: &str, census: Option<&SubagentCensus>) -> Result<Option<(String, usize)>, String> {
     let entries = match std::fs::read_dir(records_dir) {
         Ok(entries) => entries,
         Err(why) if why.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -854,7 +1025,7 @@ pub fn in_pane(records_dir: &Path, handle: &str) -> Result<Option<(String, usize
             unread = Some(format!("the pane is seat {seat}'s, and its record names no session whose transcript is found"));
             continue;
         };
-        let found = living(&dirs, since);
+        let found = living(&dirs, since, census);
         if !found.helpers.is_empty() { return Ok(Some((seat, found.helpers.len()))); }
         if let Some(why) = found.unknown() { unread = Some(format!("the pane is seat {seat}'s: {why}")); }
     }
@@ -893,6 +1064,26 @@ pub fn waiting(records_dir: &Path, seat: &str, now: f64) -> Option<Waiting> {
     let door = read(records_dir, seat).filter(|d| d.stands(records_dir, now))?;
     let running = door.helpers.iter().filter(|h| h.fate == Fate::Running).count();
     Some(Waiting { running, since: door.asked_at, late: door.phase == Phase::Cut && now > door.until + 120.0 })
+}
+
+/// The lead or expert whose restart goes before `seat`'s, one of them too: asked and coming, or ended and not yet counted back.
+/// One that never comes back holds the others no longer than `back_s` past its door's last bound, or past its end.
+pub fn lead_ahead(records_dir: &Path, seat: &str, is_lead: &dyn Fn(&str) -> bool, back_s: f64, now: f64) -> Result<Option<String>, String> {
+    let entries = std::fs::read_dir(records_dir).map_err(|why| format!("{}: {why}", records_dir.display()))?;
+    let mut others: Vec<String> = entries.flatten().filter_map(|e| e.file_name().to_str()?.strip_suffix(FILE).map(str::to_owned)).filter(|other| other != seat).collect();
+    others.sort();
+    Ok(others.into_iter().find(|other| read(records_dir, other).is_some_and(|d| match d.phase {
+        Phase::Wait | Phase::Cut => d.stands(records_dir, now) && now - d.until < back_s,
+        Phase::Stopped => now - d.until < back_s,
+        Phase::Started => now < d.until,
+        Phase::Done => false,
+    }) && is_lead(other)))
+}
+
+/// Held while a lead's door is looked at and opened, so that two never open at once.
+pub fn leads_lock(records_dir: &Path) -> Result<fleetd_infra::fs::LockGuard, String> {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    fleetd_infra::fs::LockGuard::exclusive_until(&records_dir.join("leads.restart.lock"), end, std::time::Duration::from_millis(10)).map_err(|e| format!("the leads' restart lock: {e}"))
 }
 
 /// The seats whose helpers are being counted, or were cut and not seen started yet, by one listing; a record that did not change since is not read again.

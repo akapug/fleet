@@ -662,7 +662,7 @@ fn over(st: &St) -> bool {
 // ----------------------------------------------------------------------------------------------------- read positions
 
 fn read_json_checked(path: &std::path::Path) -> std::io::Result<Option<Map<String, Value>>> {
-    let bytes = match fleetd_infra::fs::read_regular(path) {
+    let bytes = match fleetd_infra::filecache::read_bounded(path, 1 << 20) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
@@ -2151,7 +2151,19 @@ impl Door<'_> {
         let mut closed: BTreeSet<String> = st.done.intersection(&members).cloned().collect();
         closed.extend(room.said().filter(|s| members.contains(&s.from) && s.epoch.is_none_or(|e| e == epoch) && s.marker == Some("DONE")).map(|s| s.from.clone()));
         if matches!(marker.as_str(), "YIELD" | "HOLD") {
-            if !members.is_empty() && members.is_subset(&closed) {
+            let answered: BTreeSet<String> = room
+                .said()
+                .filter(|s| s.epoch.is_none_or(|e| e == epoch) && matches!(s.marker, Some("DONE" | "ABORT")))
+                .map(|s| cf(&s.from))
+                .collect();
+            let mut present = members.clone();
+            present.insert(self.seat.clone());
+            present.extend(st.convener.iter().cloned());
+            let readers_open = st.invited.iter().any(|seat| {
+                let key = cf(seat);
+                present.iter().any(|m| cf(m) == key) && !answered.contains(&key)
+            });
+            if !members.is_empty() && members.is_subset(&closed) && !readers_open {
                 let key = if self.review_tip(&st).is_some() { "close_review" } else { "close" };
                 return Err(refused(format!("fleet chat {}: {}\n{}", self.via, t("peer_closed", &[kv("room", &room_name), kv("who", pinned(&closed)), kv("marker", &marker)]),
                                            self.next(&room_name, &room, &st, idx, Some(key)))));
@@ -2287,7 +2299,7 @@ impl Door<'_> {
             format!("{submit}MELD OUTCOME: AGREED | BAR: {bar} | FALSIFIERS: {falsifiers} | FINDINGS: {findings} | TIP: {tip} | NEXT: {nxt}")
         } else {
             let at = epoch.or_else(|| room.seat_epoch(&self.seat)).or_else(|| room.seed(None, false).0);
-            submit + &self.countersign(&room, at, &tip, &room_name, &reviewers)?
+            submit + &self.countersign(&room, at, &tip, &room_name, &reviewers, author)?
         };
         if let (None, Some(why)) = meldblock::parse_outcome(&line) {
             return Err(self.refuse("agree_bad", &[kv("why", why)]));
@@ -2303,7 +2315,7 @@ impl Door<'_> {
     }
 
     /// `_countersign`: a bare `agree ROOM TIP` joins the AGREED another seat's DONE already stands on, in that close's words.
-    fn countersign(&self, room: &Room, epoch: Option<i64>, tip: &str, room_name: &str, reviewers: &[String]) -> R<String> {
+    fn countersign(&self, room: &Room, epoch: Option<i64>, tip: &str, room_name: &str, reviewers: &[String], author: bool) -> R<String> {
         let want = meldblock::outcome_tip(Some(tip));
         let me = cf(&self.seat);
         let last = closes(room, epoch);
@@ -2317,6 +2329,9 @@ impl Door<'_> {
             let get = |k: &str| b.get(k).cloned().unwrap_or_default();
             if get("falsifiers").is_empty() {
                 return Ok(format!("AGREED {tip}"));
+            }
+            if !author {
+                return Err(self.refuse("agree_no_reading", &[kv("tip", tip), kv("agree", meldblock::agree_command(room_name, tip, true, reviewers))]));
             }
             let next = b.get("next").filter(|n| !n.is_empty()).cloned().unwrap_or_else(|| meldblock::room_next(reviewers, tip));
             return Ok(format!("MELD OUTCOME: AGREED | BAR: {} | FALSIFIERS: {} | FINDINGS: {} | TIP: {tip} | NEXT: {next}", get("bar"), get("falsifiers"), get("findings")));
@@ -2472,20 +2487,16 @@ pub fn owed_melds(store: &ChatStore, settings: &crate::settings::Settings, seat:
         }
         // Asked only for a meeting about to be named: it walks the room's rows.
         let ended = || ended(store, &m.room, m.epoch);
-        if m.life.owed.iter().any(|s| s == seat) {
-            if ended() {
-                continue;
-            }
-            out.push(OwedMeld { room: room_name, why: m.life.why, waited_m: m.life.idle_m });
-            continue;
-        }
         // a take is a marked row that is not the problem statement (a seed row carries the convener's [HOLD] too)
         let took = |p: &str| m.spoken.iter().any(|s| s.from == p && s.marker.is_some() && seed_stamp(&s.text).is_none());
         let first = m.spoken.iter().filter_map(|s| s.at).min();
         let posted: Vec<&String> = m.parties.iter().filter(|p| *p != seat && took(p)).collect();
+        // A missing take is named before the stall's own reason, with the wait counted from the meeting's start.
         if let Some(first) = first.filter(|f| converge::is_converge(&m.seed) && !took(seat) && !posted.is_empty() && now - f >= take_after_s && !ended()) {
             let names: Vec<&str> = posted.iter().map(|p| p.as_str()).collect();
             out.push(OwedMeld { room: room_name, why: format!("{} posted a take; yours is not in", names.join(", ")), waited_m: (now - first).div_euclid(60) });
+        } else if m.life.owed.iter().any(|s| s == seat) && !ended() {
+            out.push(OwedMeld { room: room_name, why: m.life.why, waited_m: m.life.idle_m });
         }
     }
     out

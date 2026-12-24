@@ -567,7 +567,7 @@ fn chat_delivery_body(line: &str) -> Option<&str> {
     let body = after_sender
         .strip_prefix(fleetd_chat::names::PEER_HEADER)
         .or_else(|| after_sender.strip_prefix(fleetd_chat::names::SERVICE_HEADER))
-        .unwrap_or(after_sender);
+        .unwrap_or(&after_sender[fleetd_chat::names::owner_header(after_sender).len()..]);
     Some(strip_lead_mention_cut(body))
 }
 
@@ -750,6 +750,14 @@ mod tests {
     const ACT: &str = "<task-notification>\n<task-id>bhig2y42z</task-id>\n<summary>Monitor event: \"inbox beacon\"</summary>\n<event>[fleet chat #meld-0-standing-demo-qwen-2-demo-expert → demo-qwen-2 @2026-12-21T11:26:06Z] dispatches: (a fleet service, not the owner) [ACT] @demo-qwen-2 demo-expert asks a review of land-queue/1797852360128824295-2877718-5447 at 363ff90cc2fc</event>\n</task-notification>";
     const ASSIGNMENT: &str = "[from seat-events] start your open assignment 4c8d0c912d9c: [fleet chat] OWED ASK: @dispatches's [ACT] 4c8d0c912d9c has no answer from you";
     const PLAIN: &str = "<task-notification>\n<task-id>brw313c6d</task-id>\n<summary>Monitor event: \"inbox beacon\"</summary>\n<event>[fleet chat #fleet-main → demo-qwen-2 @2026-12-21T11:51:16Z] demo-codex: (a peer seat, not the owner) [READY] @demo-qwen-2 1996f589ac6b green</event>\n</task-notification>";
+
+    #[test]
+    fn his_console_header_is_read_past() {
+        let line = format!("[fleet chat dm \u{2192} demo @2026-12-24T20:00:00Z] sam: {}1a2b3c4d) [ACT] @demo is the pump running", fleetd_chat::names::OWNER_HEADER);
+        assert!(asks_an_act(&line));
+        let body = line.split_once("] sam: ").unwrap().1;
+        assert_eq!(crate::lookup::row_words(body).as_deref(), Some("is the pump running"));
+    }
 
     #[test]
     fn away_ending_refuses_idle_act_with_zero_tools() {

@@ -97,7 +97,7 @@ var cushionLog = func(line string) {
 }
 
 // cushionPolicy: a volume is judged at a level only when BOTH hold, its used percent at or over the level's pct
-// and its free space under the level's min_free_gb (GiB, as fab disk counts).
+// and its free space under the level's min_free_gb (GiB).
 type cushionPolicy struct {
 	enabled              bool
 	warn, refuse         int64

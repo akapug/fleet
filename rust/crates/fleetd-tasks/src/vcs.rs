@@ -4,6 +4,8 @@ use crate::kept::{Dep, Kept};
 use crate::trunkgain::{self, Standing, Turn};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 pub const ANCESTOR: &str = "ancestor";
 pub const NOT_ANCESTOR: &str = "not-ancestor";
@@ -111,10 +113,111 @@ pub struct Repo<'a> {
     unread: bool,
 }
 
+/// The trunk's land and revert messages, read once per board and extended incrementally across trunk advances.
+#[derive(Clone)]
 struct Messages {
     trunk_sha: String,
     lands: HashMap<String, Vec<String>>,
     reverts: HashMap<String, Vec<String>>,
+}
+
+impl Messages {
+    fn approx_bytes(&self) -> usize {
+        let map_bytes = |m: &HashMap<String, Vec<String>>| -> usize {
+            m.iter().map(|(k, v)| k.len() + v.iter().map(|s| s.len() + 24).sum::<usize>() + 48).sum()
+        };
+        self.trunk_sha.len() + map_bytes(&self.lands) + map_bytes(&self.reverts)
+    }
+}
+
+const TRUNK_MESSAGES_CAP: usize = 16;
+
+struct CachedTrunkMessages {
+    ground: String,
+    messages: Messages,
+    touched: Instant,
+}
+
+static TRUNK_MESSAGES_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedTrunkMessages>>> = OnceLock::new();
+
+fn trunk_messages_cache() -> &'static Mutex<HashMap<PathBuf, CachedTrunkMessages>> {
+    TRUNK_MESSAGES_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            use fleetd_infra::heap::Reading;
+            let r = Reading::new(
+                "tasks.vcs.trunk_messages",
+                "vcs.rs:TRUNK_MESSAGES_CACHE",
+                "incremental trunk land/revert message index per repository",
+            )
+            .bound(TRUNK_MESSAGES_CAP);
+            let Some(held) = TRUNK_MESSAGES_CACHE.get() else {
+                return Some(vec![r.entries(0).bytes(0)]);
+            };
+            Some(vec![r.read(held, |r, map| {
+                let bytes: usize = map.iter().map(|(k, v)| {
+                    k.as_os_str().len() + v.ground.len() + v.messages.approx_bytes() + 128
+                }).sum();
+                r.entries(map.len()).bytes(bytes as u64)
+            })])
+        });
+        Mutex::new(HashMap::new())
+    })
+}
+
+fn store_trunk_messages(common: &Path, ground: String, messages: Messages) {
+    let mut guard = trunk_messages_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if !guard.contains_key(common) && guard.len() >= TRUNK_MESSAGES_CAP {
+        if let Some(oldest) = guard.iter().min_by_key(|(_, v)| v.touched).map(|(k, _)| k.clone()) {
+            guard.remove(&oldest);
+        }
+    }
+    guard.insert(common.to_path_buf(), CachedTrunkMessages { ground, messages, touched: Instant::now() });
+}
+
+type MessageMaps = (HashMap<String, Vec<String>>, HashMap<String, Vec<String>>);
+
+fn parse_trunk_messages(out: &str) -> Option<MessageMaps> {
+    let mut lands: HashMap<String, Vec<String>> = HashMap::new();
+    let mut reverts: HashMap<String, Vec<String>> = HashMap::new();
+    for record in out.split('\x1e') {
+        let record = record.trim_matches('\n');
+        if record.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = record.splitn(3, '\0').collect();
+        if parts.len() != 3 || parts[0].len() != 40 || !full_sha(parts[0]) {
+            return None;
+        }
+        let sha = parts[0].to_owned();
+        if let Some(tip) = land_subject(parts[1]) {
+            let have = lands.entry(tip).or_default();
+            if !have.contains(&sha) {
+                have.push(sha.clone());
+            }
+        }
+        let mut seen = BTreeSet::new();
+        let mut rest = parts[2];
+        while let Some(at) = rest.find("This reverts commit ") {
+            rest = &rest[at + "This reverts commit ".len()..];
+            let cand: String = rest.chars().take(40).collect();
+            if cand.len() == 40 && full_sha(&cand) && seen.insert(cand.clone()) {
+                reverts.entry(cand).or_default().push(sha.clone());
+            }
+        }
+    }
+    Some((lands, reverts))
+}
+
+fn prepend_index(target: &mut HashMap<String, Vec<String>>, delta: HashMap<String, Vec<String>>) {
+    for (key, mut fresh) in delta {
+        let existing = target.entry(key).or_default();
+        for sha in existing.drain(..) {
+            if !fresh.contains(&sha) {
+                fresh.push(sha);
+            }
+        }
+        *existing = fresh;
+    }
 }
 
 impl<'a> Repo<'a> {
@@ -591,20 +694,14 @@ impl<'a> Repo<'a> {
 
     fn render_patch_ids(&mut self, commits: &[&str], mode: &str) -> Option<HashMap<String, String>> {
         let args = [&trunkgain::PATCHES[..], &["--pretty=format:commit %H"], commits].concat();
-        self.kept.started += 1;
-        let diff = self.git.call(&self.root, &args, How { raw: true, read: true, ..How::default() });
-        if !diff.ok() {
-            self.unread = true;
-            return None;
-        }
-        if diff.out.is_empty() {
-            return Some(HashMap::new());
-        }
-        self.kept.started += 1;
-        let ids = self.git.call(&self.root, &["patch-id", mode], How { stdin: Some(diff.out.as_bytes()), read: true, ..How::default() });
+        self.kept.started += 2;
+        let ids = self.git.pipe_read(&self.root, &args, &["patch-id", mode]);
         if !ids.ok() {
             self.unread = true;
             return None;
+        }
+        if ids.out.is_empty() {
+            return Some(HashMap::new());
         }
         trunkgain::patch_ids(&ids.out)
     }
@@ -791,41 +888,64 @@ impl<'a> Repo<'a> {
         if self.messages.as_ref().is_some_and(|m| m.trunk_sha == trunk_sha) {
             return Some(trunk_sha);
         }
+        let ground = self.kept.ground_name(&self.common);
+        if let Some(ref g) = ground {
+            let cached = trunk_messages_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(&self.common)
+                .filter(|c| c.ground == *g)
+                .map(|c| {
+                    c.touched = Instant::now();
+                    c.messages.clone()
+                });
+            if let Some(mut prev) = cached {
+                if prev.trunk_sha == trunk_sha {
+                    self.messages = Some(prev);
+                    return Some(trunk_sha);
+                }
+                let is_anc = self.kept.run_fixed(
+                    self.git,
+                    &self.common,
+                    &self.root,
+                    &["merge-base", "--is-ancestor", "--end-of-options", &prev.trunk_sha, &trunk_sha],
+                    How { read: true, ..How::default() },
+                );
+                if is_anc.code == 0 {
+                    let range = format!("{}..{trunk_sha}", prev.trunk_sha);
+                    let walked = self.kept.run_fixed(
+                        self.walk_git,
+                        &self.common,
+                        &self.root,
+                        &["log", "--format=%H%x00%s%x00%B%x1e", "--grep=^land ", "--grep=This reverts commit ", &range],
+                        How { read: true, raw: true, ..How::default() },
+                    );
+                    if !walked.ok() {
+                        self.unread = true;
+                        return None;
+                    }
+                    let (delta_lands, delta_reverts) = parse_trunk_messages(&walked.out)?;
+                    prepend_index(&mut prev.lands, delta_lands);
+                    prepend_index(&mut prev.reverts, delta_reverts);
+                    prev.trunk_sha = trunk_sha.clone();
+                    store_trunk_messages(&self.common, g.clone(), prev.clone());
+                    self.messages = Some(prev);
+                    return Some(trunk_sha);
+                }
+            }
+        }
         let (common, git, root) = (&self.common, self.walk_git, self.root.clone());
         let walked = self.kept.run_fixed(git, common, &root, &["log", "--format=%H%x00%s%x00%B%x1e", "--grep=^land ", "--grep=This reverts commit ", &trunk_sha], How { read: true, raw: true, ..How::default() });
         if !walked.ok() {
             self.unread = true;
             return None;
         }
-        let mut lands: HashMap<String, Vec<String>> = HashMap::new();
-        let mut reverts: HashMap<String, Vec<String>> = HashMap::new();
-        for record in walked.out.split('\x1e') {
-            let record = record.trim_matches('\n');
-            if record.is_empty() {
-                continue;
-            }
-            let parts: Vec<&str> = record.splitn(3, '\0').collect();
-            if parts.len() != 3 || parts[0].len() != 40 || !full_sha(parts[0]) {
-                return None;
-            }
-            let sha = parts[0].to_owned();
-            if let Some(tip) = land_subject(parts[1]) {
-                let have = lands.entry(tip).or_default();
-                if !have.contains(&sha) {
-                    have.push(sha.clone());
-                }
-            }
-            let mut seen = BTreeSet::new();
-            let mut rest = parts[2];
-            while let Some(at) = rest.find("This reverts commit ") {
-                rest = &rest[at + "This reverts commit ".len()..];
-                let cand: String = rest.chars().take(40).collect();
-                if cand.len() == 40 && full_sha(&cand) && seen.insert(cand.clone()) {
-                    reverts.entry(cand).or_default().push(sha.clone());
-                }
-            }
+        let (lands, reverts) = parse_trunk_messages(&walked.out)?;
+        let built = Messages { trunk_sha: trunk_sha.clone(), lands, reverts };
+        if let Some(g) = ground {
+            store_trunk_messages(&self.common, g, built.clone());
         }
-        self.messages = Some(Messages { trunk_sha: trunk_sha.clone(), lands, reverts });
+        self.messages = Some(built);
         Some(trunk_sha)
     }
 
@@ -1595,5 +1715,85 @@ mod hardening_w2_tests {
         assert_eq!(blind["l0"].0, LANE_UNLANDED, "the shim hid the land: {blind:?}");
         let (said, _) = board.judge(&mut kept);
         assert_eq!((said["l0"].0, said["l1"].0), (LANE_LANDED, LANE_UNLANDED), "{said:?}");
+    }
+
+    /// danger: false-green: measures thread-self rchar around render_patch_ids over 8x~240KB diffs so reading git log -p into fleetd fails.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn render_patch_ids_streams_diff_directly_into_patch_id_without_reading_it_into_fleetd() {
+        let board = Board::new("patch-pipe", 1);
+        let shas: Vec<String> = board.git(&["rev-list", "--max-count=8", "main"]).lines().map(str::to_owned).collect();
+        let refs: Vec<&str> = shas.iter().map(String::as_str).collect();
+        let mut kept = Board::kept();
+        let git = Git { timeout: Duration::from_secs(60) };
+        let caps = Caps { sequence: 64, twin_window: 1000, cherry: 1000 };
+        let mut repo = Repo::new(&mut kept, &git, &git, board.dir.clone(), board.dir.join(".git"), caps, 10_000);
+        let rchar = || {
+            std::fs::read_to_string("/proc/thread-self/io")
+                .unwrap()
+                .lines()
+                .find_map(|l| l.strip_prefix("rchar:")?.trim().parse::<u64>().ok())
+                .unwrap()
+        };
+        let before = rchar();
+        let ids = repo.render_patch_ids(&refs, "--stable").expect("render_patch_ids");
+        let delta = rchar().saturating_sub(before);
+        assert_eq!(ids.len(), 8, "all 8 non-empty commits must get patch-ids: {ids:?}");
+        assert!(ids.values().all(|id| full_sha(id)), "every patch-id must be a 40-hex hash: {ids:?}");
+        assert!(delta < 256 * 1024, "render_patch_ids read {delta} B into fleetd thread rchar (expected < 256 KiB kernel-piped)");
+    }
+
+    /// danger: stuck: advancing trunk by one commit must walk only prev..new instead of re-reading the entire trunk land history.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn trunk_messages_walks_incrementally_after_trunk_advance() {
+        let board = Board::new("trunk-inc", 1);
+        let pad = "body-line-padding-for-realistic-land-commit-message ".repeat(24);
+        let mut first_tip = String::new();
+        for i in 0..80u32 {
+            let tip = format!("{i:040x}");
+            if i == 0 {
+                first_tip = tip.clone();
+            }
+            std::fs::write(board.dir.join("hist.txt"), format!("step {i}\n")).unwrap();
+            board.git(&["add", "hist.txt"]);
+            board.git(&["commit", "-q", "-m", &format!("land lane/item-{i}: tip {tip} composed onto trunk deadbeef\n\n{pad}")]);
+        }
+        let trunk1 = board.git(&["rev-parse", "main"]);
+        let git = Git { timeout: Duration::from_secs(60) };
+        let caps = Caps { sequence: 64, twin_window: 1000, cherry: 1000 };
+        {
+            let mut kept = Board::kept();
+            let mut repo = Repo::new(&mut kept, &git, &git, board.dir.clone(), board.dir.join(".git"), caps, 10_000);
+            let got = repo.land_commits(&first_tip, &trunk1, true).expect("warm land_commits");
+            assert_eq!(got.len(), 1);
+        }
+
+        // Advance trunk by 1 commit and query from a fresh Repo (simulating a subsequent work.release call).
+        let new_tip = "f".repeat(40);
+        std::fs::write(board.dir.join("hist.txt"), "step final\n").unwrap();
+        board.git(&["add", "hist.txt"]);
+        board.git(&["commit", "-q", "-m", &format!("land lane/item-final: tip {new_tip} composed onto trunk deadbeef\n\n{pad}")]);
+        let trunk2 = board.git(&["rev-parse", "main"]);
+
+        let rchar = || {
+            std::fs::read_to_string("/proc/thread-self/io")
+                .unwrap()
+                .lines()
+                .find_map(|l| l.strip_prefix("rchar:")?.trim().parse::<u64>().ok())
+                .unwrap()
+        };
+        let mut kept2 = Board::kept();
+        let mut repo2 = Repo::new(&mut kept2, &git, &git, board.dir.clone(), board.dir.join(".git"), caps, 10_000);
+        let r0 = rchar();
+        let got_new = repo2.land_commits(&new_tip, &trunk2, true).expect("new tip land_commits");
+        let got_old = repo2.land_commits(&first_tip, &trunk2, true).expect("old tip land_commits");
+        let delta = rchar().saturating_sub(r0);
+        assert_eq!(got_new.len(), 1, "new land commit must be indexed");
+        assert_eq!(got_old.len(), 1, "historical land commit must stay indexed after incremental advance");
+        assert!(
+            delta < 20_000,
+            "incremental trunk advance read {delta} B (expected < 20 KiB instead of ~100 KiB full trunk walk)"
+        );
     }
 }

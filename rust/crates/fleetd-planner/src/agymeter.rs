@@ -1326,6 +1326,8 @@ pub struct Pass {
     /// Optional Orca CLI exec seam (bound by the live front via [`Pass::with_orca`]); when present under
     /// `autoswitch.agy_source = "auto"`, Orca accounts are discovered automatically with legacy fallback.
     orca: Option<Exec>,
+    /// Said once per start that agy is not installed.
+    told_off: std::sync::atomic::AtomicBool,
 }
 
 /// Both meter and switch obey explicit legacy, even if the configured Orca list was retained for later.
@@ -1342,7 +1344,7 @@ pub(crate) fn orca_config(s: &Settings, can_discover: bool) -> Option<(Vec<Strin
 
 impl Pass {
     pub fn new(root: &Path, exec: Exec) -> Pass {
-        Pass { root: root.to_path_buf(), exec, orca: None }
+        Pass { root: root.to_path_buf(), exec, orca: None, told_off: Default::default() }
     }
 
     /// Bind an Orca CLI exec seam for automatic Orca account discovery (`autoswitch.agy_source = "auto"`).
@@ -1396,6 +1398,17 @@ impl Pass {
         let seen: BTreeMap<String, Result<Value, String>> = accts.iter()
             .map(|a| (a.name.clone(), agy::usage_doc(&*self.exec, &accts, a, &binary, timeout)))
             .collect();
+        // No program, none named by a setting, and no record ever written: the meter has no subject here, so it is off.
+        // A record on file means it was read here once, and a program gone since then is recorded as UNKNOWN.
+        let not_installed = seen.values().all(|r| matches!(r, Err(why) if why.contains("did not run (No such file or directory")));
+        if not_installed
+            && !s.overridden("autoswitch.agy_accounts")
+            && !s.overridden("autoswitch.agy_binary")
+            && matches!(load(&self.root, &s), Ok(None))
+        {
+            let first = !self.told_off.swap(true, std::sync::atomic::Ordering::Relaxed);
+            return Ok(first.then(|| format!("{binary} is not installed: the agy usage meter is off")).into_iter().collect());
+        }
         self.write_and_summarize(&s, record(&s, &accts, &seen, now), now)
     }
 }
@@ -1419,6 +1432,26 @@ impl Body for Pass {
 #[cfg(test)]
 mod hardening_w2_tests {
     use super::*;
+
+    #[test]
+    fn an_absent_agy_is_off_said_once_and_one_that_was_read_stays_on_record() {
+        let dir = std::env::temp_dir().join(format!("g5-agymeter-off-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let gone: Exec = Arc::new(|argv: &[String], env: &[(String, String)], _: &Path, t: f64| {
+            exec_bounded(&["/nonexistent-agy-bin".to_owned(), argv[1].clone()], env, &std::env::temp_dir(), t)
+        });
+        let pass = Pass::new(&dir, gone);
+        let s = Settings::load(&dir).unwrap();
+        assert_eq!(pass.tick(1.0).unwrap().len(), 1);
+        assert!(pass.tick(2.0).unwrap().is_empty(), "said once");
+        assert!(!record_path(&dir, &s).exists(), "an absent program writes no record");
+
+        crate::orcaread::write_record(&record_path(&dir, &s), &json!({"v": RECORD_V, "at": 0.0, "accounts": []})).unwrap();
+        let said = pass.tick(3.0).unwrap();
+        assert!(said.iter().any(|l| l.contains("UNKNOWN") && l.contains("did not run")), "{said:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn exec_bounded_does_not_panic_on_non_finite_or_huge_timeout() {

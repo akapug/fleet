@@ -16,12 +16,11 @@
 
 use crate::argv::{parse_release_argv, ParsedReleaseCommand};
 use crate::door::GcMode;
-use crate::follow::{FollowAction, NightlyAction};
+use crate::follow::FollowAction;
 use crate::probes::{
-    count_active_call_scopes, probe_handover_once, probe_handover_preconditions,
+    count_active_call_scopes,
     run_pre_flip_gates, scan_proc_snapshot, LinuxUnitInspector,
 };
-use crate::units::UnitPathInput;
 use crate::{dispatch, CommandOutput, DoorCommand, ReleaseError, ReleaseSettings, RouteCommand};
 use fleetd_infra::argv::{self, Arity, FlagSpec, Grammar, NextValue, Positionals, Repeat, Terminator, UnknownOption, ValueForm};
 use fleetd_infra::duty::{Call, CliAnswer, Duty, Refusal, Writes, WORDS_OP};
@@ -282,12 +281,9 @@ pub fn serve_release_argv_as(settings: &ReleaseSettings, words: &[String], now_s
                 None => serve_export_tree(global, sha, repo, to, check || dry_run, names_file, needles_file, pull_label, as_json, now_secs),
             }
         }
-        ParsedReleaseCommand::NightlyStatus(opts) => {
-            crate::nightly::serve_nightly_status(settings, &opts, now_secs)
-        }
-        ParsedReleaseCommand::NightlyRun(opts) => {
-            crate::nightly::serve_nightly_run(settings, &opts, now_secs)
-        }
+        // The export it makes outlives the front's handler: only the unit's own process runs it.
+        ParsedReleaseCommand::Daily if settings.harm1_launch.is_none() => CliAnswer::refuse(1, "fab release daily runs in its unit: fleetd tick release daily".to_owned()),
+        ParsedReleaseCommand::Daily => crate::daily::serve(settings, now_secs),
         other => match execute_parsed_release(settings, other, now_secs) {
             Ok(out) => output_to_cli_answer(out, as_json),
             Err(err) => error_to_cli_answer(&err),
@@ -461,8 +457,8 @@ fn export_onto_inner(repo: &Path, tip: &str, onto: &str, names: &Path, needles: 
         (run(&base)?, run(&merged)?)
     } else {
         let (rb, rm) = std::thread::scope(|s| {
-            let base_run = s.spawn(|| run(&base));
-            let merged_run = s.spawn(|| run(&merged));
+            let base_run = s.spawn(|| fleetd_infra::dutyio::fold("release-export", || run(&base)));
+            let merged_run = s.spawn(|| fleetd_infra::dutyio::fold("release-export", || run(&merged)));
             let joined = |h: std::thread::ScopedJoinHandle<'_, Result<crate::export::ExportOutcome, String>>| match h.join() {
                 Ok(r) => r,
                 Err(e) => std::panic::resume_unwind(e),
@@ -517,57 +513,14 @@ fn execute_parsed_release(
     let inspector = LinuxUnitInspector::default();
     let route = match parsed {
         ParsedReleaseCommand::FollowStatus => RouteCommand::FabReleaseFollow(FollowAction::Status),
-        ParsedReleaseCommand::FollowRun { timer, front_down } => {
-            let scope = crate::units::effective_estate_scope(crate::door::Channel::Prod, settings.door.estate_scope.as_deref()).ok().flatten();
-            let front_unit = crate::units::scoped_unit_name(scope.as_deref(), &settings.follow.front_unit).unwrap_or_else(|_| settings.follow.front_unit.clone());
-            let preconditions = probe_handover_preconditions(
-                estate,
-                &front_unit,
-                &settings.follow,
-                &inspector,
-            )
-            .ok();
-            let probes = preconditions
-                .as_ref()
-                .and_then(|p| p.active_main_pid)
-                .map(|pid| {
-                    vec![probe_handover_once(
-                        estate,
-                        Path::new("/proc"),
-                        pid,
-                        0,
-                        &settings.follow,
-                    )]
-                })
-                .unwrap_or_default();
-            RouteCommand::FabReleaseFollow(FollowAction::Run {
-                timer,
-                front_down,
-                preconditions,
-                probes,
-            })
-        }
         ParsedReleaseCommand::FollowBreakGlass(req) => {
             RouteCommand::FabReleaseFollow(FollowAction::BreakGlass(req))
         }
         ParsedReleaseCommand::FollowHandRollback { target_sha, actor, reason } => {
             RouteCommand::FabReleaseFollow(FollowAction::HandRollback { target_sha, actor, reason })
         }
-        ParsedReleaseCommand::NightlyStatus(_) => {
-            RouteCommand::FabReleaseNightly(NightlyAction::Status)
-        }
-        ParsedReleaseCommand::NightlyRun(opts) => {
-            RouteCommand::FabReleaseNightly(NightlyAction::Run {
-                dry_run: opts.dry_run,
-            })
-        }
-        ParsedReleaseCommand::NightlyInstallTimer { .. } => {
-            RouteCommand::FabReleaseNightly(NightlyAction::InstallTimer {
-                path_input: UnitPathInput::installing_user(),
-            })
-        }
         ParsedReleaseCommand::ExportFollowStatus | ParsedReleaseCommand::ExportFollowRun { .. } | ParsedReleaseCommand::ExportTree { .. }
-        | ParsedReleaseCommand::ExportNameCounts { .. } => {
+        | ParsedReleaseCommand::ExportNameCounts { .. } | ParsedReleaseCommand::Daily => {
             return Err(ReleaseError::Usage("handled directly by serve_release_argv".to_owned()));
         }
         ParsedReleaseCommand::DoorStatus { channel } => RouteCommand::Door(match channel {

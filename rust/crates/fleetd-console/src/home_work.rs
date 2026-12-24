@@ -108,6 +108,20 @@ pub(crate) fn gate_open(rows: &[Value], settings: &ConsoleSettings) -> u64 {
     total
 }
 
+/// The rows the Work page counts: `fab task list`'s own answer where the front binds it, which reads a row nobody has
+/// spoken for as abandoned; else the task record.
+fn work_rows(tasks: Option<&TaskRows>, live: &LiveSources) -> Result<Vec<Value>, String> {
+    match live.op.as_ref() {
+        Some(op) => crate::live::tasks(op).map(|(rows, _)| rows),
+        None => task_rows(tasks),
+    }
+}
+
+/// How many of these rows are being worked on: THE one count, on Home and on Work.
+pub(crate) fn being_worked_on(rows: &[Value]) -> usize {
+    rows.iter().filter(|r| task_stage(r) == "building").count()
+}
+
 /// The task rows, read once: Ok(rows as the board draws them) or Err(why).
 pub(crate) fn task_rows(tasks: Option<&TaskRows>) -> Result<Vec<Value>, String> {
     let read = tasks.ok_or_else(|| TASKS_NOT_BOUND.to_owned())?;
@@ -158,7 +172,7 @@ fn seat_bucket(global: &Path, row: &Value, now: f64) -> Option<&'static str> {
         state => state.to_owned(),
     };
     let state = said.as_str();
-    if SEATS_UP.contains(&state) || answers(row) || fleetd_seats::wake::rest::says_answers(state) { Some("working") }
+    if SEATS_UP.contains(&state) || answers(row) || fleetd_seats::wake::rest::says_answers(state) { Some("up") }
     else if SEATS_RESTING.contains(&state) || state == "RESTING" { Some("resting") }
     else if state == fleetd_seats::state::CRASHED { Some("down") }
     else if state == fleetd_seats::state::CUT_OFF { Some("cut_off") }
@@ -172,7 +186,7 @@ fn seats_fact(global: &Path, seats: &PageData) -> (Value, Value, Value) {
         return (json!({"state": "unknown", "why": why}), Value::Null, Value::Null);
     };
     let mut counts = Map::new();
-    for key in ["working", "down", "resting", "not_read", "cut_off"] { counts.insert(key.into(), json!(0)); }
+    for key in ["up", "down", "resting", "not_read", "cut_off"] { counts.insert(key.into(), json!(0)); }
     let now = now_s() as f64;
     for row in rows {
         if let Some(b) = seat_bucket(global, row, now) {
@@ -182,6 +196,9 @@ fn seats_fact(global: &Path, seats: &PageData) -> (Value, Value, Value) {
     }
     let cut_off: Vec<&str> = rows.iter().filter(|r| seat_bucket(global, r, now) == Some("cut_off")).map(|r| str_of(r, "seat")).collect();
     counts.insert("cut_off_seats".into(), json!(cut_off));
+    // Working as the Agents page says it, apart from those that only listen.
+    let working = rows.iter().filter(|r| crate::pages_people_trace::says_working(&crate::pages_people_trace::state_of(r))).count();
+    counts.insert("working".into(), json!(working));
     counts.insert("state".into(), json!("ok"));
     counts.insert("total".into(), json!(rows.iter().filter(|r| str_of(r, "state") != "Retired").count()));
     let pick = |r: &Value| json!({"seat": str_of(r, "seat"), "state": str_of(r, "state"), "reason": str_of(r, "reason")});
@@ -207,9 +224,9 @@ fn mood_counts(counts: &Value) -> String {
     fleetd_seats::mood::LEVELS.iter().map(|(lvl, _, face)| format!("{face} {}", n(&counts[lvl.to_string()]))).collect::<Vec<_>>().join(" ")
 }
 
-fn on_you_fact(decisions: Option<&DecisionStore>) -> Value {
+fn on_you_fact(decisions: Option<&DecisionStore>, settings: &ConsoleSettings) -> Value {
     let Some(store) = decisions else { return json!({"state": "unknown", "why": "the owner's queues are not bound to this console"}) };
-    store.read_on_you_tile()
+    store.read_on_you_tile(settings)
 }
 
 fn chat_fact(chat: Option<&ChatPage>, settings: &ConsoleSettings) -> Value {
@@ -218,43 +235,15 @@ fn chat_fact(chat: Option<&ChatPage>, settings: &ConsoleSettings) -> Value {
     json!({"state": "ok", "rooms": data["rooms"], "rows": data["rows"], "not_indexed": data["not_indexed"], "newest": data["newest"]})
 }
 
-/// fleetd's own health as Home says it: its status and reasons, or why it was not measured.
+/// Whether fleetd's own health was measured; what is wrong with it is counted beside this (read_home).
 pub(crate) fn health_fact(health: &PageData) -> Value {
-    let reasons: Vec<&str> = health.facts.get("reasons").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
     match health.facts.get("status").and_then(Value::as_str) {
-        // The parts are one word each, so they stay for a reader who is not signed in: the reasons themselves are hidden
-        // from that reader (signed.rs), and Home then said "no reason given" over a reading that had one.
-        Some(status @ ("ok" | "degraded")) => json!({"state": "ok", "status": status, "reasons": reasons, "parts": reasons.iter().map(|r| health_part(r)).collect::<Vec<_>>()}),
-        _ => unknown_fact(reasons.first().copied().or_else(|| health.sources.first().and_then(|s| s.why.as_deref())).unwrap_or("fleetd's health was not measured")),
+        Some(status @ ("ok" | "degraded")) => json!({"state": "ok", "status": status}),
+        _ => {
+            let reason = health.facts.get("reasons").and_then(|r| r[0].as_str());
+            unknown_fact(reason.or_else(|| health.sources.first().and_then(|s| s.why.as_deref())).unwrap_or("fleetd's health was not measured"))
+        }
     }
-}
-
-/// Which part of fleet a reason of health.rs is about, in one word.
-fn health_part(reason: &str) -> &'static str {
-    if reason.starts_with("hook p95") { "hooks" }
-    else if reason.starts_with("chat page p95") { "chat" }
-    else if reason.starts_with("unanswered calls") { "calls" }
-    else if reason.contains("Orca daemon") { "orca" }
-    else { "other" }
-}
-
-/// What a degraded part means, for somebody who does not run fleet.
-fn health_words(part: Option<&str>) -> &'static str {
-    match part {
-        Some("hooks") => "Fleet is slow to answer its agents",
-        Some("chat") => "The chat page is slow to open",
-        Some("calls") => "Some requests to fleet got no answer",
-        Some("orca") => "Some agents run on an outdated helper program",
-        Some(_) => "One part of fleet has a fault; the agents see it too",
-        None => "One part of fleet is slow; the agents see it too",
-    }
-}
-
-/// Whether the seats could take work after a restart, and which signals say no (seats_readiness.rs).
-fn readiness_fact(seats: &PageData) -> Value {
-    let Some(ready) = seats.facts.get("readiness") else { return Value::Null };
-    let red: Vec<&str> = ready["signals"].as_array().into_iter().flatten().filter(|s| s["state"] == "RED").map(|s| str_of(s, "signal")).collect();
-    json!({"verdict": ready["verdict"], "red": red})
 }
 
 /// The owner's asks (and `waits:owner` rows) past their date, out of every open task row.
@@ -391,7 +380,7 @@ fn supply_counts(d: &Value) -> Value {
 fn work_counts(rows: &[Value], settings: &ConsoleSettings) -> Value {
     let own = own_projects_only(rows);
     let current = rows.iter().filter(|r| (own || current_ledger(r)) && str_of(r, "priority") != "P3").count();
-    let doing = rows.iter().filter(|r| task_stage(r) == "building").count();
+    let doing = being_worked_on(rows);
     json!({"state": "ok", "open": rows.len(), "doing": doing, "gate": gate_open(rows, settings), "current": current})
 }
 
@@ -410,6 +399,7 @@ pub(crate) fn read_home(
     tasks: Option<&TaskRows>, live: &LiveSources,
     cache: Option<&Arc<crate::cache::PageCache>>,
     refill: Option<&crate::http::SeatsRefill<'_>>,
+    mut front: PageData,
 ) -> PageData {
     let mut facts = Map::new();
     facts.insert("release".into(), release_fact());
@@ -417,7 +407,15 @@ pub(crate) fn read_home(
     let seat_data = crate::http::held_seats(cache, settings, store, seat_walk, child_census, roster_sources, refill);
     let (seats, down, not_read) = seats_fact(&store.global_dir(), &seat_data);
     facts.insert("seats".into(), seats);
-    facts.insert("readiness".into(), readiness_fact(&seat_data));
+    // Health's own count of the same front reading and the same seats (crate::health_page), taken before any word is
+    // hidden.
+    let mut health = health_fact(&front);
+    if seat_walk.is_some() || store.root().join("seats").is_dir() {
+        crate::health_page::attach_ops(store, &mut front, &seat_data);
+    }
+    let (wrong, dark) = crate::health_page::counts(&front);
+    (health["wrong"], health["dark"]) = (json!(wrong), json!(dark));
+    facts.insert("health".into(), health);
     facts.insert("mood".into(), mood_fact(&seat_data, store));
     facts.insert("down".into(), down);
     facts.insert("not_read".into(), not_read);
@@ -425,7 +423,7 @@ pub(crate) fn read_home(
     let held = cache.and_then(|c| c.get("work", settings.work_ttl_s)).map(|(held, _)| held);
     let read = match held.as_deref().and_then(held_rows) {
         Some(rows) => Ok(std::borrow::Cow::Borrowed(rows)),
-        None => task_rows(tasks).map(std::borrow::Cow::Owned),
+        None => work_rows(tasks, live).map(std::borrow::Cow::Owned),
     };
     facts.insert("asks_late".into(), read.as_ref().map_or_else(unknown_fact, |rows| asks_late_fact(rows, settings)));
     facts.insert("said_twice".into(), crate::said_twice::fact(store, settings, read.as_deref().ok().unwrap_or(&[])));
@@ -445,7 +443,7 @@ pub(crate) fn read_home(
 
 /// Home's tiles read on every draw, its held answer or not: the owner's queues, the room census and the next-reboot plan.
 fn fresh_tiles(store: &BackingStore, settings: &ConsoleSettings, chat: Option<&ChatPage>, decisions: Option<&DecisionStore>, facts: &mut Map<String, Value>) {
-    facts.insert("on_you".into(), on_you_fact(decisions));
+    facts.insert("on_you".into(), on_you_fact(decisions, settings));
     facts.insert("chat".into(), chat_fact(chat, settings));
     facts.insert("reboot".into(), reboot_fact(store));
 }
@@ -533,15 +531,24 @@ fn draw_now(f: &Map<String, Value>, settings: &ConsoleSettings, now: f64) -> Str
     let fact = |key: &str| f.get(key).unwrap_or(&Value::Null);
     let mut out = on_you_line(fact("on_you"), settings, now);
     let troubles = troubles(f);
-    let working = n(&fact("seats")["working"]);
-    // A signal nobody could read is no fault, and no clean bill either: the calm sentence says so.
-    let but = if fact("readiness")["verdict"] == "CAN'T TELL" { " <a href=\"/health\">Readiness could not be told.</a>" } else { "" };
-    out.push_str(&match (troubles.is_empty(), working) {
-        (false, _) => crate::look_home::headline("fleet-state", "For the agents, not for you:", "", true) + &crate::look_home::reasons(&troubles, REASONS_SHOWN),
-        (true, 0) => crate::look_home::headline("fleet-state", "Quiet.", &format!("No agent is working, and nothing here reads as wrong.{but}"), false),
-        (true, w) => crate::look_home::headline("fleet-state", "Working.", &format!("{w} agent{} up, and nothing here reads as wrong.{but}", plural(w)), false),
-    });
-
+    let up = n(&fact("seats")["up"]);
+    let health = fact("health");
+    // Health's count; "nothing is wrong" is said only over a count that read as zero.
+    let health_link = |words: String| format!("<a href=\"/health\">{words}</a>.");
+    let things = |k: u64, what: &str| format!("{k} thing{} {} {what}", plural(k), if k == 1 { "is" } else { "are" });
+    let verdict = match (health["wrong"].as_u64(), health["dark"].as_u64()) {
+        (Some(0), Some(0)) if troubles.is_empty() => "Nothing here reads as wrong.".to_owned(),
+        (Some(0), Some(0)) => String::new(),
+        (Some(0), Some(dark)) => health_link(things(dark, "not known")),
+        (Some(wrong), _) => health_link(things(wrong, "wrong")),
+        _ => health_link("Health was not read".to_owned()),
+    };
+    let age = read_age(fact("read_at"), now);
+    let age = age.strip_prefix("; ").map_or_else(String::new, |a| format!(" <small>{a}</small>"));
+    let (word, who) = if fact("seats")["state"] != "ok" { ("Not known.", "The agents were not read.".to_owned()) } else if up == 0 { ("Quiet.", "No agent is working.".to_owned()) } else { ("Working.", format!("{up} agent{} up.", plural(up))) };
+    let warn = !troubles.is_empty() || health["wrong"].as_u64() != Some(0);
+    out.push_str(&crate::look_home::headline("fleet-state", word, &format!("{who} {verdict}{age}"), warn));
+    out.push_str(&crate::look_home::reasons(&troubles, REASONS_SHOWN));
     out.push_str(&crate::said_twice::line(fact("said_twice")));
     out.push_str(&mood_line(fact("mood")));
 
@@ -549,7 +556,7 @@ fn draw_now(f: &Map<String, Value>, settings: &ConsoleSettings, now: f64) -> Str
     let mut tiles = opt_tile("/seats", "Agents up", fact("seats"), |s| {
         let down = n(&s["down"]);
         // The agents nobody read are listed on the Agents page.
-        (format!("{} working", n(&s["working"])), format!("{down} down{held}"), down > 0)
+        (format!("{} up", n(&s["up"])), format!("{} working, {down} down{held}", n(&s["working"])), down > 0)
     });
     tiles.push_str(&later_tile("/landed", "Landed in 24 h", fact("lands"), "no change has landed here yet", |l| {
         // The newest land was this old when it was read; it has aged since.
@@ -576,7 +583,8 @@ fn draw_now(f: &Map<String, Value>, settings: &ConsoleSettings, now: f64) -> Str
         let Some(main) = [&s["claude"], &s["shared"]].into_iter().find(|p| share(p).is_some()) else { return ("not read".into(), format!("no AI plan could be read{held}"), true) };
         let (left, name) = (share(main).unwrap_or(0.0), str_of(main, "name"));
         let low = share(&s["lowest"]).filter(|low| *low < left && str_of(&s["lowest"], "name") != name);
-        let also = low.map_or_else(|| "on the main AI plan".to_owned(), |low| format!("lowest: {} {low:.0}%", plan_name(str_of(&s["lowest"], "name"))));
+        let of = format!("of {}", plan_name(name));
+        let also = low.map_or_else(|| of.clone(), |low| format!("{of}; lowest: {} {low:.0}%", plan_name(str_of(&s["lowest"], "name"))));
         (format!("{left:.0}%"), format!("{also}{held}"), low.unwrap_or(left) < POOL_LOW_PCT)
     }));
     out + &crate::look_home::status_tiles(&tiles)
@@ -589,7 +597,8 @@ fn stopped_words(lands: &Value) -> Option<&str> {
 
 /// A pool's name as a person says it: "codex pool" is Codex.
 fn plan_name(pool: &str) -> String {
-    let name = pool.strip_suffix(" pool").unwrap_or(pool);
+    let short = crate::capacity_page::short_pool_name(pool);
+    let name = short.strip_suffix(" pool").unwrap_or(&short);
     let mut chars = name.chars();
     chars.next().map_or_else(String::new, |first| first.to_uppercase().chain(chars).collect())
 }
@@ -621,10 +630,13 @@ fn on_you_line(on_you: &Value, settings: &ConsoleSettings, now: f64) -> String {
     if on_you["state"] != "ok" {
         return crate::look_home::headline("needs-you", "On You was not read.", &format!("Something may be waiting for you. {}", link("Open On You")), true);
     }
-    let waiting = n(&on_you["decisions"]).saturating_add(n(&on_you["asks"]));
+    let waiting = n(&on_you["decisions"]).saturating_add(n(&on_you["asks"])).saturating_add(n(&on_you["panes"]));
+    if waiting == 0 && on_you["panes_unread"] == true {
+        return crate::look_home::headline("needs-you", "The agents' windows were not read.", &format!("A question may wait there. {}", link("Open On You")), true);
+    }
     if waiting == 0 {
         let vague = n(&on_you["vague_asks"]);
-        let rest = if vague == 0 { String::new() } else { format!("<a href=\"/on-you?tab=unclear\">{vague} unclear ask{}</a>", plural(vague)) };
+        let rest = if vague == 0 { String::new() } else { format!("<a href=\"/on-you?tab=unclear\">{}: {vague} ask{}</a>", crate::decisions::UNCLEAR, plural(vague)) };
         return crate::look_home::headline("needs-you", "Nothing needs you.", &rest, false);
     }
     let first = &on_you["first"];
@@ -647,20 +659,9 @@ fn troubles(f: &Map<String, Value>) -> Vec<String> {
         esc(&format!("{}{tail}", names[..names.len().min(3)].join(", ")))
     };
     let mut all = Vec::new();
-    let health = fact("health");
-    if health["status"] == "degraded" {
-        let (parts, reasons) = (listed(&health["parts"]), listed(&health["reasons"]));
-        let more = if parts.len() > 1 { format!(" (and {} more)", parts.len() - 1) } else { String::new() };
-        // The reading's own words, for whoever points at the line.
-        let why = if reasons.is_empty() { String::new() } else { format!(" title=\"{}\"", esc(&crate::look_home::clipped(&reasons.join("; "), 240))) };
-        all.push(format!("<a href=\"/health\"{why}>{}</a>{more}", health_words(parts.first().copied())));
-    }
     let down: Vec<&str> = fact("down").as_array().into_iter().flatten().filter(|r| !SEATS_RESTING.contains(&str_of(r, "state"))).map(|r| str_of(r, "seat")).collect();
     if !down.is_empty() {
         all.push(format!("<a href=\"/?tab=all\">{} agent{} down</a>: {}", down.len(), if down.len() == 1 { " is" } else { "s are" }, some(&down)));
-    }
-    if fact("readiness")["verdict"] == "NOT READY" {
-        all.push(format!("<a href=\"/health\">the fleet is not ready</a>: {}", some(&listed(&fact("readiness")["red"]))));
     }
     let cut_off = listed(&fact("seats")["cut_off_seats"]);
     if !cut_off.is_empty() {
@@ -682,7 +683,7 @@ fn troubles(f: &Map<String, Value>) -> Vec<String> {
 fn draw_all_tiles(data: &PageData, door: Option<&str>) -> String {
     let f = &data.facts;
     let mut tiles = String::new();
-    tiles.push_str(&opt_tile("/on-you", "On you", &f["on_you"], |o| { let (d, a) = (n(&o["decisions"]), n(&o["asks"])); let pl = |n: u64| if n == 1 { "" } else { "s" }; let vague = match n(&o["vague_asks"]) { 0 => String::new(), v => format!("; {v} other ask{}", pl(v)) }; ((d + a).to_string(), format!("{d} decision{}, {a} thing{} to do{vague}", pl(d), pl(a)), d + a > 0) }));
+    tiles.push_str(&opt_tile("/on-you", "On you", &f["on_you"], |o| { let (d, a) = (n(&o["decisions"]), n(&o["asks"])); let pl = |n: u64| if n == 1 { "" } else { "s" }; let vague = match n(&o["vague_asks"]) { 0 => String::new(), v => format!("; {v} other ask{}", pl(v)) }; let p = n(&o["panes"]); let asked = match p { 0 if o["panes_unread"] == true => "; the agents' windows were not read".to_owned(), 0 => String::new(), p => format!(", {p} question{} in agents' windows", pl(p)) }; ((d + a + p).to_string(), format!("{d} decision{}, {a} thing{} to do{asked}{vague}", pl(d), pl(a)), d + a + p > 0) }));
     tiles.push_str(&opt_tile("/work", "Work", &f["work"], |w| (n(&w["open"]).to_string(), format!("open tasks; {} on the current fleet ledger", n(&w["current"])), false)));
     let chat = &f["chat"];
     tiles.push_str(&if chat["state"] == "ok" {
@@ -698,7 +699,7 @@ fn draw_all_tiles(data: &PageData, door: Option<&str>) -> String {
     let seats = &f["seats"];
     tiles.push_str(&if seats["state"] == "ok" {
         let (down, resting, not_read) = (n(&seats["down"]), n(&seats["resting"]), n(&seats["not_read"]));
-        tile("/seats", "Agents at work", &format!("{} of {}", n(&seats["working"]), n(&seats["total"])),
+        tile("/seats", "Agents at work", &format!("{} of {}", n(&seats["up"]), n(&seats["total"])),
             &format!("working or listening, of the agents not retired; {down} down, {resting} resting, {not_read} not read"), down + resting + not_read > 0)
     } else { unread_tile("/seats", "Agents", seats) });
     tiles.push_str(&opt_tile("/health", "This console", &f["release"], |r| {
@@ -855,16 +856,17 @@ mod ledger_tests {
         let walk = CountingWalk(AtomicUsize::new(0));
 
         // 1. Cold read_home walks once and populates the "seats" cache key via held_seats.
-        let cold = read_home(&store, &settings, None, None, Some(&walk), None, None, None, &live, Some(&cache), None);
+        let front = || PageData::ready(Vec::new(), Map::new());
+        let cold = read_home(&store, &settings, None, None, Some(&walk), None, None, None, &live, Some(&cache), None, front());
         assert_eq!(cold.facts["seats"]["state"], "ok");
-        assert_eq!(cold.facts["seats"]["working"], 1);
+        assert_eq!(cold.facts["seats"]["up"], 1);
         assert_eq!(walk.0.load(Ordering::SeqCst), 1, "cold read_home should walk seats once");
         assert!(cache.get("seats", settings.seats_ttl_s).is_some(), "cold read_home should populate the held seats cache");
 
         // 2. Second read_home (e.g. stale-home refill inside console.seats_ttl_s) reuses held_seats with 0 walks.
-        let warm = read_home(&store, &settings, None, None, Some(&walk), None, None, None, &live, Some(&cache), None);
+        let warm = read_home(&store, &settings, None, None, Some(&walk), None, None, None, &live, Some(&cache), None, front());
         assert_eq!(warm.facts["seats"]["state"], "ok");
-        assert_eq!(warm.facts["seats"]["working"], 1);
+        assert_eq!(warm.facts["seats"]["up"], 1);
         assert_eq!(walk.0.load(Ordering::SeqCst), 1, "warm read_home inside seats_ttl_s must reuse held_seats and not re-walk");
 
         // 3. Pre-warmed held_seats entry from another page is served by read_home with 0 walks.
@@ -875,9 +877,9 @@ mod ledger_tests {
         assert_eq!(prewarmed_walk.0.load(Ordering::SeqCst), 1);
 
         let from_held = read_home(
-            &store, &settings, None, None, Some(&prewarmed_walk), None, None, None, &live, Some(&prewarmed_cache), None,
+            &store, &settings, None, None, Some(&prewarmed_walk), None, None, None, &live, Some(&prewarmed_cache), None, front(),
         );
-        assert_eq!(from_held.facts["seats"]["working"], 1);
+        assert_eq!(from_held.facts["seats"]["up"], 1);
         assert_eq!(
             prewarmed_walk.0.load(Ordering::SeqCst),
             1,

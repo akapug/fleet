@@ -2,10 +2,9 @@
 pub mod visibility;
 
 use crate::registry_read::{
-    apply_bindings, authority_record, checked_value, merge_in_place, name_is_malformed,
-    Resolutions, AUTHORED_FIELDS,
+    apply_bindings, authority_record, merge_in_place, name_is_malformed, Resolutions, AUTHORED_FIELDS,
 };
-use fleetd_infra::fs::{read_regular, replace_atomic, LockGuard, ReplaceOptions};
+use fleetd_infra::fs::{replace_atomic, LockGuard, ReplaceOptions};
 use fleetd_infra::pyjson::{self, PyJson};
 use fleetd_infra::time::UtcTimestamp;
 use std::io;
@@ -109,10 +108,6 @@ pub fn tick_main(
     (0, format!("fleet projects publish: {} project{s} published at {ts}\n", report.projects), notes)
 }
 
-fn empty_registry() -> PyJson {
-    PyJson::obj([("version", PyJson::int(1)), ("projects", PyJson::Object(Vec::new()))])
-}
-
 fn ensure_dir_0700(dir: &Path) -> Result<(), String> {
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(py_err)
 }
@@ -141,17 +136,9 @@ fn publish(projection: &Path, authored: &Path) -> Report {
     }
 }
 
-fn read_layer(path: &Path) -> Result<PyJson, String> {
-    let bytes = match read_regular(path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(empty_registry()),
-        Err(e) => return Err(py_err(e)),
-    };
-    let text = std::str::from_utf8(&bytes).map_err(|e| format!("UnicodeDecodeError: {e}"))?;
-    let doc = pyjson::loads_strict(text)
-        .ok_or_else(|| "ValueError: registry JSON is invalid or has duplicate keys".to_string())?;
-    checked_value(&doc).map_err(val_err)?;
-    Ok(doc)
+/// The strict layer read is shared (`registry_read::read_layer`), and its error names its own kind already.
+fn read_layer_strict(path: &Path) -> Result<PyJson, String> {
+    crate::registry_read::read_layer(path).map_err(|e| e.0)
 }
 
 fn projected_record(rec: &PyJson, prior: Option<&PyJson>) -> PyJson {
@@ -176,8 +163,8 @@ fn write_json(path: &Path, doc: &PyJson) -> Result<(), String> {
 }
 
 fn publish_locked(projection: &Path, authored: &Path) -> Result<(String, usize), String> {
-    let auth = read_layer(authored)?;
-    let mut reg = read_layer(projection)?;
+    let auth = read_layer_strict(authored)?;
+    let mut reg = read_layer_strict(projection)?;
     let mut auth_for_merge = auth.clone();
     let mut deps = Resolutions::default();
     merge_in_place(&mut reg, &mut auth_for_merge, &mut deps).map_err(val_err)?;

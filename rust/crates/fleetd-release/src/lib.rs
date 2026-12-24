@@ -22,11 +22,12 @@ pub mod release_follow_proof;
 pub mod release_follow_watch;
 mod gc_holds;
 pub mod pieces;
-pub mod nightly;
+pub mod daily;
 pub mod probes;
 pub mod releaselag;
 mod route_unit_install;
 pub mod route_units;
+pub(crate) mod source;
 pub mod units;
 
 pub use duty::{release_writes, serve_release_argv, ReleaseDuty};
@@ -379,7 +380,6 @@ pub enum DoorCommand {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum RouteCommand {
     FabReleaseFollow(follow::FollowAction),
-    FabReleaseNightly(follow::NightlyAction),
     Door(DoorCommand),
 }
 
@@ -392,9 +392,6 @@ pub fn dispatch(
     match command {
         RouteCommand::FabReleaseFollow(action) => {
             follow::run_follow_action(&settings.estate_root, action, settings, now_secs)
-        }
-        RouteCommand::FabReleaseNightly(action) => {
-            follow::run_nightly_action(&settings.estate_root, action, settings, now_secs)
         }
         RouteCommand::Door(door_cmd) => {
             door::run_door_command(&settings.estate_root, door_cmd, settings, now_secs)

@@ -13,8 +13,6 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-pub mod leftovers;
-
 
 #[derive(Clone, Debug, Default)]
 pub struct PromiseItem {
@@ -431,9 +429,27 @@ impl crate::clock::Body for RetroView {
 
 pub fn mount_retro(bones: &crate::Bones) -> Result<(), String> {
     let ledger = bones.state_root().join(".state").join("retro-complete.jsonl");
-    bones.remedy(RETRO_REMEDY, true, Box::new(|b: &crate::kernel::Breach| {
-        crate::kernel::Answer::Done(format!("breached unclosed; kept as duty on {} until verified sha touches {}", b.owner,
-            b.args["artifact"].as_str().filter(|a| !a.is_empty()).unwrap_or("original artifact")))
+    let tell_cell = bones.retro_tell_cell();
+    bones.remedy(RETRO_REMEDY, true, Box::new(move |b: &crate::kernel::Breach| {
+        let artifact = b.args["artifact"].as_str().filter(|a| !a.is_empty()).unwrap_or("original artifact");
+        let tell = crate::clock::hold(&tell_cell).clone();
+        if let Some(tell) = tell {
+            let owner = b.owner.trim();
+            if !owner.is_empty() && !owner.eq_ignore_ascii_case("unowned") {
+                let text = format!("[ACT] @{owner} {}: {} (Obligation {}; fleet q retro-complete)", b.id, b.why, b.id);
+                let key = format!("bones/{}", b.id);
+                return match tell(owner, &text, &key) {
+                    Ok(()) => crate::kernel::Answer::Done(format!(
+                        "paged @{owner}; kept as duty on {owner} until verified sha touches {artifact}"
+                    )),
+                    Err(why) => crate::kernel::Answer::Retry {
+                        why: format!("UNKNOWN (page undelivered: {why})"),
+                        after: std::time::Duration::from_secs(300),
+                    },
+                };
+            }
+        }
+        crate::kernel::Answer::Done(format!("breached unclosed; kept as duty on {} until verified sha touches {}", b.owner, artifact))
     }))?;
     let body = Box::new(RetroOpen { ledger: ledger.clone(), opener: bones.opener() });
     let doc = "each open retro-complete (as-prevent) row held as an obligation on its claimer".to_string();
@@ -1152,9 +1168,4 @@ pub fn discard_item(
         reading: "no sustained discard storm or long fstrim activating run".into(),
         bar,
     })
-}
-
-
-pub fn conflict_obligation_id(lane: &str, tip: &str, recipient: &str) -> String {
-    format!("resolve-conflict/{tip}@{recipient}/{lane}")
 }

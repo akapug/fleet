@@ -189,6 +189,39 @@ fn tail(text: &str) -> String {
 
 fn os(path: &[u8]) -> &Path { Path::new(OsStr::from_bytes(path)) }
 
+/// The one line a home that waits for its own seat's refresh carries: how far it stands behind, what holds it back, and the command that saves it on a branch and puts it on fresh main.
+pub(crate) fn waits_line(top: &Path, age: &str, short: &str, why: &str, more: &str) -> String {
+    format!("Your home {} is {age} behind {short} and was not moved under you: {why}.{more} At your next quiet moment run: fleet seat refresh (it saves everything on a branch, then puts your home on fresh main).", top.display())
+}
+
+/// One home left in state waits, read for its seat's telling: what it holds, and how far it stands behind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Waiting {
+    /// Every changed, deleted or untracked path that is not ignored: what a refresh would save.
+    pub files: usize,
+    /// Commits on the trunk the home does not hold; -1 when that did not read.
+    pub behind: i64,
+    /// The trunk it stands behind (`origin/main`).
+    pub short: String,
+    /// The home's repository root.
+    pub top: PathBuf,
+}
+
+pub(crate) fn waiting(settings: &Map<String, Value>, record: &Map<String, Value>, path: &Path, until: Instant) -> Result<Option<Waiting>, String> {
+    let limit = limit(settings, record);
+    if limit == 0 { return Ok(None); }
+    let git = Git { until };
+    let Ok(top) = git.word(path, &["rev-parse", "--show-toplevel"]) else { return Ok(None) };
+    let top = PathBuf::from(top);
+    let Ok(Some(known)) = trunk::start_from(&top, None) else { return Ok(None) };
+    // Local refs, as [`seattree::behind`] reads them: a trunk that cannot be fetched is no measure, and this read never fetches.
+    let behind = seattree::behind(&top).unwrap_or(-1);
+    if behind >= 0 && behind <= limit { return Ok(None); }
+    let found = changes(&git, &top)?;
+    if found.paths.is_empty() { return Ok(None); }
+    Ok(Some(Waiting { files: found.paths.len(), behind, short: known.short().to_owned(), top }))
+}
+
 /// The most commits behind the trunk a start of this record's home may be; 0 is off.
 fn limit(settings: &Map<String, Value>, record: &Map<String, Value>) -> i64 {
     let project = record.get("project").and_then(Value::as_str).unwrap_or("");
@@ -639,7 +672,12 @@ fn commits(git: &Git, was: &Was, room: &Path, steps: &[(&str, &str)], seat: &str
     }
 }
 
-fn plural(n: usize, what: &str) -> String { format!("{n} {what}{}", if n == 1 { "" } else { "s" }) }
+pub(crate) fn plural(n: usize, what: &str) -> String { format!("{n} {what}{}", if n == 1 { "" } else { "s" }) }
+
+/// Where a seat's own scratch already goes: the FAB_SCRATCH_DIR its start places for it (launch.workspace_fab_scratch,
+/// over `launch.workspace_root`, outside every home). Named so a home holding a note has somewhere to put it that no
+/// commit ever carries.
+const SCRATCH_PLACE: &str = "FAB_SCRATCH_DIR (what your start already places for you, outside every home)";
 
 /// Refreshes one home, or says why it stays. Never an error: a start goes on whatever this answers.
 pub(crate) fn refresh(a: &Ask<'_>) -> Said {
@@ -652,7 +690,7 @@ pub(crate) fn refresh(a: &Ask<'_>) -> Said {
     let top = PathBuf::from(top);
     let Ok(Some(known)) = trunk::start_from(&top, None) else { return Said::current(&format!("{} names no trunk (origin/main)", top.display())) };
     let (short, remote) = (known.short().to_owned(), known.remote().to_owned());
-    let mut seen = Seen { behind: -1, branch: None, since: String::new(), fetched: true };
+    let mut seen = Seen { behind: -1, branch: None, since: String::new(), fetched: true, files: 0, untracked: 0 };
     let mut saved = None;
     let home = Home { path, top: top.clone(), short: short.clone(), branch: known.branch().to_owned(), remote: remote.clone(), limit, own: Cell::new(0) };
     let done = act(a, &git, &home, &mut seen, &mut saved);
@@ -662,7 +700,15 @@ pub(crate) fn refresh(a: &Ask<'_>) -> Said {
     let least = if seen.fetched { "" } else { "at least " };
     let age = if seen.behind < 0 { "an unknown number of commits".to_owned() } else { format!("{least}{}", plural(usize::try_from(seen.behind).unwrap_or(0), "commit")) };
     let kept = saved.as_ref().map(|s: &Saved| format!(" What it holds is on local branch {} at {}, {}.", s.branch, &s.sha[..s.sha.len().min(12)], if s.pushed { format!("pushed to {remote}") } else { "NOT pushed".to_owned() })).unwrap_or_default();
-    let waits = |why: &str| format!("Your home {} is {age} behind {short} and was not moved under you: {why}. At your next quiet moment run: fleet seat refresh (it saves everything on a branch, then puts your home on fresh main).", top.display());
+    // A refresh is refused by the repository's own hooks when the home holds a scratch file no commit may carry (a private
+    // name in one): that refusal is right, and what it leaves behind is a home that stays old with nothing naming the way
+    // out. So the line names the scratch already there, and where the seat's own scratch goes, which is outside the home.
+    let scratch = || {
+        if seen.files == 0 { return String::new(); }
+        let what: String = if seen.untracked == 0 { "is tracked by git".to_owned() } else { format!("is changed, {} of them not tracked by git", plural(seen.untracked, "file")) };
+        format!(" {} of it {what}. A scratch file is a note, not work: a commit of one is refused by the repository's own hooks (a private name in it stays refused), and that leaves the home old with no snapshot to go on. Move {} to the scratch your start already gives you, {} which is outside every home, then run it again.", plural(seen.files, "changed file"), plural(seen.files, "file"), SCRATCH_PLACE)
+    };
+    let waits = |why: &str| waits_line(&top, &age, &short, why, &scratch());
     let (state, line, why) = match done {
         Ok(Done::Nothing(why)) => return Said::current(&why),
         Ok(Done::Would(what)) => return Said::current(&what),
@@ -682,7 +728,7 @@ pub(crate) fn refresh(a: &Ask<'_>) -> Said {
         Ok(Done::Held(why)) if seen.behind <= limit => (State::Held, String::new(), why),
         Ok(Done::Held(why)) => (State::Held, waits(&why), why),
         Ok(Done::Waits(why)) => (State::Waits, waits(&why), why),
-        Err(why) => (State::Kept, format!("Your home {} is {age} behind {short} and stays as it was, because {why}.{kept} Code you read there may be old: work in a room (fab work claim <lane>), and run fleet seat refresh once that is cleared.", top.display()), why),
+        Err(why) => (State::Kept, format!("Your home {} is {age} behind {short} and stays as it was, because {why}.{}{kept} Code you read there may be old: work in a room (fab work claim <lane>), and run fleet seat refresh once that is cleared.", top.display(), scratch()), why),
     };
     let row = json!({
         "seat": a.seat, "path": top.to_string_lossy(), "base": short, "behind": seen.behind, "branch": seen.branch,
@@ -694,7 +740,7 @@ pub(crate) fn refresh(a: &Ask<'_>) -> Said {
 }
 
 struct Home { path: PathBuf, top: PathBuf, short: String, branch: String, remote: String, limit: i64, own: Cell<usize> }
-struct Seen { behind: i64, branch: Option<String>, since: String, fetched: bool }
+struct Seen { behind: i64, branch: Option<String>, since: String, fetched: bool, files: usize, untracked: usize }
 enum Done { Nothing(String), Would(String), Waits(String), Held(String), Open, Moved(String), Forwarded(String) }
 
 fn act(a: &Ask<'_>, git: &Git, h: &Home, seen: &mut Seen, saved: &mut Option<Saved>) -> Result<Done, String> {
@@ -729,6 +775,8 @@ fn act(a: &Ask<'_>, git: &Git, h: &Home, seen: &mut Seen, saved: &mut Option<Sav
     if home.as_deref() != Some(h.path.as_path()) || h.path != top { return Err(format!("it is not the registered home of {}", a.seat)); }
     if let Some(why) = held(git, top, &git_dir)? { return Err(why); }
     let found = changes(git, top)?;
+    // Held on the Seen so the line a refused refresh says can count them after the home is left as it was.
+    (seen.files, seen.untracked) = (found.paths.len(), found.untracked.len());
     if a.when == When::Asked && seen.behind == 0 && found.paths.is_empty() && seen.branch.is_none() && head == target { return Ok(Done::Nothing(near)); }
     // Git's count is wrong for a home whose commit is dated after the trunk's; the commit both share is not.
     let outside: usize = if seen.since == head { 0 } else { git.word(top, &["rev-list", "--count", &format!("{target}..HEAD")])?.parse().map_err(|_| "its own commits did not count")? };

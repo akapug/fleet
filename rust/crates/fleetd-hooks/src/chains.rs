@@ -14,6 +14,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use fleetd_infra::time::UtcTimestamp;
+use fleetd_seats::seathooks::DEVIN_SPAWN;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
@@ -39,7 +40,7 @@ use crate::hosted::{
     DEFAULT_REFUSAL_MAX_CHARS,
 };
 use crate::inject::{
-    budget_marker, compose_turn_budget, render_subagent_start, BudgetLane, InjectConfig,
+    budget_marker, compose_turn_budget, jit_alarm, render_subagent_start, BudgetLane, InjectConfig,
     RankedItem, SubagentStartRequest,
 };
 use crate::pinned::{
@@ -716,15 +717,24 @@ impl ProductionRuleHost {
         let scalars = Scalars::of_call(call);
         let normalized_tool = normalized_tool_for(event, call.payload());
 
+        // A Devin helper writes no record the take could settle by, so the result of the call that started it frees the take:
+        // from there the CLI's store counts the helper.
+        if event == Event::PostToolUse && normalized_tool == Some(DEVIN_SPAWN) {
+            if let Some(id) = call.payload().get("tool_use_id").and_then(Value::as_str) {
+                let _ = crate::spawnreserve::release(&self.config.state_root, id.trim());
+            }
+        }
+
         if event == Event::PreToolUse {
             let max_chars = self.config.effective_max_command_chars();
             let gate = check_max_command_chars(&scalars, max_chars).map(|r| ("max-command-chars", r)).or_else(|| {
                 crate::holds::nested(&self.config.settings, call.payload()).map(|r| ("nested-spawn", r))
             }).or_else(|| {
                 let tool = call.payload().get("tool_name").and_then(Value::as_str)?;
+                let door_seat = proved.or_else(|| call.payload().get("seat").and_then(Value::as_str).filter(|_| tool == DEVIN_SPAWN));
                 let now = UtcTimestamp::now().map(UtcTimestamp::as_unix_f64).unwrap_or(0.0);
                 let knobs = fleetd_seats::helperdoor::Knobs::of(&|key| self.config.settings.get(key).and_then(Value::as_f64));
-                fleetd_seats::helperdoor::refusal(&self.config.front_state_root().join("seats"), proved?, tool, now, knobs).map(|r| ("restart-door", r))
+                fleetd_seats::helperdoor::refusal(&self.config.front_state_root().join("seats"), door_seat?, tool, now, knobs).map(|r| ("restart-door", r))
             }).or_else(|| crate::adapters::unread_write(call.payload()).map(|r| ("unread-write", r)));
             if let Some((rung, refusal)) = gate {
                 return Ok(Ok(EvaluatedCall {
@@ -873,7 +883,7 @@ impl ProductionRuleHost {
             held,
             global_dir: &self.config.global_dir,
             now,
-            payload: Some(payload),
+            payload: Some(&**payload),
         };
         // The host calls this for every answer, even one it then rejects. Capture the first explicit stop
         // before any Stop-specific downgrade; a batch failure or a late commit is not itself a worker stop.
@@ -941,6 +951,7 @@ impl ProductionRuleHost {
         let mut answers = answers;
         if event == Event::UserPromptSubmit {
             unsaid_on_background(call, &mut answers);
+            self.unsaid_for_working_mood(call, &mut answers);
         }
         // A seat with an `inject.seat_keeps` word hears no rung's note of a kind the word leaves out.
         let live = self.live_settings();
@@ -1151,6 +1162,9 @@ impl ProductionRuleHost {
                     if let Some((carry, _)) = agy_carry {
                         judgment.notes.insert(0, carry);
                     }
+                    if let Some(whole) = self.monitor_truncated_owner_wake(call, prompt, rendered_seat.as_deref()) {
+                        judgment.notes.insert(0, whole);
+                    }
                     if !crate::settle::prompt::bg_result(prompt) {
                         let state_dir = self.config.global_dir.join(".state");
                         let stop = fleetd_bones::health_passes::andon::prompt_line(&state_dir, None).and_then(|_| {
@@ -1310,7 +1324,7 @@ impl ProductionRuleHost {
             Event::SessionStart if text("source") == Some("compact") && text("agent_id").is_some_and(|a| !a.trim().is_empty()) => {
                 self.enrich_subagent_start(call, &mut judgment)?;
                 let said = judgment.notes.iter().map(|n| n.chars().count() + 1).sum();
-                judgment.notes.extend(crate::history::brief_again(call.payload(), said));
+                judgment.notes.extend(if text("agent_type") == Some(crate::duty::HEADLESS_HELPER) { self.runner_again(call, said) } else { crate::history::brief_again(call.payload(), said) });
             }
             Event::SessionStart
             | Event::PostToolUseFailure
@@ -1449,6 +1463,26 @@ impl ProductionRuleHost {
         let seat = self.call_seat(call).filter(|seat| pa.hints_seat(seat))?;
         let every = std::time::Duration::from_secs(pa.grep_hint_every_s);
         self.grep_hints.take(&seat, self.deadline_now(), every).then_some(note)
+    }
+
+    /// A headless helper's order and row for its own compaction ([`crate::history::order_again`]). The row is read as it stands,
+    /// never from a hook's last copy; that read waits on the record's lock, so it has [`ROW_WAIT`] on a thread of its own.
+    fn runner_again(&self, call: &Call, said: usize) -> Option<String> {
+        let agent = call.payload().get("agent_id").and_then(Value::as_str)?;
+        let id = self.call_seat(call).and_then(|seat| fleetd_seats::duty::helper_row(agent, &seat));
+        let row = match (&id, self.config.tasks.get()) {
+            (None, _) => Err("its mark names no row of this seat".to_owned()),
+            (_, None) => Err("the task record is not open here".to_owned()),
+            (Some(id), Some(tasks)) => {
+                let (tell, hear) = std::sync::mpsc::channel();
+                let (tasks, id) = (Arc::clone(tasks), id.clone());
+                std::thread::Builder::new().name("runner-row".into())
+                    .spawn(move || fleetd_infra::dutyio::fold("runner-row", || { let _ = tell.send(tasks.row(&id)); }))
+                    .map_err(|e| e.to_string())
+                    .and_then(|_| hear.recv_timeout(ROW_WAIT).unwrap_or_else(|_| Err(format!("no answer in {} s", ROW_WAIT.as_secs()))))
+            }
+        };
+        crate::history::order_again(call.payload(), id.as_deref(), row, said)
     }
 
     /// Resolve the seat a call speaks for: caller env `FLEET_CHAT_NAME`/`MELD_CHAT_NAME`, else the seat its key proves
@@ -1599,24 +1633,28 @@ impl ProductionRuleHost {
             .active_plan_assignments_if_present(seat, cwd)
     }
 
-    /// The seat's cap as `subagent_cap.ts` reads it (`subagent_cap.limit`): `None` when it does not read (the rule
-    /// defers), or when it reads 0 (a walled pool: the rule refuses with its own words, so this guard takes no lane
-    /// ahead of it).
+    /// The seat's cap as `subagent_cap.ts` reads it (measured `subagent_cap.qualification.cap`, else `subagent_cap.limit`):
+    /// `None` when it does not read (the rule defers), or when it reads 0 (a walled pool: the rule refuses with its own
+    /// words and mood blocker, so this guard takes no lane ahead of it).
     fn spawn_reserve_limit(&self, call: &Call, seat: Option<&str>) -> Option<i64> {
         let seat = seat.filter(|s| !s.is_empty())?;
         // The takes live under the front's bound state root, the one this guard's census counts from (census_live).
         let reserve_root = self.config.fallback_root.get().cloned();
         let mut host = self.fact_host(call, reserve_root.as_deref());
         let mut ask = |fact: &str| host.read(fact, &Value::String(seat.to_owned())).ok();
+        if let Some(qual) = ask("subagent_cap.qualification") {
+            if qual.get("not_moved").is_some() || qual.get("raised").is_some() {
+                return None;
+            }
+            if let Some(cap) = qual.get("cap").and_then(Value::as_i64) {
+                return (cap > 0).then_some(cap);
+            }
+        }
         let limit = ask("subagent_cap.limit")?;
-        if limit.get("not_moved").is_some() {
+        if limit.get("not_moved").is_some() || limit.get("raised").is_some() {
             return None;
         }
-        let cap = limit.get("limit").and_then(Value::as_i64)?;
-        if ask("subagent_cap.qualification").is_some_and(|qual| qual.get("cap").and_then(Value::as_i64) == Some(0)) {
-            return None;
-        }
-        Some(cap)
+        limit.get("limit").and_then(Value::as_i64).filter(|&cap| cap > 0)
     }
 
     /// The fact host of this call, as the hosted rules read it: every live reader and every fact another duty serves.
@@ -1636,11 +1674,10 @@ impl ProductionRuleHost {
             None => ctx,
         };
         let ctx = Arc::new(ctx);
-        let mut host = crate::facts::CallFactHost::with_live_readers(ctx);
-        let payload = crate::facts::external_payload(call.payload().clone(), Scalars::of_call(call).seat.as_deref());
+        let mut host = crate::facts::CallFactHost::with_live_readers(Arc::clone(&ctx));
         for (name, read) in &self.config.external_facts {
-            let (read, payload) = (Arc::clone(read), payload.clone());
-            host.register_reader(name.as_str(), Box::new(move |args: &Value| read(args, &payload)));
+            let (read, ctx) = (Arc::clone(read), Arc::clone(&ctx));
+            host.register_reader(name.as_str(), Box::new(move |args: &Value| read(args, ctx.handed_payload())));
         }
         host
     }
@@ -1654,13 +1691,18 @@ impl ProductionRuleHost {
     fn reserve_spawn_lane(&self, call: &Call, seat: Option<&str>) -> (Option<ValidatedEffect>, Option<String>) {
         let payload = call.payload();
         let Some(tool) = payload.get("tool_name").and_then(Value::as_str) else { return (None, None) };
-        if !SPAWN_TOOLS.contains(&tool) {
+        // A Devin call that wakes a finished helper is told by the rule and takes no lane, as a SendMessage does.
+        let wakes = tool == DEVIN_SPAWN && payload.get("tool_input").and_then(|given| given.get("resume")).and_then(Value::as_str).is_some_and(|id| !id.trim().is_empty());
+        if !SPAWN_TOOLS.contains(&tool) || wakes {
             return (None, None);
         }
         let (on, ttl) = crate::spawnreserve::knobs(&self.config.settings);
         if !on {
             return (None, None);
         }
+        // Without a key a Devin call is of the seat duty.rs named on it: one message starts several helpers, and the rule
+        // alone counts none of them before the first is in the CLI's store.
+        let seat = seat.or_else(|| payload.get("seat").and_then(Value::as_str).filter(|_| tool == DEVIN_SPAWN));
         let Some(cap) = self.spawn_reserve_limit(call, seat) else { return (None, None) };
         let now = UtcTimestamp::now().map(UtcTimestamp::as_unix_f64).unwrap_or(0.0);
         // The census is sampled INSIDE the record's lock (the closure below), so the count the decision uses is the
@@ -1681,7 +1723,13 @@ impl ProductionRuleHost {
             // A census that did not read is the rule's own unread case: it admits with a note, never a refusal here.
             Ok(None) if sampled.flatten().is_none() => (None, None),
             Ok(None) => {
-                let reason = if live >= cap {
+                let reason = if tool == DEVIN_SPAWN {
+                    format!(
+                        "subagent cap (spawn): seat {} may run {cap} helper(s) at once and {live} run now{}, so this one is not started. Do the work yourself, or start it when one has ended; a helper hands the rest back to its parent.",
+                        seat.unwrap_or("?"),
+                        if live < cap { ", with the rest of them just starting" } else { "" },
+                    )
+                } else if live >= cap {
                     format!(
                         "subagent cap (spawn): seat {} has {live} live subagent(s) (subagents on disk and launch reservations), cap {cap}: this spawn would make {}, over the cap [source: subagent_cap.limit]. Drain existing children through land; kill none.",
                         seat.unwrap_or("?"),
@@ -1795,6 +1843,84 @@ impl ProductionRuleHost {
             let said = rest.split_once(". ").map(|(head, _)| head).unwrap_or(rest);
             *note = format!("MOOD: last check-in: {said}. `fleet seat mood set <word> --rating 1-5` — try happy, ok or stuck.");
         }
+    }
+
+fn unsaid_for_working_mood(&self, call: &Call, answers: &mut [RuleAnswer]) {
+    let Some(seat) = self.call_seat(call) else { return };
+    let live = self.live_settings();
+    let setting: fleetd_seats::bodies::Setting = {
+        let map = live.clone();
+        Arc::new(move |key: &str| map.get(key).cloned().unwrap_or(Value::Null))
+    };
+    let now = fleetd_infra::time::now_epoch();
+    if !fleetd_seats::moodsub::seat_working(&self.config.global_dir, &setting, &seat, now) {
+        return;
+    }
+    for answer in answers.iter_mut() {
+        if answer.id == "mood-ask" {
+            answer.verdict = RuleVerdict::Abstain;
+            answer.effects.clear();
+        }
+    }
+}
+
+    fn monitor_truncated_owner_wake(&self, call: &Call, prompt: &str, rendered_seat: Option<&str>) -> Option<String> {
+        let sidechain = ["agent_id", "agentId", "isSidechain"]
+            .iter()
+            .any(|k| call.payload().get(*k).is_some_and(crate::facts::truthy));
+        if sidechain || !prompt.trim_start().starts_with("<task-notification>") {
+            return None;
+        }
+        let seat = rendered_seat.map(str::to_owned).or_else(|| self.call_seat(call));
+        let chat_settings = fleetd_chat::settings::Settings::new(&self.config.global_dir);
+        let recover = |line: &str, label: &str| -> Option<String> {
+            let chat_at = line.find("[fleet chat").or_else(|| line.find("[fab chat"))?;
+            let (_, after_bracket) = line[chat_at..].split_once("] ")?;
+            let (_, after_sender) = after_bracket.split_once(": ")?;
+            let hdr = fleetd_chat::names::owner_header(after_sender);
+            if hdr.is_empty() {
+                return None;
+            }
+            let short_id = hdr.strip_prefix(fleetd_chat::names::OWNER_HEADER)?.strip_suffix(") ")?;
+            let seen_prefix = &after_sender[hdr.len()..];
+            let (speaker, shown) = fleetd_chat::ownerproof::wake_whole(&chat_settings, short_id, seen_prefix, seat.as_deref())?;
+            Some(format!("[fleet chat whole \u{2014} {label}] {speaker}: {hdr}{shown}"))
+        };
+        let mut recovered = Vec::new();
+        let mut rest = prompt;
+        while let Some(open) = rest.find("<event>") {
+            let body_start = &rest[open + 7..];
+            let (ev, next) = match body_start.find("</event>") {
+                Some(end) => (&body_start[..end], &body_start[end + 8..]),
+                None => (body_start, ""),
+            };
+            rest = next;
+            if let Some(trimmed) = ev.trim().strip_suffix("...(truncated)") {
+                recovered.extend(recover(trimmed, "Monitor cut the event above"));
+            }
+        }
+        if recovered.is_empty() && !prompt.contains("<result>") {
+            let summary = prompt
+                .split_once("<summary>")
+                .and_then(|(_, r)| r.split_once("</summary>"))
+                .map(|(s, _)| s)
+                .unwrap_or("");
+            if summary.contains("chat wait") {
+                if let Some(path) = prompt
+                    .split_once("<output-file>")
+                    .and_then(|(_, r)| r.split_once("</output-file>"))
+                    .map(|(p, _)| p.trim())
+                    .filter(|p| !p.is_empty())
+                {
+                    if let Ok((bytes, _)) = fleetd_infra::fs::read_no_follow(Path::new(path), 64 * 1024, false) {
+                        for line in String::from_utf8_lossy(&bytes).lines() {
+                            recovered.extend(recover(line.trim(), "background wait output"));
+                        }
+                    }
+                }
+            }
+        }
+        (!recovered.is_empty()).then(|| recovered.join("\n"))
     }
 
     /// The line a seat hears when its inbox Monitor timed out after a quiet window (`waiters::Arm::quiet`).
@@ -2097,18 +2223,29 @@ impl ProductionRuleHost {
                             }
                         }
                         // Fired, cooled and counted: what the lane's own fit says, by the words that go out.
-                        for (at, said) in crate::prompt_lanes::join_within_budget_kept(&jit_lines, jit_budget).into_iter().flat_map(|(_, kept)| kept) {
+                        let fit = crate::prompt_lanes::join_within_budget_kept(&jit_lines, jit_budget);
+                        // A hit the byte budget leaves out is named (jit_alarm), never absent as if it had not matched.
+                        // A budget of 0 is the lane switched off, which names nothing.
+                        let over: Vec<String> = match &fit {
+                            Some((_, kept)) => entries.iter().enumerate().filter(|(at, _)| !kept.iter().any(|(k, _)| k == at)).map(|(_, item)| item.typed_id.clone()).collect(),
+                            None => Vec::new(),
+                        };
+                        rendered.withheld_budget.extend(over.iter().cloned());
+                        for (at, said) in fit.into_iter().flat_map(|(_, kept)| kept) {
                             if let Some(item) = entries.get(at) {
                                 rendered.fired.push(item.typed_id.clone());
                                 rendered.jit_delivered.extend(meta_by_id.remove(&item.id));
                                 jit_candidate_lines.push((item.id.clone(), item.typed_id.clone(), said));
                             }
                         }
-                        if let Some(marker) = budget_marker(&composed.cut, inject_cfg) {
-                            jit_bare = crate::prompt_lanes::join_within_budget(&jit_lines, jit_budget);
-                            jit_lines.push(marker);
+                        jit_block = crate::prompt_lanes::join_within_budget(&jit_lines, jit_budget);
+                        // The lines that say what was left out are not charged to the budget that left it out.
+                        let said: Vec<String> = [budget_marker(&composed.cut, inject_cfg), jit_alarm(&over, jit_budget, inject_cfg)].into_iter().flatten().collect();
+                        if !said.is_empty() {
+                            jit_bare = jit_block.clone();
+                            jit_block = Some(jit_block.into_iter().chain(said).collect::<Vec<_>>().join("\n"));
                         }
-                        jit_block = crate::prompt_lanes::join_within_budget(&jit_lines, jit_budget);                    }
+                    }
                 }
             }
         }
@@ -2825,6 +2962,8 @@ fn load_rules_dir(
 }
 
 const SEND_ACTS: &str = "hooks.send_acts";
+/// How long a headless helper's compaction waits for its row; the record is folded in memory, so only a held lock takes time.
+const ROW_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 pub(crate) fn send_line(acts: &[String], command: &str) -> Option<String> {
     let words: Vec<&str> = command
@@ -2980,8 +3119,7 @@ fn resolved_chain(settings: &BTreeMap<String, Value>, descriptors: &[OwnedSelect
 /// Whether `judge.rungs` can take `id` in: a rule this release carries (rules/files.txt, its id the file's name) that runs by
 /// the list, not beside it ([`resolved_chain`], [`SETTLE_PACKS`]).
 pub fn is_listed_rung(id: &str) -> bool {
-    const FILES: &str = include_str!("../../../../rules/files.txt");
-    FILES.lines().filter_map(|f| f.trim().strip_suffix(".ts")).any(|stem| !stem.ends_with(".d") && stem.replace('_', "-") == id)
+    fleetd_store::settings::rungs::has_rule(id)
         && id != SPEAKER_LINE
         && !AFTER_THE_LIST.contains(&id)
         && !SETTLE_PACKS.iter().any(|(rule, ..)| *rule == id)
@@ -3006,7 +3144,7 @@ const POST_GUARD: &str = "post-guard";
 const SPAWN_GUARD: &str = "subagent-cap";
 const PLAN_CASES: &str = "plan-cases";
 /// The tools that start a subagent, the cap's own subject (`rules/subagent_cap.ts`).
-const SPAWN_TOOLS: [&str; 2] = ["Agent", "Task"];
+const SPAWN_TOOLS: [&str; 3] = ["Agent", "Task", DEVIN_SPAWN];
 
 
 fn normalized_tool_for(event: Event, payload: &Object) -> Option<&str> {
@@ -3056,6 +3194,7 @@ impl ProductionRuleHost {
 #[cfg(test)]
 mod failopen_wave4_tests {
     use super::*;
+    use crate::call::Decode as _;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static SEQ: AtomicU64 = AtomicU64::new(1);

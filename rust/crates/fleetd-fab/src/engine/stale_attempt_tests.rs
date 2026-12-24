@@ -249,7 +249,7 @@ fn an_end_the_store_refused_once_is_written_again() {
     let job = r.job(&id).unwrap();
     assert_eq!(job.state, JobState::Succeeded, "its verdict was lost with the one write, and no thread is left to end it");
     assert_eq!(r.store.lock().unwrap().snapshot().attempts[&att].state, JobState::Succeeded);
-    assert_eq!(r.store.lock().unwrap().snapshot().wall_samples.len(), 1, "the run is missing from the finished ones placement learns from");
+    assert_eq!(r.store.lock().unwrap().snapshot().wall_samples.iter().count(), 1, "the run is missing from the finished ones placement learns from");
     assert_eq!(r.claimants(), BTreeSet::new());
 }
 

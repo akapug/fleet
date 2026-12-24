@@ -1034,11 +1034,11 @@ pub fn change_refuse(repo: &Repo, pass: Option<&str>, err: &mut dyn Write) -> i3
                 0
             }
             Some(_) => {
-                let _ = writeln!(err, "{TAG} REFUSED: the pass word is not a word of letters; it passes nothing. The change scan could not judge this commit ({why})");
+                let _ = writeln!(err, "{TAG} NOT JUDGED: the change scan could not judge this commit ({why}), and the pass word is not a word of letters, so it passes nothing");
                 2
             }
             None => {
-                let _ = writeln!(err, "{TAG} REFUSED: the change scan could not judge this commit ({why}). Set {CHANGE_PASS_ENV}=<word> (recorded by your commit message) only if you know it is clean");
+                let _ = writeln!(err, "{TAG} NOT JUDGED: private names were not looked for in this commit ({why})");
                 2
             }
         }

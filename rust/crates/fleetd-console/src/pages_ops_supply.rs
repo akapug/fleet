@@ -240,14 +240,6 @@ fn draw_pulse(data: &PageData) -> String {
         }
     }
     tiles.push_str(&lands_tile(snap.and_then(|s| s.get("lands")), "Lands"));
-    if let Some(lm) = snap.and_then(|s| s.get("land_meter")).filter(|v| v.is_object()) {
-        let (day, t, cap_m) = (lm.get("day").unwrap_or(&Value::Null), lm.get("targets").unwrap_or(&Value::Null), lm.get("cap").unwrap_or(&Value::Null));
-        let (p50, commit, red) = (day.get("call_min").and_then(|c| fopt(c, "p50")), day.get("latency_min").and_then(|c| fopt(c, "p50")), day.get("red").and_then(|c| fopt(c, "min_per_day")));
-        let (tp, tr, br) = (fopt(t, "p50_min"), fopt(t, "red_min_per_day"), bopt(cap_m, "breached"));
-        let val = p50.map_or_else(|| "no land calls".into(), |v| format!("p50 {v:.0} min"));
-        let sub = format!("land call to main over 24 h, target {} min (commit-to-main {}); main red {}, target {} min/day{}", tp.map_or_else(|| "?".into(), fmt_g), commit.map_or_else(|| "?".into(), |v| format!("{v:.0} min")), red.map_or_else(|| "?".into(), |v| format!("{v:.0} min")), tr.map_or_else(|| "?".into(), fmt_g), if br { "; red cap BREACHED" } else { "" });
-        tiles.push_str(&tile("#pace", "Land meter", &val, &sub, br || p50.zip(tp).is_some_and(|(a, b)| a > b) || red.zip(tr).is_some_and(|(a, b)| a > b)));
-    }
     if let Some(l) = snap.and_then(|s| s.get("lanes")).filter(|l| sopt(l, "state") == Some("ok")) {
         let board_age_s = uopt(l, "board_age_s").map_or_else(String::new, |s| format!("; board held {} ago", ago_words(s as i64)));
         tiles.push_str(&tile("/capacity", "Free lanes", &uopt(l, "free_lanes").unwrap_or(0).to_string(), &format!("{}, on {} of {} seats{board_age_s}", sopt(l, "basis").unwrap_or("basis unread"), uopt(l, "free_seats").unwrap_or(0), uopt(l, "seats").unwrap_or(0)), false));
@@ -260,7 +252,7 @@ fn draw_pulse(data: &PageData) -> String {
 }
 
 pub(crate) fn is_pulse_snapshot(v: &Value) -> bool {
-    v.is_object() && ["capacity", "hub", "pools", "nodes", "lands", "land_meter", "lanes"].iter().any(|k| v.get(*k).is_some())
+    v.is_object() && ["capacity", "hub", "pools", "nodes", "lands", "lanes"].iter().any(|k| v.get(*k).is_some())
 }
 
 fn pulse_snapshot(data: &PageData) -> Option<&Value> {

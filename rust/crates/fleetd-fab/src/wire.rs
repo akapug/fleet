@@ -109,12 +109,12 @@ pub fn is_resend_safe(op: &str, has_idempotency_key: bool) -> bool {
         "ping" | "whoami" | "config.get" | "records.list" | "source.check" | "input.have"
         | "input.check" | "job.get" | "job.wait" | "job.list" | "job.log" | "job.top"
         | "job.artifacts" | "status.read" | "capacity.read" | "node.list" | "node.holds"
-        | "disk.status" | "admin.stats" | "room.pull" | "witness.heads" | "land.log"
-        | "land.status" | "modules.list" | "select.inspect" | "patch.preview" | "worktree.peek" => {
+        | "admin.stats" | "room.pull" | "witness.heads" | "land.log"
+        | "land.status" | "modules.list" | "select.inspect" | "patch.preview" => {
             true
         }
         // Explicitly non-resend-safe without idempotency key (stream / destructive GC):
-        "source.put" | "node.gc" | "disk.run" => has_idempotency_key,
+        "source.put" | "node.gc" => has_idempotency_key,
         _ => has_idempotency_key,
     }
 }

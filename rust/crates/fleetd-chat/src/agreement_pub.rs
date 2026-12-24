@@ -73,9 +73,9 @@ fn opt_f(map: &Map<String, Value>, k: &str, def: f64) -> Result<f64> {
     }
 }
 
-/// Read `<root>/agreement.json` via `read_regular`, refusing unknown setting names.
+/// Read `<root>/agreement.json` via `filecache::read_bounded`, refusing unknown setting names.
 pub fn load_settings(root: &Path) -> Result<AgreementSettings> {
-    let bytes = match read_regular(&root.join(SETTINGS_FILE)) {
+    let bytes = match fleetd_infra::filecache::read_bounded(&root.join(SETTINGS_FILE), 1 << 20) {
         Ok(b) => b,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(AgreementSettings::default()),
         Err(e) => return Err(ChatError::Io(e)),

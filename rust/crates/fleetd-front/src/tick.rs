@@ -28,7 +28,7 @@ pub const TICKS: &[Tick] = &[
     Tick { name: "offpeak", timers: &["offpeak"], body: offpeak },
     Tick { name: "owner_words", timers: &["owner_words"], body: owner_words },
     Tick { name: "registry_publish", timers: &["registry_publish"], body: registry_publish },
-    Tick { name: "release", timers: &["export_follow", "release_follow", "release_gc"], body: release },
+    Tick { name: "release", timers: &["export_follow", "release_daily", "release_gc"], body: release },
     Tick { name: "scoreboard", timers: &["scoreboard"], body: scoreboard },
     Tick { name: "seat_keys", timers: &["seat_keys"], body: seat_keys },
     Tick { name: "stale", timers: &["stale"], body: stale },
@@ -490,6 +490,7 @@ pub(crate) fn follower_settings(global: &Path, now: u64) -> fleetd_release::rele
             unit_map: Some(global.join(fleetd_release::units::UnitsSettings::DEFAULT_IDENTITY_STORE_FILE)),
         },
         prebuild_during_watch: setting(global, "release.follow.prebuild_during_watch").as_bool().unwrap_or(true),
+        listed_reach_s: num("release.follow.listed_reach_s", 1200),
         build_min_cores: num("release.follow.build_min_cores", release_follower::BUILD_MIN_CORES_DEFAULT),
         build_strict: text("release.follow.build_strict", release_follower::BUILD_STRICT_DEFAULT),
         build_priority: text("release.follow.build_priority", release_follower::BUILD_PRIORITY_DEFAULT),
@@ -709,6 +710,7 @@ fn corpus(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     if rc != 2 && !args.iter().any(|a| matches!(a.as_str(), "--dry" | "-h" | "--help")) {
         if let Some(global) = global_dir(args) {
             compaction_check(&global, now_f64(), out, err);
+            unit_identity_check(&global, now_f64(), out, err);
         }
     }
     rc
@@ -767,6 +769,59 @@ fn compaction_check(global: &Path, now: f64, out: &mut dyn Write, err: &mut dyn 
     if let Err(why) = saved {
         let _ = writeln!(err, "compaction check: its record did not write: {why}");
     }
+}
+
+// writes: fleet's own
+fn unit_identity_check(global: &Path, now: f64, out: &mut dyn Write, err: &mut dyn Write) {
+    let repo = expand(setting(global, "release.follow.repo").as_str().unwrap_or_default(), global);
+    let script = repo.join("scripts/unit_identity.py");
+    if !script.is_file() {
+        let _ = writeln!(err, "unit identity check: {} does not read; the census did not run", script.display());
+        return;
+    }
+    // The census's daily pass: {rows: [{unit, posts_in, why, fingerprint, enrol}], counted}. Read-only: it writes nothing.
+    let mut child = std::process::Command::new("python3");
+    child.args(["-I", script.display().to_string().as_str(), "daily", "--json", "--fleet-home", &global.parent().unwrap_or(global).to_string_lossy()]);
+    let ran = match fleetd_infra::child::bounded(&mut child, None, Duration::from_secs(60)) {
+        Ok(ran) if ran.ok() => ran,
+        Ok(ran) => { let _ = writeln!(err, "unit identity check: the census exited {}: {}", ran.code().unwrap_or(-1), ran.err_text()); return; },
+        Err(e) => { let _ = writeln!(err, "unit identity check: the census did not run ({e})"); return; },
+    };
+    let doc: Value = match serde_json::from_slice(&ran.out) { Ok(v) => v, Err(e) => { let _ = writeln!(err, "unit identity check: the census's answer does not read ({e})"); return; } };
+    let rows = doc["rows"].as_array().cloned().unwrap_or_default();
+    if rows.is_empty() {
+        let _ = writeln!(out, "unit identity check: every posting unit proves a bound key.");
+        return;
+    }
+    // Dedup: a unit named once is not named again until its fingerprint moves. Read the cursor, post the new rows, write
+    // every row's fingerprint back so the next pass names only what changed. The cursor is this pass's own bookkeeping.
+    // This pass writes <global>/unit-identity-named.json, its own cursor; the census reads it through read_named.
+    let cursor = global.join("unit-identity-named.json");
+    // fail-open-allow: a missing or malformed cursor means nothing named yet; the pass posts every row.
+    let named: serde_json::Map<String, Value> = std::fs::read_to_string(&cursor).ok().and_then(|b| serde_json::from_str(&b).ok()).unwrap_or_default();
+    let mut kept = serde_json::Map::<String, Value>::new();
+    let mut posted = 0usize;
+    for row in &rows {
+        let unit = row["unit"].as_str().unwrap_or_default();
+        let fingerprint = row["fingerprint"].as_str().unwrap_or_default();
+        kept.insert(unit.to_owned(), serde_json::Value::String(fingerprint.to_owned()));
+        if named.get(unit).and_then(Value::as_str) == Some(fingerprint) { continue; }
+        let enrol = row["enrol"].as_str().unwrap_or_default();
+        let why = row["why"].as_str().unwrap_or_default();
+        let body = format!("The daily unit-identity check: {unit} posts with no bound key ({why}). Run `{enrol}` to bind it.\nEnrolment is the lead's to run; this row names the unit and the one command.");
+        // The unit's project lead, resolved through the registry's projects mapping (the same walk seat-events takes).
+        let lead = fleetd_seats::duty::project_lead(global.parent().unwrap_or(global), unit).ok().flatten();
+        let text = format!("{body}\n{enrol}");
+        let sent = lead.map(|seat| post_machine_row(global.parent().unwrap_or(global), &seat, "unit-identity", &text, Some(&format!("unit-identity-check/{unit}/{}", now as u64))))
+            .unwrap_or(Err("no lead reads for it".to_owned()));
+        match sent {
+            Ok(_) => posted += 1,
+            Err(why) => { let _ = writeln!(err, "unit identity check: the row {unit} did not send, kept for the next pass: {why}"); kept.remove(unit); }
+        }
+    }
+    // Write the cursor so the next pass names only what changed; a row that did not send stays owed.
+    let _ = std::fs::write(&cursor, serde_json::to_string(&kept).unwrap_or_default());
+    let _ = writeln!(out, "unit identity check: named {posted} unit(s) with no bound key.");
 }
 
 /// `ownerwords.py backfill ...` (duty 6, fleetd_hooks::ownerbackfill): the pass the `owner_words` timer runs.
@@ -1698,12 +1753,14 @@ fn tmp_quota(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     };
     let settings = fleetd_housekeeping::settings::Settings::load(&global);
     let conf = fleetd_housekeeping::tmp_quota::TmpQuotaConfig::from_settings(&settings);
+    let front_root = crate::listen::state_root_from_env().unwrap_or_else(|_| global.join(crate::listen::DEFAULT_ROOT_DIR));
+    crate::bind_web_leg(&front_root, &global);
     let pager = |text: &str| fleetd_actuators::notify_cli::owner_push(&global, text, "tmp quota", "storm", "tmp-quota", None);
     let res = fleetd_housekeeping::tmp_quota::serve_tmp_quota(&words, &conf, &global, fleetd_housekeeping::unix_now_f64(), &pager);
     write_cmd(&res, out, err)
 }
 
-/// `fleet vitals collect [--dry] [--json] [--install-timer]` (duty 13, fleetd_housekeeping::vitals::serve_cli).
+/// `fleet vitals collect [--dry] [--json]` (duty 13, fleetd_housekeeping::vitals::serve_cli).
 fn vitals(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let (state_root, words) = match strip_state_root(args) {
         Ok(v) => v,
@@ -1728,7 +1785,6 @@ fn vitals(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         &words,
         fleetd_housekeeping::unix_now_s(),
         |host| fleetd_housekeeping::vitals::probe_box(&vs, host),
-        |a| fleetd_housekeeping::vitals::systemctl(a, vs.probe_timeout_s),
     );
     write_cmd(&res, out, err)
 }
@@ -2118,6 +2174,7 @@ mod tests {
             front_state_root: t.join("front-state"),
             watch: fleetd_release::release_follow_watch::WatchSettings::off(),
             prebuild_during_watch: true,
+            listed_reach_s: 0,
             build_min_cores: fleetd_release::release_follower::BUILD_MIN_CORES_DEFAULT,
             build_strict: fleetd_release::release_follower::BUILD_STRICT_DEFAULT.to_owned(),
             build_priority: fleetd_release::release_follower::BUILD_PRIORITY_DEFAULT.to_owned(),

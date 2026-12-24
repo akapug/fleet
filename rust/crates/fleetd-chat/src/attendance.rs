@@ -119,6 +119,7 @@ pub fn observe(mut crow: Value, prior: Option<&Value>) -> Value {
         field(p, "state") == "DEAF-IN-EFFECT"
             && field(&crow, "verdict") == "covered"
             && !truthy(crow.get("undrained_hygiene"))
+            && !truthy(crow.get("undrained_asks_nothing"))
             && drain_proven(p.get("undrained_row"), &crow) != Some(true)
             && !aged_out(p.get("undrained_row"), &crow)
     }) {

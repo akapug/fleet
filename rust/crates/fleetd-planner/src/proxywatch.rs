@@ -815,40 +815,32 @@ impl Pass {
         if let Some(up) = prior.get("upstream").and_then(Value::as_object) {
             watched.extend(up.keys().cloned());
         }
-        let mut dirs = vec![s.path(&self.root, "planner.seats_dir")];
-        let front = s.text("planner.front_seats_dir");
-        if !front.is_empty() {
-            dirs.push(self.root.join(front));
-        }
         let mut by_seat: BTreeMap<String, Option<Map<String, Value>>> = BTreeMap::new();
         let mut seen_paths: BTreeSet<PathBuf> = BTreeSet::new();
-        for dir in dirs {
-            let Ok(files) = regular_files(&dir) else { continue };
-            for path in files {
-                let Some(stem) = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".json")).map(str::to_owned) else { continue };
-                let Ok(Some(key)) = stat_regular_no_follow(&path) else { continue };
-                seen_paths.insert(path.clone());
-                let cached = self.seat_cache.get(&path).filter(|(k, _)| *k == key).map(|(_, v)| v.clone());
-                let parsed = match cached {
-                    Some(v) => v,
-                    None => {
-                        let Ok((raw, _)) = read_no_follow(&path, cfg.record_max_bytes, false) else { continue };
-                        let Ok(Value::Object(rec)) = fleetd_infra::json::decode::<Value>(&raw) else { continue };
-                        let keep = rec.get("harness").and_then(Value::as_str) == Some("claude-proxy")
-                            && rec.get("source").and_then(Value::as_str) != Some("minted")
-                            && rec.get("family").and_then(Value::as_str).is_some_and(|f| !f.is_empty());
-                        let entry = keep.then_some(rec);
-                        if !self.seat_cache.contains_key(&path) && self.seat_cache.len() >= SEAT_CACHE_MAX {
-                            if let Some(first) = self.seat_cache.keys().next().cloned() {
-                                self.seat_cache.remove(&first);
-                            }
+        for path in regular_files(&crate::capacity::register_dir(&self.root, s)).unwrap_or_default() {
+            let Some(stem) = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".json")).map(str::to_owned) else { continue };
+            let Ok(Some(key)) = stat_regular_no_follow(&path) else { continue };
+            seen_paths.insert(path.clone());
+            let cached = self.seat_cache.get(&path).filter(|(k, _)| *k == key).map(|(_, v)| v.clone());
+            let parsed = match cached {
+                Some(v) => v,
+                None => {
+                    let Ok((raw, _)) = read_no_follow(&path, cfg.record_max_bytes, false) else { continue };
+                    let Ok(Value::Object(rec)) = fleetd_infra::json::decode::<Value>(&raw) else { continue };
+                    let keep = rec.get("harness").and_then(Value::as_str) == Some("claude-proxy")
+                        && rec.get("source").and_then(Value::as_str) != Some("minted")
+                        && rec.get("family").and_then(Value::as_str).is_some_and(|f| !f.is_empty());
+                    let entry = keep.then_some(rec);
+                    if !self.seat_cache.contains_key(&path) && self.seat_cache.len() >= SEAT_CACHE_MAX {
+                        if let Some(first) = self.seat_cache.keys().next().cloned() {
+                            self.seat_cache.remove(&first);
                         }
-                        self.seat_cache.insert(path, (key, entry.clone()));
-                        entry
                     }
-                };
-                by_seat.insert(stem, parsed);
-            }
+                    self.seat_cache.insert(path, (key, entry.clone()));
+                    entry
+                }
+            };
+            by_seat.insert(stem, parsed);
         }
         self.seat_cache.retain(|p, _| seen_paths.contains(p));
         let mut rows = Vec::new();
@@ -915,7 +907,7 @@ impl Pass {
             let worker_n = cfg.canary_workers.min(todo.len());
             thread::scope(|s| {
                 for _ in 0..worker_n {
-                    s.spawn(|| loop {
+                    s.spawn(|| fleetd_infra::dutyio::fold("proxywatch-measure", || loop {
                         let idx = {
                             let mut c = cursor.lock().unwrap_or_else(|e| e.into_inner());
                             if *c >= todo.len() {
@@ -928,7 +920,7 @@ impl Pass {
                         let row = &todo[idx];
                         let res = self.measure(row, cfg);
                         results.lock().unwrap_or_else(|e| e.into_inner()).insert(row.seat.clone(), res);
-                    });
+                    }));
                 }
             });
             results.into_inner().unwrap_or_else(|e| e.into_inner())

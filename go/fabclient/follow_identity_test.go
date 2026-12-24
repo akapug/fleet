@@ -57,6 +57,28 @@ func TestFollowTakesOnlyItsOwnJobsRecord(t *testing.T) {
 			}
 		})
 
+		t.Run("TailInitial/"+tc.name, func(t *testing.T) {
+			b := fakeFabd(t, func(req map[string]any) (map[string]any, []byte) {
+				if req["op"] == "job.get" {
+					doc := map[string]any{"terminal": true}
+					for k, v := range tc.record {
+						doc[k] = v
+					}
+					return map[string]any{"ok": true, "job": doc}, nil
+				}
+				return map[string]any{"ok": true, "text": "", "next": 0, "eof": true}, nil
+			})
+			var out, errOut bytes.Buffer
+			code, err := Tail(b, "p", asked, 0, false, &out, &errOut)
+			var un *Unreachable
+			if !errors.As(err, &un) {
+				t.Fatalf("Tail exit %d, err = %v (%T), want *Unreachable", code, err, err)
+			}
+			if !strings.Contains(un.Msg, "job.get "+asked) || !strings.Contains(un.Msg, tc.named) {
+				t.Fatalf("Tail UNKNOWN line %q must name job.get, %s and %s", un.Msg, asked, tc.named)
+			}
+		})
+
 		t.Run("Tail/"+tc.name, func(t *testing.T) {
 			var waitCalls atomic.Int32
 			b := fakeFabd(t, func(req map[string]any) (map[string]any, []byte) {

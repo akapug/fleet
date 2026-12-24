@@ -2,8 +2,13 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use fleetd_infra::scoped_words::{self as words, Who, ARMS, PROFILES, PROFILE_KEYS, PROFILE_OF, WINDOWS};
+use fleetd_infra::scoped_words::{self as words, Takes, Who, ARMS, PROFILES, PROFILE_KEYS, PROFILE_OF, SUMMARY, WINDOWS};
 use serde_json::{Map, Value};
+
+use crate::duty::shipped_defaults;
+
+/// The key that says whose profile is which.
+pub(crate) const OF: &str = PROFILE_OF;
 
 /// The family and the tier a seat is asked for by.
 #[derive(Debug, Default)]
@@ -47,7 +52,7 @@ pub fn value<'a>(get: impl Fn(&str) -> Option<&'a Value>, who: Who<'_>, key: &st
 /// The whole-number keys the seat's profile sets, to lay over the settings its compaction reads. The window and the head
 /// start are words with a seat's own word before them: [`arm`], `fleet seat window`.
 pub fn over<'a>(get: impl Fn(&str) -> Option<&'a Value>, who: Who<'_>) -> Vec<(String, Value)> {
-    PROFILE_KEYS.iter().filter(|(k, range)| range.is_some() && *k != WINDOWS)
+    PROFILE_KEYS.iter().filter(|(k, takes)| matches!(takes, Takes::Whole(..)) && *k != WINDOWS)
         .filter_map(|(k, _)| Some(((*k).to_owned(), Value::from(value(&get, who, k)?.1.parse::<i64>().ok()?)))).collect()
 }
 
@@ -66,13 +71,28 @@ pub fn laid(settings: &BTreeMap<String, Value>, state_root: Option<&Path>, globa
     (!over.is_empty()).then(|| settings.iter().map(|(k, v)| (k.clone(), v.clone())).chain(over).collect())
 }
 
-/// The whole number the seat's profile sets for `key`, or None when it sets none.
-pub fn int(settings: &BTreeMap<String, Value>, state_root: Option<&Path>, global: &Path, seat: Option<&str>, key: &str) -> Option<i64> {
+/// What the seat's profile sets for `key`, or None when it sets nothing.
+fn set_for<'a>(settings: &'a BTreeMap<String, Value>, state_root: Option<&Path>, global: &Path, seat: Option<&str>, key: &str) -> Option<&'a str> {
     let get = |k: &str| settings.get(k);
     let seat = seat.map(str::trim).filter(|s| !s.is_empty() && used(get))?;
-    let record = crate::carryoptin::record_of(state_root, global, seat).unwrap_or_default();
-    let named = Named::of(global, seat, &record, settings.get("seats.native_family").and_then(Value::as_str).or(Some("claude")));
-    value(get, named.who(), key)?.1.parse().ok()
+    let named = named(settings, state_root, global, seat);
+    value(get, named.who(), key).map(|(_, v)| v)
+}
+
+/// The whole number the seat's profile sets for `key`, or None when it sets none.
+pub fn int(settings: &BTreeMap<String, Value>, state_root: Option<&Path>, global: &Path, seat: Option<&str>, key: &str) -> Option<i64> {
+    set_for(settings, state_root, global, seat, key)?.parse().ok()
+}
+
+/// What a seat's PreCompact answer asks of the summary itself (`compaction.summary_instructions_text`), with `{session}`
+/// filled: its profile's text, else `shared` (the key's value as the caller read it) unless blank, else the shipped one.
+pub fn summary_instructions(settings: &BTreeMap<String, Value>, state_root: Option<&Path>, global: &Path, seat: Option<&str>, shared: Option<&str>, session: &str) -> String {
+    set_for(settings, state_root, global, seat, SUMMARY)
+        .or(shared.filter(|s| !s.trim().is_empty()))
+        .or_else(|| shipped_defaults().get(SUMMARY).and_then(Value::as_str))
+        .unwrap_or_default()
+        .trim()
+        .replace("{session}", if session.is_empty() { "SESSION" } else { session })
 }
 
 /// The head start of a seat's precompute and who says it: its own word in `precompute.arm_fractions`, its profile's, then its
@@ -137,5 +157,8 @@ mod tests {
         assert_eq!(start(named("x", "zeta", "x")), Some(0.3), "a profile that does not set it leaves the key's");
         let named_words = unheard(get, |s| ["one", "two", "own"].contains(&s), |n| ["zeta", "paced"].contains(&n)).join("\n");
         assert!(named_words.contains("two=gone") && named_words.contains("carry_max_pct=99") && named_words.lines().count() == 2, "{named_words}");
+        let text = |t: String| words::profile_row(&format!("short:{SUMMARY}={t}")).map(|(_, _, v)| v.to_owned());
+        assert_eq!(text("a=1, b: {session}".into()).as_deref(), Ok("a=1, b: {session}"), "all after the first =");
+        assert!(text("é".repeat(words::TEXT_CHARS)).is_ok() && text("é".repeat(words::TEXT_CHARS + 1)).is_err() && text("  ".into()).is_err());
     }
 }

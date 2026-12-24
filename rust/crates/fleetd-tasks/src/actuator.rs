@@ -2331,7 +2331,32 @@ pub fn standdown_hold_map(row: &Map<String, Value>, now: f64, lift_max_s: f64) -
     if until > now {
         return Some((format!("stood down: {reason}"), false));
     }
-    (text("reason_test").is_some() && now < until + lift_max_s).then(|| (format!("stood down, reason re-test owed: {reason}"), false))
+    standdown_end(sd, lift_max_s).is_some_and(|end| now < end).then(|| (format!("stood down, reason re-test owed: {reason}"), false))
+}
+
+/// When a stand-down that reads stops holding by itself: its `until`, or `lift_max_s` past it while it names a
+/// `reason_test`. The record stores no end, so every reader derives it here. None: no `until`, so only a writer ends it.
+pub fn standdown_end(standdown: &Map<String, Value>, lift_max_s: f64) -> Option<f64> {
+    let until = standdown.get("until").and_then(Value::as_f64).filter(|u| u.is_finite())?;
+    let owed = standdown.get("reason_test").and_then(Value::as_str).is_some_and(|t| !t.trim().is_empty());
+    Some(if owed { until + lift_max_s.max(0.0) } else { until })
+}
+
+pub fn standdown_default_end(standdown: &Map<String, Value>, default_s: f64, since: f64) -> Option<f64> {
+    if standdown.get("until").is_some_and(|v| !v.is_null()) { return None; }
+    if !standdown.get("reason_test").and_then(Value::as_str).is_some_and(|t| !t.trim().is_empty()) { return None; }
+    let ts = standdown.get("ts").and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|t| t.trim().parse::<f64>().ok()))).unwrap_or(0.0);
+    Some(ts.max(since) + default_s.max(0.0))
+}
+
+/// [`standdown_hold_map`]'s why over a record's own map without cloning: what a pass over many rows asks.
+pub fn stood_down(row: &Map<String, Value>, now: f64, lift_max_s: f64) -> Option<String> {
+    standdown_hold_map(row, now, lift_max_s).map(|(why, _)| why)
+}
+
+/// The ids of `rows` a live stand-down holds at `now` ([`stood_down`]).
+pub fn stood_down_ids(rows: &BTreeMap<String, std::sync::Arc<Map<String, Value>>>, now: f64, lift_max_s: f64) -> BTreeSet<String> {
+    rows.iter().filter(|(_, row)| stood_down(row, now, lift_max_s).is_some()).map(|(id, _)| id.clone()).collect()
 }
 
 fn advise(

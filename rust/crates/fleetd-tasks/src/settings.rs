@@ -252,6 +252,11 @@ pub struct Settings {
     pub close_hold_h: f64,
     pub exception_priorities: Vec<String>,
     pub gc_trash_dir: String,
+    /// `work.trash_release_retry_h`: hours a trashed room the release pass refused stands back before it is tried again
+    /// (`trash_release`); 0 tries it at every pass, after the rooms no pass tried yet.
+    pub trash_release_retry_h: f64,
+    /// `fabd_node.root`: the directory fabd runs from; the job outputs it holds are in its `state/artifacts`.
+    pub fabd_root: String,
     /// `stalled_lanes.idle_hours`: hours a pushed lane whose lease ended stands untouched before its last holder is told of it.
     pub stalled_idle_h: u64,
     pub gc_per_pass: usize,
@@ -276,6 +281,8 @@ pub struct Settings {
     pub claim_leave_out: Vec<String>,
     /// `work.old_lane_h`: hours nothing moved in a landed or pushed lane before its holder hears it is old. 0: never.
     pub old_lane_h: f64,
+    /// `work.unhanded_h`: hours a finished lane nobody handed in stands before its owner is told. 0: never.
+    pub unhanded_h: f64,
     pub reap_kinds: Vec<String>,
     pub reap_min_idle_h: u64,
     pub reap_max_per_pass: usize,
@@ -360,6 +367,8 @@ pub struct Settings {
     pub stale_repropose_s: u64,
     pub stale_file: String,
     pub stale_due_after_s: u64,
+    pub stale_look_days: u64,
+    pub measured_repo: String,
     pub alerts_room: String,
     pub pause_registry_file: String,
     pub pause_default_due_h: u64,
@@ -380,13 +389,13 @@ pub struct Settings {
 
 /// The shipped `door.hook_homes` (fleetd-store shipped_fleet.json): homes under the fleet home, none of the user's own.
 const HOOK_HOMES: [&str; 4] = [
-    "{fleet_home}/fleet-claude-home",
+    "{fleet_home}/fleet-demopb-claude-home",
     "{fleet_home}/homes/*",
     "{fleet_home}/_global/seats/*/claude",
     "{fleet_home}/_global/seats/*/instances/*/claude",
 ];
 
-pub const WORK_GC_FAB_KEYS: [&str; 14] = [
+pub const WORK_GC_FAB_KEYS: [&str; 15] = [
     "work.gc_names_remotes",
     "work.gc_names_since",
     "work.gc_idle_s",
@@ -401,6 +410,7 @@ pub const WORK_GC_FAB_KEYS: [&str; 14] = [
     "work.reap.abandon_days",
     "work.reap.alarm_rooms",
     "work.reflog_only_cap",
+    "work.trash_release_retry_h",
 ];
 
 impl Settings {
@@ -621,6 +631,8 @@ impl Settings {
             close_hold_h: number(v, CLOSE_HOLD_H, CLOSE_HOLD_H_DEFAULT, 0.0, 720.0)?,
             exception_priorities: list(v, "bones.goal.ledger_exception_priorities", &["P3"])?,
             gc_trash_dir: text(v, "work.gc_trash_dir", "~/.fleet/_global/.state/work-trash")?,
+            trash_release_retry_h: number(v, "work.trash_release_retry_h", 24.0, 0.0, 8760.0)?,
+            fabd_root: text(v, "fabd_node.root", "{global}/fabd")?,
             gc_per_pass: count(v, "work.gc_per_pass", 32, 0, 10_000)? as usize,
             gc_trash_keep: count(v, "work.gc_trash_keep", 256, 0, 1_000_000)? as usize,
             gc_land_record: text(v, "work.gc_land_record", "~/.fleet/_global/land")?,
@@ -633,6 +645,7 @@ impl Settings {
             reap_alarm_rooms: count(v, "work.reap.alarm_rooms", 900, 0, 1_000_000)? as usize,
             claim_leave_out: list(v, "work.claim_leave_out", &[])?,
             old_lane_h: number(v, "work.old_lane_h", 2.0, 0.0, 720.0)?,
+            unhanded_h: number(v, "work.unhanded_h", 2.0, 0.0, 48.0)?,
             reap_kinds: list(v, "work.reap.kinds", &["lane/*", "detached", "pool/*", "xc/*", "review/*", "land/*",
                 "inkling-step*/*", "inkling-single/*", "pi-autofold/*", "worktree-agent-*"])?,
             reap_min_idle_h: count(v, "work.reap.min_idle_h", 6, 1, 2160)?,
@@ -721,6 +734,12 @@ impl Settings {
             stale_repropose_s: count(v, "stale.repropose_s", 86_400, 3600, 2_592_000)?,
             stale_file: text(v, "stale.file", "{global}/.state/stale/sweep.json")?,
             stale_due_after_s: count(v, "stale.due_after_s", 604_800, 3600, 2_592_000)?,
+            stale_look_days: count(v, "stale.look_days", 7, 1, 365)?,
+            measured_repo: ["land.meter.repo", "keeper_lag.repo"]
+                .iter()
+                .filter_map(|k| v.get(*k))
+                .find_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned))
+                .unwrap_or_default(),
             alerts_room: text(v, "chat.alerts_room", "alerts")?,
             pause_registry_file: file_name(v, "pause.registry_file", "pauses.jsonl")?,
             pause_default_due_h: count(v, "pause.default_due_h", 24, 1, 720)?,
@@ -745,10 +764,7 @@ impl Settings {
                 triggers: list(v, "meld.auto_open_triggers", &["claim", "update"])?,
                 prior_asks_timeout_s: count(v, "meld.auto_open_prior_asks_timeout_s", 15, 1, 600)?,
                 prior_asks_budget_s: count(v, "meld.auto_open_prior_asks_budget_s", 20, 1, 600)?,
-                cv_exe: {
-                    let exe = text(v, "sessions.cv_exe", "cv")?;
-                    if exe.is_empty() { "cv".to_owned() } else { exe }
-                },
+                cv_exe: text(v, "sessions.cv_exe", "cv")?,
             },
             git_bin: None,
         })

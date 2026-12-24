@@ -1,5 +1,6 @@
 
 use crate::{machinewait, settings::Settings};
+use fleetd_seats::{atrest::HelperVerdict, helperdoor::Runs};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -33,6 +34,178 @@ pub fn rest_reader(global: &Path) -> fleetd_seats::atrest::LiveSubagents {
 /// Bind the count of a Devin session's running subagents ([`crate::devin::running_of`]) to duty 2's relaunch door.
 pub fn devin_reader() -> fleetd_seats::atrest::DevinSubagents {
     std::sync::Arc::new(crate::devin::running_of)
+}
+
+fn with_fresh_census<T>(
+    global: &Path,
+    census: &Mutex<Census>,
+    f: impl FnOnce(&mut Census, f64, &Knobs) -> Result<T, String>,
+) -> Result<T, String> {
+    let knobs = Knobs::of(&Settings::load(global).map_err(|why| format!("settings unread ({why})"))?).reserve_off();
+    let now = fleetd_infra::time::UtcTimestamp::now().ok_or("the clock did not read")?.as_unix_f64();
+    let mut guard = census.lock().map_err(|_| "the helper census is poisoned")?;
+    guard.look_again().map_err(|why| format!("the process table did not list ({why})"))?;
+    f(&mut guard, now, &knobs)
+}
+
+/// Read one Claude session's `subagents/` folder through `census` (shared incremental cursors), returning each
+/// subagent's `(id, path, verdict)`. `Err` when the folder or `/proc` did not read.
+fn claude_rows_with(
+    global: &Path,
+    census: &std::sync::Arc<std::sync::Mutex<Census>>,
+    dir: &Path,
+) -> Result<Vec<(String, PathBuf, HelperVerdict)>, String> {
+    let sess = dir.parent().ok_or_else(|| format!("{} has no session folder", dir.display()))?;
+    match fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("{} ({e})", dir.display())),
+        Ok(m) if !m.file_type().is_dir() => return Err(format!("{} is not a directory", dir.display())),
+        Ok(_) => {}
+    }
+    with_fresh_census(global, census, |guard, now, knobs| guard.helper_door_rows(sess, now, knobs))
+}
+
+/// Unique normalized top-level agy transcripts held by `pids` via `<proc_root>/<pid>/fd/*` presence locks, deduplicated
+/// through [`agy_parent_transcript`] so a parent and child lock in one tree never double-count. Fails closed (`Err`) on
+/// missing pids, unreadable fds, missing presence locks, or missing/non-file transcripts.
+fn agy_root_transcripts(proc_root: &Path, pids: &[i32]) -> Result<BTreeSet<String>, String> {
+    if pids.is_empty() {
+        return Err("no process id names its live process".into());
+    }
+    let mut roots = BTreeSet::new();
+    for &pid in pids {
+        for (id, homes) in fleetd_seats::wake::relaunch::agy_presence(proc_root, pid)? {
+            for home in homes {
+                let path = agy_transcript(&home.join("brain"), &id);
+                let meta = fs::metadata(&path)
+                    .map_err(|err| format!("its subagent transcript did not read ({err})"))?;
+                if !meta.is_file() {
+                    return Err("its subagent transcript is not a file".into());
+                }
+                let raw = path.to_string_lossy().into_owned();
+                let root = normpath(&agy_parent_transcript(&raw, None).unwrap_or(raw));
+                roots.insert(root);
+            }
+        }
+    }
+    if roots.is_empty() {
+        return Err("no process of it holds a presence lock that names its conversation".into());
+    }
+    Ok(roots)
+}
+
+/// The running helpers of the Devin session `payload` names, by the CLI's own store, in [`Census::live`]'s words. None: the
+/// seat runs another program, or the call names no session.
+pub(crate) fn devin_live(record: Option<&Value>, payload: &Value) -> Option<Value> {
+    let record = record?.as_object().filter(|r| fleetd_seats::recipe::program_row(r).is_some_and(|p| p.name == "devin"))?;
+    let session = payload["session_id"].as_str().filter(|s| !s.is_empty())?;
+    let count = fleetd_seats::devinstore::store_of(record).ok_or_else(|| "its record names no Devin data home".to_owned())
+        .and_then(|store| crate::devin::running_of(&store, session, record.get("started_at").and_then(Value::as_f64)));
+    Some(match count {
+        Ok(live) => json!({"live": live, "why": {}, "parts": {}}),
+        Err(why) => json!({"live": null, "why": {"reader": "devin-store", "what": "the Devin session store", "how": why}, "parts": {}}),
+    })
+}
+
+/// `{session: count}` of every Devin session held by `pids` that has running subagents (`crate::devin::running_of`).
+/// Empty when the CLI never created `sessions.db`; `Err` when pids, locks, store, or SQLite reads fail (UNKNOWN, never 0).
+fn devin_sessions_of(record: &Map<String, Value>, pids: &[i32], proc_root: &Path) -> Result<BTreeMap<String, u64>, String> {
+    if pids.is_empty() {
+        return Err("no process id names its live process".into());
+    }
+    let store = fleetd_seats::devinstore::store_of(record).ok_or("its record names no Devin data home")?;
+    if matches!(fs::symlink_metadata(&store), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+        return Ok(BTreeMap::new());
+    }
+    let since = record.get("started_at").and_then(Value::as_f64);
+    let mut running = BTreeMap::new();
+    for session in fleetd_seats::devinstore::held_sessions(&store, proc_root, pids)? {
+        let count = crate::devin::running_of(&store, &session, since)?;
+        if count > 0 {
+            running.insert(session, count);
+        }
+    }
+    Ok(running)
+}
+
+/// Bind this census's Claude subagent row verdict reader for [`fleetd_seats::helperdoor::living_with`].
+pub fn helper_door_reader(global: &Path) -> fleetd_seats::atrest::ClaudeHelperRows {
+    let (global, census) = (global.to_path_buf(), Arc::new(Mutex::new(Census::default())));
+    Arc::new(move |dir: &Path| claude_rows_with(&global, &census, dir))
+}
+
+/// THE ONE helper-counting census reader for `helperdoor::living`, `relaunch.rs`, `seatmem::devin_helpers` and
+/// `precompute::helpers_of`: shares one incremental `Census` across Claude, agy and Devin so restart door, relaunch,
+/// precompute, board, stopguard-slots and lane-capacity agree on ONE count and fail closed on unknown.
+pub fn helper_census(global: &Path) -> fleetd_seats::atrest::HelperCensus {
+    let shared_census = Arc::new(Mutex::new(Census::default()));
+    let claude_rows: fleetd_seats::atrest::ClaudeHelperRows = {
+        let (global, census) = (global.to_path_buf(), Arc::clone(&shared_census));
+        Arc::new(move |dir: &Path| claude_rows_with(&global, &census, dir))
+    };
+    let devin_sessions: fleetd_seats::atrest::DevinSessions = Arc::new(devin_sessions_of);
+    let seat_helpers: fleetd_seats::atrest::SeatHelpers = {
+        let (global, census, claude_rows, devin_sessions) = (
+            global.to_path_buf(),
+            Arc::clone(&shared_census),
+            Arc::clone(&claude_rows),
+            Arc::clone(&devin_sessions),
+        );
+        Arc::new(move |record: &Map<String, Value>, pids: &[i32], proc_root: &Path| -> Result<usize, String> {
+            if fleetd_seats::census::remote_node(&Value::Object(record.clone())).is_some() {
+                return Err("seat runs on a remote node".into());
+            }
+            if fleetd_seats::duty::claude_harness(record) {
+                let session = record
+                    .get("session")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("its record names no session")?;
+                let now = fleetd_infra::time::UtcTimestamp::now()
+                    .ok_or("the clock did not read")?
+                    .as_unix_f64();
+                let since = record.get("started_at").and_then(Value::as_f64).unwrap_or(now - 86_400.0);
+                let dirs = fleetd_seats::helperdoor::folders(record, session, since)
+                    .ok_or("no transcript of its session is found")?;
+                let reading = fleetd_seats::helperdoor::living(&dirs, since, Some(&claude_rows));
+                if let Some(why) = reading.unknown() {
+                    return Err(why);
+                }
+                return Ok(reading.helpers.len());
+            }
+            let family = fleetd_seats::recipe::program_row(record)
+                .map(|f| f.name)
+                .ok_or("its record names no program")?;
+            match family {
+                "agy" => {
+                    let roots = agy_root_transcripts(proc_root, pids)?;
+                    with_fresh_census(&global, &census, |guard, now, knobs| {
+                        let mut total: usize = 0;
+                        for root in &roots {
+                            let sid = agy_conversation_id(root).unwrap_or_default();
+                            let payload = json!({"session_id": sid, "transcript_path": root});
+                            let got = guard.live(&payload, None, now, knobs);
+                            let n = got["live"].as_u64().ok_or_else(|| {
+                                got["why"]["how"].as_str().unwrap_or("the agy census did not read").to_owned()
+                            })?;
+                            total = total.saturating_add(usize::try_from(n).unwrap_or(usize::MAX));
+                        }
+                        Ok(total)
+                    })
+                }
+                "devin" => {
+                    let running = devin_sessions(record, pids, proc_root)?;
+                    let mut total: usize = 0;
+                    for count in running.into_values() {
+                        total = total.saturating_add(usize::try_from(count).unwrap_or(usize::MAX));
+                    }
+                    Ok(total)
+                }
+                other => Err(format!("family {other} has no helper census")),
+            }
+        })
+    };
+    fleetd_seats::atrest::HelperCensus { claude_rows, seat_helpers, devin_sessions }
 }
 
 pub fn background_censuses(global: &Path) -> fleetd_seats::foldswitch::Censuses {
@@ -70,6 +243,8 @@ pub struct LiveSplit {
     pub waiting: i64,
     pub reported: Vec<Value>,
     pub quiet: Vec<Value>,
+    /// The subagents that stand at a permission question nobody is shown, `{id, label, eval, cmd, since}` each ([`Asked`]).
+    pub asked: Vec<Value>,
 }
 
 /// The reported subagents, and the quiet background tasks, one count names.
@@ -83,6 +258,12 @@ const ARGV_STARTS: usize = 3;
 const TREE_MAX: usize = 64;
 /// Characters of a task's command shown in a one-line note.
 const CMD_SHOWN: usize = 60;
+/// Tools the harness ends within ten minutes by itself, so one of their calls still open long after that was never started:
+/// a shell call past its own longest timeout, a file or page tool. A nested helper, a `Poll` and a code-mode script that
+/// waits for its own end can all stay open for hours and are not among them.
+const BOUNDED_TOOLS: [&str; 7] = ["Bash", "Read", "Edit", "Write", "NotebookEdit", "WebFetch", "WebSearch"];
+/// The harness's own words, in a `repl-status` event, for a script whose inner call stands at a permission prompt.
+const PROMPT_WORDS: &str = "may be waiting for the user to answer a permission prompt";
 
 #[derive(Clone, Debug, Default)]
 pub struct Knobs {
@@ -98,6 +279,12 @@ pub struct Knobs {
     pub reported_quiet_s: f64,
     /// A background task whose output file was not written for this long is named to its seat (`subagent_cap.quiet_task_s`, 0 off).
     pub quiet_task_s: f64,
+    /// A running child with a call nobody answers ([`unanswered`]) is named to its seat once its transcript has stood still
+    /// this long (`subagent_cap.unasked_call_s`, 0 off).
+    pub unasked_call_s: f64,
+    /// A running child whose call the harness says stands at a permission question ([`Asked`]) is told to its seat once the
+    /// call has waited this long (`subagent_cap.asked_call_s`, 0 off).
+    pub asked_call_s: f64,
     /// Seconds inside a call that waits for somebody else past which a child reads as waiting (`subagent_cap.machine_call_s`, 0
     /// off), and the commands that make such a call (`subagent_cap.machine_wait_commands`).
     pub machine_call_s: f64,
@@ -130,6 +317,8 @@ impl Knobs {
             waiting_marker: s.text("subagent_cap.waiting_marker"),
             reported_quiet_s: n("subagent_cap.reported_quiet_s"),
             quiet_task_s: n("subagent_cap.quiet_task_s"),
+            unasked_call_s: n("subagent_cap.unasked_call_s"),
+            asked_call_s: n("subagent_cap.asked_call_s"),
             machine_call_s: n("subagent_cap.machine_call_s").max(0.0),
             machine_wait_commands: s.words("subagent_cap.machine_wait_commands"),
             count_budget_s: n("subagent_cap.count_budget_s").max(0.0),
@@ -694,6 +883,7 @@ impl Census {
             waiting: part("waiting") - part("reserved"),
             reported: got["parts"]["reported"].as_array().cloned().unwrap_or_default(),
             quiet: got["parts"]["quiet"].as_array().cloned().unwrap_or_default(),
+            asked: got["parts"]["asked"].as_array().cloned().unwrap_or_default(),
         })
     }
 
@@ -760,6 +950,69 @@ impl Census {
         k: &Knobs,
     ) -> Result<Vec<(String, PathBuf, Option<bool>)>, String> {
         self.walk(payload, now, k)
+    }
+
+    /// Claude session subagent verdicts for the restart door ([`helper_census`]): walks ordinary and Workflow
+    /// transcripts via `transcripts` + `is_running`, and calls any finished child still holding a live background shell
+    /// (`holders`) `Runs::Shell`, so the restart door and [`Census::live`] count the same helpers. One untouched for
+    /// `live_max_age_s`, which that count leaves out, is judged by the same reading and named `Runs::Silent`: the door ends
+    /// its process, so it may not pass it over.
+    fn helper_door_rows(
+        &mut self,
+        sess: &Path,
+        now: f64,
+        k: &Knobs,
+    ) -> Result<Vec<(String, PathBuf, HelperVerdict)>, String> {
+        let start = Instant::now();
+        let deadline = budget_deadline(start, k.count_budget_s);
+        let walked = transcripts(sess, now, Some(deadline), &Knobs { live_max_age_s: f64::INFINITY, ..k.clone() })
+            .map_err(|Unread(what)| unread_words(what, start, None, k))?;
+        let mut seen = BTreeSet::new();
+        let mut rows = Vec::with_capacity(walked.len());
+        for (stop, path, st) in walked {
+            let silent = now - mtime(&st) >= k.live_max_age_s;
+            // Most old ones say so by their meta or their time: no tail of theirs is read.
+            let over = silent && (finished_record(&path, Some(&st)) || self.before_harness_cached(sess, &path, Some(&st), k) == Some(true));
+            if silent && !over && Instant::now() >= deadline {
+                return Err(unread_words("budget".into(), start, Some(rows.len() as u64), k));
+            }
+            let read = if over { Some(false) } else { self.is_running(sess, &stop, &path, Some(&st), k).map(|r| r.0) };
+            let verdict = match read {
+                Some(true) => HelperVerdict::Runs(if silent { Runs::Silent } else { Runs::Working }),
+                Some(false) => HelperVerdict::Ended,
+                None => HelperVerdict::Unread,
+            };
+            if read == Some(true) {
+                seen.insert(path.clone());
+            }
+            rows.push((stop, path, verdict));
+        }
+        let mut why = Map::new();
+        let held = match self.holders(sess, now, &seen, Some(deadline), k, &mut why) {
+            Ok(Some(held)) => held,
+            Ok(None) => {
+                return Err(why
+                    .get("how")
+                    .and_then(Value::as_str)
+                    .unwrap_or("the live-shell owner search did not read")
+                    .to_owned());
+            }
+            Err(Unread(what)) => return Err(unread_words(what, start, None, k)),
+        };
+        for owner_path in held.into_keys() {
+            if let Some(existing) = rows.iter_mut().find(|(_, p, _)| *p == owner_path) {
+                existing.2 = HelperVerdict::Runs(Runs::Shell);
+            } else {
+                let id = owner_path
+                    .file_stem()
+                    .map(|n| n.to_string_lossy().trim_start_matches("agent-").to_owned())
+                    .unwrap_or_default();
+                if !id.is_empty() {
+                    rows.push((id, owner_path, HelperVerdict::Runs(Runs::Shell)));
+                }
+            }
+        }
+        Ok(rows)
     }
 
     /// The session's live subagent transcripts, each with its running verdict, or the walk's UNKNOWN in words.
@@ -848,6 +1101,8 @@ impl Census {
         let deadline = budget_deadline(start, k.count_budget_s);
         let (mut count, mut waiting, mut walked) = (0u64, 0u64, 0u64);
         let mut reported = Vec::new();
+        let mut stuck = Vec::new();
+        let mut asked = Vec::new();
         let mut seen = BTreeSet::new();
         let mut phase = "walk";
         let got: Result<Option<BTreeMap<PathBuf, Vec<String>>>, Unread> = (|| {
@@ -863,6 +1118,20 @@ impl Census {
                     if wait && now - mtime(&st) >= k.reported_quiet_s {
                         let id = stop.rsplit('/').next().unwrap_or(&stop).to_owned();
                         reported.push((id, path.clone(), self.tails.get(&path).map(|m| m.walk.shells.clone())));
+                    }
+                    if k.asked_call_s > 0.0 && asked.len() < REPORTED_MAX {
+                        if let Some(a) = self.tails.get(&path).and_then(|m| m.walk.asked.as_ref()) {
+                            let since = a.at.unwrap_or_else(|| mtime(&st)) - a.stood;
+                            if now - since >= k.asked_call_s {
+                                let id = stop.rsplit('/').next().unwrap_or(&stop);
+                                asked.push(json!({"id": id, "label": label_of(&path), "eval": a.eval, "cmd": a.cmd, "since": since}));
+                            }
+                        }
+                    }
+                    if !wait && k.unasked_call_s > 0.0 && now - mtime(&st) >= k.unasked_call_s {
+                        if let Some((act, own)) = self.tails.get(&path).and_then(|m| Some((m.walk.unanswered.clone()?, m.walk.shells.clone()))) {
+                            stuck.push((stop.rsplit('/').next().unwrap_or(&stop).to_owned(), path.clone(), mtime(&st), act, own));
+                        }
                     }
                     seen.insert(path);
                     let in_machine = !open.is_empty() && k.machine_call_s > 0.0 && now - mtime(&st) >= k.machine_call_s
@@ -907,7 +1176,15 @@ impl Census {
         // One whose own shell still runs waits for it, a job's end or a test's, and goes on by itself: it has not reported.
         let sid = sess.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let live = self.held_shells(&sid, k).ok()?;
-        let quiet = self.quiet_tasks(&sess, &live, now, k);
+        let mut quiet = self.quiet_tasks(&sess, &live, now, k);
+        // One whose own background shell still runs has something to wake it, and is left alone.
+        quiet.extend(stuck.into_iter()
+            .filter(|(.., own)| !own.iter().any(|id| live.contains_key(id)))
+            .take(REPORTED_MAX)
+            .map(|(id, path, since, act, _)| json!({"id": id, "helper": id, "label": label_of(&path), "since": since, "act": act})));
+        if !asked.is_empty() {
+            parts.insert("asked".into(), Value::Array(asked));
+        }
         if !quiet.is_empty() {
             parts.insert("quiet".into(), Value::Array(quiet));
         }
@@ -1008,8 +1285,8 @@ impl Census {
                 if read != Some(true) {
                     continue;
                 }
-                // The room's path whole, at its END: `fleet-demotb-glm-2` is a room of its own and must not be answered for
-                // `fleet-demotb-glm` by a prefix of its path, whatever the command words around it.
+                // The room's path whole, at its END: `fleet-demovb-glm-2` is a room of its own and must not be answered for
+                // `fleet-demovb-glm` by a prefix of its path, whatever the command words around it.
                 let room_path = Path::new(room);
                 let at_end = |text: &str| {
                     let got = Path::new(text);
@@ -1271,8 +1548,26 @@ impl Census {
     /// not read, wakes nothing we know of.
     pub fn resumes(&mut self, payload: &Value, k: &Knobs) -> bool {
         let input = &payload["tool_input"];
+        // Devin's helper tool names the finished helper it wakes.
+        if payload["tool_name"] == fleetd_seats::seathooks::DEVIN_SPAWN {
+            return input["resume"].as_str().is_some_and(|id| !id.trim().is_empty());
+        }
         let to = input["to"].as_str().or_else(|| input["recipient"].as_str()).filter(|t| !t.contains(['/', '\0']));
         session_dir(payload).is_some_and(|sess| self.agent_alive(&with_ext(&sess, "jsonl"), to, k) == Some(false))
+    }
+
+    /// What the helper the message `payload` sends goes to held at its last answer: the newest usage in the last
+    /// `subagent_cap.tail_bytes` of its transcript, input and output. None where the tail holds none or does not read.
+    pub fn held_tokens(payload: &Value, k: &Knobs) -> Option<i64> {
+        let to = payload["tool_input"]["to"].as_str().filter(|t| !t.is_empty() && !t.contains(['/', '\0']))?;
+        let lines = tail(&session_dir(payload)?.join("subagents").join(format!("agent-{to}.jsonl")), k.tail_bytes)?;
+        lines.iter().rev().filter(|l| l.contains("\"usage\"")).find_map(|line| {
+            let row: Value = serde_json::from_str(line).ok()?;
+            let usage = &row["message"]["usage"];
+            let read: i64 = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"].iter().filter_map(|key| usage[*key].as_i64()).sum();
+            // A row written while its answer still ran holds no input yet: the one before it says more.
+            (row["type"] == "assistant" && read > 0).then(|| read + usage["output_tokens"].as_i64().unwrap_or(0))
+        })
     }
 
     pub fn agent_alive(&mut self, transcript: &Path, agent: Option<&str>, k: &Knobs) -> Option<bool> {
@@ -1768,12 +2063,86 @@ struct Walk {
     open: Vec<Vec<String>>,
     /// The background shells it started whose end it was not told.
     shells: Vec<String>,
+    /// The act of a call that waits for an answer nobody is asked, in one line ([`unanswered`]).
+    unanswered: Option<String>,
+    /// The permission question the harness says a script of its own stands at.
+    asked: Option<Asked>,
+}
+
+/// The harness's word that a script's inner call stands at a permission question: the script's number, the shell text it runs
+/// (its act when it runs none; empty when the script is out of the tail read), when the word came and how long the call had
+/// waited by then. It holds until another answer or another call than a `Poll` follows.
+#[derive(Clone)]
+struct Asked {
+    eval: String,
+    cmd: String,
+    at: Option<f64>,
+    stood: f64,
+}
+
+/// A call as this walk keeps it while it is open or its script may still run: the tool, its act in one line and its shell text.
+struct Call {
+    tool: String,
+    act: String,
+    texts: Vec<String>,
+}
+
+fn act_of(input: &Value) -> String {
+    let words = ["description", "command", "code", "file_path", "url"].iter().find_map(|k| input[*k].as_str().filter(|s| !s.trim().is_empty()));
+    words.map(shown).unwrap_or_default()
+}
+
+fn shown(text: &str) -> String {
+    text.trim().lines().next().unwrap_or_default().chars().take(CMD_SHOWN).collect()
+}
+
+/// The act of a child's call that waits for an answer nobody gives: every open call is of a bounded tool and runs none of
+/// `subagent_cap.machine_wait_commands` (parallel calls return in one batch, so a sibling wait holds a bounded call's result
+/// too).
+fn unanswered(open: &BTreeMap<String, Call>, k: &Knobs) -> Option<String> {
+    open.values().next()
+        .filter(|_| open.values().all(|c| BOUNDED_TOOLS.contains(&c.tool.as_str()) && !machinewait::waits(&c.texts, &k.machine_wait_commands)))
+        .map(|c| c.act.clone())
+}
+
+/// The permission question `rec`, a child's record, says one of its scripts stands at ([`Asked`]).
+fn asked_in(rec: &Value, names: &BTreeMap<String, String>, scripts: &BTreeMap<String, String>) -> Option<Asked> {
+    content_blocks(rec.get("message")).into_iter().flatten()
+        .filter(|b| b["type"].as_str() == Some("tool_result")
+            && b["tool_use_id"].as_str().and_then(|id| names.get(id)).is_some_and(|t| t == "Poll" || crate::codemode::REPL_TOOLS.contains(&t.as_str())))
+        .find_map(|b| {
+            let text = match &b["content"] {
+                Value::String(s) => s.clone(),
+                Value::Array(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect(),
+                _ => return None,
+            };
+            // A quoted event is escaped in its `<`, so only the harness's own tag opens one.
+            let before = text.split("<event ").skip(1).filter_map(|e| e.split_once('>'))
+                .filter(|(head, _)| head.contains("kind=\"repl-status\""))
+                .find_map(|(_, body)| Some(body.split("</event>").next()?.split_once(PROMPT_WORDS)?.0.replace("&#39;", "'")))?;
+            let eval: String = before.rsplit_once('#')?.1.chars().take_while(char::is_ascii_digit).collect();
+            let stood = before.rsplit_once("started after ").map_or(0.0, |(_, t)| spelled_s(t));
+            let at = rec.get("timestamp").and_then(Value::as_str)
+                .and_then(fleetd_infra::time::UtcTimestamp::parse_rfc3339).map(|t| t.as_unix_f64());
+            Some(Asked { cmd: scripts.get(&eval).cloned().unwrap_or_default(), eval, at, stood })
+        })
+}
+
+/// The seconds of the harness's `1h 4m 26s`, read up to its first other word.
+fn spelled_s(text: &str) -> f64 {
+    text.split_whitespace().map_while(|w| {
+        let unit = match w.chars().last()? { 'h' => 3600.0, 'm' => 60.0, 's' => 1.0, _ => return None };
+        w[..w.len() - 1].parse::<f64>().ok().map(|n| n * unit)
+    }).sum()
 }
 
 fn tail_walk(lines: &[String], k: &Knobs) -> Walk {
     let (mut last, mut newest): (Option<Value>, Option<String>) = (None, None);
     let (mut started, mut done) = (BTreeSet::new(), BTreeSet::new());
-    let (mut calls, mut script): (BTreeMap<String, Vec<String>>, String) = Default::default();
+    let (mut calls, mut script): (BTreeMap<String, Call>, String) = Default::default();
+    let mut asked: Option<Asked> = None;
+    // Every call's tool by its id, and what each dispatched script runs by its number.
+    let (mut names, mut scripts): (BTreeMap<String, String>, BTreeMap<String, String>) = Default::default();
     for line in lines {
         if let Ok(rec @ Value::Object(_)) = serde_json::from_str::<Value>(line) {
             for block in content_blocks(rec.get("message")).into_iter().flatten() {
@@ -1782,15 +2151,27 @@ fn tail_walk(lines: &[String], k: &Knobs) -> Walk {
                         if let Some(code) = block["input"]["code"].as_str() {
                             code.clone_into(&mut script);
                         }
-                        calls.insert(id.to_owned(), machinewait::texts(block, &script));
+                        let tool = block["name"].as_str().unwrap_or_default().to_owned();
+                        names.insert(id.to_owned(), tool.clone());
+                        calls.insert(id.to_owned(), Call { tool, act: act_of(&block["input"]), texts: machinewait::texts(block, &script) });
                     }
                     (Some("tool_result"), _, Some(id)) => {
-                        calls.remove(id);
+                        if let Some(call) = calls.remove(id) {
+                            if let Some(eval) = block["content"].as_str().and_then(|s| s.strip_prefix("(dispatched #")?.strip_suffix(')')) {
+                                scripts.insert(eval.to_owned(), if call.texts.is_empty() { call.act } else { shown(&call.texts.join("; ")) });
+                            }
+                        }
                     }
                     _ => {}
                 }
             }
-            if matches!(rec.get("type").and_then(Value::as_str), Some("assistant" | "user")) {
+            let who = rec.get("type").and_then(Value::as_str);
+            let polls = || content_blocks(rec.get("message")).into_iter().flatten()
+                .all(|b| b["type"].as_str() != Some("tool_use") || b["name"].as_str() == Some("Poll"));
+            if who == Some("user") || (who == Some("assistant") && !polls()) {
+                asked = asked_in(&rec, &names, &scripts);
+            }
+            if matches!(who, Some("assistant" | "user")) {
                 last = Some(rec.clone());
             }
             started.extend(background_starts(&rec));
@@ -1806,12 +2187,13 @@ fn tail_walk(lines: &[String], k: &Knobs) -> Walk {
     }
     let shells: Vec<String> = started.difference(&done).cloned().collect();
     let parked = !shells.is_empty();
-    let open: Vec<Vec<String>> = calls.into_values().collect();
+    let unanswered = last.as_ref().and_then(|_| unanswered(&calls, k));
+    let open: Vec<Vec<String>> = calls.into_values().map(|c| c.texts).collect();
     let Some(last) = last else {
-        return Walk { running: true, newest, waiting: false, open, shells };
+        return Walk { running: true, newest, waiting: false, open, shells, unanswered, asked };
     };
     if interrupted(&last, &k.interrupt_marker) {
-        return Walk { running: false, newest, waiting: false, open: Vec::new(), shells };
+        return Walk { running: false, newest, waiting: false, open: Vec::new(), shells, unanswered: None, asked: None };
     }
     let msg = last.get("message");
     let stop = msg.and_then(|m| m.get("stop_reason")).and_then(Value::as_str);
@@ -1819,9 +2201,9 @@ fn tail_walk(lines: &[String], k: &Knobs) -> Walk {
         && matches!(stop, Some("end_turn" | "stop_sequence"))
         && !thinking_only(msg);
     if parked {
-        return Walk { running: true, newest, waiting: ended, open, shells };
+        return Walk { running: true, newest, waiting: ended, open, shells, unanswered, asked };
     }
-    Walk { running: !ended, newest, waiting: false, open, shells }
+    Walk { running: !ended, newest, waiting: false, open, shells, unanswered, asked }
 }
 
 /// The description a child was started with, cut to 60 characters (its transcript's own `.meta.json`); empty when none reads.
@@ -4343,8 +4725,8 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// A room whose path is a PREFIX of another's must not be claimed by it: `fleet-demotb-glm-2` is a room of its own. A helper
-    /// of `seat` whose open command names `fleet-demotb-glm-2`'s path is asked for the room `fleet-demotb-glm`: the room at the END of
+    /// A room whose path is a PREFIX of another's must not be claimed by it: `fleet-demovb-glm-2` is a room of its own. A helper
+    /// of `seat` whose open command names `fleet-demovb-glm-2`'s path is asked for the room `fleet-demovb-glm`: the room at the END of
     /// its path is the one answered, so the other room's pid is named as nobody's rather than as this helper's.
     #[test]
     fn a_room_of_its_own_is_not_named_as_a_shorter_room_it_starts_like() {

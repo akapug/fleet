@@ -575,7 +575,11 @@ fn prior_oracle_contract_covers_all_duty3_ledger_ops_on_live_fabd() {
         return;
     }
 
-    // 1. Verify our oracle scenarios cover EVERY socket_op:fabd:* row in ledger/rows.jsonl.
+    // 1. Verify our oracle scenarios cover EVERY socket_op:fabd:* row in ledger/rows.jsonl that ledger/duty3.jsonl does not
+    // hold as dropped (ledger/divergences.jsonl says why).
+    let dropped: BTreeSet<String> = std::fs::read_to_string(root.join("ledger/duty3.jsonl")).expect("read ledger/duty3.jsonl").lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter(|row| row["status"] == "drop")
+        .filter_map(|row| Some(row["id"].as_str()?.strip_prefix("socket_op:fabd:")?.to_owned())).collect();
     let ledger_text =
         std::fs::read_to_string(root.join("ledger/rows.jsonl")).expect("read ledger/rows.jsonl");
     let mut ledger_ops = BTreeSet::new();
@@ -586,7 +590,7 @@ fn prior_oracle_contract_covers_all_duty3_ledger_ops_on_live_fabd() {
         {
             if let Some(id) = row.get("id").and_then(Value::as_str) {
                 if let Some(op) = id.strip_prefix("socket_op:fabd:") {
-                    ledger_ops.insert(op.to_owned());
+                    if !dropped.contains(op) { ledger_ops.insert(op.to_owned()); }
                 }
             }
         }
@@ -796,6 +800,7 @@ const LOCAL_PROBE_TELEMETRY_FIELDS: &[&str] = &[
     "compute_usage",
     "browsers",
     "capabilities_unread",
+    "tools_read",
     "reason",
     "load",
     "threads",
@@ -850,6 +855,10 @@ fn normalize_state_ignoring_local_probe(raw: &[u8]) -> Value {
                 local.remove("capabilities");
             }
         }
+    }
+    // The same readings as the database keeps them for the next start.
+    if let Some(rows) = doc.pointer_mut("/db/record_extras").and_then(Value::as_array_mut) {
+        rows.retain(|row| !row.as_str().is_some_and(|r| r.starts_with("[\"node_tools\",\"local\",")));
     }
     doc
 }

@@ -54,7 +54,7 @@ pub struct Ctx<'a> {
     cursors: RefCell<Option<Vec<Cursor>>>,
     live: RefCell<Option<Result<Live, String>>>,
     roster_rows: RefCell<Option<Map<String, Value>>>,
-    retired: RefCell<Option<BTreeMap<String, Value>>>,
+    retired: RefCell<Option<std::sync::Arc<BTreeMap<String, Value>>>>,
     gone: RefCell<HashMap<String, bool>>,
 }
 
@@ -153,15 +153,12 @@ impl<'a> Ctx<'a> {
     }
 
     /// {room: through} the retired-room index names; unreadable names none.
-    pub fn retired(&self) -> BTreeMap<String, Value> {
+    pub fn retired(&self) -> std::sync::Arc<BTreeMap<String, Value>> {
         if self.retired.borrow().is_none() {
-            let raw = read_json(&self.journal_dir().join(RETIRED_INDEX));
-            let got = raw.as_ref().and_then(|r| r.get("rooms")).and_then(Value::as_object).map(|rooms| {
-                rooms.iter().filter_map(|(r, e)| e.as_object().map(|e| (r.clone(), e.get("through").cloned().unwrap_or(Value::Null)))).collect()
-            }).unwrap_or_default();
-            *self.retired.borrow_mut() = Some(got);
+            let got = read_retired_index(&self.journal_dir().join(RETIRED_INDEX));
+            *self.retired.borrow_mut() = Some(std::sync::Arc::new(got));
         }
-        self.retired.borrow().clone().unwrap_or_default()
+        self.retired.borrow().as_ref().map(std::sync::Arc::clone).unwrap_or_default()
     }
 
     /// The room's log is PROVABLY absent: only NotFound is absence, an unstatable log keeps.
@@ -1480,14 +1477,41 @@ pub fn scan<'p>(ctx: &Ctx, policies: &'p [Policy]) -> Vec<Row<'p>> {
     }).collect()
 }
 
+/// Read `{room: through}` from `retired-rooms.json`; unreadable or absent names none.
+fn read_retired_index(path: &Path) -> BTreeMap<String, Value> {
+    let raw = read_json(path);
+    raw.as_ref().and_then(|r| r.get("rooms")).and_then(Value::as_object).map(|rooms| {
+        rooms.iter().filter_map(|(r, e)| e.as_object().map(|e| (r.clone(), e.get("through").cloned().unwrap_or(Value::Null)))).collect()
+    }).unwrap_or_default()
+}
+
+type FileStamp = (u64, u64, i64, i64, u64);
+type DirStamp = (u64, u64, i64, i64);
+type RetiredMap = std::sync::Arc<BTreeMap<String, Value>>;
+type RetiredCache = (Option<FileStamp>, RetiredMap);
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    fs::metadata(path).ok().map(|m| (m.dev(), m.ino(), m.mtime(), m.mtime_nsec(), m.len()))
+}
+
+fn dir_stamp(path: &Path) -> Option<DirStamp> {
+    fs::metadata(path).ok().map(|m| (m.dev(), m.ino(), m.mtime(), m.mtime_nsec()))
+}
+
 /// A row's per-victim re-proof, built once at its first victim.
 struct Still<'c, 'a> {
     kind: Reproof,
     ctx: &'c Ctx<'a>,
     live: RefCell<Option<Result<Live, String>>>,
+    retired: RefCell<Option<RetiredCache>>,
+    cursor_rooms: RefCell<Option<(DirStamp, BTreeSet<String>)>>,
 }
 
-impl Still<'_, '_> {
+impl<'c, 'a> Still<'c, 'a> {
+    fn new(kind: Reproof, ctx: &'c Ctx<'a>) -> Self {
+        Self { kind, ctx, live: RefCell::new(None), retired: RefCell::new(None), cursor_rooms: RefCell::new(None) }
+    }
+
     fn fresh(&self) -> Ctx<'_> {
         self.ctx.fresh()
     }
@@ -1497,6 +1521,37 @@ impl Still<'_, '_> {
             *self.live.borrow_mut() = Some((self.ctx.liveness)());
         }
         self.live.borrow().clone().unwrap_or_else(|| Err("unread".into()))
+    }
+
+    /// Re-verify `retired-rooms.json` by metadata stamp; re-read only when its `(dev, ino, mtime, mtime_nsec, len)` changes.
+    fn retired_fresh(&self) -> std::sync::Arc<BTreeMap<String, Value>> {
+        let path = self.ctx.journal_dir().join(RETIRED_INDEX);
+        let stamp = file_stamp(&path);
+        if let Some((prev, map)) = self.retired.borrow().as_ref() {
+            if *prev == stamp {
+                return std::sync::Arc::clone(map);
+            }
+        }
+        let map = std::sync::Arc::new(read_retired_index(&path));
+        *self.retired.borrow_mut() = Some((stamp, std::sync::Arc::clone(&map)));
+        map
+    }
+
+    /// Re-verify `chat/state/cursor` room set by directory mtime stamp; re-list only when the directory changes.
+    fn cursor_rooms_fresh(&self, dir: &Path) -> BTreeSet<String> {
+        let stamp = dir_stamp(dir);
+        if let Some(s) = stamp {
+            if let Some((prev, rooms)) = self.cursor_rooms.borrow().as_ref() {
+                if *prev == s {
+                    return rooms.clone();
+                }
+            }
+        }
+        let rooms: BTreeSet<String> = listing(dir).iter().filter_map(|n| parse_cursor_name(dir, n)).map(|c| c.room).collect();
+        if let Some(s) = stamp {
+            *self.cursor_rooms.borrow_mut() = Some((s, rooms.clone()));
+        }
+        rooms
     }
 
     fn check(&self, path: &Path) -> bool {
@@ -1510,6 +1565,9 @@ impl Still<'_, '_> {
                 let Some(cur) = parse_cursor_path(path) else { return false };
                 let ctx = self.fresh();
                 *ctx.live.borrow_mut() = Some(self.live());
+                if ctx.room_absent(&cur.room) {
+                    *ctx.retired.borrow_mut() = Some(self.retired_fresh());
+                }
                 match ctx.live() {
                     Ok(live) => cursor_dead(&ctx, &cur, &live.sid8, &RefCell::new(None)),
                     Err(_) => false,
@@ -1518,10 +1576,17 @@ impl Still<'_, '_> {
             Reproof::Orphan => {
                 let ctx = self.fresh();
                 let dir = ctx.chat_state("cursor");
-                let named = || listing(&dir).iter().filter_map(|n| parse_cursor_name(&dir, n)).map(|c| c.room).collect::<BTreeSet<_>>();
+                let named = || self.cursor_rooms_fresh(&dir);
                 orphan_verdict(&ctx, path, None, &named, &RefCell::new(None), &RefCell::new(None))
             }
-            Reproof::Meld => regular(path) && meld_over(&self.fresh(), path),
+            Reproof::Meld => {
+                if !regular(path) {
+                    return false;
+                }
+                let ctx = self.fresh();
+                *ctx.retired.borrow_mut() = Some(self.retired_fresh());
+                meld_over(&ctx, path)
+            }
         }
     }
 }
@@ -1876,7 +1941,7 @@ fn reap(ctx: &Ctx, row: &Row, trash: &mut Trash, stamp: &str) -> (Vec<String>, u
                     _lock = Some(take_lock(&at, victim).map_err(|e| crate::py_os_error(&e, None))?);
                 }
                 if still.is_none() {
-                    still = p.reproof.map(|kind| Still { kind, ctx, live: RefCell::new(None) });
+                    still = p.reproof.map(|kind| Still::new(kind, ctx));
                 }
                 if !still_victim(ctx, row, &still, victim) {
                     return Ok(None);

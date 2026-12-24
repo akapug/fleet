@@ -13,6 +13,7 @@ const FIRST_FLOOR_S: f64 = 30.0;
 /// Default interval between resident friction autopilot passes (`frictionpilot.pass_every_s`).
 pub const DEFAULT_PASS_EVERY_S: f64 = 900.0;
 
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -20,9 +21,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 /// Maximum cached generation entries per friction verb cache.
 const FRICTION_CACHE_MAX: usize = 64;
+/// Only persist on-disk checkpoints for friction files at least this large (avoids tiny test churn).
+const FRICTION_CKPT_MIN_BYTES: u64 = 64 << 10;
+const FRICTION_CKPT_STAMP: &str = "fleetd-hooks/friction-fold/v1";
 
-
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct CensusAgg {
     total: i64,
     passes: [i64; 3],
@@ -61,7 +64,8 @@ impl CensusAgg {
                 *self.by_env.entry(env).or_default() += 1;
                 self.bypass_total += 1;
             }
-            Some("rewrite") => self.passes[0] += 1,
+            // One row stands for `n` rewritten calls (settle::friction counts them); an older row, for one.
+            Some("rewrite") => self.passes[0] += row.get("n").and_then(Value::as_i64).unwrap_or(1).max(1),
             Some("cant_tell") => self.passes[1] += 1,
             Some("other_pass") => self.passes[2] += 1,
             Some("refusal") => {
@@ -140,12 +144,57 @@ impl CensusAgg {
 /// Prefix/suffix bytes verified before trusting an incremental cursor on a growing friction file.
 const CURSOR_PROBE_BYTES: usize = 64;
 
-#[derive(Clone, Default)]
+mod stamp_serde {
+    use fleetd_infra::filecache::FileStamp;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(s: &FileStamp, ser: S) -> Result<S::Ok, S::Error> {
+        (s.dev, s.ino, s.len, s.mtime, s.mtime_nsec, s.ctime, s.ctime_nsec).serialize(ser)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<FileStamp, D::Error> {
+        let (dev, ino, len, mtime, mtime_nsec, ctime, ctime_nsec) = Deserialize::deserialize(de)?;
+        Ok(FileStamp { dev, ino, len, mtime, mtime_nsec, ctime, ctime_nsec })
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct FileCursor {
+    #[serde(with = "stamp_serde")]
     stamp: FileStamp,
     read_to: u64,
     head_probe: Vec<u8>,
     tail_probe: Vec<u8>,
+}
+
+fn ckpt_path(path: &Path, kind: &str) -> Option<PathBuf> {
+    let dir = path.parent()?;
+    let name = path.file_name()?.to_str()?;
+    Some(dir.join("friction-fold").join(format!("{name}.{kind}.ckpt")))
+}
+
+fn load_ckpt<T: serde::de::DeserializeOwned>(path: &Path, kind: &str) -> Option<T> {
+    let ckpt = fleetd_infra::checkpoint::load(&ckpt_path(path, kind)?).ok()?;
+    if ckpt.cursors.len() != 1 {
+        return None;
+    }
+    serde_json::from_slice(&ckpt.payload).ok()
+}
+
+fn save_ckpt<T: Serialize>(path: &Path, kind: &str, cursor: &FileCursor, value: &T) {
+    if cursor.read_to < FRICTION_CKPT_MIN_BYTES {
+        return;
+    }
+    let Some(dst) = ckpt_path(path, kind) else { return };
+    let Ok(payload) = serde_json::to_vec(value) else { return };
+    let s = cursor.stamp;
+    let cur = fleetd_infra::checkpoint::Cursor {
+        path: path.to_string_lossy().into_owned(),
+        identity: vec![s.dev as i64, s.ino as i64, s.len as i64, s.mtime, s.mtime_nsec, s.ctime, s.ctime_nsec],
+        offset: cursor.read_to,
+        sha256: None,
+    };
+    let _ = fleetd_infra::checkpoint::save(&dst, FRICTION_CKPT_STAMP, &[cur], &payload);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -156,17 +205,7 @@ enum CursorMatch {
 }
 
 fn open_regular_stamped(path: &Path) -> std::io::Result<Option<(std::fs::File, FileStamp)>> {
-    let file = match fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
-    }
-    let (stamp, _) = fleetd_infra::filecache::meta_stamp(&meta);
-    Ok(Some((file, stamp)))
+    Ok(fleetd_infra::fs::open_regular(path)?.map(|(file, meta)| (file, fleetd_infra::filecache::meta_stamp(&meta).0)))
 }
 
 fn read_cursor_probes(file: &mut std::fs::File, read_to: u64) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
@@ -209,7 +248,7 @@ fn match_cursor(file: &mut std::fs::File, cur: &FileCursor, post_stamp: FileStam
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct CachedCensusHour {
     min_ts: f64,
     max_ts: f64,
@@ -218,7 +257,7 @@ struct CachedCensusHour {
     agg: CensusAgg,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct CachedCensusFile {
     path: PathBuf,
     prefix: String,
@@ -228,14 +267,14 @@ struct CachedCensusFile {
     hours: BTreeMap<i64, CachedCensusHour>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 enum BreakKind {
     Break,
     Notice,
     Fix,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct CachedBreakEvent {
     kind: BreakKind,
     ref_key: String,
@@ -243,7 +282,7 @@ struct CachedBreakEvent {
     at: f64,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct CachedBreaksFile {
     path: PathBuf,
     cursor: FileCursor,
@@ -251,7 +290,7 @@ struct CachedBreaksFile {
     events: Vec<CachedBreakEvent>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct CachedCostHour {
     min_ts: f64,
     max_ts: f64,
@@ -260,7 +299,7 @@ struct CachedCostHour {
     counts: BTreeMap<String, i64>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct CachedCostFile {
     path: PathBuf,
     excluded: Vec<String>,
@@ -426,15 +465,38 @@ fn fold_census_file(path: &Path, census: &mut Census) -> std::io::Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         _ => (None, false),
     };
-    let existing = census_cache().lock().ok().and_then(|mut held| {
-        let pos = held
-            .iter()
-            .position(|e| e.path == path && e.prefix == census.prefix && e.excluded == census.excluded)?;
-        fleetd_infra::filecache::touch(&mut held, pos);
-        Some(Arc::clone(held.last()?))
-    });
+    let mut from_ckpt = false;
+    let existing = census_cache()
+        .lock()
+        .ok()
+        .and_then(|mut held| {
+            let pos = held
+                .iter()
+                .position(|e| e.path == path && e.prefix == census.prefix && e.excluded == census.excluded)?;
+            fleetd_infra::filecache::touch(&mut held, pos);
+            Some(Arc::clone(held.last()?))
+        })
+        .or_else(|| {
+            let mut loaded: CachedCensusFile = load_ckpt(path, "census")?;
+            if loaded.prefix != census.prefix || loaded.excluded != census.excluded {
+                return None;
+            }
+            loaded.path = path.to_path_buf();
+            from_ckpt = true;
+            Some(Arc::new(loaded))
+        });
     if let (Some(stamp), true, Some(cached)) = (pre_stamp, pre_settled, existing.as_ref()) {
         if cached.cursor.stamp == stamp && apply_cached_census(cached, path, None, census)? {
+            if from_ckpt {
+                if let Ok(mut held) = census_cache().lock() {
+                    fleetd_infra::filecache::hold_newest(
+                        &mut held,
+                        FRICTION_CACHE_MAX,
+                        Arc::clone(cached),
+                        |a, b| a.path == b.path && a.prefix == b.prefix && a.excluded == b.excluded,
+                    );
+                }
+            }
             return Ok(());
         }
     }
@@ -446,6 +508,16 @@ fn fold_census_file(path: &Path, census: &mut Census) -> std::io::Result<()> {
         Some(cached) => match match_cursor(&mut file, &cached.cursor, post_stamp) {
             CursorMatch::Unchanged => {
                 let _ = apply_cached_census(cached, path, Some(&mut file), census)?;
+                if from_ckpt {
+                    if let Ok(mut held) = census_cache().lock() {
+                        fleetd_infra::filecache::hold_newest(
+                            &mut held,
+                            FRICTION_CACHE_MAX,
+                            Arc::clone(cached),
+                            |a, b| a.path == b.path && a.prefix == b.prefix && a.excluded == b.excluded,
+                        );
+                    }
+                }
                 return Ok(());
             }
             CursorMatch::Append => {
@@ -541,6 +613,7 @@ fn fold_census_file(path: &Path, census: &mut Census) -> std::io::Result<()> {
     if post_stamp.len >= fleetd_infra::fs::COLD_FADVISE_BYTES && start_off == 0 {
         fleetd_infra::fs::fadvise_dontneed(&file);
     }
+    save_ckpt(path, "census", &entry.cursor, &entry);
     if let Ok(mut held) = census_cache().lock() {
         fleetd_infra::filecache::hold_newest(
             &mut held,
@@ -561,13 +634,28 @@ fn load_breaks_file(path: &Path) -> std::io::Result<Option<Arc<CachedBreaksFile>
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         _ => (None, false),
     };
-    let existing = breaks_cache().lock().ok().and_then(|mut held| {
-        let pos = held.iter().position(|e| e.path == path)?;
-        fleetd_infra::filecache::touch(&mut held, pos);
-        Some(Arc::clone(held.last()?))
-    });
+    let mut from_ckpt = false;
+    let existing = breaks_cache()
+        .lock()
+        .ok()
+        .and_then(|mut held| {
+            let pos = held.iter().position(|e| e.path == path)?;
+            fleetd_infra::filecache::touch(&mut held, pos);
+            Some(Arc::clone(held.last()?))
+        })
+        .or_else(|| {
+            let mut loaded: CachedBreaksFile = load_ckpt(path, "breaks")?;
+            loaded.path = path.to_path_buf();
+            from_ckpt = true;
+            Some(Arc::new(loaded))
+        });
     if let (Some(stamp), true, Some(cached)) = (pre_stamp, pre_settled, existing.as_ref()) {
         if cached.cursor.stamp == stamp {
+            if from_ckpt {
+                if let Ok(mut held) = breaks_cache().lock() {
+                    fleetd_infra::filecache::hold_newest(&mut held, FRICTION_CACHE_MAX, Arc::clone(cached), |a, b| a.path == b.path);
+                }
+            }
             return Ok(Some(Arc::clone(cached)));
         }
     }
@@ -577,7 +665,14 @@ fn load_breaks_file(path: &Path) -> std::io::Result<Option<Arc<CachedBreaksFile>
     };
     let (mut entry, start_off) = match existing.as_ref() {
         Some(cached) => match match_cursor(&mut file, &cached.cursor, post_stamp) {
-            CursorMatch::Unchanged => return Ok(Some(Arc::clone(cached))),
+            CursorMatch::Unchanged => {
+                if from_ckpt {
+                    if let Ok(mut held) = breaks_cache().lock() {
+                        fleetd_infra::filecache::hold_newest(&mut held, FRICTION_CACHE_MAX, Arc::clone(cached), |a, b| a.path == b.path);
+                    }
+                }
+                return Ok(Some(Arc::clone(cached)));
+            }
             CursorMatch::Append => {
                 let off = cached.cursor.read_to;
                 ((**cached).clone(), off)
@@ -646,6 +741,7 @@ fn load_breaks_file(path: &Path) -> std::io::Result<Option<Arc<CachedBreaksFile>
     if post_stamp.len >= fleetd_infra::fs::COLD_FADVISE_BYTES && start_off == 0 {
         fleetd_infra::fs::fadvise_dontneed(&file);
     }
+    save_ckpt(path, "breaks", &entry.cursor, &entry);
     let entry = Arc::new(entry);
     if let Ok(mut held) = breaks_cache().lock() {
         fleetd_infra::filecache::hold_newest(&mut held, FRICTION_CACHE_MAX, Arc::clone(&entry), |a, b| a.path == b.path);
@@ -759,17 +855,40 @@ fn fold_cost_file(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         _ => (None, false),
     };
-    let existing = cost_cache().lock().ok().and_then(|mut held| {
-        let pos = held
-            .iter()
-            .position(|e| e.path == path && e.excluded == excluded_prefixes)?;
-        fleetd_infra::filecache::touch(&mut held, pos);
-        Some(Arc::clone(held.last()?))
-    });
+    let mut from_ckpt = false;
+    let existing = cost_cache()
+        .lock()
+        .ok()
+        .and_then(|mut held| {
+            let pos = held
+                .iter()
+                .position(|e| e.path == path && e.excluded == excluded_prefixes)?;
+            fleetd_infra::filecache::touch(&mut held, pos);
+            Some(Arc::clone(held.last()?))
+        })
+        .or_else(|| {
+            let mut loaded: CachedCostFile = load_ckpt(path, "cost")?;
+            if loaded.excluded != excluded_prefixes {
+                return None;
+            }
+            loaded.path = path.to_path_buf();
+            from_ckpt = true;
+            Some(Arc::new(loaded))
+        });
     if let (Some(stamp), true, Some(cached)) = (pre_stamp, pre_settled, existing.as_ref()) {
         if cached.cursor.stamp == stamp
             && apply_cached_cost(cached, path, None, excluded_prefixes, since, now, counts, invalid)?
         {
+            if from_ckpt {
+                if let Ok(mut held) = cost_cache().lock() {
+                    fleetd_infra::filecache::hold_newest(
+                        &mut held,
+                        FRICTION_CACHE_MAX,
+                        Arc::clone(cached),
+                        |a, b| a.path == b.path && a.excluded == b.excluded,
+                    );
+                }
+            }
             return Ok(());
         }
     }
@@ -781,6 +900,16 @@ fn fold_cost_file(
         Some(cached) => match match_cursor(&mut file, &cached.cursor, post_stamp) {
             CursorMatch::Unchanged => {
                 let _ = apply_cached_cost(cached, path, Some(&mut file), excluded_prefixes, since, now, counts, invalid)?;
+                if from_ckpt {
+                    if let Ok(mut held) = cost_cache().lock() {
+                        fleetd_infra::filecache::hold_newest(
+                            &mut held,
+                            FRICTION_CACHE_MAX,
+                            Arc::clone(cached),
+                            |a, b| a.path == b.path && a.excluded == b.excluded,
+                        );
+                    }
+                }
                 return Ok(());
             }
             CursorMatch::Append => {
@@ -878,6 +1007,7 @@ fn fold_cost_file(
     if post_stamp.len >= fleetd_infra::fs::COLD_FADVISE_BYTES && start_off == 0 {
         fleetd_infra::fs::fadvise_dontneed(&file);
     }
+    save_ckpt(path, "cost", &entry.cursor, &entry);
     if let Ok(mut held) = cost_cache().lock() {
         fleetd_infra::filecache::hold_newest(
             &mut held,
@@ -1056,7 +1186,7 @@ pub fn serve_with(
         }
     }
     let ledger = global_dir.join(".state").join("friction.jsonl");
-    let mut census = Census::new(days, now, &settings);
+    let mut census = Census::new(days, now, &settings, map);
     for file in read_generations(&ledger, days, now, settings.retain_days) {
         if fold_census_file(&file, &mut census).is_err() {
             return Ok(unreadable_answer(&census, &ledger, days, want_json));
@@ -1146,7 +1276,7 @@ fn cost_inventory(global_dir: &Path, map: &BTreeMap<String, Value>) -> (Vec<Valu
                 continue;
             };
             let path = entry.path();
-            let Ok(bytes) = fleetd_infra::fs::read_regular(&path) else {
+            let Ok(bytes) = fleetd_infra::filecache::read_bounded(&path, 4 << 20) else {
                 complete = false;
                 continue;
             };
@@ -1811,10 +1941,18 @@ struct Census {
     why_shown: i64,
     why_max_chars: i64,
     whys: BTreeMap<String, Vec<(f64, String)>>,
+    /// Configured `judge.rungs` names for the complete guard census (zero rows included, missing-code marked).
+    configured_rungs: Vec<String>,
 }
 
 impl Census {
-    fn new(days: i64, now: f64, settings: &Settings) -> Census {
+    fn new(days: i64, now: f64, settings: &Settings, map: &BTreeMap<String, Value>) -> Census {
+        let configured_rungs = map
+            .get(crate::chains::JUDGE_RUNGS_KEY)
+            .or_else(|| crate::facts::catalog_default(crate::chains::JUDGE_RUNGS_KEY))
+            .and_then(Value::as_array)
+            .map(|items| items.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+            .unwrap_or_default();
         Census {
             days,
             prefix: settings.bypass_prefix.clone(),
@@ -1824,6 +1962,7 @@ impl Census {
             why_max_chars: settings.why_max_chars,
             since: now - days as f64 * 86_400.0,
             until: now,
+            configured_rungs,
             ..Census::default()
         }
     }
@@ -1846,7 +1985,8 @@ impl Census {
                 *self.by_env.entry(env).or_default() += 1;
                 self.bypass_total += 1;
             }
-            Some("rewrite") => self.passes[0] += 1,
+            // One row stands for `n` rewritten calls (settle::friction counts them); an older row, for one.
+            Some("rewrite") => self.passes[0] += row.get("n").and_then(Value::as_i64).unwrap_or(1).max(1),
             Some("cant_tell") => self.passes[1] += 1,
             Some("other_pass") => self.passes[2] += 1,
             Some("refusal") => {
@@ -1941,7 +2081,7 @@ impl Census {
     fn unreadable(&self, ledger: &Path, days: i64, kind: &str) -> Value {
         let mut value = json!({"days": days, "ledger": ledger.display().to_string(), "unreadable": format!("unreadable: {kind}")});
         for key in [
-            "total", "invalid", "rewrites", "cant_tell", "other_passes", "guards", "checks", "rungs",
+            "total", "invalid", "rewrites", "cant_tell", "other_passes", "guards", "all_guards", "checks", "rungs",
             "bypasses", "declared", "outcomes", "command_shapes", "command_shapes_by_rung", "seat_hours",
         ] {
             value[key] = Value::Null;
@@ -2001,6 +2141,49 @@ impl Census {
                 })
                 .collect(),
         );
+        let mut inventory: BTreeMap<String, (Vec<&'static str>, bool)> = BTreeMap::new();
+        let mut add = |name: String, source: &'static str, has_code: bool| {
+            let entry = inventory.entry(name).or_insert_with(|| (Vec::new(), false));
+            if !entry.0.contains(&source) {
+                entry.0.push(source);
+            }
+            entry.1 |= has_code;
+        };
+        for name in &self.configured_rungs {
+            add(name.clone(), "judge.rungs", false);
+        }
+        for name in fleetd_store::settings::rungs::shipped_rule_ids() {
+            add(name, "rules", true);
+        }
+        for name in fleetd_infra::guardhooks::native_rails() {
+            add(name.to_owned(), "native-rail", true);
+        }
+        let mut all_rows: Vec<(String, i64, Vec<&'static str>, bool)> = inventory
+            .into_iter()
+            .map(|(name, (sources, has_code))| {
+                let direct = self.guards.get(&name).map_or(0, sum);
+                let as_rung: i64 = self
+                    .per_rung
+                    .iter()
+                    .filter(|(g, _)| *g != &name)
+                    .flat_map(|(_, seats)| seats.values())
+                    .filter_map(|rungs| rungs.get(&name))
+                    .sum();
+                (name, direct + as_rung, sources, has_code)
+            })
+            .collect();
+        all_rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let all_guards: Vec<Value> = all_rows
+            .into_iter()
+            .map(|(name, refusals, sources, has_code)| {
+                json!({
+                    "name": name,
+                    "refusals": refusals,
+                    "sources": sources,
+                    "has_code": has_code,
+                })
+            })
+            .collect();
         let mut value = json!({
             "days": self.days,
             "ledger": ledger.display().to_string(),
@@ -2012,6 +2195,7 @@ impl Census {
             "cant_tell": self.passes[1],
             "other_passes": self.passes[2],
             "guards": guards,
+            "all_guards": all_guards,
             "checks": Value::Object(self.per_check.iter().map(|(g, c)| (g.clone(), ranked(c))).collect()),
             "rungs": rungs,
             "bypasses": {
@@ -2127,6 +2311,22 @@ fn census_lines(result: &Value, days: i64, by_seat: bool, checks_shown: i64) -> 
     }
     if let Some(n) = result["invalid"].as_i64().filter(|n| *n > 0) {
         out.push(format!("  ({n} ledger row{} not countable)", if n == 1 { "" } else { "s" }));
+    }
+    if let Some(all) = result["all_guards"].as_array().filter(|a| !a.is_empty()) {
+        let zeros = all.iter().filter(|g| g["refusals"].as_i64().unwrap_or(0) == 0).count();
+        let no_code = all.iter().filter(|g| g["has_code"].as_bool() == Some(false)).count();
+        let tail = if no_code > 0 { format!(", {no_code} no code") } else { String::new() };
+        out.push(format!("  guards ({} total, {zeros} at zero{tail}):", all.len()));
+        for g in all {
+            let name = g["name"].as_str().unwrap_or("");
+            let count = g["refusals"].as_i64().unwrap_or(0);
+            let sources = g["sources"]
+                .as_array()
+                .map(|s| s.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "))
+                .unwrap_or_default();
+            let mark = if g["has_code"].as_bool() == Some(false) { "  NO CODE" } else { "" };
+            out.push(format!("  {:5}  {name}  [{sources}]{mark}", count));
+        }
     }
     out
 }
@@ -2727,6 +2927,49 @@ mod tests {
         std::os::unix::fs::symlink(&decoy, &active).unwrap();
         assert!(ask()["unreadable"].is_string(), "symlink must fail closed");
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// danger: false-green: without on-disk checkpoints, a fleetd restart re-scans 1+ GB of friction logs.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn friction_caches_persist_checkpoints_across_cold_restart() {
+        let (root, active, len) = setup_large_friction_fixture("friction-ckpt-restart", false);
+        let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(5));
+        let (now, map) = (1_796_504_400.0, settings_map());
+        let verbs: Vec<Vec<String>> = [
+            &["--days", "7", "--json"][..],
+            &["breaks", "--weeks", "2", "--json"][..],
+            &["cost", "--days", "7", "--json"][..],
+            &["autopilot", "--dry-run", "--json"][..],
+        ].iter().map(|v| v.iter().map(|s| (*s).to_owned()).collect()).collect();
+        let clear_all = || {
+            census_cache().lock().unwrap().clear();
+            breaks_cache().lock().unwrap().clear();
+            cost_cache().lock().unwrap().clear();
+            autopilot::clear_cache();
+        };
+
+        let cold: Vec<_> = verbs.iter().map(|a| serve(&root, &map, a, now).unwrap()).collect();
+        assert!(cold.iter().all(|a| a.rc == 0));
+
+        clear_all();
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        for (a, want) in verbs.iter().zip(&cold) {
+            assert_eq!(&serve(&root, &map, a, now).unwrap(), want);
+        }
+        let restart_read = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+        assert!(restart_read < 256 * 1024, "restart across 4 friction verbs over {len} B read {restart_read} B");
+
+        append_refusal_row(&active, "ckpt-inc-1", "2026-12-05T18:10:00Z", "inc-1", None);
+        clear_all();
+        let r1 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        let after: Vec<Value> = verbs.iter().map(|a| serde_json::from_str(&serve(&root, &map, a, now).unwrap().lines[0]).unwrap()).collect();
+        let inc_read = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r1);
+        assert_eq!(after[0]["total"], json!(2));
+        assert_eq!(after[2]["rankings"]["refusals"][0]["observed_events"], json!(2));
+        assert_eq!(after[3]["causes"][0]["hits"], json!(2));
+        assert!(inc_read < 256 * 1024, "post-restart append resume over {len} B read {inc_read} B");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

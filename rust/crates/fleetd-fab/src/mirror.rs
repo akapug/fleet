@@ -16,7 +16,7 @@ use serde_json::{json, Map, Value};
 
 pub const RECORD: &str = "fab-store.json";
 pub const SUFFIX: &str = ".git";
-pub const USAGE: &str = "fab mirror ensure [--repo R [--json] | --all] | status [--repo R] [--probe] [--json] | timer";
+pub const USAGE: &str = "fab mirror ensure [--repo R [--json] | --all] | status [--repo R] [--probe] [--json]";
 const SRC_USAGE: &str = "fab src [--repo R] diff|show|blame|log|cat|ls <args>";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -25,7 +25,6 @@ pub struct MirrorConfig {
     pub probe_ledger: PathBuf,
     pub read_branches: Vec<String>,
     pub lane_prefix: String,
-    pub refresh_s: u64,
     pub stale_s: u64,
     pub git_timeout_s: u64,
     pub refresh_timeout_s: u64,
@@ -33,42 +32,6 @@ pub struct MirrorConfig {
     pub low_speed_time_s: u64,
     pub ref_max_age_days: u64,
     pub ship_grace_min: u64,
-    pub service_slice: String,
-    pub cpu_quota_percent: u64,
-    pub memory_max_gb: u64,
-    pub fab_bin: String,
-    pub systemd_user_dir: PathBuf,
-}
-
-fn which_fab() -> String {
-    if let Ok(path) = std::env::var("PATH") {
-        for dir in path.split(':') {
-            if dir.is_empty() {
-                continue;
-            }
-            let cand = Path::new(dir).join("fab");
-            let ok = cand
-                .metadata()
-                .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-                .unwrap_or(false);
-            if ok {
-                return cand.to_string_lossy().into_owned();
-            }
-        }
-    }
-    "fab".into()
-}
-
-fn default_systemd_user_dir() -> PathBuf {
-    let base = std::env::var("XDG_CONFIG_HOME")
-        .ok()
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            Path::new(&std::env::var("HOME").unwrap_or_default())
-                .join(".config")
-        });
-    base.join("systemd").join("user")
 }
 
 impl MirrorConfig {
@@ -78,7 +41,6 @@ impl MirrorConfig {
             probe_ledger: state_dir.join("store-src-probe.jsonl"),
             read_branches: vec!["main".into()],
             lane_prefix: "refs/heads/lane/".into(),
-            refresh_s: 300,
             stale_s: 1800,
             git_timeout_s: 900,
             refresh_timeout_s: 120,
@@ -86,11 +48,6 @@ impl MirrorConfig {
             low_speed_time_s: 60,
             ref_max_age_days: 7,
             ship_grace_min: 60,
-            service_slice: "fleet.slice".into(),
-            cpu_quota_percent: 200,
-            memory_max_gb: 2,
-            fab_bin: which_fab(),
-            systemd_user_dir: default_systemd_user_dir(),
         }
     }
 
@@ -130,7 +87,6 @@ impl MirrorConfig {
             let words: Vec<String> = arr.iter().filter_map(Value::as_str).map(str::to_string).collect();
             if !words.is_empty() { cfg.read_branches = words; }
         }
-        if let Some(v) = obj.get("fab.store.refresh_s").and_then(Value::as_u64) { cfg.refresh_s = v; }
         if let Some(v) = obj.get("fab.store.stale_s").and_then(Value::as_u64) { cfg.stale_s = v; }
         if let Some(v) = obj.get("fab.store.git_timeout_s").and_then(Value::as_u64) { cfg.git_timeout_s = v; }
         if let Some(v) = obj.get("fab.store.refresh_timeout_s").and_then(Value::as_u64) { cfg.refresh_timeout_s = v; }
@@ -138,13 +94,6 @@ impl MirrorConfig {
         if let Some(v) = obj.get("fab.store.low_speed_time_s").and_then(Value::as_u64) { cfg.low_speed_time_s = v; }
         if let Some(v) = obj.get("fab.store.ref_max_age_days").and_then(Value::as_u64) { cfg.ref_max_age_days = v; }
         if let Some(v) = obj.get("fab.store.ship_grace_min").and_then(Value::as_u64) { cfg.ship_grace_min = v; }
-        if let Some(v) = obj.get("servicetier.slice").and_then(Value::as_str).filter(|s| !s.is_empty()) { cfg.service_slice = v.to_string(); }
-        if let Some(v) = obj.get("fabunits.cpu_quota_percent").and_then(Value::as_u64).filter(|&n| (10..=1600).contains(&n)) {
-            cfg.cpu_quota_percent = v;
-        }
-        if let Some(v) = obj.get("fabunits.memory_max_gb").and_then(Value::as_u64).filter(|&n| (1..=64).contains(&n)) {
-            cfg.memory_max_gb = v;
-        }
         Ok(cfg)
     }
 }
@@ -622,23 +571,6 @@ pub fn status(cfg: &MirrorConfig, target: Option<&str>, probe: bool, as_json: bo
     (0, lines)
 }
 
-pub fn timer_units(cfg: &MirrorConfig) -> (PathBuf, String, PathBuf, String) {
-    let service = format!(
-        "[Unit]\nDescription=fab mirror refresh: every mirror on this host from its origin\n\n[Service]\nType=oneshot\nExecStart={} mirror ensure --all\nNice=15\nSlice={}\nCPUQuota={}%\nMemoryMax={}G\nMemorySwapMax=0\n",
-        cfg.fab_bin, cfg.service_slice, cfg.cpu_quota_percent, cfg.memory_max_gb
-    );
-    let timer = format!(
-        "[Unit]\nDescription=fab mirror refresh cadence (fab.store.refresh_s)\n\n[Timer]\nOnBootSec={}s\nOnUnitActiveSec={}s\n\n[Install]\nWantedBy=timers.target\n",
-        cfg.refresh_s, cfg.refresh_s
-    );
-    (
-        cfg.systemd_user_dir.join("fab-mirror-refresh.service"),
-        service,
-        cfg.systemd_user_dir.join("fab-mirror-refresh.timer"),
-        timer,
-    )
-}
-
 // ── fab src parser ──────────────────────────────────────────────────────────
 
 const DIFF_FLAGS: &[&str] = &[
@@ -863,7 +795,6 @@ fn dump_sorted_row(row: &Value) -> String {
     fleetd_infra::pyjson::dumps_value(row, None, true)
 }
 
-// writes: fleet's own
 fn append_probe(cfg: &MirrorConfig, row: &Value) {
     if let Some(p) = cfg.probe_ledger.parent() {
         let _ = fs::create_dir_all(p);
@@ -1039,7 +970,6 @@ impl NetBudget {
     }
 }
 
-// writes: fleet's own
 fn write_record(path: &Path, rec: &Map<String, Value>) -> Result<(), String> {
     let mut text = fleetd_infra::pyjson::dumps_value(&Value::Object(rec.clone()), Some(1), true);
     text.push('\n');
@@ -1061,7 +991,6 @@ fn mirror_hook_text(shown: &Path, prefix: &str) -> String {
     )
 }
 
-// writes: fleet's own
 fn configure_mirror(path: &Path, url: &str, shown: &Path, hook_prefix: Option<&str>) -> Result<usize, String> {
     let mut have = BTreeMap::new();
     match git_cmd_capped(&["config".into(), "--local".into(), "--list".into()], Some(path), None, MIRROR_LOCAL_GIT_TIMEOUT, MIRROR_GIT_MAX_BYTES) {
@@ -1217,7 +1146,6 @@ pub fn refresh_mirror(path: &Path, url: &str) -> Result<RefreshStats, String> {
     refresh_core(path, url, &NetBudget::default_refresh(), config_writes, None).map(|out| out.stats).map_err(|e| e.why)
 }
 
-// writes: fleet's own
 fn ensure_at(cfg: &MirrorConfig, where_m: &ResolvedMirror, now: Option<f64>) -> (i32, Vec<String>, bool) {
     if !is_valid_ref_prefix(&cfg.lane_prefix) {
         return (1, vec![format!("fab mirror: fab.store.lane_prefix {:?} is not a ref prefix like refs/heads/lane/", cfg.lane_prefix)], false);
@@ -1344,14 +1272,7 @@ pub fn cmd_mirror(cfg: &MirrorConfig, argv: &[String], now: Option<f64>, cwd: Op
             }
             status(cfg, target.as_deref(), flags.contains("--probe"), flags.contains("--json"), now, cwd)
         }
-        "timer" if rest.is_empty() && target.is_none() => {
-            let (sp, svc, tp, tmr) = timer_units(cfg);
-            let tname = tp.file_name().and_then(|n| n.to_str()).unwrap_or("fab-mirror-refresh.timer");
-            (0, vec![
-                format!("# fab mirror timer: the refresh unit text. NOT installed: write these two files and run `systemctl --user enable --now {tname}` to install it."),
-                format!("# {}", sp.display()), svc, format!("# {}", tp.display()), tmr,
-            ])
-        }
+        "timer" => (2, vec!["fab mirror timer: the door renders fab-mirror-refresh from routes.json timers.mirror_refresh; nothing is written or printed here".into()]),
         "refresh" => match resolve(cfg, target.as_deref(), cwd).and_then(|w| refresh_mirror(&w.path, &w.url)) {
             Ok(st) => (0, vec![format!("fetched={} config_writes={} head_written={}", st.fetched, st.config_writes, st.head_written)]),
             Err(why) => (1, vec![format!("fab mirror refresh: {why}")]),
@@ -1946,27 +1867,4 @@ mod mirror_completeness_cure_teeth {
         assert_eq!(over_desc["refs_status"], json!("UNKNOWN"), "overflowed describe must flag UNKNOWN: {over_desc}");
     }
 
-    #[test]
-    fn fabunits_settings_drive_mirror_timer_units() {
-        let root = std::env::temp_dir().join(format!("fab-mirror-fabunits-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let fab_home = root.join("fab");
-        fs::create_dir_all(fab_home.join("_global")).unwrap();
-        fs::write(
-            fab_home.join("_global/settings.json"),
-            json!({
-                "fabunits.cpu_quota_percent": 350,
-                "fabunits.memory_max_gb": 4,
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let cfg = MirrorConfig::from_fab_home_or(Some(fab_home), &root.join("fallback")).expect("load MirrorConfig");
-        assert_eq!(cfg.cpu_quota_percent, 350);
-        assert_eq!(cfg.memory_max_gb, 4);
-        let (_, service, _, _) = timer_units(&cfg);
-        assert!(service.contains("CPUQuota=350%\n"), "service must carry overridden CPUQuota:\n{service}");
-        assert!(service.contains("MemoryMax=4G\n"), "service must carry overridden MemoryMax:\n{service}");
-        let _ = fs::remove_dir_all(&root);
-    }
 }

@@ -233,3 +233,55 @@ fn start_history_ends_streams_zst_in_process_without_pipe_amplification() {
         "cold search::ends over 4 MiB uncompressed / <2 KiB compressed .jsonl.zst must not read uncompressed bytes through a pipe (got {cold_rchar} B)"
     );
 }
+
+/// rules/spawn_lastgood.ts adds lines to a brief under fleet's own mark. A reader of "the brief your caller gave" stops at
+/// the mark, so those lines are never taken for the caller's words.
+#[test]
+fn the_lines_fleet_added_are_not_the_callers_brief() {
+    let rule = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../rules/spawn_lastgood.ts"));
+    let mark = "[fleet wrote the lines below, not your caller]";
+    assert!(rule.contains(&format!("const MARK = \"{mark}\";")), "the rule writes the mark the reader cuts at");
+    let path = std::env::temp_dir().join(format!("start-history-mark-{}.jsonl", std::process::id()));
+    fs::write(&path, session("2026-11-16T10:00:00Z", &format!("CURE: the footer.\n\n{mark}\nrules/a.ts: 0123abcd fix"), "done")).unwrap();
+    let payload = json!({"agent_id": "a1", "agent_transcript_path": path.to_str().unwrap()});
+    let again = super::brief_again(payload.as_object().unwrap(), 0).expect("a brief");
+    let _ = fs::remove_file(&path);
+    assert!(again.ends_with("\nCURE: the footer."), "{again}");
+}
+
+/// danger: stuck: answered() reading the entire start-history.jsonl on every helper spawn burns front read I/O
+#[test]
+fn answered_uses_incremental_cache_without_rereading_ledger() {
+    let host = host("answered-cache");
+    let ledger = host.global.join(LEDGER);
+    fs::create_dir_all(ledger.parent().unwrap()).unwrap();
+    let pad = "p".repeat(1000);
+    let mut text = String::new();
+    for i in 0..120 {
+        text.push_str(&json!({"event": "told", "who": format!("helper-{i}"), "pad": pad}).to_string());
+        text.push('\n');
+    }
+    fs::write(&ledger, &text).unwrap();
+
+    let _clock = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(5));
+    assert!(answered(&host.global, "helper-50"));
+    assert!(!answered(&host.global, "helper-new"));
+
+    let mark = fleetd_infra::proc::thread_read_mark();
+    for _ in 0..20 {
+        assert!(answered(&host.global, "helper-50"));
+        assert!(!answered(&host.global, "helper-new"));
+    }
+    let delta = fleetd_infra::proc::thread_read_delta(mark).expect("/proc/thread-self/io rchar");
+    assert!(delta < 4096, "20 warm answered() calls on settled 128 KiB ledger must hit cache (< 4 KiB), read {delta} B");
+
+    // Appending a new told row must be observed incrementally without re-reading the prefix.
+    use std::io::Write;
+    let mut f = fs::OpenOptions::new().append(true).open(&ledger).unwrap();
+    writeln!(f, "{}", json!({"event": "told", "who": "helper-new"})).unwrap();
+    drop(f);
+    let mark2 = fleetd_infra::proc::thread_read_mark();
+    assert!(answered(&host.global, "helper-new"));
+    let append_delta = fleetd_infra::proc::thread_read_delta(mark2).expect("/proc/thread-self/io rchar");
+    assert!(append_delta < 16 * 1024, "append scan must read only tail delta (< 16 KiB), read {append_delta} B");
+}

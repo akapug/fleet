@@ -133,15 +133,20 @@ impl OwnerDevice {
 /// and the push sender (push.rs) before every send — crate-visible for that last reader.
 pub(crate) fn enrolled(settings: &Map<String, Value>, binding: &str) -> Option<bool> {
     let (login, id) = binding.rsplit_once('/')?;
-    let listed = match settings.get("console.owner_devices") {
-        None => false,
-        list => device_map::pairs(list)?.get(id).copied() == Some(login),
-    };
-    if !listed && !login_ok(settings, login) {
+    if !listed(settings, binding)? && !login_ok(settings, login) {
         let reads = settings.get("console.owner_logins").is_none_or(|v| v.as_array().is_some_and(|words| words.iter().all(Value::is_string)));
         return reads.then_some(false);
     }
     Some(!device_map::pairs(settings.get(device_map::KEY))?.contains_key(id))
+}
+
+/// Whether `console.owner_devices` names `binding`. None: the list does not read.
+fn listed(settings: &Map<String, Value>, binding: &str) -> Option<bool> {
+    let (login, id) = binding.rsplit_once('/')?;
+    match settings.get("console.owner_devices") {
+        None => Some(false),
+        list => Some(device_map::pairs(list)?.get(id).copied() == Some(login)),
+    }
 }
 
 fn login_ok(settings: &Map<String, Value>, login: &str) -> bool {

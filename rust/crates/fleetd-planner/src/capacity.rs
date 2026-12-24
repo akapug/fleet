@@ -154,11 +154,98 @@ pub(crate) fn seat_word_stands(root: &Path, s: &Settings, seat: &str, now: f64) 
     words.get(seat).and_then(CapWord::standing).is_some()
 }
 
+/// The key a family budget share is declared under.
 pub(crate) const LANES_KEY: &str = "subagent_cap.family_lanes";
+/// Divide a family budget among the seats spending it.
+pub const ACTIVE_KEY: &str = "subagent_cap.family_lanes_active_share";
 pub(crate) const WORDS_KEY: &str = "subagent_cap.by_family";
 pub const CEILING_KEY: &str = "subagent_cap.ceiling";
 /// Whether the spawn door bounds a seat by the measured ceiling the board publishes for it ([`Inputs::spawn_limit`]).
 pub const MEASURED_BINDS_KEY: &str = "capacity.measured_ceiling_binds";
+
+/// `activity_of` over many seats: `{seat: its verdict}` (`proxy429::SeatActivity`).
+pub type Activity = Arc<dyn Fn(&[String], f64) -> crate::proxy429::SeatActivity + Send + Sync>;
+
+/// Activity reader over the seats duty 2's process census proved gone this round (`Room::gone`), plus `proxy429` for
+/// every other seat.
+pub fn gone_activity(
+    gone: std::collections::BTreeSet<String>,
+    proxy: crate::proxy429::ProxyReader,
+) -> Activity {
+    Arc::new(move |seats: &[String], now: f64| {
+        let live: Vec<String> = seats.iter().filter(|s| !gone.contains(*s)).cloned().collect();
+        let mut read: crate::proxy429::SeatActivity =
+            if live.is_empty() { crate::proxy429::SeatActivity::new() } else { proxy(&live, now) };
+        seats.iter().map(|seat| {
+            if gone.contains(seat) {
+                (seat.clone(), (Some(false), "no live process".to_owned()))
+            } else {
+                (seat.clone(), read.remove(seat).unwrap_or_else(|| {
+                    (None, "the proxy reader returned no row for this seat".to_owned())
+                }))
+            }
+        }).collect()
+    })
+}
+
+/// One typed family budget as the door enforces it (`subagent_cap.family_lanes`).
+#[derive(Clone, Debug)]
+pub struct Fam {
+    pub family: String,
+    pub state: State,
+    pub override_by: Option<String>,
+    pub basis: Option<String>,
+    pub budget: Option<u64>,
+    pub weights: Vec<(String, u64)>,
+    /// Seats read idle (weight 0 until they spend).
+    pub idle: BTreeMap<String, String>,
+    pub shares: BTreeMap<String, u64>,
+}
+
+impl Fam {
+    /// The budget word over its members (the split's weights, then the family's own seats, less the register's gone).
+    pub fn new(b: &Budget, members: Vec<(String, u64)>) -> Fam {
+        let live = b.state == State::Active && b.budget.is_some() && b.why.is_none();
+        let mut fam = Fam {
+            family: b.family.clone(), state: b.state, override_by: b.override_by.clone(), basis: b.basis.clone(),
+            budget: b.budget, weights: if live { members } else { b.weights.clone() },
+            idle: BTreeMap::new(), shares: BTreeMap::new(),
+        };
+        if live {
+            fam.shares = words::split(b.budget.unwrap_or(0), &fam.spending()).into_iter().collect();
+        }
+        fam
+    }
+
+    /// Each split seat's weight, 0 for a seat read idle.
+    pub fn spending(&self) -> Vec<(String, u64)> {
+        self.weights.iter().map(|(s, w)| (s.clone(), if self.idle.contains_key(s) { 0 } else { *w })).collect()
+    }
+
+    /// Weighted seats `read` says idle, kept only when at least one weighted seat reads active.
+    pub(crate) fn read_idle(&mut self, read: &BTreeMap<String, (Option<bool>, String)>) {
+        let weighted = || self.weights.iter().filter(|(_, w)| *w > 0).filter_map(|(s, _)| read.get(s).map(|r| (s, r)));
+        self.idle = if weighted().any(|(_, r)| r.0 == Some(true)) {
+            weighted().filter(|(_, r)| r.0 == Some(false)).map(|(s, r)| (s.clone(), r.1.clone())).collect()
+        } else {
+            BTreeMap::new()
+        };
+        if let Some(n) = self.budget.filter(|_| self.state == State::Active) {
+            self.shares = words::split(n, &self.spending()).into_iter().collect();
+        }
+    }
+
+    /// Which seats the share was divided among, and the idle ones with why.
+    pub fn among(&self) -> String {
+        let on: Vec<String> = self.spending().into_iter().filter(|(_, w)| *w > 0).map(|(s, _)| s).collect();
+        let mut said = format!("among {}", if on.is_empty() { "no seat".to_owned() } else { on.join(", ") });
+        if !self.idle.is_empty() {
+            let idle: Vec<String> = self.idle.iter().map(|(s, why)| format!("{s} ({why})")).collect();
+            said += &format!("; idle, 0 until it spends: {}", idle.join(", "));
+        }
+        said
+    }
+}
 
 /// A seat's share of its family's budget.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -166,8 +253,8 @@ pub struct Share {
     pub lanes: u64,
     pub family: String,
     pub source: String,
+    /// `override=<who>` on the active family budget, when present.
     pub override_by: Option<String>,
-    pub priority: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -211,9 +298,8 @@ pub struct Inputs {
     /// rows carry it, so the spawn guard sees which other-family seat with room is really live. None is a front that
     /// bound no reader, and each row says so.
     pub verdicts: Option<LiveReader>,
-    pub derived: Map<String, Value>,
-    /// Which split seats spend now (familylanes.rs `Activity`); None reads every seat unread.
-    pub activity: Option<crate::familylanes::Activity>,
+    /// Which split seats spend now ([`Activity`]); None reads every seat unread.
+    pub activity: Option<Activity>,
     /// The API-credit accounts (`capacity.api_credit_budgets`): a seat whose key is gated answers 0 lanes at every door.
     pub credit: crate::apicredit::Credit,
     /// Measured Antigravity pool room from the agy account meter (`agymeter::room`, distinct logins summed once):
@@ -232,11 +318,12 @@ pub struct Inputs {
 }
 
 /// Round-scoped records read once by [`Inputs::load_with_shared`] and reused by [`crate::reading::Room::load_with_shared`],
-/// avoiding duplicate reads of `even-pace.json` and `agy-usage.json` within the same resident round.
+/// avoiding duplicate reads of `even-pace.json`, `agy-usage.json`, and the seat register within the same resident round.
 pub(crate) struct SharedRoundReads {
     pub(crate) published_pools: Result<Vec<crate::pools::Pool>, String>,
     pub(crate) publication_fresh_until: Result<f64, String>,
     pub(crate) agy_doc: Result<Option<Value>, String>,
+    pub(crate) raw_register: Option<BTreeMap<String, Seat>>,
 }
 
 impl Inputs {
@@ -263,10 +350,20 @@ impl Inputs {
                     .ok()
                     .and_then(|opt| opt.as_ref())
                     .and_then(|doc| crate::agymeter::room_from_doc(doc, s, now));
-                shared = Some(SharedRoundReads { published_pools: published, publication_fresh_until, agy_doc });
+                let register = read_register_with_front(root, s);
+                let raw_register = s
+                    .flag("capacity.hide_unused_accounts")
+                    .then(|| register.as_ref().ok().cloned())
+                    .flatten();
+                shared = Some(SharedRoundReads {
+                    published_pools: published,
+                    publication_fresh_until,
+                    agy_doc,
+                    raw_register,
+                });
                 (
                     cap_clock(s, now),
-                    read_register_with_front(root, s),
+                    register,
                     read_catalog(&s.path(root, "planner.catalog_file")),
                     pool_words,
                     agy_room,
@@ -286,9 +383,6 @@ impl Inputs {
         }
         if let (Ok(seats), Ok(s)) = (&mut inputs.register, &inputs.settings) {
             sanitize_register(seats, s, &pool_words);
-        }
-        if inputs.settings.as_ref().is_ok_and(crate::familylanes::derivation_on) {
-            inputs.derived = crate::familylanes::derived_record(root);
         }
         inputs.shares = inputs.compute_shares();
         inputs.measured = crate::usagefold::published_ceilings(root, now);
@@ -326,7 +420,6 @@ impl Inputs {
             register,
             catalog,
             verdicts: None,
-            derived: Map::new(),
             activity: None,
             credit: crate::apicredit::Credit::default(),
             agy_room: None,
@@ -363,7 +456,8 @@ impl Inputs {
         self.credit.gate(seat, self.seat_family(seat).ok().as_deref())
     }
 
-    pub fn with_activity(mut self, activity: crate::familylanes::Activity) -> Inputs {
+    /// These inputs with `activity` read: a budget concentrates on the split seats spending it.
+    pub fn with_activity(mut self, activity: Activity) -> Inputs {
         self.activity = Some(activity);
         self.shares = self.compute_shares();
         self
@@ -399,7 +493,6 @@ impl Inputs {
             register: self.register.clone(),
             catalog: self.catalog.clone(),
             verdicts: None,
-            derived: self.derived.clone(),
             activity: self.activity.clone(),
             credit: self.credit.clone(),
             agy_room: self.agy_room.clone(),
@@ -413,50 +506,49 @@ impl Inputs {
         then
     }
 
+    /// Each active budget's members (its split, then every register seat of its family at weight 1, less the seats the
+    /// register proves gone), shared by largest remainder.
     fn compute_shares(&self) -> BTreeMap<String, Share> {
         let mut out = BTreeMap::new();
         for (_, f) in self.fams() {
             let (Some(n), State::Active) = (f.budget, f.state) else {
                 continue;
             };
-            let b = &f;
-            let entry = f.derived.clone().unwrap_or_default();
-            let said = |k: &str| entry.get(k).and_then(Value::as_str).unwrap_or("None").to_owned();
-            let mut how = match (&f.override_by, f.source, &f.basis) {
-                (Some(who), _, _) => format!("override by {who}"),
-                (None, "derived", _) => format!("derived {}", said("basis")),
-                (None, "plan", _) => format!("plan constant {}", said("basis")),
-                (None, "kept", _) => format!("kept: its pool reads UNKNOWN ({})", said("why")),
-                (None, _, Some(basis)) => format!("basis {basis}"),
-                (None, _, None) => "the typed word".into(),
+            let mut how = match (&f.override_by, &f.basis) {
+                (Some(who), _) => format!("override by {who}"),
+                (None, Some(basis)) => format!("basis {basis}"),
+                (None, None) => "the typed word".into(),
             };
-            if f.priority.mode == "priority" {
-                how += &format!("; PRIORITY ({}): the lanes go to {} for {}", f.priority.why,
-                                f.priority.seat.as_deref().unwrap_or("None"), f.priority.row.as_deref().unwrap_or("None"));
-            }
             if !f.idle.is_empty() {
                 how += &format!("; {}", f.among());
             }
-            let pr = &f.priority;
             for (seat, lanes) in f.shares.clone() {
-                let capped = (pr.mode == "priority" && pr.seat.as_deref() != Some(seat.as_str())).then(|| format!(
-                    "family budget {}={n} PRIORITY share ({}; the lanes go to {} for {}) {}", b.family, pr.why,
-                    pr.seat.as_deref().unwrap_or("None"), pr.row.as_deref().unwrap_or("None"), f.among()));
                 out.entry(seat).or_insert(Share {
                     lanes,
-                    family: b.family.clone(),
-                    source: format!("family {} share {lanes} of {n} lanes ({how})", b.family),
-                    override_by: b.override_by.clone(),
-                    priority: capped,
+                    family: f.family.clone(),
+                    source: format!("family {} share {lanes} of {n} lanes ({how})", f.family),
+                    override_by: f.override_by.clone(),
                 });
             }
         }
         out
     }
 
-    /// Every standing budget as the door enforces it (familylanes.rs: the derivation applied, who gets the lanes).
-    pub fn fams(&self) -> BTreeMap<String, crate::familylanes::Fam> {
-        crate::familylanes::fams(self, &self.derived)
+    /// Every standing typed budget as the door enforces it.
+    pub fn fams(&self) -> BTreeMap<String, Fam> {
+        let mut out: BTreeMap<String, Fam> = self.budgets.iter().map(|(family, b)| (family.clone(), Fam::new(b, self.members(b)))).collect();
+        let on = self.settings.as_ref().is_ok_and(|s| s.get(ACTIVE_KEY) != Value::Bool(false));
+        let live = |f: &Fam| f.state == State::Active && f.budget.is_some();
+        if let (true, Some(read)) = (on, &self.activity) {
+            let mut seats: Vec<String> = out.values().filter(|f| live(f)).flat_map(|f| f.weights.iter().filter(|(_, w)| *w > 0).map(|(s, _)| s.clone())).collect();
+            seats.sort();
+            seats.dedup();
+            if !seats.is_empty() {
+                let got = read(&seats, self.clock.now);
+                out.values_mut().filter(|f| live(f)).for_each(|f| f.read_idle(&got));
+            }
+        }
+        out
     }
 
     /// A budget's weighted members, in the order the split names them, then the family's own seats.
@@ -518,12 +610,6 @@ impl Inputs {
 
     pub(crate) fn own_word(&self, seat: &str) -> Option<i64> {
         self.words.get(seat).and_then(CapWord::standing)
-    }
-
-    fn priority_cap(&self, seat: &str, own: i64) -> Option<(u64, String)> {
-        let sh = self.share(seat)?;
-        let said = sh.priority.as_ref().filter(|_| own < 0 || (sh.lanes as i64) < own)?;
-        Some((sh.lanes, format!("{said} caps seat word {seat}={own}")))
     }
 
     fn ceiling(&self, seat: &str, family: Option<&str>) -> Option<(u64, String)> {
@@ -624,10 +710,7 @@ impl Inputs {
             .as_ref()
             .map_err(|why| Raised::os(format!("the settings did not read: {why}")))?;
         if let Some(own) = self.own_word(seat) {
-            return Ok(match self.priority_cap(seat, own) {
-                Some((lanes, source)) => Cap { limit: Limit::Lanes(lanes), source },
-                None => Cap { limit: Limit::of(own), source: format!("seat word {seat}=") },
-            });
+            return Ok(Cap { limit: Limit::of(own), source: format!("seat word {seat}=") });
         }
         let family = self.seat_family(seat);
         if let Some(sh) = self.share(seat) {
@@ -733,10 +816,6 @@ impl Inputs {
                     "the seat's share of its family's fleet-wide lane budget",
                 );
                 (sh.lanes, q)
-            }),
-            Some(n) if self.priority_cap(seat, n).is_some() => self.priority_cap(seat, n).map(|(lanes, said)| {
-                let q = plan(lanes, LANES_KEY, format!("setting {LANES_KEY}: {said}"), "a pace-tight family's priority share caps the seat's own word");
-                (lanes, q)
             }),
             Some(n) => {
                 let n = self.word_width(s, n)?;
@@ -909,37 +988,18 @@ fn bind_share(limit: Limit, source: String, share: Option<&Share>) -> (Limit, St
     }
 }
 
-/// The register the capacity reading uses: `planner.seats_dir` with duty 2's front records
-/// (`planner.front_seats_dir`) read over it, so a seat recorded only in front is on the board and a seat in both reads its front
-/// record. An absent front dir adds nothing; an unreadable one is the whole register's error, as the base dir's is.
+/// The register the capacity reading uses ([`register_dir`]).
 pub fn read_register_with_front(root: &Path, s: &Settings) -> Result<BTreeMap<String, Seat>, String> {
-    let mut out = BTreeMap::new();
-    for dir in register_dirs(root, s).iter().rev() {
-        out.extend(read_register(dir, s)?);
-    }
-    Ok(out)
+    read_register(&register_dir(root, s), s)
 }
 
-/// The folders the register is in, the one whose record of a seat wins first: duty 2's
-/// (`planner.front_seats_dir`), then `planner.seats_dir`; one folder once.
-pub(crate) fn register_dirs(root: &Path, s: &Settings) -> Vec<PathBuf> {
-    let base = s.path(root, "planner.seats_dir");
-    let front = Some(s.text("planner.front_seats_dir")).filter(|d| !d.is_empty()).map(|d| root.join(d)).filter(|d| !same_dir(&base, d));
-    front.into_iter().chain([base]).collect()
-}
-
-fn same_dir(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) {
-            return ma.is_dir() && mb.is_dir() && ma.dev() == mb.dev() && ma.ino() == mb.ino();
-        }
-    }
-    false
+/// The one folder the records are in: duty 2's (`planner.front_seats_dir`) where it stands under `root` (a fleet
+/// global), else `planner.seats_dir` (`root` is duty 2's own state root). Never both: a record left at
+/// `<fleet global>/seats` is no seat. `planner.seats_dir` stays the seats' own folders' root either way.
+pub(crate) fn register_dir(root: &Path, s: &Settings) -> PathBuf {
+    let front = s.text("planner.front_seats_dir");
+    let front = (!front.is_empty()).then(|| root.join(front)).filter(|d| d.is_dir());
+    front.unwrap_or_else(|| s.path(root, "planner.seats_dir"))
 }
 
 const REGISTER_CACHE_CAP: usize = 1024;
@@ -953,18 +1013,15 @@ fn register_file_cache() -> &'static Mutex<RegisterFileCache> {
     REGISTER_FILE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// One seat's register record as the register reads it: from the first folder of [`register_dirs`] that holds a file
-/// for it (the folder whose record wins), through the same stat-checked cache, so a warm caller pays a stat, not a read.
-/// None when no folder holds one, or the one that does will not read.
+/// One seat's register record as the register reads it, from [`register_dir`] through the same stat-checked cache, so
+/// a warm caller pays a stat, not a read. None when the folder holds none, or it will not read.
 pub(crate) fn register_record(root: &Path, s: &Settings, seat: &str) -> Option<Arc<Value>> {
     if !words::is_name(seat) {
         return None;
     }
     let now_s = fleetd_infra::time::unix_now_ns().map_or(0.0, |ns| ns as f64 * 1e-9);
-    let path = register_dirs(root, s)
-        .into_iter()
-        .map(|dir| dir.join(format!("{seat}.json")))
-        .find(|p| std::fs::symlink_metadata(p).is_ok())?;
+    let path = register_dir(root, s).join(format!("{seat}.json"));
+    std::fs::symlink_metadata(&path).ok()?;
     read_register_doc_cached(&path, now_s).ok()
 }
 
@@ -1207,7 +1264,7 @@ fn sanitize_register(seats: &mut BTreeMap<String, Seat>, s: &Settings, pool_word
 
 
 pub fn read_catalog(path: &Path) -> Result<BTreeMap<String, Option<i64>>, String> {
-    let bytes = match fleetd_infra::fs::read_regular(path) {
+    let bytes = match fleetd_infra::filecache::read_bounded(path, 4 << 20) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
         Err(e) => return Err(format!("{}: {e}", path.display())),
@@ -1571,5 +1628,27 @@ pool measurement UNKNOWN; no fallback: an unread meter is never room"
         assert!(!register_file_cache().lock().unwrap().contains_key(&gone_path));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod live_register_tests {
+    use super::*;
+
+    #[test]
+    fn a_fleet_global_reads_the_live_register_and_no_frozen_record() {
+        let global = std::env::temp_dir().join(format!("frozen-records-planner-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&global);
+        let (live, old) = (global.join("fleetd-front/seats"), global.join("seats"));
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(live.join("livealone.json"), r#"{"seat":"livealone","family":"alpha"}"#).unwrap();
+        std::fs::write(old.join("frozenalone.json"), r#"{"seat":"frozenalone","family":"alpha","session":"other"}"#).unwrap();
+        std::fs::write(old.join("instance-ports.json"), "{}").unwrap();
+        let s = Settings::load(&global).unwrap();
+        let board = read_register_with_front(&global, &s).unwrap();
+        assert_eq!(board.keys().collect::<Vec<_>>(), ["livealone"]);
+        assert!(register_record(&global, &s, "frozenalone").is_none());
+        let _ = std::fs::remove_dir_all(&global);
     }
 }

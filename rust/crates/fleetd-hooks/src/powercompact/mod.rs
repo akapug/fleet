@@ -49,7 +49,7 @@ pub use render::{incomplete_banner, not_inline_line, not_inline_variants, older_
 
 pub const ENV_ENABLE: &str = "FLEET_POWER_COMPACT";
 pub const ENABLED_SETTING: &str = "powercompact.enabled";
-pub const SUMMARY_INSTRUCTIONS_SETTING: &str = "compaction.summary_instructions_text";
+pub const SUMMARY_INSTRUCTIONS_SETTING: &str = fleetd_infra::scoped_words::SUMMARY;
 const OPTIN_FILE: &str = "optin-seats.json";
 const INLINE_MAX_BYTES_SETTING: &str = "compaction.powercompact_inline_max_bytes";
 const TAIL_WINDOW_SETTING: &str = "compaction.powercompact_tail_s";
@@ -234,14 +234,12 @@ impl<'a> Knobs<'a> {
         live.or_else(|| self.settings.get("compaction.selfcheck_frame_text").and_then(Value::as_str).map(str::to_string))
     }
 
-    pub fn summary_instructions(&self, session: &str) -> String {
+    pub fn summary_instructions(&self, seat: Option<&str>, session: &str) -> String {
         let non_empty = |v: &Value| v.as_str().filter(|s| !s.trim().is_empty()).map(str::to_string);
-        let raw = live_settings_doc(self.global_dir)
+        let shared = live_settings_doc(self.global_dir)
             .and_then(|v| v.get(SUMMARY_INSTRUCTIONS_SETTING).and_then(non_empty))
-            .or_else(|| self.settings.get(SUMMARY_INSTRUCTIONS_SETTING).and_then(non_empty))
-            .or_else(|| crate::facts::catalog_default(SUMMARY_INSTRUCTIONS_SETTING).and_then(non_empty))
-            .unwrap_or_default();
-        raw.trim().replace("{session}", if session.is_empty() { "SESSION" } else { session })
+            .or_else(|| self.settings.get(SUMMARY_INSTRUCTIONS_SETTING).and_then(non_empty));
+        fleetd_seats::profiles::summary_instructions(self.settings, self.state_root, self.global_dir, seat, shared.as_deref(), session)
     }
 }
 

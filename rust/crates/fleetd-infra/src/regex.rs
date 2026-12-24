@@ -1,5 +1,5 @@
 
-pub use regex_lite::Regex;
+pub use regex_lite::{Captures, Regex};
 
 /// A Python `re` pattern, compiled: `\Z` is the end of the text (this engine's `\z`); a `{` Python reads as a literal
 /// (no `{m}`, `{m,}`, `{,n}` or `{m,n}` follows it) is escaped, and `{,n}` reads `{0,n}`; in a class, a leading `]` and
@@ -81,7 +81,7 @@ pub const SECRET_PATTERNS_KEY: &str = "secret_guard.patterns";
 
 pub const SECRET_PATTERNS_DEFAULT: [(&str, &str); 11] = [
     ("anthropic key", r"sk-ant-[A-Za-z0-9_-]{8,}"),
-    ("api key", r"\bsk-[A-Za-z0-9]{20,}"),
+    ("api key", r"\bsk-(?:[A-Za-z0-9]{20,}|(?:proj|svcacct|admin|or-v1)-[A-Za-z0-9_-]{20,})"),
     ("github token", r"\bgh[pousr]_[A-Za-z0-9]{20,}"),
     ("github pat", r"github_pat_[A-Za-z0-9_]{20,}"),
     ("aws access key", r"\bAKIA[0-9A-Z]{16}\b"),

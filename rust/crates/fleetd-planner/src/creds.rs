@@ -70,7 +70,7 @@ fn spends_another_provider(row: &Value) -> bool {
 }
 
 pub fn read_accounts(path: &Path) -> Result<(Vec<Account>, Value), String> {
-    let bytes = fleetd_infra::fs::read_regular(path).map_err(|e| match e.kind() {
+    let bytes = fleetd_infra::filecache::read_bounded(path, 8 << 20).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => "usage reader has not run (no usage-reader.json)".to_owned(),
         _ => format!("the usage reader's record did not read ({e})"),
     })?;
@@ -100,7 +100,7 @@ pub fn read_accounts(path: &Path) -> Result<(Vec<Account>, Value), String> {
 pub fn reader_stalled(path: &Path, s: &Settings, now: f64) -> Option<String> {
     if !s.flag("usageread.enabled") { return None; }
     // fail-open-allow: the same record's read failure is already the header's reason (read_accounts on this path)
-    let doc: Value = fleetd_infra::json::decode(&fleetd_infra::fs::read_regular(path).ok()?).ok()?;
+    let doc: Value = fleetd_infra::json::decode(&fleetd_infra::filecache::read_bounded(path, 8 << 20).ok()?).ok()?;
     let at = fnum(&doc["tick_at"])?;
     let every = s.number("usageread.poll_s").unwrap_or(60.0).max(1.0);
     let multiple = s.number("stack.hub.pass_stale_multiple").unwrap_or(2.0).max(1.0);
@@ -204,7 +204,11 @@ pub(crate) fn serve_in(call: &Verb, args: &[String], usage_slot: Option<&UsageSl
     let (longtail, longtail_why) = orcaread::pools(longtail_rec.as_ref(), &s, call.now);
     let (longtail, _) = crate::offboard::drop_rooms(longtail, &s);
     let longtail = crate::offboard::without_set_aside(longtail, &accounts_seen);
-    let longtail_reader = orcaread::summary(&s, longtail_rec.as_ref(), call.now);
+    let longtail_reader = if fleetd_bones::panehost::orca_used(call.state_root) {
+        orcaread::summary(&s, longtail_rec.as_ref(), call.now)
+    } else {
+        "pane host usage reader rests: no seat here stands in Orca (seats.pane_host)".into()
+    };
     let held_out = orcaread::held_out(longtail_rec.as_ref(), call.now);
     // The planner's own reading (reading::modes_at: the board's pools, the fresh seats and the modes ledger's holds), never
     // a second judgement here with no ledger: that one restamped its `since` at every call and, with no hold, could say

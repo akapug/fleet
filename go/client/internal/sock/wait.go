@@ -159,6 +159,17 @@ func WaitReady(sockPath string, bound time.Duration) bool {
 	}
 }
 
+// HasProcess says whether the process that last wrote its phase in this socket's state root still runs, starting or stopping.
+func HasProcess(sockPath string) bool {
+	rec, ok := readPhase(sockPath)
+	return ok && rec.live()
+}
+
+// NobodyListens says whether a dial failed because no process holds the socket.
+func NobodyListens(err error) bool {
+	return errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ECONNREFUSED)
+}
+
 // DialDownFile sits in the state root beside hooks-unanswered.jsonl; its mtime
 // marks when a dial wait ran out or a ready front left a hello unanswered.
 const DialDownFile = "hooks-dial-down"

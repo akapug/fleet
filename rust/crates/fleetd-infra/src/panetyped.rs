@@ -97,6 +97,25 @@ pub fn record_submitted_capped(global: &Path, via: &str, to: Option<&str>, text:
     ]))
 }
 
+/// Whether the one key `key` a door typed into pane `to` still stands there by this record: a `send` of it that no
+/// `take_back` followed. A front that ended between the two leaves exactly that. Any other send into the pane starts the
+/// count afresh (a line goes only into a box proven empty). An unread record proves nothing: false.
+pub fn key_stands(global: &Path, to: &str, key: &str) -> bool {
+    let Ok(bytes) = crate::fs::read_regular(&path(global)) else { return false };
+    let (text, want, mut standing) = (String::from_utf8_lossy(&bytes), digest(key), 0_u32);
+    for line in text.lines().filter(|line| line.contains(to)) {
+        let Some(row) = pyjson::loads(line) else { continue };
+        if row.get("to").and_then(|v| v.as_str()) != Some(to) { continue; }
+        match row.get("via").and_then(|v| v.as_str()).and_then(|via| via.rsplit('/').next()) {
+            Some("take_back") => standing = standing.saturating_sub(1),
+            Some("send") if row.get("digest").and_then(|v| v.as_str()) == Some(want.as_str()) => standing += 1,
+            Some("send" | "send_into_bare" | "send_fold_input") => standing = 0,
+            _ => {}
+        }
+    }
+    standing > 0
+}
+
 /// The record's writer lock wait: `panetyped.jsonl.lock`, taken by every append so the trim's rewrite never races one.
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 const LOCK_STEP: Duration = Duration::from_millis(5);

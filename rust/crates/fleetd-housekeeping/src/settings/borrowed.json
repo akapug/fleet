@@ -11,7 +11,7 @@
       "type": "bool",
       "default": true,
       "node": true,
-      "doc": "Add DO_NOT_TRACK=1 at the common final seat-launch boundary, across every shipped family, remote start and driven coordinator. This ships on for public 0.1: adopted zeroes, overlays and inherited unsets cannot silently turn tracking back on; false preserves the launch environment unchanged, including an explicit override. It also stops fleet's scheduled anonymous Claude changelog check in the runtime module, while explicit operator watch runs and explicit fetch/model work remain available. The precompute children exclude DNT so they can still refresh their feature-flag cache.",
+      "doc": "Add DO_NOT_TRACK=1 at the common final seat-launch boundary, across every shipped family, remote start and driven coordinator. This ships on for public 0.1: adopted zeroes, overlays and inherited unsets cannot silently turn tracking back on; false preserves the launch environment unchanged, including an explicit override. It also stops fleet's scheduled anonymous Claude changelog check in the runtime module, while explicit operator watch runs and explicit fetch/model work remain available. While it is true, fleet never starts Claude Code to fetch its feature flags either (precompute.interval_s): Claude Code gets them only with its telemetry on.",
       "authority": {
         "write": "seats.manage",
         "act": "seats.manage",
@@ -26,7 +26,7 @@
     },
     "accounts.fleet_home_path": {
       "type": "text",
-      "default": "{fleet}/fleet-claude-home",
+      "default": "{fleet}/fleet-demopb-claude-home",
       "doc": "The stable DIRECTORY symlink every fleet seat runs as CLAUDE_CONFIG_DIR, used as given and never through its realpath; {fleet} expands to the fleet home. It is what `fleet autoswitch` gauges, switches and retargets: the account the alias points at is the one the fleet burns. Its parent must already exist; the pass refuses a target inside the owner's own ~/.claude, and a regular file or directory in the alias's place is never replaced."
     },
     "servicetier.slice": {
@@ -147,6 +147,13 @@
       "min": 0,
       "max": 100,
       "doc": "The hub layer's bar on free disk (the fullest of stack.hub.disk_paths, blocks available to a user): under it the hub reads broken."
+    },
+    "bones.desktop_wake.orca_runtime_file": {
+      "type": "text",
+      "default": "~/.config/orca/orca-runtime.json",
+      "empty_ok": true,
+      "not_a_switch": "empty disables Orca runtime probing and records echo as unmeasured; the default is Orca's user runtime metadata path",
+      "doc": "Path to Orca's runtime metadata JSON (~, {global}, {fleet} expanded) used by subsystem's desktop-wake probe for the keystroke-echo leg. Absent, unreachable, or empty records echo honestly as unmeasured with reason."
     },
     "seats.orca_release_tag_file": {
       "type": "text",

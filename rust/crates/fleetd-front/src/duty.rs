@@ -256,7 +256,7 @@ impl Duty for FrontDuty {
                 }
                 if words.first().map(String::as_str) == Some("projects") {
                     let by = call.caller_text("name").unwrap_or("");
-                    return crate::projects::answer(&self.state_root, &self.global, &words, call.request.get("cwd").and_then(Value::as_str), by);
+                    return crate::projects::answer(&self.state_root, &self.global, &words, call.request.get("cwd").and_then(Value::as_str), by, call.caller);
                 }
                 if words.first().map(String::as_str) == Some("who") {
                     return Ok(self.seats.who(&words[1..]).to_value());

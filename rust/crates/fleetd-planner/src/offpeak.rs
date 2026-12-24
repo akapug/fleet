@@ -3,7 +3,7 @@
 //! `disabled:` line is never removed or doubled. A close needs no clock proof. An open does: a vendor clock that
 //! cannot be proved leaves the block CLOSED and the pass exits 2.
 
-use fleetd_infra::fs::{read_no_follow, replace_atomic, ReplaceOptions};
+use fleetd_infra::fs::{replace_atomic, ReplaceOptions};
 use serde_json::{json, Map, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -221,8 +221,8 @@ fn apply_pass(
             continue;
         }
         let path = PathBuf::from(row["config"].as_str().unwrap_or(""));
-        let text = match read_no_follow(&path, 1 << 20, false) {
-            Ok((bytes, _)) => String::from_utf8_lossy(&bytes).into_owned(),
+        let text = match fleetd_infra::filecache::read_bounded(&path, 1 << 20) {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
             Err(e) => {
                 let mut failed = row;
                 failed["state"] = json!("FAILED");
@@ -299,8 +299,8 @@ fn rows(
     let pairs = providers(settings);
     let mut out = Vec::new();
     for path in seat_configs(seats) {
-        let text = match read_no_follow(&path, 1 << 20, false) {
-            Ok((bytes, _)) => String::from_utf8_lossy(&bytes).into_owned(),
+        let text = match fleetd_infra::filecache::read_bounded(&path, 1 << 20) {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
             Err(_) => {
                 out.push(json!({"seat": seat_of(&path), "config": path.display().to_string(), "error": "read", "gates": []}));
                 continue;

@@ -1362,22 +1362,6 @@ fn ack_views() -> &'static AckViews {
     VIEWS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-
-fn withdrawn_of(acts: &[Row]) -> HashMap<String, BTreeSet<String>> {
-    let mut out: HashMap<String, BTreeSet<String>> = HashMap::new();
-    for x in acts {
-        if x.get("ackstate").and_then(Value::as_str) != Some("withdrawn") {
-            continue;
-        }
-        let who = crate::names::canonical(&py_str(x.get("from").unwrap_or(&Value::Null)))
-            .unwrap_or_default();
-        for a in crate::render::ack_ids(x) {
-            out.entry(a).or_default().insert(who.clone());
-        }
-    }
-    out
-}
-
 fn session_token(session: &SessionKey) -> String {
     match session {
         SessionKey::Every => "*".into(),
@@ -1418,15 +1402,7 @@ fn ack_view_in(
             }
         }
     }
-    let (acts, fault) = crate::pending::ack_acts_shared(store, room);
-    let mine: BTreeSet<String> = match seat {
-        Some(seat) => acts
-            .iter()
-            .flat_map(|x| acks_of(x, seat, session))
-            .collect(),
-        None => BTreeSet::new(),
-    };
-    let withdrawn = withdrawn_of(&acts);
+    let (mine, withdrawn, fault) = crate::pending::ack_view_compact(store, room, seat, session);
     if fault.is_none() {
         if let Some(stamp) = stamp {
             if let Ok(mut held) = views.lock() {

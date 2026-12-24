@@ -157,7 +157,7 @@ fn job_rows(repo: &Path, hours: f64, now: f64, fab: Fab<'_>) -> Result<Vec<Value
         let got: Mutex<Vec<(usize, Value)>> = Mutex::new(Vec::new());
         std::thread::scope(|s| {
             for _ in 0..GET_WORKERS.min(to_fetch.len()) {
-                s.spawn(|| loop {
+                s.spawn(|| fleetd_infra::dutyio::fold("projectlands-fetch", || loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some((orig_idx, id)) = to_fetch.get(i) else { break };
                     let doc = fab(repo, &["job", "get", id])
@@ -165,7 +165,7 @@ fn job_rows(repo: &Path, hours: f64, now: f64, fab: Fab<'_>) -> Result<Vec<Value
                     if let Some(doc) = doc.filter(Value::is_object) {
                         got.lock().unwrap_or_else(|p| p.into_inner()).push((*orig_idx, doc));
                     }
-                });
+                }));
             }
         });
         kept.extend(got.into_inner().unwrap_or_else(|p| p.into_inner()));

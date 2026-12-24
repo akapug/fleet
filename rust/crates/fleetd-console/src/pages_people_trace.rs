@@ -465,7 +465,7 @@ fn spark_from_record(r: &Value, last_age: Option<u64>) -> (String, String) {
 
 fn parse_agent_row<'a>(data: &PageData, r: &'a Value, now_s: f64, zone: &fleetd_infra::time::Zone) -> AgentRow<'a> {
     let seat = pick(r, &["seat"]);
-    let state = pick(r, &["state", "status"]);
+    let state = state_of(r);
     let reason = pick(r, &["reason", "why"]);
     let down = owes_no_reading(&state);
 
@@ -732,11 +732,13 @@ fn agent_line<'a>(r: &'a AgentRow<'_>, doing: (String, bool), zone: &fleetd_infr
         state: if r.state.is_empty() { "state not read" } else { &r.state },
         stuck: stuck_why(r, zone),
         rest: if r.answers { reason_html(&r.reason, usize::MAX) } else { String::new() },
-        heard: if r.state == fleetd_seats::state::ELSEWHERE { r.reason.split_once("; ").map_or("", |(_, heard)| heard) } else { "" },
+        // The seat rule's reason for a guest is "runs on <computer>; <what wakes it>; <when it was heard>": the whole of
+        // it is the seat's state note, so the page names the computer and not only the beat.
+        heard: if r.state == fleetd_seats::state::ELSEWHERE { r.reason.clone() } else { String::new() },
         doing,
         said: r.raw.get("said").unwrap_or(&Value::Null),
         helpers: match (r.running, r.cap) {
-            (Some(run), Some(cap)) => format!("{run} of {cap}"),
+            (Some(run), Some(cap)) => helpers_of(run, cap),
             (Some(run), None) => run.to_string(),
             _ => r.kids.map_or_else(|| "not read".into(), |n| n.to_string()),
         },
@@ -745,6 +747,11 @@ fn agent_line<'a>(r: &'a AgentRow<'_>, doing: (String, bool), zone: &fleetd_infr
         held: r.held || r.can == "resting",
         mood: mood_face_cell(r.raw, false),
     }
+}
+
+/// Helpers running against the seat's limit; a limit that is passed is said as one.
+fn helpers_of(run: u64, cap: u64) -> String {
+    if run > cap { format!("{run}, limit {cap}") } else { format!("{run} of {cap}") }
 }
 
 /// The daily compaction check in one line. A state it does not know, or a check past its time, reads unknown or late.
@@ -759,13 +766,14 @@ fn draw_daily_check(data: &PageData, zone: &fleetd_infra::time::Zone, now_s: f64
     };
     let late = num("late_after").is_some_and(|by| now_s > by);
     let agents: Vec<&str> = check.get("agents").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+    let missing = if data.facts.contains_key("hidden") { "sign in to read it" } else { "counts not read" };
     let _ = write!(
         out,
         r#"<p class="sub">Daily compaction check{}: {}{} {}.{}</p>"#,
         num("at").map_or_else(String::new, |at| format!(", {}", local_time_html(at as i64, zone))),
         if late { pill("bad", "late") + " " } else { String::new() },
         pill(class, word),
-        esc(opt_str(check, "line").unwrap_or("its counts do not read")),
+        esc(opt_str(check, "line").unwrap_or(missing)),
         if agents.is_empty() { String::new() } else { format!(" Look at: {}.", esc(&agents.join(", "))) },
     );
 }
@@ -777,12 +785,13 @@ fn draw_now(all: &[AgentRow<'_>], hand: Hand<'_>, zone: &fleetd_infra::time::Zon
     up.sort_by_key(|r| (stuck_why(r, zone).is_none(), seat_order(&r.state), r.raw.get("last_turn_age").and_then(as_u64).unwrap_or(u64::MAX), r.seat.clone()));
     let lines: Vec<Line<'_>> = up.iter().map(|r| agent_line(r, doing_now(r, &tasks), zone)).collect();
     let count = |state: &str| up.iter().filter(|r| st_in(&r.state, &[state])).count();
+    let working = up.iter().filter(|r| says_working(&r.state)).count();
     let stuck = lines.iter().filter(|l| l.stuck.is_some()).count();
     let blind = up.iter().filter(|r| r.caps.iter().any(|c| c.key == "health" && c.dot == "unknown")).count();
     let _ = write!(
         out,
         r#"<p class="lead"><b>{}</b> and {}. {}.{} <small>read {} ago</small></p>"#,
-        look_seats::counted(count("working"), "agent", "agents", "working"),
+        look_seats::counted(working, "agent", "agents", "working"),
         look_seats::counted(count("listening"), "", "", "listening"),
         if stuck > 0 { format!(r#"<b class="bad">{}</b>"#, look_seats::counted(stuck, "", "", "stuck")) } else { "None is known to be stuck".into() },
         if blind > 0 { format!(" The stuck sensor did not read for {blind}.") } else { String::new() },
@@ -1376,7 +1385,7 @@ fn draw_agent_item(r: &AgentRow<'_>, ctx: &AgentDrawCtx<'_>, out: &mut String) {
 
     // Col 4: Helpers ("1 of 4" or count or faint dot)
     let helpers_txt = match (r.running, r.cap) {
-        (Some(run), Some(cap)) => format!("{run} of {cap}"),
+        (Some(run), Some(cap)) => helpers_of(run, cap),
         (Some(run), None) => format!("{run}"),
         _ => match r.kids {
             Some(n) => format!("{n} live"),
@@ -1942,6 +1951,9 @@ pub(crate) fn draw_trace(data: &PageData, query: &Map<String, Value>, age_s: u64
 use fleetd_infra::time::now_epoch as now_unix_s;
 fn age_since(now_s: f64, at_s: f64) -> u64 { if now_s.is_finite() && at_s.is_finite() { (now_s - at_s).max(0.0) as u64 } else { 0 } }
 fn opt_str<'a>(m: &'a Map<String, Value>, k: &str) -> Option<&'a str> { m.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()) }
+pub(crate) fn state_of(r: &Value) -> String { pick(r, &["state", "status"]) }
+/// Working, not merely listening: the Agents page's lead and Home's tile ask this one.
+pub(crate) fn says_working(state: &str) -> bool { st_in(state, &["working"]) }
 fn st_in(st: &str, list: &[&str]) -> bool { let t = st.trim(); list.iter().any(|k| t.eq_ignore_ascii_case(k)) }
 fn pill(cls: &str, text: &str) -> String { format!(r#"<span class="pill {cls}">{}</span>"#, esc(text)) }
 fn chip(on: bool, href: &str, label: &str) -> String { format!(r#"<a class="pill{}" href="{}">{}</a>"#, if on { " ok" } else { "" }, esc(href), esc(label)) }

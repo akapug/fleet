@@ -71,7 +71,6 @@ pub mod waiters {
     pub const CLI_NAMES: [&str; 2] = ["fleet", "fab"];
     pub const VERB: [&str; 2] = ["chat", "wait"];
     pub const SEAT_ENV: [&str; 2] = ["FLEET_CHAT_NAME", "MELD_CHAT_NAME"];
-    pub const KEY_ENV: &str = "FLEETD_KEY_FILE";
     pub const ARGV_BYTES: usize = 65_536;
     pub const BOOLEAN: [&str; 7] = ["ambient", "follow", "once", "replace", "down", "any", "on-behalf"];
     pub const VALUED: [&str; 7] = ["sock", "key-file", "timeout", "hold-ms", "room", "seat", "waiter"];
@@ -229,13 +228,6 @@ pub mod waiters {
         SEAT_ENV
             .iter()
             .find_map(|key| env.get(*key).filter(|value| !value.is_empty()).cloned())
-    }
-
-    pub fn keyless(words: &[String], env: &BTreeMap<String, String>) -> bool {
-        if matches!(parse(words).0.get("key-file"), Some(Flag::Word(_))) {
-            return false;
-        }
-        !env.get(KEY_ENV).is_some_and(|value| !value.is_empty())
     }
 
     pub fn follower(words: &[String]) -> bool {
@@ -422,8 +414,8 @@ pub mod waiters {
         Arm { command, call, warm, expiry: if warm { WARM_EXPIRY } else { ONE_SHOT_EXPIRY }, quiet_rows }
     }
 
-    pub fn prints_whole(fd1: FdKind) -> bool {
-        matches!(fd1, FdKind::Socket)
+    pub fn renew_in_turn(arm: &Arm) -> String {
+        format!("renew your inbox watch beside your next tool call: {}", arm.call)
     }
 
     /// A reader that cannot answer is UNKNOWN, not "no waiter".
@@ -781,6 +773,22 @@ pub mod rest {
     pub fn describe_down(rec: &Value) -> String {
         let reason = if py_truthy(rec.get("reason")) { format!("reason: {}", py_str(rec.get("reason"))) } else { "no reason given".to_owned() };
         format!("desired-down by {} at {} ({reason})", py_str(rec.get("by")), py_str(rec.get("at")))
+    }
+
+    /// The record field `fleet seat stop` leaves: somebody meant this seat to be down. It goes when a process of the seat is
+    /// recorded again ([`crate::wake::rebind`]), so a later death reads as one.
+    pub const STOPPED: &str = "stopped";
+
+    /// That stop as a state line says it, or None where nobody stopped the seat. A bare `true` names nobody.
+    pub fn stop_words(record: &Map<String, Value>) -> Option<String> {
+        match record.get(STOPPED)? {
+            Value::Bool(true) => Some("stopped on purpose".to_owned()),
+            mark @ Value::Object(_) => {
+                let reason = if py_truthy(mark.get("reason")) { format!(" ({})", py_str(mark.get("reason"))) } else { String::new() };
+                Some(format!("stopped on purpose by {} at {}{reason}", py_str(mark.get("by")), py_str(mark.get("at"))))
+            }
+            _ => None,
+        }
     }
 
     /// The words the owner's hold is recorded with: the console's hold switch writes them, and `fleet seat rest SEAT
@@ -1565,25 +1573,21 @@ pub mod rebind {
     pub enum RebindOutcome { Current(String), Rebound(String), Adopted(String), Withheld(String), Refused(String) }
 
     pub fn proc_birth_identity(proc_root: &Path, pid: i32) -> Option<String> {
-        let bytes = super::read::read_regular(&proc_root.join(pid.to_string()).join("stat")).ok()??;
-        let mut parts = std::str::from_utf8(&bytes).ok()?.rsplit_once(')')?.1.split_whitespace();
-        (!matches!(parts.next()?, "Z" | "X" | "x")).then_some(format!("proc:{}", parts.nth(18)?.parse::<u64>().ok()?))
+        let (state, start) = super::relaunch::stat_info(proc_root, pid).ok()?;
+        (!matches!(state.as_str(), "Z" | "X" | "x")).then_some(format!("proc:{start}"))
     }
 
     /// A record's recorded pid proven gone: no such process, a zombie, or one born at another time than the record says.
     pub(crate) fn pid_gone(proc_root: &Path, rec: &Map<String, Value>) -> Option<String> {
         let pid = rec.get("session_pid").and_then(Value::as_i64).filter(|p| *p > 0)?;
-        let gone = match super::read::read_regular(&proc_root.join(pid.to_string()).join("stat")) {
-            Ok(None) => true,
+        let pid_i32 = i32::try_from(pid).ok()?;
+        let gone = match super::relaunch::stat_info(proc_root, pid_i32) {
+            Err(std::io::ErrorKind::NotFound) => true,
             Err(_) => return None,
-            Ok(Some(bytes)) => {
-                let text = String::from_utf8(bytes).ok()?;
-                let mut fields = text.rsplit_once(')')?.1.split_whitespace();
-                let state = fields.next()?;
-                if matches!(state, "Z" | "X" | "x") { true } else {
-                    let born = format!("proc:{}", fields.nth(18)?.parse::<u64>().ok()?);
-                    rec.get("session_pid_identity").and_then(Value::as_str).is_some_and(|want| want != born)
-                }
+            Ok((state, _)) if matches!(state.as_str(), "Z" | "X" | "x") => true,
+            Ok((_, start)) => {
+                let born = format!("proc:{start}");
+                rec.get("session_pid_identity").and_then(Value::as_str).is_some_and(|want| want != born)
             }
         };
         gone.then(|| format!("its recorded process {pid} is gone"))
@@ -1679,7 +1683,7 @@ pub mod rebind {
             };
         }
         let held: Vec<&str> = census.rows.iter().filter(|r| r.seat.as_deref() == Some(seat) && !r.child && !r.headless).filter_map(|r| pane_of(r, panes).map(|p| p.handle.as_str())).collect();
-        let Some(&new_handle) = (held.len() == 1).then(|| &held[0]) else { return RebindOutcome::Refused(format!("{seat}: no unique live pane")); };
+        let Some(&new_handle) = (held.len() == 1).then(|| &held[0]) else { return RebindOutcome::Refused(format!("{seat}: no unique live pane{}", census.unproven(seat).map(|why| format!(" ({why})")).unwrap_or_default())); };
         match apply_put(register, seat, &handle_fields(&record, new_handle), None, apply, before_write) {
             Ok(()) => RebindOutcome::Rebound(format!("{seat}: rebound -> {new_handle}")),
             Err(out) => out,
@@ -1770,9 +1774,10 @@ pub mod rebind {
                 fields.insert("session_pid".into(), Value::from(row.pid));
                 fields.insert("session_pid_identity".into(), Value::String(identity));
                 if let Some(s) = &session { fields.insert("session".into(), Value::String(s.clone())); }
+                if record.contains_key(super::rest::STOPPED) { fields.insert(super::rest::STOPPED.into(), Value::Null); }
                 Refreshed::Bound(row.pid)
             }
-            [] if pid.is_some() && !alive && census.complete() => {
+            [] if pid.is_some() && !alive && census.absence(seat).is_ok() => {
                 fields.insert("session_pid".into(), Value::Null);
                 fields.insert("session_pid_identity".into(), Value::Null);
                 if pid_gone(proc_root, record).is_some() {
@@ -1845,6 +1850,7 @@ pub mod rebind {
             current.insert("started_at".into(), Value::from(started));
             if let Some(stamp) = crate::record::epoch_ts(started) { current.insert("ts".into(), Value::from(stamp)); }
             current.insert("started_by".into(), Value::from(launch.by));
+            current.remove(super::rest::STOPPED);
             current.insert("session".into(), Value::from(session.clone()));
             if let Some(role) = launch.role.filter(|r| !r.is_empty()) {
                 if current.get("role").and_then(Value::as_str).is_none_or(|r| r.trim().is_empty()) { current.insert("role".into(), Value::from(role)); }
@@ -2129,8 +2135,8 @@ pub mod panewake {
                     return out("held", format!("the pane host refused its {word} ({err}); input readiness is unknown"));
                 }
                 let settle_s = match settings.setting("seats.vendor_cli_dismiss_settle_s") {
-                    crate::recipe::Lookup::Value(v) => v.as_f64().unwrap_or(crate::duty::VENDOR_CLI_DISMISS_SETTLE_S_DEFAULT).max(0.0),
-                    crate::recipe::Lookup::Absent => crate::duty::VENDOR_CLI_DISMISS_SETTLE_S_DEFAULT,
+                    crate::recipe::Lookup::Value(v) => v.as_f64().unwrap_or_default().max(0.0),
+                    crate::recipe::Lookup::Absent => crate::duty::shipped_num("seats.vendor_cli_dismiss_settle_s"),
                     crate::recipe::Lookup::Unreadable(_) => 0.0,
                 };
                 let deadline = now() + settle_s;
@@ -2420,7 +2426,7 @@ pub mod relaunch {
         if census.rows.iter().any(|r| !r.child && !r.headless && r.seat.as_deref() == Some(seat)) || census.by_seat.get(seat).is_some_and(|p| !p.is_empty()) {
             return ProcessGone::Live;
         }
-        if census.names_unproven.contains_key(seat) { return ProcessGone::Unknown; }
+        if census.unproven(seat).is_some() { return ProcessGone::Unknown; }
         match boot::vendor_program(seat, record, census, proc_root).0 {
             crate::Fact::Word(w) if w == crate::state::RUNNING => return ProcessGone::Live,
             crate::Fact::Unknown => return ProcessGone::Unknown,
@@ -2455,7 +2461,7 @@ pub mod relaunch {
     /// Why [`process_gone`] read UNKNOWN, in its own order: the census, then a seatless vendor process no proof attributes, then /proc.
     pub fn unknown_why(seat: &str, record: &Map<String, Value>, census: &Census, proc_root: &Path) -> String {
         if !census.complete() { return "its process census did not read complete".to_owned(); }
-        if let Some(why) = census.names_unproven.get(seat) { return why.clone(); }
+        if let Some(why) = census.unproven(seat) { return why; }
         if let (crate::Fact::Unknown, why) = boot::vendor_program(seat, record, census, proc_root) {
             return why.unwrap_or_else(|| "a process no seat names may be this seat".to_owned());
         }
@@ -2463,12 +2469,30 @@ pub mod relaunch {
     }
 
     /// The pids holding the record's session open (its transcript `<session>.jsonl`, or a vendor CLI's
-    /// `presence/<session>.lock`): empty when the record names no session, `None` when /proc did not list.
+    /// `presence/<session>.lock`): empty when the record names no session, `None` when the OS process table did not list.
     pub fn session_holders(record: &Map<String, Value>, proc_root: &Path) -> Option<BTreeSet<i32>> {
         let mut held = BTreeSet::new();
         let Some(sess) = record.get("session").and_then(Value::as_str).filter(|s| !s.is_empty()) else { return Some(held); };
-        let entries = std::fs::read_dir(proc_root).ok()?;
         let (j, l) = (format!("{sess}.jsonl"), format!("/presence/{sess}.lock"));
+        #[cfg(target_os = "macos")]
+        if proc_root == Path::new("/proc") {
+            let pids = fleetd_infra::proc::macos_list_pids_for_uid(fleetd_infra::peer::effective_uid()).ok()?;
+            for pid in pids {
+                let Ok(fds) = fleetd_infra::proc::macos_vnode_fds(pid) else { continue };
+                for fd in fds {
+                    let Ok((path, flags)) = fleetd_infra::proc::macos_fd_vnode_path_and_flags(pid, fd) else { continue };
+                    // XNU `fi_openflags`: O_ACCMODE == 0x3, O_RDONLY == 0 (skip read-only transcript readers, matching Linux).
+                    let read_only = (flags & 0x3) == 0;
+                    let holds = path.ends_with(&l) || (path.ends_with(&j) && !read_only);
+                    if holds {
+                        if let Ok(pid_i32) = i32::try_from(pid) { held.insert(pid_i32); }
+                        break;
+                    }
+                }
+            }
+            return Some(held);
+        }
+        let entries = std::fs::read_dir(proc_root).ok()?;
         for e in entries.flatten() {
             let Some(pid) = e.file_name().to_str().filter(|n| n.bytes().all(|b| b.is_ascii_digit())).and_then(|n| n.parse::<i32>().ok()) else { continue };
             if let Ok(fds) = std::fs::read_dir(e.path().join("fd")) {
@@ -2597,7 +2621,7 @@ pub mod relaunch {
         let agy_session = (crate::recipe::program_row(record).map(|f| f.name) == Some("agy")).then_some(start.session.as_deref()).flatten();
         for row in census.rows.iter().filter(|r| !r.child && !r.headless) {
             let in_pane = row.pane.as_deref() == Some(new_handle) || (pane_leader.is_some() && row.leader == pane_leader);
-            let ours = row.seat.as_deref() == Some(seat) || (seat_home.is_some() && row.home.as_deref() == seat_home);
+            let ours = row.seat.as_deref() == Some(seat) || (seat_home.is_some() && row.home.as_deref() == seat_home && !census.stranger(row.pid));
             if !in_pane || !ours { continue; }
             let Some(identity) = rebind::proc_birth_identity(proc_root, row.pid) else { continue; };
             if old_pid == Some(row.pid) && old_id == Some(identity.as_str()) { continue; }

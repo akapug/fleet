@@ -6,6 +6,7 @@ use crate::store::{
 };
 use crate::types::ChatRow;
 use fleetd_infra::crypto;
+use fleetd_infra::ownerwords::Sender;
 use std::collections::BTreeSet;
 use std::fs::OpenOptions;
 
@@ -22,6 +23,17 @@ pub struct PostOptions {
     pub ambient: bool,
     /// What a dispatch row asks (`build` or `review`), carried as the row's top-level `kind` field: reach clocks only a review.
     pub kind: Option<String>,
+    /// He types it in his signed-in console: kept in the record of his words before the row is written, so whoever is woken by
+    /// the row finds it proven (`ownerproof::typed_record`).
+    pub typed: Option<Typed>,
+}
+
+/// Where a message he types in his console goes and comes from, as `ownerproof::keep_typed` keeps it.
+#[derive(Debug, Clone)]
+pub struct Typed {
+    /// The seat of a private message; None in a room.
+    pub to: Option<String>,
+    pub from: Sender,
 }
 
 /// Extract `@mentions` from message text outside code spans (lowercased, deduplicated, preserving order).
@@ -106,7 +118,21 @@ pub(crate) fn commit_row(
     if let Some(ref seed) = opts.sign_seed {
         sign_row(&mut row, seed)?;
     }
+    let Some(typed) = &opts.typed else { return write_row(store, resolved, row, opts) };
+    let (settings, id, text) = (store.settings(), row.id.clone().unwrap_or_default(), row.text.clone().unwrap_or_default());
+    // A record that does not write holds no message back: the console asks again after the post, and says so.
+    let kept = crate::ownerproof::keep_typed(store, &settings, &row, resolved, &text, typed) == Ok(true);
+    let out = write_row(store, resolved, row, opts);
+    if kept && !out.as_ref().is_ok_and(|row| row.id.as_deref() == Some(id.as_str())) {
+        if let Err(why) = crate::ownerproof::withdraw_typed(store, &settings, &id) {
+            eprintln!("chat: the message {id} was not written, and the record of the owner's words still holds it: {why}");
+        }
+    }
+    out
+}
 
+/// The locked half of [`commit_row`].
+fn write_row(store: &ChatStore, resolved: &str, mut row: ChatRow, opts: &PostOptions) -> Result<ChatRow> {
     let lock = store.room_lock(resolved)?;
     let room_path = store.room_path(resolved);
 
@@ -320,7 +346,10 @@ pub fn dm(
     let resolved = store.resolve_dm_target(&lane)?;
     let ts = opts.ts_override.clone().unwrap_or_else(now_ts);
     let mut row = ChatRow::new(&ts, from, text);
-    row.id = Some(make_row_id(&resolved, &ts, from, text));
+    row.id = Some(match &opts.row_key {
+        Some(key) => keyed_id(from, key),
+        None => make_row_id(&resolved, &ts, from, text),
+    });
     let mut mentions = extract_mentions(text);
     let recip_norm = recipient.trim().to_lowercase();
     if !recip_norm.is_empty() && !mentions.contains(&recip_norm) {

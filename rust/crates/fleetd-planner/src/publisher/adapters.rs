@@ -223,6 +223,7 @@ pub fn devin(cfg: &Cfg, facts: &mut Facts, now: f64) -> Adapted {
     let Some(snap) = facts.money.clone() else { return (vec![], Some("Devin watch-pass facts absent".into())) };
     let (week, free_points) = (history_points(&facts.money_rows, "7d", DEVIN_READER, &MONEY_READ), history_points(&facts.money_rows, DEVIN_FREE, DEVIN_READER, &MONEY_READ));
     let paid_rows: Vec<&crate::meters::MeterRow> = facts.devin_meters.iter().filter(|r| r.pool == "paid").collect();
+    let free_rows: Vec<&crate::meters::MeterRow> = facts.devin_meters.iter().filter(|r| r.pool == "free").collect();
     let paid_points: BTreeMap<String, BTreeMap<String, Vec<Point>>> = paid_rows.iter().filter(|r| r.field != "7d")
         .map(|r| (r.field.clone(), history_points(&facts.money_rows, &r.field, DEVIN_READER, &MONEY_READ))).collect();
     let mut out = Vec::new();
@@ -282,13 +283,17 @@ pub fn devin(cfg: &Cfg, facts: &mut Facts, now: f64) -> Adapted {
             out.push(acct);
         }
         if !free_fams.is_empty() || !free_seats.is_empty() {
-            let fw = arr(&rec["windows"]).iter().find(|x| x["label"] == DEVIN_FREE).cloned().unwrap_or(Value::Null);
             let (fpoints, fkey) = (free_points.get(&key).cloned().unwrap_or_default(), format!("{key}:{DEVIN_FREE}"));
             facts.series.insert(fkey.clone(), fpoints.clone());
             let (frate, fwhy) = paced_rate(cfg, &fpoints, now, ok, "Devin reading stale or absent", &breaks);
-            let (fused, freset) = (ok.then(|| n(&fw["used_percent"])).flatten(), n(&fw["reset_at"]).filter(|r| *r > now));
+            // Read through the catalog like the paid meters: past its stated reset a 100% is UNKNOWN until the next probe,
+            // never a wall that names no time.
+            let free_meter = crate::meters::money_record_meters(rec, &free_rows, now, cfg.max_age_s, None).pop().unwrap_or(Value::Null);
+            let (fused, freset) = (ok.then(|| n(&free_meter["used_pct"])).flatten(), n(&free_meter["reset_at"]).filter(|r| *r > now));
             let fusable = fused.map(|u| u < 100.0);
-            let fwall = (fusable == Some(false)).then(|| freset.map_or_else(|| "the free-limit meter is walled".into(), |r| format!("the free-limit meter is walled until {}", super::epoch_ts(r))));
+            let fwall = if free_meter["awaiting_probe"] == true { Some(format!("the free-limit meter {}", text(&free_meter["why"]))) } else {
+                (fusable == Some(false)).then(|| freset.map_or_else(|| "the free-limit meter is walled".into(), |r| format!("the free-limit meter is walled until {}", super::epoch_ts(r))))
+            };
             let mut families: Vec<String> = free_fams.into_iter().chain(free_seats).collect();
             families.sort(); families.dedup();
             let mut acct = bound_account(&row, &format!("devin {key} {DEVIN_FREE}"), &fkey, vec![window(&json!(DEVIN_FREE), fused, freset, frate, fwhy.or(fwall.clone()))],

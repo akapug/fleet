@@ -87,6 +87,17 @@ pub struct Proof {
     pub sink: fleetd_seats::census::Sink,
 }
 
+/// Each seat's wake-path word and why, `None` when it did not read: what [`reader`] answers the capacity board's
+/// `beacon` column and the stack's comms line.
+pub type BeaconReader = Arc<dyn Fn(&[String], f64) -> BTreeMap<String, Option<(String, String)>> + Send + Sync>;
+
+/// The census's light way ([`Beacons::light`]) as a reader, kept for the resident's life: the census over `reads`.
+pub fn reader(wake: Arc<WakePlane>, reads: Arc<SeatsReads>, store: ChatStore, settings: Settings) -> BeaconReader {
+    let proc_root = reads.proc.root.clone();
+    let census = Beacons::new(store, settings, reads, &proc_root).with_plane(wake);
+    Arc::new(move |names, now| census.light(names, now))
+}
+
 /// Pass-scoped holder liveness closure returned by [`SeatSide::holder_liveness_pass`].
 pub type HolderLivenessPass<'a> = Box<dyn FnMut(&str, Option<&str>) -> String + 'a>;
 
@@ -96,6 +107,9 @@ pub trait SeatSide: Send + Sync {
     fn review_duty(&self) -> Option<&fleetd_seats::SeatsDuty> { None }
     /// One process census for the whole pass; [`SeatSide::facts`] reads the same one.
     fn procs(&self) -> Procs;
+    /// The process census duty 2 already holds, for a light read of `seats`: `None` where none is held or a process it
+    /// holds for one of them has since exited. [`SeatSide::facts_pass`] reads it afterwards.
+    fn procs_held(&self, _seats: &[String]) -> Option<Procs> { None }
     /// The seat's record (`register.get`), empty when it has none.
     fn record(&self, seat: &str) -> Map<String, Value>;
     fn facts(&self, seat: &str) -> SeatFacts;
@@ -920,7 +934,7 @@ impl Beacons {
         let _rooms_pass = self.backlog.rooms().begin_pass();
         let mut seat_facts = self.seats.facts_pass();
         for seat in &names {
-            let row = self.seat_row(seat, &registered, &known, &procs, reg_why.as_deref(), &seen, &standing, grace, now, parts, &mut *seat_facts);
+            let row = self.seat_row(seat, &registered, &known, &procs, reg_why.as_deref(), &seen, &standing, grace, now, parts, &mut *seat_facts, false);
             all_ghosts.extend_from_slice(arr_of(&row, "ghosts"));
             beacon_total += len_of(&row, "beacons");
             surplus += u64_of(&row, "duplicates") as usize;
@@ -945,10 +959,64 @@ impl Beacons {
         result
     }
 
+    /// The census's light way: the word and why [`Beacons::census_at`] gives each of `names`, from the same seat row, for
+    /// a read that may cost no more than a board. A seat at rest or held down is said at once; the rest are judged over
+    /// the census duty 2 already holds, and only a seat that would read unreachable or unproven pays a walk made now. No
+    /// room is read, so DEAF-IN-EFFECT is the one the census's last pass wrote on the roster; with the roster unread a
+    /// covered seat therefore reads `None`.
+    pub fn light(&self, names: &[String], now: f64) -> BTreeMap<String, Option<(String, String)>> {
+        let mut out = BTreeMap::new();
+        let mut awake: Vec<String> = Vec::new();
+        for seat in names {
+            let (word, why) = self.seats.rest(seat, now);
+            let resting = if word.is_empty() {
+                fleetd_seats::wake::rest::down_of(&self.seats.record(seat)).map(|d| ("RESTING".to_owned(), fleetd_seats::wake::rest::describe_down(&d)))
+            } else {
+                Some((word.to_owned(), why))
+            };
+            match resting {
+                Some(said) => { out.insert(seat.clone(), Some(said)); }
+                None => awake.push(seat.clone()),
+            }
+        }
+        if awake.is_empty() { return out; }
+        let (registered, reg_why) = self.snapshot(Some(&awake), now);
+        let registered = fold_former_names(registered, &mut |name| self.seats.current_name(name));
+        let (known, roster_failed) = crate::roster::roster_checked(&self.store);
+        let held = self.seats.procs_held(&awake);
+        let was_held = held.is_some();
+        let grace = self.settings.number("beacons.undrained_s");
+        let mut parts = crate::beaconpass::Parts::default();
+        let mut judge = |seats: &[String], procs: &Procs| {
+            let mut facts = self.seats.facts_pass();
+            seats.iter().map(|seat| {
+                let row = self.seat_row(seat, &registered, &known, procs, reg_why.as_deref(), &BTreeMap::new(), &BTreeSet::new(), grace, now, &mut parts, &mut *facts, true);
+                (seat.clone(), (field(&row, "verdict").to_owned(), field(&row, "why").to_owned()))
+            }).collect::<Vec<_>>()
+        };
+        let mut said: BTreeMap<String, (String, String)> = judge(&awake, &held.unwrap_or_else(|| self.seats.procs())).into_iter().collect();
+        let doubted: Vec<String> = said.iter()
+            .filter(|(_, (word, _))| was_held && !matches!(word.as_str(), "covered" | "WAKING" | "BUSY" | "DEAF-IN-EFFECT" | "RESTING"))
+            .map(|(seat, _)| seat.clone())
+            .collect();
+        if !doubted.is_empty() {
+            // A walk that did not complete is no evidence either way: the held judgement stands.
+            let fresh = self.seats.procs();
+            if fresh.complete {
+                said.extend(judge(&doubted, &fresh));
+            }
+        }
+        out.extend(said.into_iter().map(|(seat, said)| {
+            let unread = roster_failed && said.0 == "covered";
+            (seat, (!unread).then_some(said))
+        }));
+        out
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn seat_row(&self, seat: &str, registered: &BTreeMap<String, Vec<Value>>, known: &Map<String, Value>, procs: &Procs,
                 reg_why: Option<&str>, seen: &BTreeMap<String, Option<f64>>, standing: &BTreeSet<String>, grace: f64, now: f64,
-                parts: &mut crate::beaconpass::Parts, seat_facts: &mut dyn FnMut(&str) -> SeatFacts) -> Value {
+                parts: &mut crate::beaconpass::Parts, seat_facts: &mut dyn FnMut(&str) -> SeatFacts, light: bool) -> Value {
         let folded = seat.to_lowercase();
         let record = self.seats.record(seat);
         let mains: Vec<&Main> = procs.by_seat.iter().filter(|(k, _)| k.to_lowercase() == folded)
@@ -1058,9 +1126,14 @@ impl Beacons {
         let mut also: Vec<String> = waits.clone();
         also.extend([text(record.get("session")), text(roster_row.get("session"))].into_iter().flatten().map(str::to_owned));
         let asked = session.clone().or_else(|| waits.first().cloned());
-        let scope = crate::deliverable::seat_scope(&self.store, seat, now as i64);
-        let also_refs: Vec<&str> = also.iter().map(String::as_str).collect();
-        let read = parts.time("census.backlog", || self.read_backlog_cached(seat, asked.as_deref(), &scope, now, &also_refs));
+        // A light read opens no room: the pass's standing DEAF-IN-EFFECT is held by `observe` below.
+        let read = if light {
+            Reading { waited: None, why: None, evidence: Evidence::default() }
+        } else {
+            let scope = crate::deliverable::seat_scope(&self.store, seat, now as i64);
+            let also_refs: Vec<&str> = also.iter().map(String::as_str).collect();
+            parts.time("census.backlog", || self.read_backlog_cached(seat, asked.as_deref(), &scope, now, &also_refs))
+        };
         let evidence = evidence_json(&read.evidence);
         let origins: Vec<Value> = live.iter().map(|b| b.get("origin").cloned().unwrap_or(Value::Null)).collect();
         let mut arm_candidates: Vec<f64> = live.iter().filter_map(|b| num(b.get("armed"))).collect();
@@ -1072,9 +1145,19 @@ impl Beacons {
         let armed = arm_candidates.iter().copied().reduce(f64::min);
         let turn_at = self.seats.last_turn(asked.as_deref(), now);
         let owed_at = &read.evidence.owed_at;
-        let (fresh, _) = fresh_evidence(owed_at, Some(grace), turn_at, armed);
-        let mut alarm: Vec<(f64, &Value)> = owed_at.iter().copied().zip(&read.evidence.owed_rows)
-            .filter(|(at, _)| fresh_row(*at, turn_at, armed).is_some()).collect();
+        let names: Vec<String> = crate::roster::aliases_for(&self.store, seat).into_iter().collect();
+        let kept: Vec<bool> = read.evidence.owed_rows.iter()
+            .map(|row| row.as_object()
+                .map(|m| crate::needs_act::needs_act(&self.settings, m, &names))
+                .unwrap_or(true))
+            .collect();
+        let fresh_ats: Vec<f64> = owed_at.iter().copied().enumerate()
+            .filter(|(i, _)| kept.get(*i).copied().unwrap_or(true)).map(|(_, at)| at).collect();
+        let (fresh, _) = fresh_evidence(&fresh_ats, Some(grace), turn_at, armed);
+        let mut alarm: Vec<(f64, &Value)> = owed_at.iter().copied().enumerate()
+            .filter(|(i, _)| kept.get(*i).copied().unwrap_or(true) && fresh_row(owed_at[*i], turn_at, armed).is_some())
+            .map(|(i, _)| (owed_at[i], &read.evidence.owed_rows[i]))
+            .collect();
         alarm.sort_by(|a, b| a.0.total_cmp(&b.0));
         let pair = |row: &Value| json!([row["room"], row["id"]]);
         let age_of = alarm.first().map(|(at, _)| (now - at).max(0.0)).or(read.waited);
@@ -1097,7 +1180,7 @@ impl Beacons {
         // census says of one (None while its last chat call is fresh, or on a walk that did not complete): it is always a
         // seat its row wakes, never a DEAF one the re-arm below types into.
         let guest = self.seats.guest(seat);
-        let pane = guest || (agent.is_some() && self.seats.hookless(&record));
+        let pane = guest || self.seats.hookless(&record);
         let mut pane_unread = Value::Null;
         let mut guest_again = None;
         if guest {
@@ -1109,6 +1192,9 @@ impl Beacons {
             });
             (word, why, guest_again) = (reach.word.to_owned(), reach.why, reach.again);
             pane_unread = reach.unread.unwrap_or(Value::Null);
+        } else if pane && agent.is_none() {
+            // Neither a line typed into its pane nor the lack of one says anything of a program that did not read.
+            (word, why) = ("UNPROVEN".to_owned(), "only its pane wakes it, and whether its program runs did not read".to_owned());
         } else if pane && procs.complete {
             let census_session = if mains.is_empty() { None } else { session.as_deref() };
             let (psession, since, pwhy) = match self.seats.process_start(seat, &record) {
@@ -1159,7 +1245,21 @@ impl Beacons {
         });
         let mut row = row;
         if let Some(id) = guest_again { row["guest_again"] = json!(id); }
-        observe(row, roster_row.get("attendance"))
+        let prior = roster_row.get("attendance");
+        if let Some(pair) = prior.and_then(|a| a.get("undrained_row")).and_then(Value::as_array).filter(|a| a.len() == 2) {
+            if let (Some(room), Some(id)) = (pair[0].as_str(), pair[1].as_str()) {
+                if let Ok(Some(full)) = crate::span_index::find_last_by_id(&self.store, room, id) {
+                    let mut full_row = crate::render::Row::new();
+                    full_row.insert("text".into(), Value::String(full.text.unwrap_or_default()));
+                    full_row.insert("from".into(), Value::String(full.from.clone()));
+                    if crate::needs_act::own_fyi_declaration(&full_row)
+                        && !crate::needs_act::urgent_over_fyi(&self.settings, &full_row) {
+                        row["undrained_asks_nothing"] = json!(true);
+                    }
+                }
+            }
+        }
+        observe(row, prior)
     }
 
     fn typed_rows(&self, seat: &str) -> Result<Map<String, Value>, String> {
@@ -1264,10 +1364,20 @@ impl SeatsReads {
         self.held.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// A seat's register record (`register.get`), empty when it has none: the front's beacon-reader binding reads the
-    /// record's harness to judge [`Readings::pane_wakes`] (`SeatSide::hookless`), without a second register read.
-    pub fn seat_record(&self, seat: &str) -> Map<String, Value> {
-        self.record(seat)
+    fn as_procs(census: &fleetd_seats::census::Census) -> Procs {
+        let by_seat = census.by_seat.iter().map(|(seat, pids)| {
+            let mains = census.rows.iter().filter(|r| pids.contains(&r.pid)).map(|r| Main {
+                pid: r.pid.max(0) as u64, starttime: r.starttime, session: r.session.clone(), child: r.child, headless: r.headless,
+            }).collect();
+            (seat.clone(), mains)
+        }).collect();
+        let waiters = census.waiters.iter().map(|(seat, pids)| (seat.clone(), pids.iter().map(|p| (*p).max(0) as u64).collect())).collect();
+        let lineage = census.waiter_lineage.iter().filter_map(|(&pid, l)| u64::try_from(pid).ok().map(|p| {
+            let (main, main_starttime) = l.main.and_then(|(m, s)| u64::try_from(m).ok().map(|m| (m, s))).unwrap_or((0, 0));
+            (p, Lineage { starttime: l.starttime, main, main_starttime })
+        })).collect();
+        let unproven = census.waiters_unproven.iter().filter_map(|(seat, rows)| rows.first().map(|(pid, why)| (seat.clone(), format!("a waiter of this seat (pid {pid}) could not be proven to wake it: {why}")))).collect();
+        Procs { by_seat, waiters, unproven, lineage, complete: census.complete() }
     }
 
     fn held_pids_gone(proc: &fleetd_seats::census::RealProc, census: &fleetd_seats::census::Census, seat: &str) -> bool {
@@ -1285,7 +1395,7 @@ impl SeatsReads {
     }
 
     /// Reuse `SeatsDuty`'s shared TTL census cache for `self.proc.root`, so periodic passes
-    /// (`stack-fab`, `board_beacons`) do not walk `/proc` a second time right after `SeatsDuty`
+    /// (`stack-fab`, the light read) do not walk `/proc` a second time right after `SeatsDuty`
     /// already walked it. Still runs `held_pids_gone` so freshly dead PIDs refresh immediately.
     fn shared_cached_census(&self, extra_comms: &[&str], check_seats: &[&str]) -> Option<Arc<fleetd_seats::census::Census>> {
         let mut opts = self.seats.walk_options();
@@ -1341,117 +1451,22 @@ impl SeatsReads {
         }
         walked
     }
-
-    /// Batch version of [`SeatSide::down_verdict`] for board-wide beacon evaluation: evaluates all `seats`
-    /// over ONE cached census + ONE lazy `verdicts_with_census` pass, and if any seats look `Crashed` or
-    /// `Gone`, confirms the entire down subset with AT MOST ONE fresh `/proc` walk instead of N separate walks.
-    pub(crate) fn down_verdicts(&self, seats: &[String]) -> BTreeMap<String, Option<String>> {
-        let mut out = BTreeMap::new();
-        if seats.is_empty() {
-            return out;
-        }
-        let mut need_comms: Vec<String> = Vec::new();
-        let mut recorded_seats: Vec<String> = Vec::new();
-        for seat in seats {
-            if self.guest(seat) {
-                out.insert(seat.clone(), None);
-            } else if let Ok(Some(rec)) = self.seats.seat_record(seat) {
-                if let Some(comm) = fleetd_seats::recipe::vendor_comm(&rec) {
-                    need_comms.push(comm);
-                }
-                recorded_seats.push(seat.clone());
-            } else {
-                out.insert(seat.clone(), None);
-            }
-        }
-        if recorded_seats.is_empty() {
-            return out;
-        }
-        let candidate = self.lock_held().as_ref().and_then(|h| {
-            let comms_ok = need_comms.iter().all(|c| h.vendored.contains(c));
-            (h.at.elapsed() < DOWN_VERDICT_CENSUS_TTL && comms_ok).then(|| Arc::clone(&h.census))
-        });
-        let cached = match candidate.filter(|c| !recorded_seats.iter().any(|s| Self::held_pids_gone(&self.proc, c, s))) {
-            Some(c) => c,
-            None => {
-                let extra: Vec<&str> = need_comms.iter().map(String::as_str).collect();
-                let check: Vec<&str> = recorded_seats.iter().map(String::as_str).collect();
-                if let Some(c) = self.shared_cached_census(&extra, &check) {
-                    c
-                } else {
-                    let mut vendored = self.seats.vendor_comms();
-                    for c in &need_comms {
-                        vendored.extend(fleetd_seats::census::names_of(c));
-                    }
-                    self.walk_with_vendored(vendored, true)
-                }
-            }
-        };
-        let is_down = |s: &str| matches!(s, fleetd_seats::state::CRASHED | fleetd_seats::state::GONE);
-        let first = self.seats.verdicts_with_census(&recorded_seats, &cached, &self.proc.root);
-        let mut down_candidates: Vec<String> = Vec::new();
-        for seat in &recorded_seats {
-            match first.get(seat) {
-                Some(Ok(st)) if is_down(st) => down_candidates.push(seat.clone()),
-                _ => {
-                    out.insert(seat.clone(), None);
-                }
-            }
-        }
-        if down_candidates.is_empty() {
-            return out;
-        }
-        // Confirm all down candidates with ONE fresh census walk.
-        let mut vendored = self.seats.vendor_comms();
-        for c in &need_comms {
-            vendored.extend(fleetd_seats::census::names_of(c));
-        }
-        let fresh = self.walk_with_vendored(vendored, false);
-        if !fresh.complete() {
-            for seat in down_candidates {
-                let st = first.get(&seat).and_then(|r| r.as_ref().ok()).cloned();
-                out.insert(seat, st);
-            }
-            return out;
-        }
-        let still_missing: Vec<String> = down_candidates
-            .iter()
-            .filter(|seat| {
-                let alive = fresh.by_seat.get(seat.as_str()).is_some_and(|p| !p.is_empty());
-                if alive {
-                    out.insert((*seat).clone(), None);
-                }
-                !alive
-            })
-            .cloned()
-            .collect();
-        let confirmed = self.seats.verdicts_with_census(&still_missing, &fresh, &self.proc.root);
-        for seat in still_missing {
-            let st = confirmed.get(&seat).and_then(|r| r.as_ref().ok()).filter(|s| is_down(s)).cloned();
-            out.insert(seat, st);
-        }
-        out
-    }
 }
 
 impl SeatSide for SeatsReads {
     fn review_duty(&self) -> Option<&fleetd_seats::SeatsDuty> { Some(&self.seats) }
 
-    fn procs(&self) -> Procs {
-        let census = self.walk(None, true);
-        let by_seat = census.by_seat.iter().map(|(seat, pids)| {
-            let mains = census.rows.iter().filter(|r| pids.contains(&r.pid)).map(|r| Main {
-                pid: r.pid.max(0) as u64, starttime: r.starttime, session: r.session.clone(), child: r.child, headless: r.headless,
-            }).collect();
-            (seat.clone(), mains)
-        }).collect();
-        let waiters = census.waiters.iter().map(|(seat, pids)| (seat.clone(), pids.iter().map(|p| (*p).max(0) as u64).collect())).collect();
-        let lineage = census.waiter_lineage.iter().filter_map(|(&pid, l)| u64::try_from(pid).ok().map(|p| {
-            let (main, main_starttime) = l.main.and_then(|(m, s)| u64::try_from(m).ok().map(|m| (m, s))).unwrap_or((0, 0));
-            (p, Lineage { starttime: l.starttime, main, main_starttime })
-        })).collect();
-        let unproven = census.waiters_unproven.iter().filter_map(|(seat, rows)| rows.first().map(|(pid, why)| (seat.clone(), format!("a waiter of this seat (pid {pid}) could not be proven to wake it: {why}")))).collect();
-        Procs { by_seat, waiters, unproven, lineage, complete: census.complete() }
+    fn procs(&self) -> Procs { Self::as_procs(&self.walk(None, true)) }
+
+    fn procs_held(&self, seats: &[String]) -> Option<Procs> {
+        let comms: Vec<String> = seats.iter().filter_map(|s| fleetd_seats::recipe::vendor_comm(&self.record(s))).collect();
+        let extra: Vec<&str> = comms.iter().map(String::as_str).collect();
+        let check: Vec<&str> = seats.iter().map(String::as_str).collect();
+        let census = self.shared_cached_census(&extra, &check)?;
+        let mut vendored = self.seats.vendor_comms();
+        for c in &comms { vendored.extend(fleetd_seats::census::names_of(c)); }
+        *self.lock_held() = Some(HeldCensus { at: std::time::Instant::now(), vendored, census: Arc::clone(&census) });
+        Some(Self::as_procs(&census))
     }
 
     fn record(&self, seat: &str) -> Map<String, Value> { self.seats.seat_record(seat).ok().flatten().unwrap_or_default() }
@@ -1830,7 +1845,7 @@ mod down_verdict_reuse_tests {
         }
     }
 
-    fn proc_stat_line(pid: i32, comm: &str, ppid: i32, session: i32, start: u64) -> String {
+    pub(super) fn proc_stat_line(pid: i32, comm: &str, ppid: i32, session: i32, start: u64) -> String {
         let mut rest = vec!["S".to_owned(), ppid.to_string(), pid.to_string(), session.to_string()];
         rest.extend(std::iter::repeat_n("0".to_owned(), 15));
         rest.push(start.to_string());
@@ -1961,70 +1976,6 @@ mod down_verdict_reuse_tests {
         let duty = Arc::new(fleetd_seats::SeatsDuty::new(&global, &global, None));
         let reads = SeatsReads::new(duty, &global, &global, &proc_dir);
         assert_eq!(reads.walk_now(None).waiters.get("seat-a"), Some(&vec![3048301]));
-    }
-
-    #[test]
-    fn down_verdicts_batch_equals_per_seat_down_verdict() {
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!("g5-down-batch-eq-{}-{n}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let global = root.join("global");
-        let chat = root.join("chat");
-        let proc_dir = root.join("proc");
-        let _guard = CleanProc { root: root.clone(), proc_dir: proc_dir.clone() };
-        fs::create_dir_all(global.join("seats")).unwrap();
-        fs::create_dir_all(&chat).unwrap();
-        fs::create_dir_all(&proc_dir).unwrap();
-        let reg = fleetd_seats::record::Register::new(global.join("seats"), global.join("seats")).with_global_dir(global.clone());
-        for (seat, session) in [
-            ("gone-seat", "11111111-1111-1111-1111-111111111111"),
-            ("live-seat", "22222222-2222-2222-2222-222222222222"),
-            ("late-seat", "33333333-3333-3333-3333-333333333333"),
-        ] {
-            let Value::Object(mut rec) = json!({"seat": seat, "harness": "claude", "session": session, "ts": "2023-11-14T22:13:20Z"}) else { unreachable!() };
-            fleetd_seats::record::put_map(&reg, seat, &mut rec).unwrap();
-        }
-        let claude_home = root.join("claude-home");
-        fs::create_dir_all(&claude_home).unwrap();
-        let plant = |pid: i32, seat: &str, start: u64, tty: &str| {
-            let dir = proc_dir.join(pid.to_string());
-            fs::create_dir_all(dir.join("fd")).unwrap();
-            fs::write(dir.join("stat"), proc_stat_line(pid, "claude", 1, pid, start)).unwrap();
-            fs::write(dir.join("cmdline"), b"/opt/claude/bin/claude\0").unwrap();
-            fs::write(
-                dir.join("environ"),
-                format!("HOME={}\0CLAUDE_CONFIG_DIR={}\0FLEET_CHAT_NAME={seat}\0", root.display(), claude_home.display()),
-            )
-            .unwrap();
-            symlink("/opt/claude/bin/claude", dir.join("exe")).unwrap();
-            symlink(&root, dir.join("cwd")).unwrap();
-            symlink(tty, dir.join("fd/0")).unwrap();
-            dir
-        };
-        let live_dir = plant(3048171, "live-seat", 33_466_846, "/dev/pts/41");
-        let new_reads = || {
-            let duty = Arc::new(fleetd_seats::SeatsDuty::new(&global, &global, Some(chat.clone())));
-            SeatsReads::new(duty, &global, &global, &proc_dir)
-        };
-        let (batch, single) = (new_reads(), new_reads());
-        assert!(batch.procs().complete && single.procs().complete, "the held censuses must walk");
-        // Started after both held walks: only a fresh walk sees it.
-        plant(3048200, "late-seat", 33_466_900, "/dev/pts/42");
-
-        let names: Vec<String> = ["gone-seat", "live-seat", "late-seat", "no-record-seat"].map(str::to_owned).to_vec();
-        let per_seat = |reads: &SeatsReads| -> BTreeMap<String, Option<String>> {
-            names.iter().map(|s| (s.clone(), reads.down_verdict(s).map(|(st, _, _)| st))).collect()
-        };
-        let want = per_seat(&single);
-        assert_eq!(batch.down_verdicts(&names), want);
-        assert!(want["gone-seat"].is_some(), "the control must read gone-seat down: {want:?}");
-        assert!(want["live-seat"].is_none() && want["late-seat"].is_none() && want["no-record-seat"].is_none(), "{want:?}");
-
-        // live-seat dies inside the hold: both must see it down at once.
-        fs::remove_dir_all(&live_dir).unwrap();
-        let want = per_seat(&single);
-        assert_eq!(batch.down_verdicts(&names), want);
-        assert!(want["live-seat"].is_some(), "the control must read the dead live-seat down: {want:?}");
     }
 
     #[test]
@@ -2385,7 +2336,7 @@ mod down_verdict_reuse_tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn down_verdicts_reuses_shared_seats_census_cache_when_proc_roots_match() {
+    fn a_held_read_reuses_the_seats_census_cache_when_proc_roots_match() {
         let root = std::env::temp_dir().join(format!(
             "fleetd-chat-down-verdicts-shared-census-{}",
             crate::cursor::now_ns()
@@ -2436,14 +2387,14 @@ mod down_verdict_reuse_tests {
         let _primed = seats_duty.walk_census_cached_at(&proc_dir, &seats_duty.walk_options());
 
         let r0 = fleetd_infra::proc::thread_read_bytes().unwrap_or(0);
-        let ans = reads.down_verdicts(&[seat_name.to_string()]);
+        let held = reads.procs_held(&[seat_name.to_string()]);
         let delta = fleetd_infra::proc::thread_read_bytes().unwrap_or(0).saturating_sub(r0);
 
         let _ = fs::remove_dir_all(&root);
-        assert_eq!(ans.get(seat_name), Some(&None), "live seat must not read down: {ans:?}");
+        assert!(held.is_some_and(|p| p.by_seat.contains_key(seat_name)), "the held census names the live seat");
         assert!(
             delta < 128 * 1024,
-            "down_verdicts must reuse SeatsDuty's warm census cache instead of walking 300 fake PIDs again (< 128 KiB, got {delta} B)"
+            "a held read must reuse SeatsDuty's warm census cache instead of walking 300 fake PIDs again (< 128 KiB, got {delta} B)"
         );
     }
 
@@ -2566,5 +2517,265 @@ mod down_verdict_reuse_tests {
             "adding 100 claims for the same holder added {} bytes (delta_25={delta_25}, delta_125={delta_125}; must be < 64 KiB)",
             delta_125.saturating_sub(delta_25)
         );
+    }
+}
+
+#[cfg(test)]
+mod light_tests {
+    use crate::beacons;
+    use super::*;
+    use super::down_verdict_reuse_tests::proc_stat_line;
+    use serde_json::json;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn the_light_read_walks_twice_for_any_number_of_down_seats() {
+        let root = std::env::temp_dir().join(format!("t14093-board-beacons-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let global = root.join("global");
+        let chat = root.join("chat");
+        let proc_dir = root.join("proc");
+        fs::create_dir_all(global.join("seats")).unwrap();
+        fs::create_dir_all(&chat).unwrap();
+        fs::create_dir_all(&proc_dir).unwrap();
+
+        // Populate fake /proc with 400 processes (~1.5 MiB total stat/cmdline/environ) so each full walk_now() is unmistakable.
+        let pad = "P".repeat(2500);
+        for pid in 10_000..10_400 {
+            let pdir = proc_dir.join(pid.to_string());
+            fs::create_dir_all(pdir.join("fd")).unwrap();
+            fs::write(pdir.join("stat"), proc_stat_line(pid, "claude", 1, pid, 1000 + pid as u64)).unwrap();
+            fs::write(pdir.join("cmdline"), format!("/opt/claude/bin/claude\0--pad={pad}\0")).unwrap();
+            fs::write(pdir.join("environ"), format!("HOME={}\0PAD={pad}\0", root.display())).unwrap();
+            symlink("/opt/claude/bin/claude", pdir.join("exe")).unwrap();
+            symlink(&root, pdir.join("cwd")).unwrap();
+        }
+
+        let reg = fleetd_seats::record::Register::new(global.join("seats"), global.join("seats"))
+            .with_global_dir(global.clone());
+        let mut names = Vec::new();
+        for idx in 0..8 {
+            let seat = format!("gone-{idx}");
+            let serde_json::Value::Object(mut rec) = json!({
+                "seat": seat,
+                "harness": "claude",
+                "session": format!("11111111-1111-1111-1111-11111111111{idx}"),
+                "ts": "2023-11-14T22:13:20Z",
+            }) else { unreachable!() };
+            fleetd_seats::record::put_map(&reg, &seat, &mut rec).unwrap();
+            names.push(seat);
+        }
+
+        let seats_duty = Arc::new(fleetd_seats::SeatsDuty::new(&global, &global, Some(chat.clone())));
+        let reads = Arc::new(SeatsReads::new(seats_duty, &global, &global, &proc_dir));
+        let wake = Arc::new(WakePlane::new());
+        let store = ChatStore::new(&chat, &global);
+        let settings = Settings::new(&global);
+        let rdr = reader(wake, reads, store, settings);
+
+        // One board call over 8 down seats should do AT MOST 1-2 census walks (cached + 1 batch confirm), NOT 8+ separate walks!
+        let mark = fleetd_infra::proc::thread_read_mark();
+        let ans = rdr(&names, 1_796_504_400.0);
+        let delta = fleetd_infra::proc::thread_read_delta(mark);
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(ans.len(), 8);
+        for seat in &names {
+            let (verdict, why) = ans.get(seat).and_then(|v| v.as_ref()).expect("verdict");
+            assert_eq!(verdict, beacons::DEAF, "{seat}: {why}");
+            assert!(why.contains("no live beacon"), "{seat}: {why}");
+        }
+        if let Some(rchar) = delta {
+            // Each full walk of 400 fake procs reads ~2.2 MiB. 1-2 walks <= 5 MiB; 8+ walks reads > 16 MiB!
+            assert!(
+                rchar < 6 * 1024 * 1024,
+                "the light read over 8 down seats must share its census walks (< 6 MiB), read {rchar} B"
+            );
+        }
+    }
+
+    #[test]
+    fn a_blind_registry_reads_unproven_and_never_covered() {
+        let root = std::env::temp_dir().join(format!("t14188-board-beacons-blind-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let global = root.join("global");
+        let chat = root.join("chat");
+        let proc_dir = root.join("proc");
+        fs::create_dir_all(global.join("seats")).unwrap();
+        fs::create_dir_all(global.join(".state")).unwrap();
+        fs::create_dir_all(&chat).unwrap();
+        fs::create_dir_all(&proc_dir).unwrap();
+        // Make `.state/beacons` a regular file so `beacons::select` fails and sets `blind == true`.
+        fs::write(global.join(".state").join("beacons"), b"not a dir").unwrap();
+
+        let reg = fleetd_seats::record::Register::new(global.join("seats"), global.join("seats"))
+            .with_global_dir(global.clone());
+        for (seat, harness) in [("blind-seat", "claude"), ("pane-seat", "vendor-cli")] {
+            let Value::Object(mut rec) = json!({"seat": seat, "harness": harness, "ts": "2023-11-14T22:13:20Z"}) else { unreachable!() };
+            fleetd_seats::record::put_map(&reg, seat, &mut rec).unwrap();
+        }
+        let seats_duty = Arc::new(fleetd_seats::SeatsDuty::new(&global, &global, Some(chat.clone())));
+        let reads = Arc::new(SeatsReads::new(seats_duty, &global, &global, &proc_dir));
+        let rdr = reader(Arc::new(WakePlane::new()), reads, ChatStore::new(&chat, &global), Settings::new(&global));
+        let ans = rdr(&["blind-seat".to_string(), "pane-seat".to_string()], 1_796_504_400.0);
+        let _ = fs::remove_dir_all(&root);
+        let word = |seat: &str| ans.get(seat).and_then(|v| v.as_ref()).map(|(w, _)| w.as_str());
+        assert_eq!(word("blind-seat"), Some("UNPROVEN"), "a registry that does not list proves nothing: {ans:?}");
+        assert_eq!(word("pane-seat"), Some("UNPROVEN"), "a pane seat whose program did not read: {ans:?}");
+    }
+
+    #[test]
+    fn board_and_census_say_one_word_for_each_planted_seat() {
+        use fleetd_seats::census::{Census, Kind, Row, Source, SourceState};
+        let root = std::env::temp_dir().join(format!("t14612-one-reader-{}-{}", std::process::id(), crate::cursor::now_ns()));
+        let _ = fs::remove_dir_all(&root);
+        let (global, chat, proc_dir) = (root.join("global"), root.join("chat"), root.join("proc"));
+        fs::create_dir_all(global.join("seats")).unwrap();
+        fs::create_dir_all(&chat).unwrap();
+        fs::create_dir_all(&proc_dir).unwrap();
+        let now = 1_796_504_400.0;
+        let reg = fleetd_seats::record::Register::new(global.join("seats"), global.join("seats")).with_global_dir(global.clone());
+        let mut census = Census::default();
+        census.sources.insert(Source::ProcListing, SourceState::Read);
+        census.sources.insert(Source::Environ, SourceState::Read);
+        for (pid, seat, harness, home) in [
+            (6001, "held-seat", "claude", true),
+            (6002, "pane-seat", "vendor-cli", true),
+            (6003, "recycled-seat", "claude", true),
+            (6004, "empty-seat", "claude", false),
+            (6005, "covered-seat", "claude", true),
+        ] {
+            let serde_json::Value::Object(mut rec) = json!({"v": 2, "seat": seat, "harness": harness, "ts": "2026-12-01T00:00:00Z"}) else { unreachable!() };
+            fleetd_seats::record::put_map(&reg, seat, &mut rec).unwrap();
+            if home {
+                census.rows.push(Row {
+                    pid, ppid: 1, starttime: 1000 + pid as u64, comm: "claude".into(), kind: Kind::Codex, cli: "claude",
+                    seat: Some(seat.into()), home: Some("/fixture/acct".into()), session: None, session_via: None,
+                    attribution: "env", family_env: None, session_shared: false, harness_pid: None, cwd: None, pane: None,
+                    leader: None, parent_pid: None, headless: false, child: false,
+                });
+                census.by_seat.insert(seat.into(), vec![pid]);
+                fs::create_dir_all(proc_dir.join(pid.to_string())).unwrap();
+                fs::write(proc_dir.join(pid.to_string()).join("stat"), proc_stat_line(pid, "claude", 1, pid, 1000 + pid as u64)).unwrap();
+            }
+        }
+        let duty = fleetd_seats::SeatsDuty::new(&global, &global, Some(chat.clone()))
+            .with_runtime(proc_dir.clone(), Arc::new(move |_| census.clone()), Arc::new(|| Ok(Vec::new())));
+        let reads = Arc::new(SeatsReads::new(Arc::new(duty), &global, &global, &proc_dir));
+        let store = ChatStore::new(&chat, &global);
+        store.ensure_dirs().unwrap();
+        // held-seat: the census's last pass judged it DEAF-IN-EFFECT on a row not proven consumed.
+        fs::write(chat.join(".roster.json"), json!({
+            "held-seat": {"attendance": {"state": "DEAF-IN-EFFECT", "undrained_row": ["main", "r1"]}},
+            "covered-seat": {},
+        }).to_string()).unwrap();
+        // pane-seat: a wake typed an hour ago that nothing answered.
+        let typed = chat.join("state").join("panewake");
+        fs::create_dir_all(&typed).unwrap();
+        fs::write(typed.join(format!("{}.json", crate::store::slug("pane-seat"))), json!({"w1": now - 3600.0}).to_string()).unwrap();
+        // recycled-seat: a registry row whose pid is alive and is no waiter.
+        let beacons_dir = beacons::registry_dir(&global);
+        fs::create_dir_all(&beacons_dir).unwrap();
+        fs::create_dir_all(proc_dir.join("7001")).unwrap();
+        fs::write(proc_dir.join("7001").join("stat"), proc_stat_line(7001, "sleep", 1, 7001, 77)).unwrap();
+        fs::write(beacons_dir.join("recycled-seat.7001.json"), json!({"pid": 7001, "starttime": 77, "armed": now - 60.0}).to_string()).unwrap();
+
+        // held-seat, empty-seat and covered-seat have a wait parked on this fleetd.
+        let wake = Arc::new(WakePlane::new());
+        let parked = ["held-seat", "empty-seat", "covered-seat"];
+        let handles: Vec<_> = parked.iter().enumerate().map(|(i, seat)| {
+            crate::roster::join(&store, seat, "main").unwrap();
+            let (wake_c, store) = (Arc::clone(&wake), store.clone());
+            let req = crate::wait::WaitRequest {
+                seat: (*seat).into(), session: None, primary: "main".into(), ambient: false, follow: false, kind: None,
+                token: None, release: None, hold_ms: 20_000, pid: Some(4242 + i as u64), start: Some(99), rings_max: 64,
+            };
+            let h = std::thread::spawn(move || { let _ = wake_c.wait(&store, &req, std::time::Instant::now() + std::time::Duration::from_secs(20), None); });
+            wake.wait_for_parked(seat);
+            h
+        }).collect();
+        let settings = Settings::new(&global);
+        let rdr = reader(Arc::clone(&wake), reads, store, settings);
+        let names: Vec<String> = ["held-seat", "pane-seat", "recycled-seat", "empty-seat", "covered-seat"].map(String::from).to_vec();
+        let ans = rdr(&names, now);
+        for seat in parked {
+            wake.wait_down(seat, None);
+        }
+        for h in handles {
+            let _ = h.join();
+        }
+        let _ = fs::remove_dir_all(&root);
+        let word = |s: &str| ans.get(s).and_then(|v| v.as_ref()).map(|(w, _)| w.as_str()).unwrap_or("unread");
+        let said: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), word(n))).collect();
+        assert_eq!(
+            said,
+            [("held-seat", "DEAF-IN-EFFECT"), ("pane-seat", "UNPROVEN"), ("recycled-seat", "UNPROVEN"), ("empty-seat", "VACANT"), ("covered-seat", "covered")],
+            "{ans:?}"
+        );
+    }
+
+    #[test]
+    fn a_rested_or_held_down_seat_reads_resting() {
+        let root = std::env::temp_dir().join(format!(
+            "t14188-board-beacons-resting-{}-{}",
+            std::process::id(),
+            crate::cursor::now_ns()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let global = root.join("global");
+        let chat = root.join("chat");
+        let proc_dir = root.join("proc");
+        fs::create_dir_all(global.join("seats")).unwrap();
+        fs::create_dir_all(&chat).unwrap();
+        fs::create_dir_all(&proc_dir).unwrap();
+
+        let now = 1_796_504_400.0;
+        let reg = fleetd_seats::record::Register::new(global.join("seats"), global.join("seats"))
+            .with_global_dir(global.clone());
+        for (seat, desired_down) in [
+            ("rested-seat", None),
+            ("down-seat", Some(json!({"by": "owner", "at": "2026-12-20T00:00:00Z", "reason": "paused"}))),
+            ("deaf-seat", None),
+        ] {
+            let mut rec = json!({
+                "seat": seat,
+                "harness": "claude",
+                "ts": "2023-11-14T22:13:20Z",
+            });
+            if let Some(dd) = desired_down {
+                rec["desired_down"] = dd;
+            }
+            let serde_json::Value::Object(mut map) = rec else { unreachable!() };
+            fleetd_seats::record::put_map(&reg, seat, &mut map).unwrap();
+        }
+        fleetd_seats::wake::rest::mark(
+            &global,
+            "rested-seat",
+            "owner paused",
+            "owner",
+            "owner",
+            Some(now + 3600.0),
+            now,
+        )
+        .unwrap();
+
+        let seats_duty = Arc::new(fleetd_seats::SeatsDuty::new(&global, &global, Some(chat.clone())));
+        let reads = Arc::new(SeatsReads::new(seats_duty, &global, &global, &proc_dir));
+        let wake = Arc::new(WakePlane::new());
+        let store = ChatStore::new(&chat, &global);
+        let settings = Settings::new(&global);
+        let rdr = reader(wake, reads, store, settings);
+
+        let names = vec!["rested-seat".to_string(), "down-seat".to_string(), "deaf-seat".to_string()];
+        let ans = rdr(&names, now);
+        let _ = fs::remove_dir_all(&root);
+
+        let (rested_v, rested_w) = ans.get("rested-seat").and_then(|v| v.as_ref()).expect("rested verdict");
+        assert_eq!(rested_v, "RESTING", "rested seat must read RESTING, not DEAF: {rested_w}");
+        let (down_v, down_w) = ans.get("down-seat").and_then(|v| v.as_ref()).expect("desired_down verdict");
+        assert_eq!(down_v, "RESTING", "desired_down seat must read RESTING, not DEAF: {down_w}");
+        let (deaf_v, deaf_w) = ans.get("deaf-seat").and_then(|v| v.as_ref()).expect("deaf verdict");
+        assert_eq!(deaf_v, beacons::DEAF, "non-resting down seat must stay DEAF: {deaf_w}");
     }
 }

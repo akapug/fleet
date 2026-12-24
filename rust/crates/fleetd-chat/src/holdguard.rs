@@ -490,10 +490,41 @@ pub fn is_hold(text: &str) -> bool {
     verdict_leads(&head) && !shas(past_lead(text)).is_empty()
 }
 
+/// Whether `text` asks the author for a ruling: the ask phrases a reviewer uses to hand the decision back ("good enough?", "your call", "a ruling", "which way", "please settle that rule"), or a question ("?") beside a ruling word.
+fn asks_ruling(t: &[char]) -> bool {
+    const ASKS: &[&[&str]] = &[
+        &["good", "enough"],
+        &["your", "call"],
+        &["a", "ruling"],
+        &["the", "ruling"],
+        &["which", "way"],
+        &["either", "way"],
+        &["please", "settle"],
+        &["settle", "that"],
+        &["settle", "the"],
+        &["settle", "this"],
+        &["rule", "on"],
+        &["please", "rule"],
+        &["please", "decide"],
+        &["your", "decision"],
+        &["your", "ruling"],
+        &["author's", "call"],
+        &["author's", "ruling"],
+        &["author's", "decision"],
+    ];
+    if ASKS.iter().any(|w| progress_phrase(t, w)) {
+        return true;
+    }
+    t.contains(&'?')
+        && ["ruling", "rule", "decide", "decision", "settle", "which", "call", "author"]
+            .iter()
+            .any(|w| progress_phrase(t, &[*w]))
+}
+
 /// Whether `text` names one of the rule's allowed hold reasons in its own words.
 fn reason_named(text: &str) -> bool {
     let t: Vec<char> = text.chars().collect();
-    design_fork(&t) || owner_decision(&t) || large_enough(&t) || in_progress(&t)
+    design_fork(&t) || owner_decision(&t) || large_enough(&t) || in_progress(&t) || asks_ruling(&t)
 }
 
 /// The refusal sentence when `text` is a bare review HOLD, else None. `hold_why` is the

@@ -9,11 +9,12 @@ self.addEventListener("push", (event) => {
   let sent = {};
   try { sent = event.data?.json() ?? {}; } catch { /* not ours to read: the default text below is shown */ }
   const card = typeof sent?.card === "string" && CARD.test(sent.card) ? sent.card : null;
+  const alarm = typeof sent?.alarm === "string" && sent.alarm ? sent.alarm : null;
   event.waitUntil(self.registration.showNotification("fleet", {
-    body: sent?.kind === "test" ? "Test: this device gets fleet's messages." : "A card is waiting on you.",
+    body: sent?.kind === "test" ? "Test: this device gets fleet's messages." : (alarm ?? "A card is waiting on you."),
     icon: "/icon-192.png",
     badge: "/icon-192.png",
-    tag: card ? "card:" + card : "fleet",
+    tag: card ? "card:" + card : alarm ? "alarm:" + alarm : "fleet",
     renotify: true,
     data: { card },
   }));

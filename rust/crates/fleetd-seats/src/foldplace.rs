@@ -238,6 +238,7 @@ impl Place {
             "placed": placed, "rollback": rollback, "destination_stamp": stamp_list(&destination),
             "source_stamp": stamp_list(&final_stamp), "withheld": made.withheld.as_ref().or(caught.withheld.as_ref()),
             "withdrawn": {"count": made.withdrawn.len(), "ids": made.withdrawn.keys().collect::<Vec<_>>()},
+            "audit": made.audit.to_json(),
         });
         if let Some(w) = &made.window {
             report["source_tail_bytes"] = json!(w.tail_bytes);
@@ -630,6 +631,7 @@ mod hardening_w2_tests {
             window: None,
             withheld: None,
             withdrawn: Default::default(),
+            audit: Default::default(),
         };
         let tail = vec![json!({
             "type": "user",

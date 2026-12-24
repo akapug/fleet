@@ -5,7 +5,7 @@
 //!
 //! EVERYTHING ELSE IS PORTED AND NEEDS NO DATABASE: the capability policy, the role catalogue, the
 //! grant-carry comparison (given a [`GrantsOf`]), the identity label and pane name, face claim and
-//! re-choice, seat-proof signing, the private-file check, and `enrolled_label`/`still_current` over an
+//! re-choice, seat-proof signing, the private-file check, and `still_current` over an
 //! already-built map.
 //!
 //! ## Security
@@ -21,50 +21,6 @@ use fleetd_infra::attribution::py_casefold;
 
 /// The SQLite identity store: schema, open/migrate, the one-transaction writer, `identity.add`.
 pub mod store;
-
-// =============================================================================
-// Grant — the spine shape, kept exactly (sibling modules use it).
-// =============================================================================
-
-/// A three-way capability decision, as a grant store reports it.
-///
-/// `Unreadable` is deliberately distinct from `NotHeld`: a store that would not read is not a store
-/// that answered "no". Both are refusals at the boundary, but they must not collapse to the same
-/// answer, because an operator needs to tell a missing grant from a broken read.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Grant {
-    /// The capability is held.
-    Held,
-    /// The store answered: the capability is not held.
-    NotHeld,
-    /// The store could not be read; the reason is carried.
-    Unreadable(String),
-}
-
-/// The capability gate. Any answer other than [`Grant::Held`] is refused.
-///
-/// An [`Grant::Unreadable`] store is [`Error::Refused`], never `Ok(())`: an unreadable capability store
-/// must fail CLOSED. A missing capability is also a refusal, but the two carry different reasons so a
-/// negative result and an unreadable one are never the same answer.
-pub fn check_capability(grant: Grant) -> Result<(), Error> {
-    match grant {
-        Grant::Held => Ok(()),
-        Grant::NotHeld => Err(Error::refused("capability not held")),
-        Grant::Unreadable(why) => Err(Error::refused(format!(
-            "capability store unreadable, refused rather than allowed: {why}"
-        ))),
-    }
-}
-
-/// The [`Grant`] a held set answers for one capability. `Held` when the set contains it, else
-/// `NotHeld`; a read that FAILED must produce `Unreadable` at its own boundary, never this.
-pub fn grant_in(held: &BTreeSet<String>, capability: &str) -> Grant {
-    if !capability.is_empty() && held.contains(capability) {
-        Grant::Held
-    } else {
-        Grant::NotHeld
-    }
-}
 
 
 pub const SCOPED_SET: &str = "settings.scoped_set";
@@ -647,7 +603,7 @@ fn read_stamped_object(path: &Path) -> Result<(FlatObject, Option<FlatFileStamp>
     }
 }
 
-pub(crate) fn running_release_root() -> Option<PathBuf> {
+pub fn running_release_root() -> Option<PathBuf> {
     if let Some(root) = std::env::var_os("FLEET_RELEASE_ROOT").filter(|v| !v.is_empty()) {
         let p = PathBuf::from(root);
         if p.is_dir() {
@@ -941,18 +897,6 @@ fn capitalize(word: &str) -> String {
     match chars.next() {
         Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
         None => String::new(),
-    }
-}
-
-pub fn family_words(record: &serde_json::Value, settings: Option<&dyn Settings>) -> String {
-    let Some(family) = family_of(record) else {
-        return UNKNOWN_FAMILY.to_owned();
-    };
-    match provider_of(record, settings) {
-        Some(provider) if !provider.eq_ignore_ascii_case(&family) => {
-            format!("{} via {}", family.to_uppercase(), capitalize(&provider))
-        }
-        _ => family.to_uppercase(),
     }
 }
 
@@ -1853,7 +1797,7 @@ pub fn check_private(path: &Path, what: &str) -> Result<(), PrivateError> {
 }
 
 // =============================================================================
-// The identity map — enrolled_label and still_current over an already-built map.
+// The identity map — still_current over an already-built map.
 // =============================================================================
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1924,39 +1868,6 @@ impl IdentityRow {
 
 /// The `{public_key_hex: context}` map, as [`identities_from_store`] builds it.
 pub type Identities = BTreeMap<String, IdentityRow>;
-
-/// Three answers, never collapsed: a key with no seat is not a seat ([`Enrolled::NotEnrolled`]); a map
-/// that is not bound is [`Enrolled::Unknown`], and the two never compare equal.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Enrolled {
-    /// The stored label (the key's spelling wins over the typed one).
-    Label(String),
-    /// The map has no seat key of this name.
-    NotEnrolled,
-    /// No identity table is bound (or it could not be read).
-    Unknown(String),
-}
-
-pub fn enrolled_label(identities: Option<&Identities>, name: &str) -> Enrolled {
-    let Some(identities) = identities else {
-        return Enrolled::Unknown("no identity table bound".to_owned());
-    };
-    let want = name.to_lowercase();
-    if want.is_empty() {
-        return Enrolled::NotEnrolled;
-    }
-    for row in identities.values() {
-        if row.seat_id.is_none() {
-            continue;
-        }
-        if let Some(label) = row.name.as_deref() {
-            if label.to_lowercase() == want {
-                return Enrolled::Label(label.to_owned());
-            }
-        }
-    }
-    Enrolled::NotEnrolled
-}
 
 pub fn still_current(identities: &Identities, public_key_hex: &str, current: &IdentityRow) -> bool {
     identities.get(public_key_hex) == Some(current)

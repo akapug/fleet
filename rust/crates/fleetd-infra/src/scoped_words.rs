@@ -55,42 +55,66 @@ pub fn fraction(text: &str) -> Option<f64> {
     text.parse::<f64>().ok().filter(|f| *f > 0.0 && *f < 1.0)
 }
 
+/// The default `subagent_cap.waiting_ceiling_x` factor when no word names a seat or family.
+pub const DEFAULT_WAITING_CEILING_X: f64 = 2.0;
+
+/// A waiting-helper ceiling factor (`subagent_cap.waiting_ceiling_x`): a finite number from 1 to 16.
+pub fn waiting_ceiling_x(text: &str) -> Option<f64> {
+    text.parse::<f64>().ok().filter(|f| f.is_finite() && (1.0..=16.0).contains(f))
+}
+
 pub const PROFILES: &str = "compaction.profiles";
 pub const PROFILE_OF: &str = "compaction.profile_of";
 pub const WINDOWS: &str = "compaction.seat_windows";
 pub const ARMS: &str = "precompute.arm_fractions";
+pub const SUMMARY: &str = "compaction.summary_instructions_text";
+
+/// The longest text a profile gives a key, in characters (the shared setting states no bound of its own).
+pub const TEXT_CHARS: usize = 4_000;
+
+/// The value a profile key takes.
+#[derive(Debug, Clone, Copy)]
+pub enum Takes {
+    /// A whole number between the two, both included.
+    Whole(i64, i64),
+    /// A [`fraction`].
+    Fraction,
+    /// A text that is not empty, of at most this many characters.
+    Text(usize),
+}
 
 /// The working tail counts in its first 2,048 tokens (fleetd-hooks powercompact/fallback.rs, 8,192 bytes). At least
 /// one day, one percent and 4,000 bytes of carry always stay: no profile takes the owner's words out of a
 /// compaction.
-pub const PROFILE_KEYS: [(&str, Option<(i64, i64)>); 8] = [
-    (WINDOWS, Some((100_000, 2_000_000))),
-    (ARMS, None),
-    ("compaction.carry_max_pct", Some((1, 80))),
-    ("compaction.carry_days", Some((1, 31))),
-    ("compaction.powercompact_inline_max_bytes", Some((4_000, 262_144))),
-    ("compaction.powercompact_tail_tokens", Some((0, 2_048))),
-    ("compaction.rules_chars", Some((0, 4_000))),
-    ("compaction.practices_chars", Some((0, 4_000))),
+pub const PROFILE_KEYS: [(&str, Takes); 9] = [
+    (WINDOWS, Takes::Whole(100_000, 2_000_000)),
+    (ARMS, Takes::Fraction),
+    ("compaction.carry_max_pct", Takes::Whole(1, 80)),
+    ("compaction.carry_days", Takes::Whole(1, 31)),
+    ("compaction.powercompact_inline_max_bytes", Takes::Whole(4_000, 262_144)),
+    ("compaction.powercompact_tail_tokens", Takes::Whole(0, 2_048)),
+    ("compaction.rules_chars", Takes::Whole(0, 4_000)),
+    ("compaction.practices_chars", Takes::Whole(0, 4_000)),
+    (SUMMARY, Takes::Text(TEXT_CHARS)),
 ];
 
-/// One `compaction.profiles` word, `<name>:<key>=<value>`, or why it is none.
+/// One `compaction.profiles` word, `<name>:<key>=<value>`, or why it is none. The value is all that follows the first
+/// `=`, so a text holds its own commas, colons and equals signs.
 pub fn profile_row(word: &str) -> Result<(&str, &str, &str), String> {
     let (name, rest) = word.split_once(':').filter(|(n, _)| !n.trim().is_empty()).ok_or("the word names no profile")?;
     let (key, value) = rest.split_once('=').ok_or("the word gives no value")?;
     let (key, value) = (key.trim(), value.trim());
-    let Some((_, range)) = PROFILE_KEYS.iter().find(|(k, _)| *k == key) else {
+    let Some((_, takes)) = PROFILE_KEYS.iter().find(|(k, _)| *k == key) else {
         return Err(format!("a profile sets only what moves something at a Claude Code seat, not {key:?}: {}", PROFILE_KEYS.map(|(k, _)| k).join(", ")));
     };
-    let ok = match range {
-        Some((lo, hi)) => value.parse::<i64>().is_ok_and(|n| (*lo..=*hi).contains(&n)),
-        None => fraction(value).is_some(),
+    let refused = match *takes {
+        Takes::Whole(lo, hi) => (!value.parse::<i64>().is_ok_and(|n| (lo..=hi).contains(&n)))
+            .then(|| format!("{key} takes a whole number from {lo} to {hi}, not {value:?}")),
+        Takes::Fraction => fraction(value).is_none().then(|| format!("{key} takes a number above 0 and below 1, not {value:?}")),
+        Takes::Text(max) => (value.is_empty() || value.chars().count() > max)
+            .then(|| format!("{key} takes a text of 1 to {max} characters, not one of {}", value.chars().count())),
     };
-    match range {
-        _ if ok => Ok((name.trim(), key, value)),
-        Some((lo, hi)) => Err(format!("{key} takes a whole number from {lo} to {hi}, not {value:?}")),
-        None => Err(format!("{key} takes a number above 0 and below 1, not {value:?}")),
-    }
+    refused.map_or(Ok((name.trim(), key, value)), Err)
 }
 
 /// The value `who`'s profile gives `key`, with the profile's name. A `compaction.profile_of` word naming a profile that has no

@@ -25,7 +25,7 @@
 //! A run that exits 101 with every error outside the edited crate's folder settled nothing for that crate
 //! (`clippy_elsewhere`); a row of runs that settle nothing is the incident `edit-clippy-blind`.
 //!
-//! Counting: `.state/editcheck.json` keeps per-seat `ran`/`reported`/`unchecked`/`skipped`; the seat-tools mix
+//! Counting: `.state/editcheck.json` keeps per-seat `ran`/`reported`/`unchecked`/`skipped`/`elsewhere`; the seat-tools mix
 //! gains a fifth bucket column `auto` (fleetd_seats::toolmix `note_check`) so fleet's own runs never read as the
 //! seat's pa calls. Old four-column rows still read (auto reads 0). Everything is fail-open.
 
@@ -712,19 +712,38 @@ fn run_check(snap: &Snap, path: &Path, mtime: SystemTime, len: u64, root: PathBu
             path: path.to_path_buf(),
             mtime,
             len,
-            root,
+            root: root.clone(),
             unchecked,
         });
     };
-    let Ok(ran) = fleetd_infra::child::capped_in_slice(std::ffi::OsStr::new("sh"), &args, &opts) else {
-        send_done(true);
-        bump(snap, "unchecked");
-        return;
+    let ran = match fleetd_infra::child::capped_in_slice(std::ffi::OsStr::new("sh"), &args, &opts) {
+        Ok(ran) => ran,
+        Err(e) => {
+            note_check(snap, "command", false, || format!("the command did not run: {e:?}"));
+            send_done(true);
+            bump(snap, "unchecked");
+            return;
+        }
     };
     let mut text = ran.out_text();
     text.push('\n');
     text.push_str(&ran.err_text());
     let findings = parse_errors(&text);
+    let answered = findings.iter().any(|(file, _, _)| names_file(file, path, &root));
+    let settled = ran.code() == Some(0) || answered;
+    // A cancelled run is no run at all: it answers for nothing and settles nothing.
+    if ran.code() != Some(130) {
+        note_check(snap, "command", settled, || match findings.first() {
+            Some((file, line, msg)) => format!("{file}:{line}: {msg}"),
+            None => {
+                let said = text.lines().map(str::trim).find(|l| !l.is_empty());
+                format!("exit {:?}: {}", ran.code(), said.unwrap_or("no output"))
+            }
+        });
+    }
+    if !settled && !findings.is_empty() && ran.code() == Some(101) {
+        bump(snap, "elsewhere");
+    }
     if findings.is_empty() {
         // Exit 2 is the checker's own "not checked"; a timeout or an unparseable failure reads the same to the seat.
         let unchecked = ran.code() != Some(0);
@@ -989,7 +1008,7 @@ fn run_clippy(
     let ran = match fleetd_infra::child::capped_in_slice(std::ffi::OsStr::new("sh"), &args, &opts) {
         Ok(ran) => ran,
         Err(e) => {
-            note_clippy(&job.snap, false, || format!("the command did not run: {e:?}"));
+            note_check(&job.snap, "clippy", false, || format!("the command did not run: {e:?}"));
             bump(&job.snap, "clippy_unchecked");
             return ClippyEnd::Unchecked;
         }
@@ -1013,7 +1032,7 @@ fn run_clippy(
     let inside = diags.iter().any(|(file, _, _)| in_crate(file, &job.root, crate_dir));
     let settled = ok || inside;
     if settled || (again.is_none() && ran.code() != Some(130)) {
-        note_clippy(&job.snap, settled, || match diags.first() {
+        note_check(&job.snap, "clippy", settled, || match diags.first() {
             Some((file, line, msg)) => format!("{file}:{line}: {msg}"),
             None => {
                 let said = text.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('{') && !l.starts_with(CLIPPY_TREE_LINE));
@@ -1218,8 +1237,8 @@ fn append_findings(sd: &Path, findings: &[(String, u64, String)]) {
 
 /// `.state/editcheck.json` per-seat counters under one lock: `ran` every execution, `reported` findings shown,
 /// `unchecked` ran without a verdict (exit 2 "not checked", timeout, spawn failure), `skipped` the max_running
-/// overflow — silent but counted, as the spec asks. `clippy_elsewhere`: a Clippy that exited 101 with every error
-/// outside the edited crate's folder.
+/// overflow — silent but counted, as the spec asks. `elsewhere` and `clippy_elsewhere`: a run that exited 101 with
+/// every error outside the file it was asked about (the command check) or outside the edited crate's folder (Clippy).
 fn bump(snap: &Snap, field: &str) {
     rewrite_counters(snap, |doc| {
         if !doc["seats"].is_object() {
@@ -1232,29 +1251,29 @@ fn bump(snap: &Snap, field: &str) {
     });
 }
 
-/// The most unsettled Clippy runs the record holds; `incidents.edit_clippy.min_runs` cannot ask for more.
-const CLIPPY_UNSETTLED_CAP: usize = 200;
+/// The most unsettled runs one kind's record holds; `incidents.edit_clippy.min_runs` cannot ask for more.
+const UNSETTLED_CAP: usize = 200;
 
-/// The estate's Clippy record beside the counters, read by the incident watch (`edit-clippy-blind`): `unsettled`, the
-/// times of the runs since the last one that gave a verdict on its crate, `first`, what the first of them said, and
-/// `settled_at`, the time of that last verdict.
-fn note_clippy(snap: &Snap, settled: bool, said: impl FnOnce() -> String) {
+/// The estate's record of one check beside the counters (`clippy`, or `command` for `edit_check.command`), read by the
+/// incident watch (`edit-clippy-blind`): `unsettled`, the times of the runs since the last one that gave a verdict,
+/// `first`, what the first of them said, and `settled_at`, the time of that last verdict.
+fn note_check(snap: &Snap, kind: &str, settled: bool, said: impl FnOnce() -> String) {
     rewrite_counters(snap, |doc| {
         let now = now_epoch();
         if settled {
-            doc["clippy"] = serde_json::json!({"settled_at": now, "unsettled": []});
+            doc[kind] = serde_json::json!({"settled_at": now, "unsettled": []});
             return;
         }
-        if !doc["clippy"].is_object() {
-            doc["clippy"] = serde_json::json!({});
+        if !doc[kind].is_object() {
+            doc[kind] = serde_json::json!({});
         }
-        let row = &mut doc["clippy"];
+        let row = &mut doc[kind];
         let mut at = row["unsettled"].as_array().cloned().unwrap_or_default();
         if at.is_empty() {
             row["first"] = Value::from(said().chars().take(300).collect::<String>());
         }
         at.push(Value::from(now));
-        at.drain(..at.len().saturating_sub(CLIPPY_UNSETTLED_CAP));
+        at.drain(..at.len().saturating_sub(UNSETTLED_CAP));
         row["unsettled"] = Value::from(at);
     });
 }

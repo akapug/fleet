@@ -76,9 +76,47 @@ impl Ceiling {
 }
 
 /// How many times its width a seat's working and parked helpers may reach together (`subagent_cap.waiting_ceiling_x`); 1 where a
-/// parked one holds a lane (`subagent_cap.waiting_holds_lane`).
-pub fn parked_x(s: &crate::settings::Settings) -> f64 {
-    if s.flag("subagent_cap.waiting_holds_lane") { 1.0 } else { s.number("subagent_cap.waiting_ceiling_x").unwrap_or(1.0).max(1.0) }
+/// parked one holds a lane (`subagent_cap.waiting_holds_lane`). Accepts the shipped keyed words list
+/// (`["*=2", "qwen4=1", "fleet-democc-qwen-2=1"]`: `@seat` > `seat` > `family` > `*` > bare number > shipped default 2) or a legacy scalar.
+pub fn parked_x(s: &crate::settings::Settings, seat: Option<&str>, family: Option<&str>) -> f64 {
+    if s.flag("subagent_cap.waiting_holds_lane") {
+        return 1.0;
+    }
+    let raw = s.get("subagent_cap.waiting_ceiling_x");
+    if let Some(n) = raw.as_f64().filter(|n| n.is_finite()) {
+        return n.max(1.0);
+    }
+    let Some(items) = raw.as_array() else {
+        return fleetd_infra::scoped_words::DEFAULT_WAITING_CEILING_X;
+    };
+    let is = |name: Option<&str>, word: &str| name.is_some_and(|n| !n.is_empty() && n == word);
+    let raw_fam = family.filter(|f| !f.is_empty());
+    let canon_fam = raw_fam.map(|f| family_word(f, s));
+    let mut best: Option<(u8, f64)> = None;
+    for word in items.iter().filter_map(Value::as_str).map(str::trim) {
+        let (rank, val_str) = match word.split_once('=') {
+            Some((name, value)) => {
+                let name = name.trim();
+                let rank = match name.strip_prefix('@') {
+                    Some(n) if is(seat, n) => 5,
+                    Some(_) => continue,
+                    None if name == "*" => 1,
+                    None if is(seat, name) => 4,
+                    None if is(raw_fam, name) || canon_fam.as_deref().is_some_and(|cf| family_word(name, s) == cf) => 3,
+                    None => continue,
+                };
+                (rank, value.trim())
+            }
+            None => (0, word),
+        };
+        if best.as_ref().is_some_and(|(held, _)| *held > rank) {
+            continue;
+        }
+        if let Some(v) = fleetd_infra::scoped_words::waiting_ceiling_x(val_str) {
+            best = Some((rank, v));
+        }
+    }
+    best.map_or(fleetd_infra::scoped_words::DEFAULT_WAITING_CEILING_X, |(_, v)| v)
 }
 
 /// The most helpers a seat of `effective` lanes may have alive, parked ones with the working (rules/subagent_cap.ts `over`).
@@ -179,7 +217,7 @@ pub fn seat_caps(seats: &[Seat<'_>], pools: Result<(), &str>, modes: &BTreeMap<S
                     .or_else(|| Settings::empty().number("planpace.headroom_cut_share"))
                     .unwrap_or_default();
                 let model = pool["upstream_model"].as_str().unwrap_or("?");
-                match crate::familylanes::budget_lanes(&shares, &counts, fill, model) {
+                match budget_lanes(&shares, &counts, fill, model) {
                     Ok(n) => (n, Ceiling { source: Some(format!("{label} headroom over {} min of the proxy-usage ledger: {n} lanes for {} seat{} \
 at planpace.headroom_cut_share {fill}", axes["minutes"], rows.len(), if rows.len() == 1 { "" } else { "s" })),
                                            pool_id: Some(label.clone()), measured_at: axes["through"].as_f64(), ..Ceiling::default() }),
@@ -209,21 +247,32 @@ at planpace.headroom_cut_share {fill}", axes["minutes"], rows.len(), if rows.len
                     let most = constant.max(lead);
                     x.cap.map_or(most, |c| c.min(most))
                 };
-                let mut even = water_fill(&live, lanes, burst);
-                for x in &live {
-                    let got = even.entry(x.name).or_default();
-                    *got = (*got).max(floor_of(x));
-                }
+                // A reserve for a seat that does not use it is taken from those who would. A seat whose read need is 0 (no
+                // helper in the last hour, no ready row) and that runs none now still may start one, beside the count: the
+                // whole count splits over the others. Once it runs one it is counted like them, at the next board pass.
                 // The even share is where each seat starts; the split then follows the work. A wall or an empty window
                 // takes every share at once, so no step bounds it.
                 let step = number("capacity.lane_step_max").filter(|n| *n >= 1.0).map(|n| n as i64);
-                let follow = |words_stand: bool| if admits && lanes > 0 {
-                    follow_work(&live, lanes, &even, &floor_of, step, words_stand, &burst)
-                } else {
-                    even.clone()
+                let split = |words_stand: bool| {
+                    let idle = |x: &Seat<'_>| x.need == Some(0) && x.running == Some(0) && !(words_stand && x.word) && floor_of(x) > 0;
+                    let (spare, working): (Vec<&Seat<'_>>, Vec<&Seat<'_>>) = live.iter().copied().partition(|x| idle(x));
+                    let mut even = water_fill(&working, lanes, |_| 0, burst);
+                    for x in &working {
+                        let got = even.entry(x.name).or_default();
+                        *got = (*got).max(floor_of(x));
+                    }
+                    let mut alloc = if admits && lanes > 0 {
+                        follow_work(&working, lanes, &even, &floor_of, step, words_stand, &burst)
+                    } else {
+                        even
+                    };
+                    for x in &spare {
+                        alloc.insert(x.name, floor_of(x).min(1));
+                    }
+                    (alloc, spare)
                 };
-                let alloc = follow(true);
-                let would = live.iter().any(|x| x.word).then(|| follow(false));
+                let (alloc, spare) = split(true);
+                let would = live.iter().any(|x| x.word).then(|| split(false).0);
                 for x in &rows {
                     let mut c = ev.clone();
                     c.cap = Some(alloc.get(x.name).copied().unwrap_or(0));
@@ -231,13 +280,16 @@ at planpace.headroom_cut_share {fill}", axes["minutes"], rows.len(), if rows.len
                     if let (Some(need), false, true) = (x.need, x.word, x.takes_lanes()) {
                         c.source = c.source.map(|said| format!("{said}; its share follows its work: need {need}"));
                     }
+                    if spare.iter().any(|y| y.name == x.name) {
+                        c.source = c.source.map(|said| format!("{said}; idle, so its 1 is beside the count, not taken from it"));
+                    }
                     out.insert(x.name.to_owned(), c);
                 }
                 continue;
             }
             _ => continue,
         };
-        let alloc = water_fill(&rows, budget, |_| false);
+        let alloc = water_fill(&rows, budget, |_| 0, |_| false);
         for x in &rows {
             let mut c = evidence.clone();
             c.cap = Some(alloc.get(x.name).copied().unwrap_or(0));
@@ -284,7 +336,7 @@ pub fn unmetered_room(family: &str, seats: &[String]) -> Value {
 /// authorized cap, which a seat's own word is not once it is asked what it would get). Remaining `lanes` then fill:
 /// first each non-follower (need unread, or standing word while `words_stand`) up to its `even` share, next each
 /// follower up to one `step` under its `step_from` cushion, then each follower up to its need, and any rest goes to
-/// followers that need any. Bounding both `even` and the step cushion by remaining `lanes` keeps the family sum at or
+/// followers that need any, those last two by equal totals: the lowest rises first. Bounding both `even` and the step cushion by remaining `lanes` keeps the family sum at or
 /// under `lanes` whenever floors and running lanes themselves fit.
 fn follow_work<'a>(live: &[&Seat<'a>], lanes: i64, even: &BTreeMap<&'a str, i64>, floor: &dyn Fn(&Seat<'a>) -> i64,
                    step: Option<i64>, words_stand: bool, burst: &dyn Fn(&str) -> bool) -> BTreeMap<&'a str, i64> {
@@ -304,11 +356,10 @@ fn follow_work<'a>(live: &[&Seat<'a>], lanes: i64, even: &BTreeMap<&'a str, i64>
         }
     }
     let mut left = lanes - alloc.values().sum::<i64>();
-    let fill = |alloc: &mut BTreeMap<&'a str, i64>, left: &mut i64, room: Vec<Seat<'a>>| {
-        if *left <= 0 || room.is_empty() {
-            return;
-        }
-        for (name, more) in water_fill(&room.iter().collect::<Vec<_>>(), *left, burst) {
+    // `level`: each cap is a total and the lowest total rises first; else each cap is room, filled by equal additions.
+    let fill = |alloc: &mut BTreeMap<&'a str, i64>, left: &mut i64, room: Vec<Seat<'a>>, level: bool| {
+        let has = |name: &str| alloc.get(name).copied().filter(|_| level).unwrap_or(0);
+        for (name, more) in water_fill(&room.iter().collect::<Vec<_>>(), *left, has, burst) {
             *alloc.entry(name).or_default() += more;
             *left -= more;
         }
@@ -318,7 +369,7 @@ fn follow_work<'a>(live: &[&Seat<'a>], lanes: i64, even: &BTreeMap<&'a str, i64>
         let want = even.get(x.name).copied().unwrap_or(0);
         Seat { cap: Some((want - has).max(0)), ..x.clone() }
     }).collect();
-    fill(&mut alloc, &mut left, room);
+    fill(&mut alloc, &mut left, room, false);
     if let Some(s) = step {
         let room: Vec<Seat<'a>> = follow.iter().filter_map(|x| {
             let had = x.step_from?;
@@ -326,44 +377,39 @@ fn follow_work<'a>(live: &[&Seat<'a>], lanes: i64, even: &BTreeMap<&'a str, i64>
             let top = x.cap.map_or(had - s, |c| (had - s).min(c));
             Some(Seat { cap: Some((top - has).max(0)), ..x.clone() })
         }).collect();
-        fill(&mut alloc, &mut left, room);
+        fill(&mut alloc, &mut left, room, false);
     }
     for up_to_need in [true, false] {
         let room: Vec<Seat<'a>> = follow.iter().filter(|x| up_to_need || x.need > Some(0)).map(|x| {
-            let has = alloc.get(x.name).copied().unwrap_or(0);
             let top = if up_to_need { x.need.map(|n| x.cap.map_or(n, |c| n.min(c))) } else { x.cap };
-            Seat { cap: top.map(|t| (t - has).max(0)), ..x.clone() }
+            Seat { cap: top, ..x.clone() }
         }).collect();
-        fill(&mut alloc, &mut left, room);
+        fill(&mut alloc, &mut left, room, true);
     }
     alloc
 }
 
-fn water_fill<'a>(rows: &[&Seat<'a>], budget: i64, burst: impl Fn(&str) -> bool) -> BTreeMap<&'a str, i64> {
-    let mut alloc: BTreeMap<&str, i64> = rows.iter().map(|x| (x.name, 0)).collect();
-    let mut pending: Vec<&Seat<'a>> = rows.to_vec();
-    let mut budget = budget.max(0);
-    while !pending.is_empty() && budget > 0 {
-        let n = pending.len() as i64;
-        let (share, extra) = (budget / n, budget % n);
-        let capped: Vec<&str> = pending.iter().filter(|x| x.cap.is_some_and(|c| c <= share)).map(|x| x.name).collect();
-        if capped.is_empty() {
-            if extra > 0 {
-                pending.sort_by_cached_key(|x| (!burst(x.name), x.name));
-            }
-            for (i, x) in pending.iter().enumerate() {
-                alloc.insert(x.name, share + i64::from((i as i64) < extra));
-            }
-            break;
+fn water_fill<'a>(rows: &[&Seat<'a>], budget: i64, has: impl Fn(&str) -> i64, burst: impl Fn(&str) -> bool)
+                  -> BTreeMap<&'a str, i64> {
+    let mut order: Vec<(bool, &'a str, i64, Option<i64>)> = rows.iter().map(|x| (!burst(x.name), x.name, has(x.name), x.cap)).collect();
+    order.sort_unstable();
+    let mut total: Vec<i64> = order.iter().map(|x| x.2).collect();
+    let mut left = budget.max(0);
+    while left > 0 {
+        let open: Vec<usize> = (0..order.len()).filter(|&i| order[i].3.is_none_or(|c| total[i] < c)).collect();
+        let Some(low) = open.iter().map(|&i| total[i]).min() else { break };
+        let level: Vec<usize> = open.iter().copied().filter(|&i| total[i] == low).collect();
+        // The lowest rise together until one meets the next total up, its cap, or the lanes run out.
+        let next = open.iter().map(|&i| total[i]).filter(|t| *t > low).chain(level.iter().filter_map(|&i| order[i].3)).min();
+        let n = level.len() as i64;
+        let step = next.map_or(left / n, |t| (t - low).min(left / n)).max(1);
+        for &i in &level {
+            let give = step.min(left);
+            total[i] += give;
+            left -= give;
         }
-        for x in pending.iter().filter(|x| capped.contains(&x.name)) {
-            let c = x.cap.unwrap_or_default().max(0);
-            alloc.insert(x.name, c);
-            budget -= c;
-        }
-        pending.retain(|x| !capped.contains(&x.name));
     }
-    alloc
+    order.iter().zip(total).map(|(x, t)| (x.1, t - x.2)).collect()
 }
 
 /// The mode row `seat` lives under (crate::modes `seat_mode_row` over the row its family spends, as `family_budget` finds it),
@@ -421,6 +467,138 @@ fn fallback(seat: &Seat<'_>, missing: &str) -> Ceiling {
               fallback: true, ..Ceiling::default() }
 }
 
+/// A finite, non-negative number (never a bool), what a token count, limit or census may be.
+fn count(v: &Value) -> Option<f64> {
+    v.as_f64().filter(|f| !v.is_boolean() && f.is_finite() && *f >= 0.0)
+}
+
+/// The lanes a key carries over its measured tokens per spender (each seat's main session and each running lane is one
+/// spender; the binding axis is the one whose peak minute used the most of its limit).
+pub(crate) fn budget_lanes(shares: &[f64], counts: &[i64], fill: f64, model: &str) -> Result<i64, String> {
+    if shares.len() != 2 {
+        return Err(format!("key {model} states no limit on one of its axes"));
+    }
+    let spenders = counts.iter().sum::<i64>() + counts.len() as i64;
+    let share = shares.iter().copied().fold(f64::MIN, f64::max);
+    if spenders <= 0 || share <= 0.0 {
+        return Err("no tokens spent on the key in the window, so tokens per lane are unmeasured".into());
+    }
+    Ok(((spenders as f64 * fill / share) as i64 - counts.len() as i64).max(0))
+}
+
+/// `{lanes, at, at_limit, basis}` the per-minute key carries for this family's child lanes, or `{lanes: null, why}`.
+/// `reading` is `pace::reading` for a seat on the key. Pure.
+pub fn minute_lanes(reading: &Value, seats: &[String], fill: f64) -> Value {
+    let missing = |why: String| json!({"lanes": null, "why": format!("missing: {why}")});
+    if !reading.is_object() {
+        return missing("the per-minute key reading (planpace read nothing)".into());
+    }
+    let family = reading["family"].as_str().unwrap_or_default();
+    let entry = &reading["families"][family];
+    let tok = &reading["tokens"];
+    let said_why = |v: &Value, or: &str| v.as_str().filter(|w| !w.is_empty()).unwrap_or(or).to_owned();
+    if !reading["key"].as_str().is_some_and(|k| !k.is_empty()) || tok["fresh"] != true || !tok["minutes"].as_f64().is_some_and(|m| m != 0.0) {
+        return missing(format!("measured tokens per lane on the per-minute key ({})", said_why(&reading["why"], "no fresh whole minute of token rows")));
+    }
+    let Some(builders) = entry["builders"].as_i64().filter(|b| *b >= 0) else {
+        return missing(format!("the child-lane census on the per-minute key ({})", said_why(&entry["why"], "builders unread")));
+    };
+    let (mut shares, mut said) = (Vec::new(), Vec::new());
+    for (axis, name) in [("in_uncached", "uncached_input"), ("out_total", "output")] {
+        let got = &tok["axes"][axis];
+        let (Some(peak), Some(limit)) = (count(&got["max"]), count(&got["limit"]).filter(|l| *l != 0.0)) else {
+            return missing(format!("the documented {name} limit or its measured peak minute"));
+        };
+        shares.push(peak / limit);
+        said.push(format!("{name} peak {} of {}/min", peak as i64, limit as i64));
+    }
+    let on_key: Vec<&Value> = reading["seats"].as_array().into_iter().flatten().collect();
+    let mains = seats.iter().filter(|s| on_key.iter().any(|k| k.as_str() == Some(s.as_str()))).count().max(1);
+    let mut counts = vec![0; mains];
+    counts[0] = builders;
+    let mut lanes = match budget_lanes(&shares, &counts, fill, family) {
+        Ok(n) => n,
+        Err(why) => return missing(why),
+    };
+    let mut peak = shares.iter().copied().fold(f64::MIN, f64::max);
+    let key = &reading["key_total"];
+    if let (Some(kmax), Some(klimit)) = (count(&key["max"]).filter(|m| *m != 0.0), count(&key["limit"]).filter(|l| *l != 0.0)) {
+        // The key's all-model total binds every family on it: its peak share counts toward the limit line too.
+        let builders_all: f64 = reading["families"].as_object().into_iter().flatten().filter_map(|(_, e)| count(&e["builders"])).sum();
+        let everyone = builders_all + on_key.len().max(1) as f64;
+        let share = kmax / klimit;
+        peak = peak.max(share);
+        let room = (everyone * fill / share) as i64 - everyone as i64;
+        if builders + room < lanes {
+            lanes = (builders + room).max(0);
+            said.push(format!("key total peak {} of {}/min binds", kmax as i64, klimit as i64));
+        }
+    }
+    json!({"lanes": lanes, "at": tok["newest"], "at_limit": peak >= fill,
+           "basis": format!("per-minute key {}, {family}: {} over {builders} child lanes and {mains} main sessions at {:.0}% fill = {lanes}",
+                            reading["key"].as_str().unwrap_or_default(), said.join(", "), 100.0 * fill)})
+}
+
+/// Apply per-minute key lane ceilings ([`minute_lanes`]) from the resident's held plan-pace reading for seats that have no
+/// measured pool or key-budget ceiling yet (e.g. a per-minute Morph key). Seats already bounded by a non-fallback ceiling
+/// are untouched, and an unread or incomplete plan-pace reading leaves existing ceilings intact.
+pub fn apply_minute_lanes(
+    mut out: BTreeMap<String, Ceiling>,
+    seats: &[Seat<'_>],
+    pace: Option<&Value>,
+    s: &Settings,
+) -> BTreeMap<String, Ceiling> {
+    let Some(keys) = pace.and_then(|p| p.get("keys")).and_then(Value::as_object) else {
+        return out;
+    };
+    let fill = s.number("planpace.headroom_cut_share")
+        .or_else(|| Settings::empty().number("planpace.headroom_cut_share"))
+        .unwrap_or(0.85);
+    let by_name: BTreeMap<&str, &Seat<'_>> = seats.iter().map(|x| (x.name, x)).collect();
+    for (label, got) in keys {
+        let Some(seat_family) = got.get("seat_family").and_then(Value::as_object) else { continue };
+        let mut by_fam: BTreeMap<&str, Vec<&Seat<'_>>> = BTreeMap::new();
+        for (seat_name, fam_val) in seat_family {
+            let Some(fam) = fam_val.as_str().filter(|f| !f.is_empty()) else { continue };
+            let Some(&seat) = by_name.get(seat_name.as_str()) else { continue };
+            if out.get(seat.name).is_some_and(|c| !c.fallback && c.cap.is_some()) {
+                continue;
+            }
+            by_fam.entry(fam).or_default().push(seat);
+        }
+        for (fam, group) in by_fam {
+            let entry = &got["families"][fam];
+            let reading = json!({
+                "key": label,
+                "family": fam,
+                "seats": got["seats"],
+                "families": got["families"],
+                "tokens": entry["tokens"],
+                "key_total": got["key_total"],
+            });
+            let names: Vec<String> = group.iter().map(|x| x.name.to_owned()).collect();
+            let res = minute_lanes(&reading, &names, fill);
+            let Some(lanes) = res["lanes"].as_i64() else { continue };
+            let alloc = water_fill(&group, lanes, |_| 0, |_| false);
+            let source = res["basis"].as_str().map(str::to_owned);
+            let measured_at = res["at"].as_f64();
+            for x in &group {
+                out.insert(
+                    x.name.to_owned(),
+                    Ceiling {
+                        cap: Some(alloc.get(x.name).copied().unwrap_or(0)),
+                        source: source.clone(),
+                        pool_id: Some(label.clone()),
+                        measured_at,
+                        ..Ceiling::default()
+                    },
+                );
+            }
+        }
+    }
+    out
+}
+
 fn budget_pools(budgets: &Value) -> BTreeMap<&str, (String, &Value)> {
     let mut out = BTreeMap::new();
     for pool in budgets["pools"].as_array().into_iter().flatten().filter(|p| p["axes"]["state"] == "measured") {
@@ -452,11 +630,11 @@ mod tests {
     #[test]
     fn water_fill_gives_a_capped_seat_its_cap_and_the_rest_to_the_others() {
         let (a, b, c) = (seat("a", Some(1), None), seat("b", None, None), seat("c", Some(9), None));
-        let got = water_fill(&[&a, &b, &c], 8, |_| false);
+        let got = water_fill(&[&a, &b, &c], 8, |_| 0, |_| false);
         assert_eq!(got["a"], 1);
         assert_eq!(got["b"] + got["c"], 7);
         assert_eq!((got["b"], got["c"]), (4, 3), "the remainder goes in name order: {got:?}");
-        assert_eq!(water_fill(&[&a, &b], 0, |_| false)["b"], 0);
+        assert_eq!(water_fill(&[&a, &b], 0, |_| 0, |_| false)["b"], 0);
     }
 
     #[test]
@@ -656,6 +834,110 @@ mod tests {
         assert_eq!(taken_of(0, 3, Some(2), 2.0), 1);
         assert_eq!(taken_of(0, 3, Some(3), 2.0), 0);
         assert_eq!(taken_of(0, 3, Some(2), 1.0), 3);
+    }
+
+    #[test]
+    fn parked_x_resolves_seat_over_family_over_star_and_honors_waiting_holds_lane() {
+        let mut doc = serde_json::Map::new();
+        doc.insert("subagent_cap.waiting_ceiling_x".into(), json!(["*=2", "qwen4=1", "claude=1.5", "fleet-demobc-qwen-3=1.25", "@qwen4=3"]));
+        let s = Settings::from_doc(doc);
+        assert_eq!(parked_x(&s, Some("fleet-democc-qwen-2"), Some("qwen4")), 1.0);
+        assert_eq!(parked_x(&s, Some("fleet-demobc-qwen-3"), Some("qwen4")), 1.25);
+        assert_eq!(parked_x(&s, Some("qwen4"), Some("qwen4")), 3.0);
+        // Memo provider word `anthropic` canonicalizes to `claude` via capacity.provider_families.
+        assert_eq!(parked_x(&s, Some("fleet-demopb-claude"), Some("anthropic")), 1.5);
+        assert_eq!(parked_x(&s, Some("fleet-devin"), Some("devin")), 2.0);
+        // Legacy scalar and waiting_holds_lane rollback switch.
+        let legacy = Settings::from_doc(serde_json::Map::from_iter([("subagent_cap.waiting_ceiling_x".into(), json!(3.0))]));
+        assert_eq!(parked_x(&legacy, Some("fleet-democc-qwen-2"), Some("qwen4")), 3.0);
+        let holds = Settings::from_doc(serde_json::Map::from_iter([
+            ("subagent_cap.waiting_holds_lane".into(), json!(true)),
+            ("subagent_cap.waiting_ceiling_x".into(), json!(["*=2", "fleet-democc-qwen-2=4"])),
+        ]));
+        assert_eq!(parked_x(&holds, Some("fleet-democc-qwen-2"), Some("qwen4")), 1.0);
+    }
+
+    fn morph_reading(builders: Value, uncached: Value, output: Value, key_total: Value) -> Value {
+        json!({"key": "morph/ultra", "family": "flash", "seats": ["fr", "gt"], "why": null, "key_total": key_total,
+               "families": {"flash": {"builders": builders, "target": 9, "measured_decision": true}},
+               "tokens": {"newest": 1_799_999_880.0, "minutes": 10, "fresh": true,
+                          "axes": {"in_uncached": {"max": uncached, "limit": 701079}, "out_total": {"max": output, "limit": 76559}}}})
+    }
+
+    #[test]
+    fn minute_lanes_divides_per_minute_limit_by_measured_tokens_per_spender() {
+        let seats = ["fr".to_owned(), "gt".to_owned()];
+        let got = minute_lanes(&morph_reading(json!(4), json!(350000), json!(30000), Value::Null), &seats, 0.85);
+        assert_eq!((got["lanes"].as_i64(), got["at_limit"].as_bool()), (Some(8), Some(false)), "{got}");
+        let basis = got["basis"].as_str().unwrap();
+        assert!(basis.contains("uncached_input peak 350000 of 701079/min"), "{basis}");
+        assert!(basis.contains("over 4 child lanes and 2 main sessions at 85% fill = 8"), "{basis}");
+
+        let tight = minute_lanes(
+            &morph_reading(json!(4), json!(350000), json!(30000), json!({"max": 9000000, "limit": 9750000})),
+            &seats,
+            0.85,
+        );
+        assert!(tight["lanes"].as_i64().unwrap() < 8, "{tight}");
+        assert!(tight["basis"].as_str().unwrap().contains("key total peak 9000000 of 9750000/min binds"), "{tight}");
+    }
+
+    #[test]
+    fn minute_lanes_marks_saturated_key_total_at_limit_and_rejects_malformed_inputs() {
+        let seats = ["fr".to_owned(), "gt".to_owned()];
+        let sat = minute_lanes(
+            &morph_reading(json!(0), json!(70000), json!(7000), json!({"max": 9800000, "limit": 9750000})),
+            &seats,
+            0.85,
+        );
+        assert_eq!((sat["lanes"].as_i64(), sat["at_limit"].as_bool()), (Some(0), Some(true)), "{sat}");
+
+        for (name, reading) in [
+            ("bool peak", morph_reading(json!(4), json!(350000), json!(true), Value::Null)),
+            ("negative peak", morph_reading(json!(4), json!(350000), json!(-5), Value::Null)),
+            ("negative builders", morph_reading(json!(-1), json!(350000), json!(30000), Value::Null)),
+            ("missing key", json!({"key": null, "why": "no usage rows for this seat in the current window"})),
+        ] {
+            let got = minute_lanes(&reading, &seats, 0.85);
+            assert!(got["lanes"].is_null() && got["why"].as_str().unwrap().starts_with("missing:"), "{name}: {got}");
+        }
+    }
+
+    #[test]
+    fn apply_minute_lanes_bounds_unmetered_key_seats_without_overwriting_measured_pools() {
+        let s = Settings::empty();
+        let seats = [
+            Seat { name: "fr", family: Some("flash"), project: Some("p"), cap: Some(6), running: Some(2), ..Default::default() },
+            Seat { name: "gt", family: Some("flash"), project: Some("p"), cap: Some(6), running: Some(2), ..Default::default() },
+        ];
+        let base = seat_caps(&seats, Ok(()), &BTreeMap::new(), &Value::Null, &s);
+        assert!(base["fr"].fallback && base["fr"].cap == Some(6));
+        let pace = json!({
+            "keys": {
+                "morph/ultra": {
+                    "seats": ["fr", "gt"],
+                    "seat_family": {"fr": "flash", "gt": "flash"},
+                    "key_total": null,
+                    "families": {
+                        "flash": {
+                            "builders": 4,
+                            "tokens": {
+                                "newest": 1_799_999_880.0,
+                                "minutes": 10,
+                                "fresh": true,
+                                "axes": {
+                                    "in_uncached": {"max": 350000, "limit": 701079},
+                                    "out_total": {"max": 30000, "limit": 76559}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let got = apply_minute_lanes(base, &seats, Some(&pace), &s);
+        assert_eq!((got["fr"].cap, got["gt"].cap), (Some(4), Some(4)), "{got:?}");
+        assert!(!got["fr"].fallback && got["fr"].pool_id.as_deref() == Some("morph/ultra"));
     }
 }
 

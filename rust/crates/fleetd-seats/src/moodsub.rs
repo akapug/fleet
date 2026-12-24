@@ -26,7 +26,28 @@ pub const PREFIX_ASK: &str = "mood-ask/";
 pub const REMEDY: &str = "mood-wake";
 const DEFAULT_RECHECK_MESSAGE: &str = "The cure for pain:%(slug)s is in live release %(release)s. Rate it: `fleet seat mood set <word> --rating 1-5`: does it still pain you?";
 const MEASURED: &str = ".measured";
+/// The span a measured reading is scored over, and how new it may be to read as the seat plainly working
+/// ([`measured_working`]). Read by both generations' sides of the ask (this module and `fleetd-hooks`' mood-ask door).
+pub const MEASURED_WINDOW_KEY: &str = "mood.measured_window_s";
+pub const MEASURED_WINDOW_DEFAULT: f64 = 3600.0;
 const LINE_MAX: usize = 200;
+/// A seat's measured reading: `<seat>.measured`, which `fleetd-hooks`' `note_measured_mood` writes on every delivered
+/// answer. `cause` is what [`measured_working`] reads; the older generations wrote `state` and `at` and no `cause`.
+#[derive(Clone, Debug)]
+pub struct Measured {
+    pub state: String,
+    pub at: f64,
+    pub cause: Option<String>,
+}
+
+impl Measured {
+    fn of(got: &Value) -> Option<Measured> {
+        let state = got.get("state")?.as_str()?.to_owned();
+        let at = got.get("at").filter(|v| v.is_number())?.as_f64()?;
+        Some(Measured { state, at, cause: got.get("cause").and_then(Value::as_str).map(str::to_owned) })
+    }
+}
+
 pub const LEVELS: [(i64, &str); 5] = [(5, "happy"), (4, "content"), (3, "so-so"), (2, "unhappy"), (1, "very unhappy")];
 
 
@@ -109,7 +130,7 @@ struct MoodCache {
     live: Option<(FileStamp, HistoryMap)>,
     merged: Option<(HistoryKey, HistoryKey, Arc<HistoryMap>)>,
     json_files: BTreeMap<String, (FileStamp, Option<(Report, bool)>)>,
-    measured_files: BTreeMap<String, (FileStamp, Option<(String, f64)>)>,
+    measured_files: BTreeMap<String, (FileStamp, Option<Measured>)>,
     asked_files: BTreeMap<String, (FileStamp, Option<Vec<f64>>)>,
 }
 
@@ -236,8 +257,8 @@ impl MoodCache {
         mdir: &Path,
         listed: &BTreeSet<&str>,
         seat: &str,
-        pass: &mut BTreeMap<String, Option<(String, f64)>>,
-    ) -> Option<(String, f64)> {
+        pass: &mut BTreeMap<String, Option<Measured>>,
+    ) -> Option<Measured> {
         let key = seat.to_lowercase();
         if !seat_ok(&key) {
             return None;
@@ -262,11 +283,7 @@ impl MoodCache {
                 }
             }
         }
-        let parsed = read_json(&path).and_then(|got| {
-            let state = got.get("state")?.as_str()?.to_owned();
-            let at = got.get("at").filter(|v| v.is_number())?.as_f64()?;
-            Some((state, at))
-        });
+        let parsed = read_json(&path).and_then(|got| Measured::of(&got));
         if let Some((stamp, true)) = before {
             if fleetd_infra::filecache::settled_file(&path).is_some_and(|(after, settled)| settled && after == stamp) {
                 self.measured_files.insert(fname.clone(), (stamp, parsed.clone()));
@@ -314,7 +331,7 @@ impl MoodCache {
         parsed
     }
 
-    fn raw_measured_direct(&mut self, mdir: &Path, seat: &str) -> Option<(String, f64)> {
+    fn raw_measured_direct(&mut self, mdir: &Path, seat: &str) -> Option<Measured> {
         let key = seat.to_lowercase();
         if !seat_ok(&key) {
             return None;
@@ -329,11 +346,7 @@ impl MoodCache {
                 }
             }
         }
-        let parsed = read_json(&path).and_then(|got| {
-            let state = got.get("state")?.as_str()?.to_owned();
-            let at = got.get("at").filter(|v| v.is_number())?.as_f64()?;
-            Some((state, at))
-        });
+        let parsed = read_json(&path).and_then(|got| Measured::of(&got));
         if let Some((stamp, true)) = before {
             if fleetd_infra::filecache::settled_file(&path).is_some_and(|(after, settled)| settled && after == stamp) {
                 if self.measured_files.len() < MOOD_FILE_CACHE_CAP || self.measured_files.contains_key(&fname) {
@@ -453,6 +466,29 @@ pub fn measured_levels(words: &[String]) -> BTreeMap<String, i64> {
     }).collect()
 }
 
+pub fn measured_working(cause: Option<&str>, at: f64, now: f64, window_s: f64) -> bool {
+    cause == Some("none") && (now - at).max(0.0) <= window_s
+}
+
+/// [`measured_working`] over one reading and a seat's own settings: the window is [`MEASURED_WINDOW_KEY`], read
+/// the same way on both sides of the ask.
+pub fn measured_working_reading(s: &Setting, cause: Option<&str>, at: f64, now: f64) -> bool {
+    measured_working(cause, at, now, num(s, MEASURED_WINDOW_KEY, MEASURED_WINDOW_DEFAULT))
+}
+
+/// Whether `seat` is plainly working right now, read whole: its `<global>/.state/seat-mood/<key>.measured`, the
+/// reading `note_measured_mood` writes on every delivered answer, through [`measured_working_reading`]. False for a
+/// seat with no reading, an old one, a refusal run, or the legacy shape that carries no `cause`.
+pub fn seat_working(global: &Path, s: &Setting, seat: &str, now: f64) -> bool {
+    let key = seat.to_lowercase();
+    if !seat_ok(&key) {
+        return false;
+    }
+    read_json(&global.join(".state/seat-mood").join(format!("{key}{MEASURED}")))
+        .and_then(|got| Measured::of(&got))
+        .is_some_and(|m| measured_working_reading(s, m.cause.as_deref(), m.at, now))
+}
+
 pub fn pains_of(text: &str) -> Vec<String> {
     let lower = text.to_lowercase();
     let b = lower.as_bytes();
@@ -534,6 +570,7 @@ pub struct LiveRow {
     pub word: Option<String>,
     pub measured_at: f64,
     pub state: String,
+    pub working: bool,
     pub stale: bool,
 }
 
@@ -619,7 +656,7 @@ fn refresh_with_cache(global: &Path, s: &Setting, now: f64, cache: &mut MoodCach
         let mut stale = report.as_ref().is_some_and(|r| (now - r.at).max(0.0) > fresh_s);
         if report.is_none() || stale {
             let meas = cache.raw_measured(&mdir, &listed_set, seat, &mut pass_measured)
-                .and_then(|(state, at)| levels.get(&state).map(|&mlvl| (state, mlvl, at)));
+                .and_then(|m| levels.get(&m.state).map(|&mlvl| (m.state, mlvl, m.at)));
             if let Some((_, mlvl, at)) = meas.filter(|m| (now - m.2).max(0.0) <= fresh_s) {
                 let _ = at;
                 (lvl, stale) = (Some(mlvl), false);
@@ -657,12 +694,13 @@ fn refresh_with_cache(global: &Path, s: &Setting, now: f64, cache: &mut MoodCach
     let measured_names: BTreeSet<String> = listed.iter().filter_map(|n| n.strip_suffix(MEASURED)).map(str::to_owned).collect();
     for seat in measured_names {
         let meas = cache.raw_measured(&mdir, &listed_set, &seat, &mut pass_measured)
-            .and_then(|(state, at)| levels.get(&state).map(|&mlvl| (state, mlvl, at)));
-        let Some((state, _, at)) = meas.filter(|m| now - m.2 <= st.stale_s) else { continue };
+            .and_then(|m| levels.get(&m.state).map(|&mlvl| (m, mlvl)));
+        let Some((meas, _)) = meas.filter(|(m, _)| now - m.at <= st.stale_s) else { continue };
         let own_report = cache.own_report(&mdir, &listed_set, &seat, &mut pass_json);
         let entry = combine_latest(own_report, &seat, &history);
         let checkin_at = real_checkin_at(entry.as_ref(), &seat, &history);
-        st.live.push(LiveRow { seat, word: entry.map(|(r, _)| r.word), measured_at: at, state,
+        st.live.push(LiveRow { seat, word: entry.map(|(r, _)| r.word), measured_at: meas.at, state: meas.state.clone(),
+                               working: measured_working_reading(s, meas.cause.as_deref(), meas.at, now),
                                stale: checkin_at.is_none_or(|c| now - c > st.stale_s), checkin_at });
     }
     st.live.sort_by(|a, b| (a.checkin_at.is_some(), a.checkin_at.unwrap_or(0.0)).partial_cmp(&(b.checkin_at.is_some(), b.checkin_at.unwrap_or(0.0)))
@@ -670,7 +708,7 @@ fn refresh_with_cache(global: &Path, s: &Setting, now: f64, cache: &mut MoodCach
     let ask_bar = num(s, "mood.obligation_unanswered_asks", 2.0).max(1.0) as usize;
     let seat_words = words(s, fleetd_infra::seatkeeps::KEY);
     let asked_for_mood = |seat: &str| !fleetd_infra::seatkeeps::drops(seat_words.iter().map(String::as_str), seat, "mood");
-    for row in st.live.iter().filter(|r| r.stale && asked_for_mood(&r.seat) && !held_aside(global, &r.seat, now)) {
+    for row in st.live.iter().filter(|r| r.stale && !r.working && asked_for_mood(&r.seat) && !held_aside(global, &r.seat, now)) {
         let asks = cache.asked_times(&mdir, Some(&listed_set), &row.seat);
         let unanswered = asks.iter().filter(|a| row.checkin_at.is_none_or(|c| **a > c)).count();
         if unanswered >= ask_bar {
@@ -1149,7 +1187,7 @@ impl Shared {
         if stale {
             let meas = cache
                 .raw_measured_direct(&mdir, seat)
-                .and_then(|(state, at)| levels.get(&state).map(|&mlvl| (state, mlvl, at)));
+                .and_then(|m| levels.get(&m.state).map(|&mlvl| (m.state, mlvl, m.at)));
             if meas.is_some_and(|m| (now - m.2).max(0.0) <= fresh_s) {
                 stale = false;
             }
@@ -1230,9 +1268,15 @@ impl Shared {
         let mut cache = hold(&self.cache);
         let live = cache
             .raw_measured_direct(&mdir, seat)
-            .and_then(|(state, at)| levels.get(&state).map(|_| at))
-            .is_some_and(|at| now - at <= stale_s);
+            .and_then(|m| levels.get(&m.state).map(|_| m))
+            .is_some_and(|m| now - m.at <= stale_s);
         if !live {
+            return false;
+        }
+        let working = cache
+            .raw_measured_direct(&mdir, seat)
+            .is_some_and(|m| measured_working_reading(s, m.cause.as_deref(), m.at, now));
+        if working {
             return false;
         }
         let history = cache.checkins(&state_dir);

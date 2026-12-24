@@ -950,7 +950,7 @@ pub(crate) fn scrub_tree_with_verdicts(
         let parts: Vec<Vec<(usize, CachedScrubVerdict)>> = std::thread::scope(|s| {
             let handles: Vec<_> = (0..workers)
                 .map(|_| {
-                    s.spawn(|| {
+                    s.spawn(|| fleetd_infra::dutyio::fold("export-scrub", || {
                         let mut local = Vec::new();
                         loop {
                             let idx = cursor.fetch_add(1, Ordering::Relaxed);
@@ -960,7 +960,7 @@ pub(crate) fn scrub_tree_with_verdicts(
                             local.push(scrub_one(slot_idx));
                         }
                         local
-                    })
+                    }))
                 })
                 .collect();
             handles.into_iter().map(|h| h.join().expect("scrub worker")).collect()

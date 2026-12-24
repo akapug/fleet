@@ -370,7 +370,7 @@ pub struct Sample {
     pub job_id: String, pub memory_bytes: Option<u64>,
     /// `memory_bytes` is a sampled reading (a node run's sampler, `.resources` memory, or a lookup's live `memused-v1`),
     /// which a spike between two reads never shows: a lower bound on the run's memory, never its peak
-    /// (`ScratchBook::admission_memory`). False: the whole peak was reported (`job.resources` `memory_bytes`).
+    /// (`ScratchBook::admission_memory`). False: the whole peak was reported.
     pub memory_sampled: bool,
     pub scratch_bytes: Option<u64>,
     /// `scratch_bytes` is the most the run was read to hold while it ran, not only what it left at its end.
@@ -443,7 +443,11 @@ impl SlotTerms {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct KindKey { pub project: String, pub repo: String, pub kind: String, pub family: Option<String> }
+pub struct KindKey {
+    pub project: String, pub repo: String, pub kind: String, pub family: Option<String>,
+    /// For a cargo test: its family with the crates it tests and whether it names tests (reds_first::tests_of).
+    pub tests: Option<String>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BookPolicy {
@@ -925,7 +929,7 @@ pub fn prior_samples(doc: &Value) -> Vec<(u64, KindKey, Sample)> {
             let Some(scratch) = s.get("used").and_then(|u| u.get("scratch_bytes")).and_then(Value::as_f64).filter(|b| b.is_finite() && *b >= 0.0) else { continue };
             let unmetered = s.get("unmetered").and_then(Value::as_array).is_some_and(|a| a.iter().any(Value::is_string));
             seeds.push((s.get("at").and_then(Value::as_f64).unwrap_or(0.0),
-                KindKey { project: project.to_owned(), repo: repo.to_owned(), kind: kind.to_owned(), family: family.clone() },
+                KindKey { project: project.to_owned(), repo: repo.to_owned(), kind: kind.to_owned(), family: family.clone(), tests: None },
                 Sample { job_id: jstr(s, "job").unwrap_or_default().to_owned(), memory_bytes: None, memory_sampled: false,
                     scratch_bytes: Some(scratch as u64), scratch_peak: false, compiler_use: jstr(s, "compiler_use").and_then(|c| CompilerUse::parse(c).ok()),
                     scratch_target: jstr(s, "scratch_target").and_then(ScratchTarget::parse),
@@ -960,7 +964,7 @@ pub fn need_words(metric: Metric, ask: u64, need: u64, family: Option<&str>) -> 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiskClaimPolicy {
     pub learned_scratch: bool, pub disk_claims: bool, pub disk_claims_written: bool,
-    pub disk_claims_learned: bool, pub gc_floor_claims: bool, pub gc_fill_pct: u64,
+    pub gc_fill_pct: u64,
     pub min_free_gb: u64, pub expected_disk_gb: u64, pub admission_reserve_bytes: u64,
 }
 
@@ -970,7 +974,7 @@ pub const DEFAULT_ADMISSION_RESERVE_BYTES: u64 = 1 << 30;
 
 impl Default for DiskClaimPolicy {
     fn default() -> Self {
-        Self { learned_scratch: true, disk_claims: true, disk_claims_written: true, disk_claims_learned: false, gc_floor_claims: false, gc_fill_pct: 85, min_free_gb: crate::DEFAULT_NODE_MIN_FREE_GB, expected_disk_gb: DEFAULT_NODE_EXPECTED_DISK_GB, admission_reserve_bytes: DEFAULT_ADMISSION_RESERVE_BYTES }
+        Self { learned_scratch: true, disk_claims: true, disk_claims_written: true, gc_fill_pct: 85, min_free_gb: crate::DEFAULT_NODE_MIN_FREE_GB, expected_disk_gb: DEFAULT_NODE_EXPECTED_DISK_GB, admission_reserve_bytes: DEFAULT_ADMISSION_RESERVE_BYTES }
     }
 }
 

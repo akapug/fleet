@@ -240,30 +240,16 @@
       "max": 100,
       "doc": "The projected percent of a pool's window used by its reset under which it reads UNDERBURN inside incidents.quota_underburn_lead_s: used_at_reset = (100 - room_pct) + burn_pct_h x hours to the reset, from the batch's ONE capacity pace reader. A pool whose room or slope did not read is UNKNOWN, never a clean GREEN."
     },
-    "incidents.board_unowned_red_after_s": {
-      "type": "int",
-      "default": 7200,
-      "min": 0,
-      "max": 604800,
-      "doc": "Seconds a FAIL, DISAGREE, UNKNOWN, or rested-owner line on the status board digest may stand before the board-unowned-red incident row grades RED and pages its named live owner or the lead. 0 pages on the first pass that observes the finding."
-    },
-    "incidents.board_owned_red_after_s": {
-      "type": "int",
-      "default": 86400,
-      "min": 0,
-      "max": 604800,
-      "doc": "Seconds a red line with a live recorded owner (incidents.board_owners) may stand before the board-unowned-red incident pages that owner, once. 0 never pages an owned line."
-    },
     "incidents.board_owners": {
       "type": "words",
       "default": [],
       "empty_ok": true,
       "keyed": true,
-      "not_a_switch": "owner table assigning status board lines (gates, readings, tips, sections) to live seats; empty leaves lines unowned",
+      "not_a_switch": "table naming who holds a duty; empty sends every duty to the lead",
       "authority": {
-        "steers_nothing": "records the live owner seat for a status board line, shown on the status board and read by board-unowned-red; it grants or refuses no act"
+        "steers_nothing": "records the seat a duty's page asks; it grants or refuses no act"
       },
-      "doc": "Recorded owners for status board lines, as `<line_key>=<seat>` words (keyed merge: `<line_key>=` clears it). Written by the lead via `fleet settings set incidents.board_owners 'gate:2=seat-a,gate:2:due-jobs-with-no-run=seat-b,gate:4=seat-c'`. Keys match exact finding IDs, gates (`gate:N` or `N`), gate readings (`gate:N:<slug>` or `gate:N:reading:<label>`), gate tips (`gate:N:tip:<sha>`), sections (`section:<name>` or `<name>`), or `instrument` (optional leading `@` on seat names is trimmed). Shown on the status board (HTML and `?format=json`) and read by `board-unowned-red`: a red line with a live (non-rested) recorded owner is owned and stops paging the lead; if the recorded owner is rested or absent, `board-unowned-red` grades RED and pages the lead. The same table names who holds a DUTY, whom duty 5's pages and obligations ask (fleetd-bones holder.rs): `layer:<name>` for a stack layer (hub with its births storm, fab, land with the keeper's red-main pages, live or its other name release with the release follower's pages, routes, tokens, comms, memory, esteem, work), `sensors`, `heal`, `afteronly`, and `thread:<key or source>` for a loose thread. A layer's page goes to its holder while that seat can answer; when it rests, is walled, archived or gone it goes to the lead and says so. A duty with no word goes to the lead. Example: `fleet settings set incidents.board_owners 'layer:hub=seat-a,layer:release=seat-b,layer:land=seat-b'`."
+      "doc": "Who holds a duty, as `<duty>=<seat>` words (keyed merge: `<duty>=` clears it; optional leading `@` on seat names is trimmed), whom the resident passes' pages and obligations ask (fleetd-bones holder.rs): `layer:<name>` for a stack layer (hub with its births storm, fab, land with the keeper's red-main pages, live or its other name release with the release follower's pages, routes, tokens, comms, memory, esteem, work), `sensors`, `heal`, `afteronly`, and `thread:<key or source>` for a loose thread. A layer's page goes to its holder while that seat can answer; when it rests, is walled, archived or gone it goes to the lead and says so. A duty with no word goes to the lead. Example: `fleet settings set incidents.board_owners 'layer:hub=seat-a,layer:release=seat-b,layer:land=seat-b'`."
     },
     "tmp_quota.argv": {
       "type": "words",
@@ -392,20 +378,6 @@
         "agents.slice"
       ],
       "doc": "The slices whose kernel OOM counters the incident watch reads, besides the slices the installed fleet-* and fab-* unit files are rendered into (read from those files). A slice that does not read makes the reading UNKNOWN, by name."
-    },
-    "incidents.dead_lead_failed_deliveries": {
-      "type": "int",
-      "default": 3,
-      "min": 1,
-      "max": 100,
-      "doc": "Consecutive prompt deliveries whose turn ended in an API-error record or no reply before a lead seat reads dead. 3 is the episode: three refused deliveries were already a dead seat."
-    },
-    "incidents.dead_lead_context_pct": {
-      "type": "number",
-      "default": 85,
-      "min": 1,
-      "max": 100,
-      "doc": "Context percent over which a lead seat's newest usage reading counts toward the dead-lead page. A reading that cannot be taken is UNKNOWN, never a pass."
     }
   }
 }

@@ -7,7 +7,7 @@ use super::{git, lanetask, never_ship};
 use crate::commitguard::{git::Repo as WorkTree, rail_push};
 use fleetd_infra::time::UtcTimestamp;
 use fleetd_land::enter_merge::{Merge, Merger, Repo, Take};
-use fleetd_land::kinds::{Fault, Place, Project};
+use fleetd_land::kinds::{Commits, Fault, Place, Project};
 use fleetd_land::right::Entry;
 use serde_json::{Map, Value};
 use std::path::Path;
@@ -179,16 +179,19 @@ fn hooks(entry: &Entry, project: &Project, place: &Place) -> Result<Vec<String>,
     if !ran.ok() {
         return Err(Fault(format!("{}: {}", entry.lane.display(), ran.said(200))));
     }
-    let merger = Merger::new(Repo {
+    // Where the row names a person, the hooks are asked of the commit as it would be published, and not of the lane's.
+    let by = project.person.as_ref().filter(|_| project.commits == Commits::Squash);
+    let mut merger = Merger::new(Repo {
         store: ran.out.trim().into(),
         remote: Some(project.url.clone()),
         trunk: project.trunk.clone(),
         joins: project.joins.clone(),
-        name: String::new(),
-        email: String::new(),
+        name: by.map(|p| p.name.clone()).unwrap_or_default(),
+        email: by.map(|p| p.email.clone()).unwrap_or_default(),
         swaps: 0,
         guard: Some(guard),
     });
+    merger.squash = by.is_some();
     let asked = || -> Result<Option<String>, String> {
         let head = merger.head()?;
         let take = Take { tip: place.commit.clone(), over: None, joins_history: true, message: "asked at hand-in".into() };

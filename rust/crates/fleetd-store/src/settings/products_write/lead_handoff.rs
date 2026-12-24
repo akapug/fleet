@@ -457,7 +457,7 @@ impl SettingsDuty {
                         .unwrap_or_else(|| (Value::Null, "default".to_owned()));
                     if let Some(why) = catalog::entry_error(key, entry)
                         .or_else(|| catalog::value_error(key, &new_val, entry, Some(&product.state_root)))
-                        .or_else(|| catalog::write_error(key, &new_val, entry))
+                        .or_else(|| catalog::write_error_against(key, Some(&old_val), &new_val, entry))
                         .or_else(|| wordgrammar::refusal(key, Some(entry), &old_val, &new_val))
                     {
                         return Err(format!("{prod_name}:{key}: {why}"));
@@ -537,7 +537,7 @@ impl SettingsDuty {
                     .unwrap_or_else(|| (Value::Null, "default".to_owned()));
                 if let Some(why) = catalog::entry_error(key, entry)
                     .or_else(|| catalog::value_error(key, &new_val, entry, Some(&product.state_root)))
-                    .or_else(|| catalog::write_error(key, &new_val, entry))
+                    .or_else(|| catalog::write_error_against(key, Some(&old_effective), &new_val, entry))
                     .or_else(|| wordgrammar::refusal(key, Some(entry), &old_effective, &new_val))
                 {
                     return Err(format!("{prod_name}:{key}: {why}"));

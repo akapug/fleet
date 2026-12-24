@@ -576,9 +576,9 @@ fn compactend_body(duty: &SeatsDuty, call: &Call<'_>) -> Vec<String> {
                 let power = agent.is_none() && powercompact_opted_in_in(Some(&duty.state_root), &duty.global_dir, &settings, call_env, seat);
                 if power && carry_attempt.is_some() {
                     if event == "PreCompact" {
-                        let instructions = settings.get("compaction.summary_instructions_text").and_then(Value::as_str)
-                            .unwrap_or("First line: Find a [q:WORDS] anchor: cv show {session} | grep -nF -A30 -- 'WORDS'\nEnd each item with [q:WORDS], 3-8 words copied exactly from one line of its source message. Order: lasting effects and what failed and why, then findings and open questions, tool steps last. Copy names, numbers, ids, shas, paths and errors exactly. Never make anything look further along than it was.")
-                            .replace("{session}", if sid.is_empty() { "SESSION" } else { sid });
+                        let settings_map: BTreeMap<String, Value> = settings.clone().into_iter().collect();
+                        let shared = settings.get(fleetd_infra::scoped_words::SUMMARY).and_then(Value::as_str);
+                        let instructions = crate::profiles::summary_instructions(&settings_map, Some(&duty.state_root), &duty.global_dir, seat, shared, sid);
                         let epoch = fleetd_infra::time::UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0);
                         let attempt = carry_attempt.as_deref().unwrap_or("");
                         let size = transcript_position(transcript).map(|(len, _, _)| len).unwrap_or(0);

@@ -79,8 +79,8 @@ pub fn subagent_constitution_line(path: &str) -> String {
 pub fn subagent_guidance() -> String {
     format!(
         "fleet physics\n\
-         - TEST: through fab, never locally: `fab test --repo . -- checks/run --base <main sha>` (a node's clone has no origin/main) plus the touched crates' own tests. Never foreground-join a whole-suite gate.\n\
-         - RECEIPTS: binds a tree, not a lane; cure is not land authority. Land: focused tip vs trunk, never worse; whole suite for shared core.\n\
+         - TEST: once before landing, the red test then your touched crates' tests, through `fab test`. No `./checks/run` or whole suite by hand.\n\
+         - RECEIPTS: bind a tree. Land your own lane, hand no tip up: committed, `fleet land enter` (project in land.next.on; else its page's way); on \"no answer yet\" ask again; do the step it names.\n\
          - MEASURED, not expected; control proves real input.\n\
          - ASKING A PEER: the room first: `fleet chat meld standing <peer>`. A plain row is for [FYI] or a seat that cannot join.\n\
          - QUIET: no narration between tool calls; independent calls in ONE turn; detail goes to a file whose path the report names. Read fixed shape: verdict, tip, counts.\n\

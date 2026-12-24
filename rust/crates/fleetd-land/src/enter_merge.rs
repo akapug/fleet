@@ -15,6 +15,7 @@
 //!
 //! `Repo` comes from the project's settings. An answer that Git did not give is `Unknown`: never clean, never a conflict.
 
+use crate::enter::squash;
 use crate::kinds::{Fault, Oid, Place};
 use crate::seams::Road;
 use fleetd_infra::child;
@@ -263,6 +264,9 @@ pub struct Merger {
     gone: Condvar,
     /// After so many lost passes a change has the road. 0: never, and it keeps its turn after [KEEPS_ITS_TURN].
     pub road_after: u32,
+    /// A landing has no second parent: the change's tip is not on main ([crate::kinds::Commits::Squash]).
+    pub squash: bool,
+    noting: Mutex<()>,
     #[cfg(test)]
     pub(crate) squashed_calls: AtomicUsize,
 }
@@ -444,6 +448,8 @@ impl Merger {
             turns: Mutex::default(),
             gone: Condvar::new(),
             road_after: 0,
+            squash: false,
+            noting: Mutex::default(),
             #[cfg(test)]
             squashed_calls: AtomicUsize::new(0),
         }
@@ -725,6 +731,11 @@ impl Merger {
                 drop(line);
                 Sent::In
             } else {
+                for (n, next, _) in &going {
+                    if all[*n].2.expired(next)? {
+                        return Ok(None);
+                    }
+                }
                 going.iter().for_each(|(n, next, _)| all[*n].2.going(next));
                 line.holds(&me, going.len());
                 self.stand(line, &me, &below).1
@@ -858,6 +869,10 @@ impl Merger {
         self.turns_now().chain().next().is_some()
     }
 
+    pub(crate) fn in_chain(&self, who: &str) -> bool {
+        self.turns_now().chain().any(|t| t.who == who)
+    }
+
     fn made(&self, mine: u64, commit: Option<&Oid>) {
         held(&self.turns).all.iter_mut().filter(|t| t.id == mine).for_each(|t| t.commit = commit.cloned());
         self.gone.notify_all();
@@ -915,6 +930,16 @@ impl Merger {
     pub(crate) fn road(&self) -> Option<Road> {
         let turns = self.turns_now();
         turns.road.as_ref().map(|r| r.said(turns.authors().saturating_sub(1), false)).or_else(|| turns.over.as_ref().map(|(_, r)| r.clone()))
+    }
+
+    pub(crate) fn holds_commit(&self, id: &Oid) -> Said<bool> {
+        Ok(self.known(id.as_str())?.is_some_and(|(_, what)| what == "commit"))
+    }
+
+    /// Ends the processes that stay open, so that the next question starts them again.
+    pub(crate) fn forget(&self) {
+        *held(&self.git) = None;
+        *held(&self.look) = None;
     }
 
     /// Main as it is now.
@@ -1040,8 +1065,17 @@ impl Merger {
         if !twice.is_empty() {
             return Ok(Merge::Conflict(twice));
         }
-        let mut args = vec!["commit-tree", tree.as_str(), "-p", head.as_str(), "-m", &take.message];
-        if take.joins_history {
+        // Where the project squashes, main's message says a number and the author's tip, and the record stays here.
+        let parted = if self.squash {
+            let count = self.git(&["rev-list", "--count", "--first-parent", head.as_str()])?;
+            let number = count.parse::<u64>().map_err(|e| format!("git counts {count:?}: {e}"))? + 1;
+            squash::parted(&take.message, number, take.joins_history.then_some(&take.tip))
+        } else {
+            None
+        };
+        let message = parted.as_ref().map_or(take.message.as_str(), |(said, _)| said);
+        let mut args = vec!["commit-tree", tree.as_str(), "-p", head.as_str(), "-m", message];
+        if take.joins_history && !self.squash {
             args.extend(["-p", take.tip.as_str()]);
         }
         let mut make = self.command(&args);
@@ -1056,7 +1090,23 @@ impl Merger {
             }
         }
         let commit = oid(String::from_utf8_lossy(&self.run(make, None)?).trim())?;
+        // Before the push, so that no commit is on main and its record nowhere.
+        if let Some((_, record)) = parted {
+            self.note(&commit, record)?;
+        }
         Ok(Merge::Clean(Merged { place: Place { commit, tree, parent: head.clone() }, paths, stale, chosen }))
+    }
+
+    fn note(&self, commit: &Oid, record: &str) -> Said<()> {
+        // Two at once would both write the one ref of the notes.
+        let _one = held(&self.noting);
+        let notes = format!("--ref={}", squash::NOTES);
+        let mut add = self.command(&["notes", &notes, "add", "-f", "-F", "-", commit.as_str()]);
+        // The repository's own name can be empty, which stands for the change's author.
+        for who in ["AUTHOR", "COMMITTER"] {
+            add.env(format!("GIT_{who}_NAME"), "land").env(format!("GIT_{who}_EMAIL"), "land@localhost");
+        }
+        self.run(add, Some(record.as_bytes())).map(drop)
     }
 
     /// Files that both sides changed and that now hold one key twice, though the head did not.
@@ -1511,7 +1561,7 @@ impl Merger {
 
     pub(crate) fn command(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new("git");
-        for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE"] {
+        for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_NO_REPLACE_OBJECTS"] {
             cmd.env_remove(name);
         }
         for who in ["AUTHOR", "COMMITTER"] {

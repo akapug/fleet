@@ -318,6 +318,7 @@ pub fn converge_seat_config(global_dir: &Path, state_root: &Path, release_root: 
     let homes = converge_hook_homes(global_dir).line();
     let hook_words = hook_settings(global_dir);
     let opencode = crate::seathooks::converge_opencode(&global_dir.join("seats"), &hook_words);
+    let devin = crate::seathooks::converge_devin(&global_dir.join("seats"), &hook_words);
     let agy = crate::seathooks::converge_agy(&hook_words);
     let duty = super::SeatsDuty::new(global_dir, state_root, None);
     let (skills, roles, guides) = match super::lifecycle::seat_homes(&duty) {
@@ -331,7 +332,7 @@ pub fn converge_seat_config(global_dir: &Path, state_root: &Path, release_root: 
         }
         Err(err) => (format!("refused ({err})"), format!("refused ({err})"), format!("refused ({err})")),
     };
-    format!("hook homes: {homes}; opencode plugins: {opencode}; agy hooks: {agy}; skills: {skills}; roles: {roles}; guides: {guides}")
+    format!("hook homes: {homes}; opencode plugins: {opencode}; devin configs: {devin}; agy hooks: {agy}; skills: {skills}; roles: {roles}; guides: {guides}")
 }
 
 /// A roles or guides pass as counts, naming each home or file it refused (a flip's report carries no line per one already
@@ -456,6 +457,9 @@ pub(crate) fn shipped_defaults() -> &'static Map<String, Value> {
         keys.into_iter().flatten().filter_map(|(k, entry)| Some((k.clone(), entry.get("default")?.clone()))).collect()
     })
 }
+
+/// The shipped default of a number key: what a reader of the settings file alone falls back to.
+pub(crate) fn shipped_num(key: &str) -> f64 { shipped_defaults().get(key).and_then(Value::as_f64).unwrap_or_default() }
 
 /// The shipped fleet catalog's keyed words keys (`<word>=<value>` rows an override merges into by word).
 fn shipped_keyed() -> &'static [String] {

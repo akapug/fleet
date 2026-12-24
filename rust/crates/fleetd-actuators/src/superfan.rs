@@ -158,7 +158,7 @@ fn shipped_registry() -> BTreeMap<String, Entry> {
         "landfast/trunk".into(),
         Entry {
             reader: "landfast_trunk".into(),
-            baseline: "The land meter is authoritative: a project is anomalous when its main's red minutes a day, over the \
+            baseline: "The landing engine's log is authoritative: a project is anomalous when its main's red minutes a day, over the \
                        last 24 h, exceed land.red_minutes_cap_per_day. The red minutes decide this \
                        deterministically; the model only words the known anomaly and cannot call it NORMAL. A window no \
                        verdict covers is UNKNOWN, never an all-clear. Land counts and stalled requests are supporting \
@@ -937,7 +937,7 @@ fn watcher_verdict(entry: &Entry, digest: &Value, ctx: &mut Ctx) -> Result<Verdi
             !matches!(p.get("trunk").and_then(|t| t.get("state")).and_then(Value::as_str), Some("RED" | "GREEN"))
         });
         if has_unknown_proj || projects.is_empty() || bad_state {
-            return Err("the land meter's judgement is UNKNOWN for at least one project".into());
+            return Err("the landing engine's log gives no verdict for at least one project: main is UNKNOWN".into());
         }
         return Ok(Verdict { anomaly: false, headline: "main red is under its cap".into(), evidence: Vec::new() });
     }

@@ -539,26 +539,14 @@ impl Rooms for ChatRooms {
         if before.is_null() {
             return Ok((BTreeSet::new(), before));
         }
-        // The shared view, never a copy: the ack state is folded incrementally and served whole at a settled stamp,
-        // indexed by `sid8` so a census pass scans only this session's acks instead of the room's whole ack history.
-        let (acts, by_session, fault) = crate::pending::ack_acts_by_session(&self.store, room);
+        // Compact MAP_TAILS-backed session index (no full Vec<Row> retention in chat.pending.ack_tails).
+        let (ids, fault) = crate::pending::ack_recorded_for_session(&self.store, room, seat, session);
         if let Some(fault) = fault {
             return Err(fault);
         }
         if stamp(&path)? != before {
             return Err("ack state moved during census".to_owned());
         }
-        let Some(sid8) = cursor::sid8(Some(session)) else {
-            return Ok((BTreeSet::new(), before));
-        };
-        let key = SessionKey::Of(Some(session.to_owned()));
-        let ids = by_session
-            .get(&sid8)
-            .into_iter()
-            .flatten()
-            .filter_map(|&idx| acts.get(idx as usize))
-            .flat_map(|act| delivery::acks_of(act, seat, &key))
-            .collect();
         Ok((ids, before))
     }
 

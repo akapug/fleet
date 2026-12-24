@@ -6,6 +6,7 @@
 
 use crate::kinds::{Because, Change, ChangeId, Entered, Fault, Landed, Oid, Project, ReadFirst, Refusal, Through};
 use crate::log::{Entry, Event, Log, Rows};
+use crate::readers::{self, is_unknown, ReadSince, Reader};
 use crate::seams::{Enter, Time};
 use crate::words;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -32,6 +33,12 @@ pub struct Asked {
     pub base: Oid,
     pub author: String,
     pub author_family: String,
+    /// What `--message FILE` said, for a project that squashes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// What `--because REASON` said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub because: Option<String>,
 }
 
 /// A project's log, its store and the part that enters.
@@ -70,10 +77,15 @@ struct Book {
     read_to: u64,
     last: BTreeMap<String, (Change, State)>,
     landed: BTreeMap<ChangeId, (Landed, Option<Oid>)>,
-    /// By commit: the families that read it. One that was read before it came in may have its author's among them.
-    reads: BTreeMap<Oid, BTreeSet<String>>,
+    /// Who read which commit, and what lacked only that. One read before it came in may have its author's family among them.
+    reads: ReadSince,
+    past: BTreeMap<Oid, BTreeSet<String>>,
     /// By commit: who read the same change as an older commit, in the door's own words.
     read_as: BTreeMap<Oid, String>,
+    /// By commit: what the project's judge said of it.
+    judged: BTreeMap<Oid, String>,
+    /// What went out and comes back with this commit.
+    back: BTreeMap<Oid, String>,
     inside: BTreeSet<String>,
     /// Earliest `Event::Asked` timestamp by `(branch, tip)`, matching [`took_ms`].
     first_asked_ms: HashMap<(String, Oid), u64>,
@@ -81,14 +93,12 @@ struct Book {
     landed_at_ms: HashMap<ChangeId, u64>,
     /// Earliest `Event::Landed` timestamp (including undo landings) by landed commit `Oid`.
     landed_commit_at_ms: HashMap<Oid, u64>,
-    /// Incremental state for [`read_since`]: `(change, refused_read_first, first_other_family_read_ms)`.
-    refused_read_first: BTreeMap<ChangeId, (Change, bool, u64)>,
 }
 
 #[derive(Clone)]
 enum State {
     Open,
-    Landed(Landed),
+    Landed(Box<Landed>),
     Refused(Refusal),
     Out(Because),
 }
@@ -129,6 +139,14 @@ pub fn store_of(fleet_home: &Path, project: &str) -> PathBuf {
 impl Desk {
     pub fn new(fleet_home: &Path) -> Self {
         Self { dir: fleet_home.to_owned(), rooms: Mutex::default() }
+    }
+
+    /// Lets go of a project's log and store, unless another change of it is on its way here.
+    pub fn leave(&self, project: &str) {
+        let mut rooms = held(&self.rooms);
+        if rooms.get(project).is_some_and(|room| Arc::strong_count(room) == 1) {
+            rooms.remove(project);
+        }
     }
 
     fn room(&self, project: &str) -> Result<Arc<Room>, Fault> {
@@ -175,12 +193,16 @@ impl Desk {
         Ok(landed.saturating_sub(first))
     }
 
-    /// The line for an author whose change is in by the read of an older commit.
-    pub fn read_as(&self, change: &Change) -> Result<Option<String>, Fault> {
+    /// The lines for an author that the log has beside the answer: what the change brings back, what the project's own judge
+    /// said of it, and by the read of which older commit it is in (`landed`).
+    pub fn beside(&self, change: &Change, landed: bool) -> Result<Vec<String>, Fault> {
         let room = self.room(&change.project)?;
         let mut book = held(&room.book);
         book.read(&room.log)?;
-        Ok(book.read_as.get(&change.tip).cloned())
+        let judged = book.judged.get(&change.tip).map(|why| format!("the project's own judge: {why}"));
+        let read_as = book.read_as.get(&change.tip).filter(|_| landed).cloned();
+        let past = book.past.get(&change.tip).into_iter().flatten().cloned();
+        Ok(book.back.get(&change.tip).cloned().into_iter().chain(judged).chain(read_as).chain(past).collect())
     }
 
     /// The change of this commit, if it was refused only for want of a reader and has been read since.
@@ -188,13 +210,29 @@ impl Desk {
         let room = self.room(project)?;
         let mut book = held(&room.book);
         book.read(&room.log)?;
-        Ok(book
-            .refused_read_first
-            .values()
-            .filter(|(c, refused, read)| *refused && *read > 0 && c.through.is_none())
-            .map(|(c, _, _)| c)
-            .find(|c| c.tip.as_str().starts_with(tip))
-            .cloned())
+        let found = book.reads.all().map(|(_, c)| c).find(|c| c.tip.as_str().starts_with(tip)).cloned();
+        Ok(found)
+    }
+
+    /// Where no record names the family of a change's author: who has read it, who may, and how long it waits; once it is in,
+    /// who had read it. None: his family is known, or it did not wait for a reader. `may` are the project's seats that may read,
+    /// each with its family by its record.
+    pub fn guest(&self, project: &Project, change: &Change, entered: &Entered, may: &dyn Fn() -> Result<Vec<Reader>, Fault>, now_ms: u64) -> Result<Option<String>, Fault> {
+        if !is_unknown(&change.author_family) {
+            return Ok(None);
+        }
+        let (read, first) = {
+            let room = self.room(&change.project)?;
+            let mut book = held(&room.book);
+            book.read(&room.log)?;
+            let read: Vec<Reader> = book.reads.of(&change.tip).iter().filter(|(by, family)| readers::counts(by, family, &change.author, &change.author_family)).cloned().collect();
+            (read, book.first_asked_ms.get(&(branch_of(&change.id).to_owned(), change.tip.clone())).copied().unwrap_or(change.asked_at_ms))
+        };
+        Ok(match entered {
+            Entered::Landed(_) => readers::enough(&change.author, &change.author_family, &read).then(|| words::say_guest_in(change, &read)),
+            Entered::Refused(Refusal::ReadFirst(_)) => Some(words::say_guest_waits(project, change, &read, may(), now_ms.saturating_sub(first))),
+            Entered::Refused(_) => None,
+        })
     }
 
     /// The same for a commit that nobody asks for now. None: its author has handed in another one of this branch since, and it
@@ -231,16 +269,21 @@ impl Desk {
         };
         keep(&room.store, &asked)?;
         let enter = room.part(project, parts)?;
-        let Asked { tip, base, author, author_family, .. } = asked.clone();
-        let mut change = Change { id, project: project.name.clone(), author, author_family, tip, base, asked_at_ms: 0, read: None, through: None };
+        let Asked { tip, base, author, author_family, message, because, .. } = asked.clone();
+        let author_family = project.family_of(&author, &author_family);
+        let change = Change { id, project: project.name.clone(), author, author_family, tip, base, asked_at_ms: 0, read: None, through: None, message, because };
+        // Before anything is written down: one that lacks its words was never asked.
+        let mut change = enter.worded(&change)?;
         loop {
             let mut book = held(&room.book);
             book.read(&room.log)?;
             // The push of a process that died can end only now. That is its landing, and it gets no second row.
             if let Some((c, State::Landed(l))) = book.last.get(&asked.branch).filter(|(c, _)| c.id == change.id && c.tip == change.tip) {
-                return Ok(Some((c.clone(), Entered::Landed(Box::new(l.clone())))));
+                return Ok(Some((c.clone(), Entered::Landed(l.clone()))));
             }
-            change.read = book.reads.get(&change.tip).and_then(|all| all.iter().find(|f| !f.eq_ignore_ascii_case(&change.author_family))).map(|family| ReadFirst { family: family.clone(), tip: change.tip.clone() });
+            // Beside an author of unknown family this one word can not say that two have read it: the door counts them itself.
+            let reader = book.reads.of(&change.tip).iter().find(|(by, family)| !is_unknown(&change.author_family) && readers::counts(by, family, &change.author, &change.author_family));
+            change.read = reader.map(|(_, family)| ReadFirst { family: family.clone(), tip: change.tip.clone() });
             change.asked_at_ms = time.now_ms();
             // Another branch can write that landing down after this look. Then it looks again, and for no other row.
             let its = |e: &Event| matches!(e, Event::Landed(l) if l.change == change.id);
@@ -290,7 +333,11 @@ impl Desk {
         book.read(&room.log)?;
         let sha = tip.len() >= 7 && tip.bytes().all(|b| b.is_ascii_hexdigit());
         let mut found = book.last.values().map(|(c, _)| c).filter(|c| sha && c.tip.as_str().starts_with(tip));
-        let family = |seat: &str| family_of(seat).ok_or_else(|| Fault(format!("no record names the model family of {seat}, so nothing says that two families saw this. Next: fleet seat set {seat} --family NAME")));
+        let family = |seat: &str| {
+            family_of(seat)
+                .filter(|f| !is_unknown(f))
+                .ok_or_else(|| Fault(format!("no record names the model family of {seat}, so nothing says that two families saw this. Next: fleet seat set {seat} --family NAME")))
+        };
         let (Some(change), None) = (found.next(), found.next()) else {
             if let Some(tip) = Oid::try_from(tip.to_owned()).ok().filter(|_| sha) {
                 let own = family(by)?;
@@ -300,19 +347,72 @@ impl Desk {
             }
             return Err(Fault(format!("{tip} is not the newest commit of one change handed in to {}. Next: name the whole commit, all 40 signs", project.name)));
         };
-        let (theirs, own) = (family(&change.author)?, family(by)?);
-        if by.eq_ignore_ascii_case(&change.author) || own.eq_ignore_ascii_case(&theirs) {
+        let (theirs, own) = (family_of_author(project, change, family_of), family(by)?);
+        if !readers::counts(by, &own, &change.author, &theirs) {
             return Err(Fault(format!("{} is {}'s ({theirs}) and {by} is {own}. Next: a seat of another family reads it", change.id.0, change.author)));
         }
+        let mut said = format!("{by} has read {} ({}) of {}", change.id.0, change.tip, change.author);
+        let all = [book.reads.of(&change.tip), &[(by.to_owned(), own.clone())]].concat();
+        if !readers::enough(&change.author, &theirs, &all) {
+            said += &format!(". No record names the model family of {}, so one more seat, of another family than {own}, reads it too", change.author);
+        }
         room.log.append(time.now_ms(), Event::Read { tip: change.tip.clone(), by: by.to_owned(), family: own })?;
-        Ok((change.tip.clone(), format!("{by} has read {} ({}) of {}", change.id.0, change.tip, change.author)))
+        Ok((change.tip.clone(), said))
+    }
+
+    /// Writes down that `by` says no to a commit, and answers what that means. The second says that it holds: one that is
+    /// on main already is not held, and no row is written for it.
+    pub fn no(&self, project: &Project, tip: &str, by: &str, why: &str, family_of: &dyn Fn(&str) -> Option<String>, time: &dyn Time) -> Result<(Vec<String>, bool), Fault> {
+        let room = self.room(&project.name)?;
+        let sha = tip.len() >= 7 && tip.bytes().all(|b| b.is_ascii_hexdigit());
+        let rows = room.log.after(0, usize::MAX)?;
+        let asked = rows.iter().rev().find_map(|e| match &e.event {
+            Event::Asked(c) if sha && c.tip.as_str().starts_with(tip) => Some(c),
+            _ => None,
+        });
+        let Some(tip) = asked.map(|c| c.tip.clone()).or_else(|| Oid::try_from(tip.to_owned()).ok().filter(|_| sha)) else {
+            return Err(Fault(format!("{tip} is no commit handed in to {}. Next: name the whole commit, all 40 signs", project.name)));
+        };
+        let part = held(&room.enter).as_ref().map(|(_, part)| Arc::clone(part));
+        let on_main = || -> Result<Option<Landed>, Fault> {
+            // fail-open-allow: a commit that is not here yet is on no main
+            let brought = part.as_ref().and_then(|p| p.brought(&tip).ok().flatten());
+            let logged = answered_at(&room.log.after(0, usize::MAX)?, &tip);
+            Ok(brought.or(logged))
+        };
+        let is_on = |l: &Landed| (vec![format!("it is on {} as {}; a finding about it goes as a child commit", project.trunk, l.place.commit)], false);
+        if let Some(l) = on_main()? {
+            return Ok(is_on(&l));
+        }
+        let family = |seat: &str| family_of(seat).ok_or_else(|| Fault(format!("no record names the model family of {seat}, so this no does not count. Next: fleet seat set {seat} --family NAME")));
+        let own = family(by)?;
+        if let Some(c) = asked {
+            let theirs = family_of_author(project, c, family_of);
+            if !readers::counts(by, &own, &c.author, &theirs) {
+                return Err(Fault(format!("{} is {}'s ({theirs}) and {by} is {own}, so this no does not count. Next: a seat of another family says it", c.id.0, c.author)));
+            }
+        }
+        let no = words::No { tip: tip.clone(), by: by.to_owned(), family: own, why: why.to_owned() };
+        room.log.append(time.now_ms(), Event::Beat { part: "enter".into(), round: 0, did: words::say_no(&no), ended: None })?;
+        // It can have gone to main while this was asked.
+        if let Some(l) = on_main()? {
+            return Ok(is_on(&l));
+        }
+        let held = format!("{}: {tip}", no.refusal());
+        let next = match asked {
+            Some(c) => format!("{} of {} is held, unless main takes it this moment", c.id.0, c.author),
+            None => "it is not handed in yet: the door holds it when it comes, unless its author is of this family".into(),
+        };
+        Ok((vec![held, next], true))
     }
 
     /// Takes one landed change out of main on a word. `name` is its id, or the start of its commit on main. The last of the
     /// answer are the changes that went with it.
     pub fn undo(&self, project: &Project, name: &str, because: &Because, parts: &Parts, time: &dyn Time) -> Result<(ChangeId, Entered, Vec<ChangeId>), Fault> {
         let room = self.room(&project.name)?;
-        match only_through(&room.log.after(0, usize::MAX)?, name) {
+        let rows = room.log.after(0, usize::MAX)?;
+        let name = &full_name(&rows, name)?;
+        match only_through(&rows, name) {
             Some((by, None)) => return Err(Fault(words::say_through(name, &by))),
             Some((by, Some(out))) => return Err(Fault(words::say_gone(name, &by, &out))),
             None => {}
@@ -328,12 +428,17 @@ impl Desk {
             room.log.append(time.now_ms(), Event::Landed(Landed { undoes: Some(id.clone()), ..(**by).clone() }))?;
         }
         if !rows.iter().any(|e| matches!(&e.event, Event::TakenOut { change, .. } if *change == id)) {
-            room.log.append(time.now_ms(), Event::TakenOut { change: id.clone(), commit: by.place.commit.clone(), because: because.clone() })?;
+            room.log.append(time.now_ms(), Event::TakenOut { change: id.clone(), commit: by.place.commit.clone(), because: because.clone(), reds: vec![] })?;
         }
         drop((book, inside));
         let with = went_with(&rows, &id, &by.place.commit);
         Ok((id, undone, with))
     }
+}
+
+/// The family of a change's author now: by its record, else as it was handed in, else by the project's row.
+fn family_of_author(project: &Project, change: &Change, family_of: &dyn Fn(&str) -> Option<String>) -> String {
+    project.family_of(&change.author, &family_of(&change.author).filter(|f| !is_unknown(f)).unwrap_or_else(|| change.author_family.clone()))
 }
 
 enum Came<'a> {
@@ -371,7 +476,7 @@ impl Room {
         let id = match book.last.get(&asked.branch) {
             None => ChangeId(asked.branch.clone()),
             Some((change, _)) if by_itself && change.tip != asked.tip => return Ok(Came::Replaced),
-            Some((change, State::Landed(landed))) if change.tip == asked.tip && !again => return Ok(Came::Answered(Box::new(change.clone()), Entered::Landed(Box::new(landed.clone())))),
+            Some((change, State::Landed(landed))) if change.tip == asked.tip && !again => return Ok(Came::Answered(Box::new(change.clone()), Entered::Landed(landed.clone()))),
             Some((change, State::Refused(why))) if change.tip == asked.tip && waited && !again => return Ok(Came::Answered(Box::new(change.clone()), Entered::Refused(why.clone()))),
             // One that went out only with another has no fault of its own, and comes in as it is. So does once what no person took
             // out, for its author may know that it was the wrong one. The second time it does not.
@@ -432,6 +537,41 @@ fn times_out(rows: &[Entry], change: &Change) -> usize {
     times
 }
 
+/// What a name means that somebody types, for every place that reads one: itself, where something that landed has it or it holds a
+/// "/"; else the one lane that ends in "/name". What is out counts in both like what is on main: the same word said twice never
+/// goes on to another lane. Where several end so, nobody can know which. A name that no lane ends in comes back as typed.
+pub fn full_name(rows: &[Entry], name: &str) -> Result<String, Fault> {
+    if name.contains('/') {
+        return Ok(name.to_owned());
+    }
+    // Each change that landed, or came in through one, and whether it is out again.
+    let mut out: BTreeMap<&ChangeId, bool> = BTreeMap::new();
+    for e in rows {
+        match &e.event {
+            Event::Landed(l) if l.undoes.is_none() => drop(out.insert(&l.change, false)),
+            Event::Asked(c) if c.through.is_some() => drop(out.insert(&c.id, false)),
+            Event::TakenOut { change, .. } => drop(out.get_mut(change).map(|o| *o = true)),
+            _ => {}
+        }
+    }
+    let sha = name.len() >= 7 && name.bytes().all(|b| b.is_ascii_hexdigit());
+    let commit = sha && rows.iter().any(|e| matches!(&e.event, Event::Landed(l) if l.place.commit.as_str().starts_with(name)));
+    let numbered = name.contains('~');
+    let of = |id: &'_ ChangeId| if numbered { id.0.clone() } else { branch_of(id).to_owned() };
+    if commit || out.keys().any(|id| of(id) == name) {
+        return Ok(name.to_owned());
+    }
+    let end = format!("/{name}");
+    let mut lanes: Vec<String> = out.keys().map(|id| of(id)).filter(|lane| lane.ends_with(&end)).collect::<BTreeSet<String>>().into_iter().collect();
+    // The next step names one that is on main.
+    lanes.sort_by_key(|lane| !out.iter().any(|(id, gone)| !gone && of(id) == *lane));
+    match lanes.as_slice() {
+        [] => Ok(name.to_owned()),
+        [one] => Ok(one.clone()),
+        [first, ..] => Err(Fault(format!("{name} is the end of {} lanes' names: {}. Nothing goes out. Next, with the whole name: fleet land undo {first} WHY", lanes.len(), lanes.join(", ")))),
+    }
+}
+
 /// The landing somebody means who wants `name` out, a change, a branch or a commit on main, and where its row stands. A branch
 /// that landed more than once means the one of its changes that is on main. Where several are, nobody can know which: that is
 /// refused with all of them. None: nothing landed by this name.
@@ -469,54 +609,47 @@ impl Book {
         for row in log.after(self.read_to, usize::MAX)? {
             let (seq, at_ms) = (row.seq, row.at_ms);
             self.read_to = seq;
+            self.reads.take(&row);
             let (id, state) = match &row.event {
                 Event::Asked(change) => {
                     self.first_asked_ms.entry((branch_of(&change.id).to_owned(), change.tip.clone())).or_insert(at_ms);
-                    if change.through.is_none() {
-                        self.refused_read_first.insert(change.id.clone(), (change.clone(), false, 0));
-                    } else {
-                        self.refused_read_first.remove(&change.id);
-                    }
                     let by = change.through.as_ref().and_then(|t| self.landed.get(&t.change));
-                    let state = by.map_or(State::Open, |(l, _)| State::Landed(l.clone()));
+                    let state = by.map_or(State::Open, |(l, _)| State::Landed(Box::new(l.clone())));
                     self.last.insert(branch_of(&change.id).to_owned(), (change.clone(), state));
                     continue;
                 }
                 Event::Landed(l) => {
                     self.landed_commit_at_ms.entry(l.place.commit.clone()).or_insert(at_ms);
-                    self.refused_read_first.remove(&l.change);
                     if l.undoes.is_none() {
                         self.landed_at_ms.insert(l.change.clone(), at_ms);
                         self.landed.insert(l.change.clone(), (l.clone(), None));
-                        (l.change.clone(), State::Landed(l.clone()))
+                        (l.change.clone(), State::Landed(Box::new(l.clone())))
                     } else {
                         continue;
                     }
                 }
-                Event::Read { tip, family, .. } => {
-                    for r in self.refused_read_first.values_mut().filter(|r| r.0.tip == *tip && r.2 == 0 && !family.eq_ignore_ascii_case(&r.0.author_family)) {
-                        r.2 = at_ms;
-                    }
-                    self.reads.entry(tip.clone()).or_default().insert(family.clone());
-                    continue;
-                }
-                Event::Refused { change, why, .. } => {
-                    if matches!(why, Refusal::ReadFirst(_)) {
-                        if let Some(r) = self.refused_read_first.get_mut(change) {
-                            r.1 = true;
-                        }
-                    } else {
-                        self.refused_read_first.remove(change);
-                    }
-                    (change.clone(), State::Refused(why.clone()))
-                }
-                Event::TakenOut { change, commit, because } => {
+                Event::Refused { change, why, .. } => (change.clone(), State::Refused(why.clone())),
+                Event::TakenOut { change, commit, because, .. } => {
                     if let Some(landed) = self.landed.get_mut(change) {
                         landed.1 = Some(commit.clone());
                     }
                     (change.clone(), State::Out(because.clone()))
                 }
                 Event::Beat { did, .. } => {
+                    if let Some((tip, words)) = words::past(did) {
+                        self.past.entry(tip).or_default().insert(words.to_owned());
+                    }
+                    if let Some((tip, words)) = words::judged(did) {
+                        self.judged.insert(tip, words.to_owned());
+                    }
+                    if let Some((tip, words)) = words::back(did) {
+                        self.back.insert(tip, words.to_owned());
+                    }
+                    if let Some((tip, _, words)) = words::proof_again(did) {
+                        if let Some(back) = self.back.get_mut(&tip) {
+                            *back += &format!("; {words}");
+                        }
+                    }
                     if let Some((tip, words)) = words::read_as(did) {
                         self.read_as.insert(tip, words.to_owned());
                     }
@@ -573,29 +706,22 @@ pub fn open(log: &[Entry]) -> Vec<Change> {
     open.into_values().collect()
 }
 
-/// Every change that was refused only because nobody of another family had read it, and has been read since: when, and the
-/// change. A newer commit of its branch, or any other answer, ends that.
+/// The landing of the change that was last asked with this commit, if it is on main.
+fn answered_at(log: &[Entry], tip: &Oid) -> Option<Landed> {
+    let c = log.iter().rev().find_map(|e| if let Event::Asked(c) = &e.event { (c.tip == *tip).then_some(c) } else { None })?;
+    let asked = Asked { from: PathBuf::new(), branch: branch_of(&c.id).to_owned(), tip: tip.clone(), base: c.base.clone(), author: c.author.clone(), author_family: c.author_family.clone(), message: None, because: None };
+    let Some((change, Entered::Landed(l))) = answered(log, &asked) else { return None };
+    let out = log.iter().any(|e| matches!(&e.event, Event::TakenOut { change: gone, .. } if *gone == change.id));
+    (!out).then_some(*l)
+}
+
+/// Every change that was refused only because too few had read it, and has been read since: when, and the change. A newer
+/// commit of its branch, or any other answer, ends that.
 pub fn read_since(log: &[Entry]) -> Vec<(u64, Change)> {
-    let mut refused: BTreeMap<ChangeId, (Change, bool, u64)> = BTreeMap::new();
-    for e in log {
-        match &e.event {
-            Event::Asked(c) => drop(refused.insert(c.id.clone(), (c.clone(), false, 0))),
-            Event::Refused { change, why: Refusal::ReadFirst(_), .. } => {
-                if let Some(r) = refused.get_mut(change) {
-                    r.1 = true;
-                }
-            }
-            Event::Refused { change, .. } => drop(refused.remove(change)),
-            Event::Landed(l) => drop(refused.remove(&l.change)),
-            Event::Read { tip, family, .. } => {
-                for r in refused.values_mut().filter(|r| r.0.tip == *tip && r.2 == 0 && !family.eq_ignore_ascii_case(&r.0.author_family)) {
-                    r.2 = e.at_ms;
-                }
-            }
-            _ => {}
-        }
-    }
-    refused.into_values().filter(|(c, refused, read)| *refused && *read > 0 && c.through.is_none()).map(|(c, _, read)| (read, c)).collect()
+    let mut since = ReadSince::default();
+    log.iter().for_each(|e| since.take(e));
+    let all = since.all().map(|(read, c)| (read, c.clone())).collect();
+    all
 }
 
 /// Whether another commit of this branch was asked for after this one was last.
@@ -703,7 +829,8 @@ fn stand_ready(store: &Path, url: &str) -> Result<(), Fault> {
         git(store, &["init".as_ref(), "--quiet".as_ref()])?;
     }
     // Git leaves single objects and references to the disk's own time, and a box that is lost keeps them as empty files.
-    for (key, value) in [("core.fsync", "all"), ("core.fsyncMethod", "batch"), ("remote.origin.url", url)] {
+    // No git that works here starts a clean-up by itself: it would drop what a merge under check has not named yet.
+    for (key, value) in [("core.fsync", "all"), ("core.fsyncMethod", "batch"), ("gc.auto", "0"), ("maintenance.auto", "false"), ("remote.origin.url", url)] {
         git(store, &["config".as_ref(), key.as_ref(), value.as_ref()])?;
     }
     Ok(())
@@ -773,6 +900,8 @@ mod tests {
             asked_at_ms,
             read: None,
             through,
+            message: None,
+            because: None,
         }
     }
 
@@ -808,6 +937,11 @@ mod tests {
             publish_after: Default::default(),
             joined: Default::default(),
             readers: Default::default(),
+            families: BTreeMap::new(),
+            commits: Default::default(),
+            tests_behind: Default::default(),
+            judge: vec![],
+            person: None,
             job: Vec::new(),
             jobs: Default::default(),
             door_core_ms: 0,
@@ -820,6 +954,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// danger: lost-data: the end of a lane's name takes out the lane that was not meant, or the answer names no next step
+    #[test]
+    fn the_end_of_a_lanes_name_means_the_one_lane_that_ends_so() {
+        let log = Rows::default();
+        let say = |e: Event| { log.append(1, e).unwrap(); };
+        let land = |id: &str, commit: char| say(Event::Landed(sample_landed(id, commit, 1, None)));
+        let out = |id: &str| say(Event::TakenOut { change: ChangeId(id.into()), commit: oid('9'), because: Because::Word { by: "ann".into(), why: "w".into() }, reds: vec![] });
+        let meant = |name: &str| full_name(&log.after(0, usize::MAX).unwrap(), name).map_err(|e| e.0);
+        let is = |name: &str, lane: &str| assert_eq!(meant(name).unwrap(), lane, "{name}");
+        land("lane/g4", '2');
+        land("lane/g4~2", '3');
+        is("g4", "lane/g4");
+        is("g4~2", "lane/g4~2");
+        is("lane/g4", "lane/g4");
+        is("4", "4");
+        // Out: the word still means it, so that the answer is that it is out.
+        out("lane/g4");
+        out("lane/g4~2");
+        is("g4", "lane/g4");
+        // The same word again never goes on to another lane that ends so.
+        land("other/g4", '4');
+        let no = meant("g4").unwrap_err();
+        assert!(no.starts_with("g4 is the end of 2 lanes' names: other/g4, lane/g4. ") && no.ends_with("fleet land undo other/g4 WHY"), "{no}");
+        land("lane/g4~3", '5');
+        let no = meant("g4").unwrap_err();
+        assert!(no.starts_with("g4 is the end of 2 lanes' names: lane/g4, other/g4. ") && no.ends_with("fleet land undo lane/g4 WHY"), "{no}");
+        // A lane of this very name is the one meant, on main and out.
+        land("g4", '6');
+        land("g4~2", '7');
+        is("g4", "g4");
+        out("g4");
+        out("g4~2");
+        is("g4", "g4");
+        is("g4~2", "g4~2");
+        let rows = log.after(0, usize::MAX).unwrap();
+        assert_eq!(to_undo(&rows, "g4", 1).unwrap().unwrap().1.change.0, "g4");
+        assert_eq!(to_undo(&rows, "g4~2", 1).unwrap().unwrap().1.change.0, "g4~2");
     }
 
     #[test]
@@ -857,6 +1030,7 @@ mod tests {
             change: ChangeId("lane/a".into()),
             commit: oid('3'),
             because: Because::Word { by: "bob".into(), why: "oops".into() },
+            reds: vec![],
         }).unwrap();
         room.log.append(6_500, Event::Landed(sample_landed("lane/a", '4', 1_000, None))).unwrap();
         // Undo landing with undoes: Some(...) must NOT overwrite landed_at_ms.

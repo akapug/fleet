@@ -494,3 +494,16 @@ fn an_answers_key_keeps_every_gate_of_the_fence() {
     refused(&down(), "(unknown)");
     assert_eq!(world.writes().len(), 1);
 }
+
+/// danger: stuck: a read-only pane screen peek must never trigger a /proc census walk, while pane_sight keeps its two-read owner fence.
+#[test]
+fn pane_screen_reads_tail_with_zero_census_walks() {
+    let world = World::new();
+    world.pty.lock().unwrap().screen = CLEAR.into();
+    let before = world.walks.load(Ordering::SeqCst);
+    assert_eq!(world.duty.pane_screen(SEAT, ROWS).unwrap().as_deref(), Some(CLEAR));
+    assert_eq!(world.walks.load(Ordering::SeqCst) - before, 0, "pane_screen must take 0 census walks");
+    let sight_before = world.walks.load(Ordering::SeqCst);
+    let _ = world.sight();
+    assert_eq!(world.walks.load(Ordering::SeqCst) - sight_before, 2, "pane_sight must keep its before+after census fence");
+}

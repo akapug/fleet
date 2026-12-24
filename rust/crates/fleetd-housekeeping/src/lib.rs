@@ -418,7 +418,7 @@ impl HousekeepingDuty {
                     doctor::project_check(seat, &record, &|| runs, &estate.projects, &|tree| {
                         fleetd_store::ProjectLens::new(&self.global).project_for_cwd(tree)
                     }),
-                    seat_health::seat_api_check(&self.global, seat, &record, now_s),
+                    seat_health::seat_api_check(&self.global, &self.state_root, seat, &record, now_s),
                     doctor::effort_check(&record, settings, &self.global),
                     doctor::harness_keys_check(&record, &self.global, &self.state_root),
                 ]);
@@ -520,9 +520,7 @@ impl HousekeepingDuty {
             "vitals" => {
                 let vs = vitals::VitalsSettings::from_settings(&settings);
                 let fab_home = fleetd_infra::fabhome::beside(&fleet_home);
-                vitals::serve_cli(&vs, &self.state_root, &fab_home, rest, now_s, |host| vitals::probe_box(&vs, host), |args| {
-                    vitals::systemctl(args, vs.probe_timeout_s)
-                })
+                vitals::serve_cli(&vs, &self.state_root, &fab_home, rest, now_s, |host| vitals::probe_box(&vs, host))
             }
             "proxywatch" if rest.first() == Some(&"addr") => {
                 let pw_caller = caller_name.map(|name| {
@@ -625,7 +623,10 @@ impl HousekeepingDuty {
                 doctor::render_doctor(&rows, None, &retired, unread, sub.contains(&"--json"))
             }
             "session" if rest.first() == Some(&"doctor") => {
-                let exe = settings.text("sessions.cv_exe");
+                let exe = match doctor::session_doctor_cv(&rest[1..], &settings.text("sessions.cv_exe")) {
+                    Ok(exe) => exe,
+                    Err(answer) => return answer,
+                };
                 let timeout_s = settings.number("sessions.cv_timeout_s");
                 doctor::serve_session_doctor(&rest[1..], timeout_s, |args| {
                     doctor::run_cv(&exe, args, fleetd_infra::time::safe_duration_secs(timeout_s.max(0.0)))

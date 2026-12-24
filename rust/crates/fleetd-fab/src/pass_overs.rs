@@ -1,4 +1,12 @@
 //! Placement pass-overs: every refusal a placement pass made, as (job, rule key, host, cores short), so per-rule waiting time can be counted.
+//!
+//! A pass that refuses a job again for the same rule on the same host within `placement.pass_over_gap_s` extends that
+//! row (`last_ms`, `passes`), so a row is one stretch of waiting and its minutes are `last_ms - first_ms`; a longer
+//! gap opens a new row. The table keeps at most `placement.pass_over_rows_max` rows (oldest first out) and none whose
+//! last pass is older than `placement.pass_over_keep_s`. It lives in fabd's memory: a restart starts it empty. Read it
+//! with `status.read` `{"pass_overs": true}` (read-only). A job that waited `placement.pass_over_note_s` has its own rows on
+//! its record (`WAITED_ON_KEY`), brought up to date each time one of them grew by as much and as it starts: a job cancelled while it
+//! waits keeps them, and a fabd that starts takes them back (`Table::take_back`), so no release forgets a wait.
 
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -16,9 +24,15 @@ pub const DEFAULT_GAP_S: u64 = 120;
 /// `placement.pass_over_note_s`: a job that waited at least this long keeps why on its record.
 pub const NOTE_S: &str = "placement.pass_over_note_s";
 pub const DEFAULT_NOTE_S: u64 = 60;
-/// The job record's key for its own waits, longest first: `[{rule, host, wait_s, passes}]`, at most `WAITED_ON_MAX`.
+/// The job record's key for its own waits, longest first and `BESIDE_ROOM` last: `[{rule, host, wait_s, passes}]`, at most `WAITED_ON_MAX` and that one.
 pub const WAITED_ON_KEY: &str = "waited_on";
 const WAITED_ON_MAX: usize = 12;
+/// The rule key of a wait while some node read free what the job needed, on no host: the minutes placement itself cost.
+pub const BESIDE_ROOM: &str = "beside_room";
+/// The refusals that say a node cannot run the job at all, so that free cores there are no room for it.
+pub const NO_NODE_RULES: &[&str] = &["node_requirement_unmet", "node_held", "node_unreachable"];
+/// The seconds of a record's `WAITED_ON_KEY` it waited beside room.
+pub fn beside_room_s(waits: &Value) -> u64 { waits.as_array().into_iter().flatten().filter(|w| w["rule"] == BESIDE_ROOM).filter_map(|w| w["wait_s"].as_u64()).sum() }
 /// The rule key of a node's outside demand (`fab want`) refusing a job's cores.
 pub const FAB_WANT_RULE: &str = "fab_want";
 pub const BOOKING_CURABLE_RULES: &[&str] = &["booked_cores", "claims_capacity", "insufficient_cores", "cores", "node_booked", "memory_admission"];
@@ -69,27 +83,30 @@ pub struct Table {
 }
 
 impl Table {
-    /// Record one pass's refusal of `job` by `rule` on `host` at `now_ms`.
+    /// Record one pass's refusal of `job` by `rule` on `host` at `now_ms`: how long that stretch was before it, and is now, ms.
     #[allow(clippy::too_many_arguments)]
-    pub fn note(&mut self, policy: Policy, now_ms: u64, job: &str, project: &str, rule: &str, host: Option<&str>, cores_short: u32) {
-        if policy.rows_max == 0 { self.rows.clear(); self.newest.clear(); return; }
+    pub fn note(&mut self, policy: Policy, now_ms: u64, job: &str, project: &str, rule: &str, host: Option<&str>, cores_short: u32) -> (u64, u64) {
+        if policy.rows_max == 0 { self.rows.clear(); self.newest.clear(); return (0, 0); }
         // Expired rows go first, so a refusal after a wait longer than placement.pass_over_keep_s opens a row of its own
         // rather than extending one the table no longer keeps.
         self.prune(policy, now_ms);
         let key: Key = (job.to_owned(), rule.to_owned(), host.map(str::to_owned));
+        let mut was = 0;
         let row = match self.newest.get(&key).copied()
             .filter(|at| self.rows.get(at).is_some_and(|r| now_ms >= r.last_ms && now_ms - r.last_ms <= policy.gap_ms.min(policy.keep_ms)))
             .and_then(|at| self.rows.remove(&at))
         {
-            Some(mut row) => { row.last_ms = now_ms; row.passes += 1; row.cores_short = cores_short; row }
+            Some(mut row) => { was = row.last_ms - row.first_ms; row.last_ms = now_ms; row.passes += 1; row.cores_short = cores_short; row }
             None => PassOver { job: job.to_owned(), project: project.to_owned(), rule: rule.to_owned(), host: host.map(str::to_owned),
                 cores_short, first_ms: now_ms, last_ms: now_ms, passes: 1 },
         };
+        let stretch = (was, row.last_ms - row.first_ms);
         let seq = self.next_seq;
         self.next_seq += 1;
         self.rows.insert(seq, row);
         self.newest.insert(key, seq);
         self.prune(policy, now_ms);
+        stretch
     }
 
     fn prune(&mut self, policy: Policy, now_ms: u64) {
@@ -121,6 +138,18 @@ impl Table {
         by
     }
 
+    /// Take back what `job`'s record says it waited on (`WAITED_ON_KEY`), as stretches that end now.
+    pub fn take_back(&mut self, now_ms: u64, job: &str, project: &str, waits: &Value) {
+        for w in waits.as_array().into_iter().flatten().rev() {
+            let Some(rule) = w["rule"].as_str() else { continue };
+            let host = w["host"].as_str().map(str::to_owned);
+            self.newest.insert((job.to_owned(), rule.to_owned(), host.clone()), self.next_seq);
+            self.rows.insert(self.next_seq, PassOver { job: job.to_owned(), project: project.to_owned(), rule: rule.to_owned(), host, cores_short: 0,
+                first_ms: now_ms.saturating_sub(w["wait_s"].as_u64().unwrap_or(0).saturating_mul(1000)), last_ms: now_ms, passes: w["passes"].as_u64().unwrap_or(1) });
+            self.next_seq += 1;
+        }
+    }
+
     /// What `job` waited on (`WAITED_ON_KEY`), or None when no refusal of it is kept. One entry a rule and host.
     pub fn waited_on(&self, job: &str) -> Option<Value> {
         let mut by: BTreeMap<(&str, Option<&str>), (u64, u64)> = BTreeMap::new();
@@ -131,7 +160,8 @@ impl Table {
         }
         let mut rows: Vec<_> = by.into_iter().collect();
         rows.sort_by_key(|(_, (ms, _))| std::cmp::Reverse(*ms));
-        (!rows.is_empty()).then(|| rows.into_iter().take(WAITED_ON_MAX).map(|((rule, host), (ms, passes))| json!({
+        let beside = rows.iter().position(|((rule, _), _)| *rule == BESIDE_ROOM).map(|at| rows.remove(at));
+        (!rows.is_empty()).then(|| rows.into_iter().take(WAITED_ON_MAX).chain(beside).map(|((rule, host), (ms, passes))| json!({
             "rule": rule, "host": host, "wait_s": ms / 1000, "passes": passes,
         })).collect())
     }

@@ -35,9 +35,11 @@ function swap(p){
     sv=new Map([...F()]
     .filter(f=>f.value!==(f.options?(f.querySelector("[selected]")||f.options[0])?.value??"":f.defaultValue))
     .map(f=>[K(f),f.value])),
-    o=new Set([...all("main details[open]>summary")].map(x=>x.firstChild.textContent));
+    // A fold is found again by its words, and by its card where every card has one.
+    H=x=>x.closest("[data-id]")?.dataset.id+x.firstChild.textContent,
+    o=new Set([...all("main details[open]>summary")].map(H));
   for(const s of ["main",".asof"])if($(s))$(s).innerHTML=$(s,p).innerHTML;
-  for(const x of all("main details>summary"))if(o.has(x.firstChild.textContent))x.parentNode.open=1;
+  for(const x of all("main details>summary"))if(o.has(H(x)))x.parentNode.open=1;
   doc.title=p.title;
   const i="link[rel=icon]";$(i).href=$(i,p).href;
   const n=+next.mentions;

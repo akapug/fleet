@@ -11,7 +11,6 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Seek, SeekFrom};
-use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -215,7 +214,7 @@ pub fn search_answer(store: &ChatStore, settings: &Settings, pattern: &str, room
         };
         let Ok(meta) = file.metadata() else { evict(path); searched.push(name.clone()); faults.push(format!("{name} (unreadable)")); continue; };
         if !meta.is_file() { evict(path); searched.push(name.clone()); faults.push(format!("{name} (unreadable)")); continue; }
-        let room_stopped = match search_room_cached(&file, path, meta.dev(), meta.ino(), meta.len(), name, &lowered, seat, cutoff, line_cap, Some(&spill_dir), deadline, &mut hits, &mut faults) {
+        let room_stopped = match search_room_cached(&file, path, &meta, name, &lowered, seat, cutoff, line_cap, Some(&spill_dir), deadline, &mut hits, &mut faults) {
             CacheSearchOutcome::Done { room_stopped } => {
                 if hits.kept.keys().any(|&(_, r, _)| r == at) {
                     opened.insert(at, file);
@@ -333,5 +332,36 @@ mod failopen_hardening_tests {
             "warm search over 1200 matching rows read {warm_rchar} bytes (must be < 128 KiB)"
         );
         evict(&room_path);
+    }
+
+    /// danger: false-green: measures thread rchar over 64 settled unchanged rooms so per-room file_probe reads fail loudly.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn warm_search_over_settled_rooms_reads_zero_probe_bytes_and_invalidates_on_append() {
+        use std::io::Write;
+        let scratch = Scratch::new("settled-zero");
+        let store = scratch.store();
+        let settings = store.settings();
+        let mut pinned = Vec::new();
+        for i in 0..64usize {
+            let name = format!("settled-room-{i:02}");
+            let p = store.room_path(&name);
+            let row = serde_json::json!({"id": format!("s{i:04}"), "ts": "2026-12-23T01:00:00Z", "from": "a", "room": name, "text": format!("baseline content {i} {}", "p".repeat(120))});
+            fs::write(&p, format!("{row}\n")).unwrap();
+            pinned.push((name, p));
+        }
+        let _clock = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(5));
+        let (cold, _, rc) = search_answer(&store, &settings, "absent-needle-47", None, Some(&pinned), None, None, false, false, None);
+        assert_eq!((rc, cold.len()), (0, 0));
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        let (warm, _, rc) = search_answer(&store, &settings, "absent-needle-47", None, Some(&pinned), None, None, false, false, None);
+        let warm_rchar = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+        assert_eq!((rc, warm.len()), (0, 0));
+        assert!(warm_rchar < 512, "warm search over 64 settled unchanged rooms read {warm_rchar} B (expected < 512 B)");
+        let mut f = fs::OpenOptions::new().append(true).open(&pinned[0].1).unwrap();
+        writeln!(f, "{}", serde_json::json!({"id": "s9999", "ts": "2026-12-23T02:00:00Z", "from": "a", "room": "settled-room-00", "text": "absent-needle-47 arrived"})).unwrap();
+        let (found, _, rc) = search_answer(&store, &settings, "absent-needle-47", None, Some(&pinned), None, None, false, false, None);
+        assert_eq!((rc, found.len()), (0, 1));
+        for (_, p) in &pinned { evict(p); }
     }
 }

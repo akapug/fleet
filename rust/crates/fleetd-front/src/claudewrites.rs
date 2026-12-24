@@ -955,7 +955,7 @@ const WRITERS: &[WriterDef] = &[
     WriterDef {
         site: "accounts:retarget",
         key: "accounts.fleet_home_path",
-        file: "fleet-claude-home (symlink)",
+        file: "fleet-demopb-claude-home (symlink)",
         homes: None,
         setting: Some("accounts.fleet_home_path"),
         why: "The stable config-dir alias every seat runs as CLAUDE_CONFIG_DIR is re-pointed on an account switch.",
@@ -1037,7 +1037,7 @@ const OUTSIDE: &[OutsideDef] = &[
     OutsideDef {
         place: Place::At("<project>/.git/config"),
         when: "`fleet projects add --apply`, and each lane an agent claims",
-        undo: "`git config --unset fab.trunkRef; git config --unset fab.trunkRemote` in the project; `git branch -D lane/NAME` takes a lane's lines out with its branch",
+        undo: "`fleet projects forget NAME --apply` before you remove Fleet; after it `git config --unset fab.trunkRef; git config --unset fab.trunkRemote` in the project; `git branch -D lane/NAME` takes a lane's lines out with its branch",
         off: None,
     },
     OutsideDef {

@@ -4,7 +4,7 @@ use crate::helperresults;
 use crate::settings::Settings;
 use crate::tokencost;
 use fleetd_bones::clock::{Body, Ctx, Outcome};
-use fleetd_infra::{checkpoint, duty::CliAnswer, fs::open_no_follow, time::UtcTimestamp};
+use fleetd_infra::{checkpoint, duty::CliAnswer, fs::open_no_follow, time::UtcTimestamp, transcript};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -106,9 +106,20 @@ fn stated_kind(brief: &str) -> Option<String> {
     (!word.is_empty()).then(|| word.chars().take(40).collect())
 }
 
+/// A transcript opened for reading: a plain file as always, and one a cold-file cleaner packed (`.jsonl.zst`) decoded to
+/// a nameless plain file the same seek-and-follow reader reads. Where the bytes do not decode this is an Err, counted as
+/// an open failure: a packed transcript is read, or its loss is said, never taken for a file that holds nothing.
+fn open_transcript(path: &Path) -> std::io::Result<std::fs::File> {
+    if transcript::is_packed(path) {
+        return transcript::open_own(path);
+    }
+    let file = open_no_follow(path, OpenOptions::new().read(true), true)?;
+    Ok(file)
+}
+
 /// The kind of work stated in the brief a helper's transcript opens with.
 fn work_of(transcript: &Path) -> std::io::Result<Option<String>> {
-    let file = open_no_follow(transcript, OpenOptions::new().read(true), true)?;
+    let file = open_transcript(transcript)?;
     let brief = BufReader::new(file.take(BRIEF_BYTES)).lines().take(8).map_while(Result::ok).find_map(|line| {
         let rec = fleetd_infra::json::decode::<Value>(line.as_bytes()).ok()?;
         if rec.get("type").and_then(Value::as_str) != Some("user") { return None; }
@@ -239,7 +250,7 @@ impl Fold {
             }
             let (dev, ino, size) = (st.dev(), st.ino(), st.len());
             if self.cursors.get(&key).is_some_and(|c| c.0 == dev && c.1 == ino && size == c.2) { continue; }
-            let mut file = match open_no_follow(&path, OpenOptions::new().read(true), true) {
+            let mut file = match open_transcript(&path) {
                 Ok(f) => f,
                 Err(_) => { *self.failures.entry("transcript open failed".into()).or_default() += 1; continue; }
             };
@@ -372,12 +383,14 @@ fn transcripts(homes: &[PathBuf], floor: f64) -> Vec<(PathBuf, String, String)> 
         for proj in std::fs::read_dir(&projects).into_iter().flatten().flatten().filter(|p| p.file_type().is_ok_and(|t| t.is_dir())) {
             for e in std::fs::read_dir(proj.path()).into_iter().flatten().flatten() {
                 let name = e.file_name().to_string_lossy().into_owned();
-                if let Some(s) = name.strip_suffix(".jsonl") {
+                // A cold-file cleaner packs an idle session as `<session>.jsonl.zst`: `transcript::stem` names either
+                // form, so a packed session and its packed sub-agents count where `.jsonl` alone dropped them in silence.
+                if let Some(s) = transcript::stem(&name) {
                     let p = e.path();
                     if keep(&p) { out.push((p, s.into(), LEAD.into())); }
                 } else if e.file_type().is_ok_and(|t| t.is_dir()) && name != "memory" {
                     for se in std::fs::read_dir(e.path().join("subagents")).into_iter().flatten().flatten() {
-                        if let Some(a) = se.file_name().to_string_lossy().strip_prefix("agent-").and_then(|s| s.strip_suffix(".jsonl")) {
+                        if let Some(a) = se.file_name().to_string_lossy().strip_prefix("agent-").and_then(transcript::stem) {
                             let p = se.path();
                             if keep(&p) { out.push((p, name.clone(), a.into())); }
                         }
@@ -1280,6 +1293,28 @@ mod tests {
             rr1.saturating_sub(rr0),
             rs1.saturating_sub(rs0)
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_packed_session_and_its_packed_subagents_are_read_not_skipped_in_silence() {
+        let root = scratch();
+        let proj = root.join("home/projects/demo");
+        std::fs::create_dir_all(proj.join("sess-a/subagents")).unwrap();
+        let now = UtcTimestamp::now().unwrap().as_unix_f64();
+        let pack = |path: PathBuf, rows: Vec<String>| {
+            std::fs::write(path.with_extension("jsonl.zst"), fleetd_infra::transcript::stored_frame(rows.join("").as_bytes())).unwrap();
+        };
+        pack(proj.join("sess-a.jsonl"), (0..3).map(|i| line(i, now - 600.0 + i as f64)).collect());
+        pack(proj.join("sess-a/subagents/agent-a0.jsonl"), (0..2).map(|i| line(100 + i, now - 300.0 + i as f64)).collect());
+        std::fs::write(root.join("settings.json"), json!({"seatconfig.claude_homes": [root.join("home").to_string_lossy()]}).to_string()).unwrap();
+        let s = Settings::load(&root).unwrap();
+        let mut r = Reading::new(&root);
+        r.refresh(&root, &s, now);
+        let fold = r.fold.as_ref().expect("the fold ran");
+        assert_eq!(fold.cursors.len(), 2, "one offset each for the packed session and its packed sub-agent");
+        assert_eq!(fold.ids.len(), 5, "every request line inside the packed files counts");
+        assert!(fold.failures.is_empty(), "nothing failed: {:?}", fold.failures);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

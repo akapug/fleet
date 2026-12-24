@@ -41,8 +41,7 @@ fab work claim fix-rounding --task task/1
 fab test -- <your test command>
 fleet chat meld invite <reviewer> 'review the fix' --tip <full commit id>
 fleet chat meld agree <room> <full commit id> --author --bar 'tests stay green' --falsifiers 'unit tests' --findings none
-fleet land
-fleet land --apply
+fleet land enter
 ```
 
 `docs/fleet/NEW_AGENT_GUIDE.md` explains each step: a seat, a lane, a meld and a land. Outside an installed Fleet, `git checkout -b`, `cargo test` and a pull request do the same.

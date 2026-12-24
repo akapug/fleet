@@ -263,8 +263,10 @@ impl ChatDuty {
         crate::pending::Pending { store: &self.store, settings: &self.settings }.oldest_comms_owed_at(seats)
     }
 
-    pub fn beacon_reader(&self, reads: Arc<crate::beaconcensus::SeatsReads>) -> crate::board_beacons::BeaconReader {
-        crate::board_beacons::reader(Arc::clone(&self.wake), reads, self.store.clone(), self.store.global_dir.clone(), self.settings.clone())
+    /// The board's beacon reader (the census's light way): each seat's beacon verdict
+    /// and why, `None` per seat when its beacon did not read. The front binds this into duty 10's board `Sources`.
+    pub fn beacon_reader(&self, reads: Arc<crate::beaconcensus::SeatsReads>) -> crate::beaconcensus::BeaconReader {
+        crate::beaconcensus::reader(Arc::clone(&self.wake), reads, self.store.clone(), self.settings.clone())
     }
 }
 

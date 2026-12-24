@@ -214,6 +214,7 @@
   "agree_usage": "agree wants <room> <tip> --bar B --falsifiers F --findings X [--next N] [--author] (--next left off names the room's reviewers, or none in a room that names none); the recipe: %(agree)s",
   "agree_bad": "agree: %(why)s",
   "agree_other_tip": "agree: %(room)s stands AGREED on %(standing)s, not %(tip)s. A bare agree joins the tip the room already agreed; agreeing another tip is a new outcome, so say its fields: %(agree)s",
+  "agree_no_reading": "agree: no reading named for %(tip)s — a bare agree copies no words of the author, so it says nothing a reader can answer; name the fields of the agreement you read: %(agree)s",
   "next_tip_moved": "the AGREED tip, not the invite tip %(invite)s",
   "next_tip_split": "the AGREED closes disagree: %(seats)s; this is the newest",
   "bad_tip": "--tip wants the full 40-hex commit the meeting reads, got %(tip)s",

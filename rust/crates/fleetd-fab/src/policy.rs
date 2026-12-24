@@ -11,12 +11,12 @@ use serde_json::Value;
 pub const REPO_CAPS: &[&str] = &[
     "source.read", "source.write", "source.put", "input.read", "input.write",
     "job.submit", "job.read", "job.cancel", "job.reconcile",
-    "worktree.use", "job.land", "agreement.publish", "witness.read", "land.read", "land.write",
+    "job.land", "agreement.publish", "witness.read", "land.read", "land.write",
 ];
 
 /// Explicit (non-wildcard) capabilities granted directly to principals.
 pub const EXPLICIT_CAPS: &[&str] = &[
-    "node.operate", "node.book", "node.pin", "node.power", "node.maintenance", "node.gc", "disk.manage",
+    "node.operate", "node.book", "node.pin", "node.power", "node.maintenance", "node.gc",
     "project.onboard", "room.use",
     "room.share", "grant.share", "record.read", "records.read",
     "state.lease", "witness.put", "witness.write", "config.read", "config.write",
@@ -24,7 +24,7 @@ pub const EXPLICIT_CAPS: &[&str] = &[
 ];
 
 pub const ADMIN_OPERATOR_CAPS: &[&str] = &[
-    "node.operate", "node.book", "node.pin", "node.power", "node.maintenance", "node.gc", "disk.manage",
+    "node.operate", "node.book", "node.pin", "node.power", "node.maintenance", "node.gc",
 ];
 
 pub const ADMIN_GRANTLESS_REPO_CAPS: &[&str] = &["job.read"];
@@ -34,7 +34,7 @@ pub const LAND_CAPS: &[&str] = &["job.land", "land.write"];
 
 /// Capabilities that a holder may delegate via `grant.share` / `grant.unshare`.
 pub const SHAREABLE_CAPS: &[&str] = &[
-    "source.read", "input.read", "job.submit", "job.read", "room.use", "worktree.use",
+    "source.read", "input.read", "job.submit", "job.read", "room.use",
 ];
 
 /// Read-only administrative/observability capabilities held by domain admins everywhere.

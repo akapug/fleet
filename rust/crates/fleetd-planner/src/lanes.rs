@@ -44,7 +44,7 @@ pub fn serve(call: &Verb, rest: &[String]) -> CliAnswer {
         "lanes (consolidated into the capacity line): {}; {}; {}",
         if let Some(why) = pools_why { format!("no credential reading ({why}), so no lane number; refresh usage in the pane host on the live account home; fleet creds shows the next resident reading") } else { pace },
         hub_text(&hub),
-        room_text(&reading::shared_read(&inputs, &room, call.state_root, call.now)),
+        room_text(&reading::shared_read(&inputs, &room, call.now)),
     )])
 }
 

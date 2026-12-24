@@ -14,7 +14,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// Maximum entries retained in `WakeState::scan_progress` across all seats/sessions/rooms.
@@ -341,19 +341,7 @@ struct ParkedWaiter {
     pid: Option<u64>,
     start: Option<u64>,
     retired: bool,
-    // Set on first admission, not inferred from kind: seat-wide takeover keys both modes as None.
-    once_mark: Option<u64>,
     carry_release: Option<String>,
-}
-
-/// A newly admitted one-shot arm: seat, process id, and process start time.
-pub type OnWait = Arc<dyn Fn(&str, u64, u64) + Send + Sync>;
-
-#[derive(Clone)]
-struct WaitListener(OnWait);
-
-impl std::fmt::Debug for WaitListener {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("WaitListener") }
 }
 
 struct StaleCandidate {
@@ -415,7 +403,6 @@ struct WakeState {
     carried: BTreeMap<String, CarriedEntry>,
     next_waiter_id: u64,
     waiters: BTreeMap<u64, ParkedWaiter>,
-    on_wait: Option<WaitListener>,
     reaped: BTreeMap<ReapKey, Option<u64>>,
     reaped_order: std::collections::VecDeque<ReapKey>,
     rings: BTreeMap<String, PendingRing>,
@@ -448,10 +435,6 @@ fn parse_token_gen(instance: &str, token: Option<&str>) -> Option<(u64, bool)> {
 impl WakeState {
     fn is_current(&self, seat_lower: &str, kind: &Option<String>, mark: u64) -> bool {
         self.armed.get(&(seat_lower.to_string(), kind.clone())).is_some_and(|&cur| cur == mark)
-    }
-    fn admit_once(&mut self, waiter_id: u64, mark: u64) -> Option<WaitListener> {
-        self.waiters.get_mut(&waiter_id)?.once_mark = Some(mark);
-        self.on_wait.clone()
     }
     fn is_retired(&self, waiter_id: u64) -> bool {
         self.waiters.get(&waiter_id).is_some_and(|w| w.retired)
@@ -652,34 +635,18 @@ impl WakePlane {
         Self { instance, state: Mutex::new(state), cond: Condvar::new() }
     }
 
-    /// Bind the front's one-shot arm listener. It runs synchronously outside the plane lock.
-    pub fn on_wait(&self, listener: OnWait) {
-        if let Ok(mut guard) = self.state.lock() {
-            let old = guard.on_wait.replace(WaitListener(listener));
-            drop(guard);
-            drop(old);
-        }
-    }
-
-    /// A proved one-shot still on this plane, not an arm stamp or a superseded wait unwinding.
-    pub fn parked_once(&self, seat: &str) -> bool {
+    #[cfg(test)]
+    pub(crate) fn wait_for_parked(&self, seat: &str) {
         let want = seat.trim().to_lowercase();
-        self.state.lock().is_ok_and(|g| g.waiters.values().any(|w| {
-            !w.retired && w.seat_lower == want && w.once_mark.is_some_and(|m| g.is_current(&want, &w.kind, m))
-        }))
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while !guard.waiters.values().any(|w| w.seat_lower == want && !w.retired) {
+            guard = self.cond.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
     }
 
     pub fn parked(&self, seat: &str) -> bool {
         let want = seat.trim().to_lowercase();
         self.state.lock().map(|g| g.waiters.values().any(|w| w.seat_lower == want && !w.retired)).unwrap_or(true)
-    }
-
-    pub fn live_waiter(&self, seat: &str) -> Option<u64> {
-        let want = seat.trim().to_lowercase();
-        self.state.lock().ok().and_then(|g| g.waiters.values()
-            .filter(|w| w.seat_lower == want && !w.retired)
-            .filter_map(|w| w.pid)
-            .max())
     }
 
     pub fn rang_within(&self, seat: &str, now: f64, grace: f64) -> bool {
@@ -918,7 +885,7 @@ impl WakePlane {
             let armed_at = crate::readop::now_epoch_f64();
             guard.waiters.insert(id, ParkedWaiter {
                 seat_lower: seat_lower.clone(), session: req.session.clone(), kind: req.kind.clone(), room: req.primary.clone(),
-                ambient: req.ambient, pid: req.pid, start: req.start, retired: false, once_mark: None, carry_release: None,
+                ambient: req.ambient, pid: req.pid, start: req.start, retired: false, carry_release: None,
             });
             guard.record_arm(seat_lower.clone(), req.kind.clone(), mark, armed_at);
             self.cond.notify_all();
@@ -967,7 +934,6 @@ impl WakePlane {
         )).unwrap_or_else(|_| (true, BTreeSet::new()));
         let mut recheck_at: Option<Instant> = None;
         let mut pending_more: BTreeSet<String> = BTreeSet::new();
-        let mut once = req.pid.filter(|&pid| pid > 0 && !req.follow).zip(req.start);
 
         loop {
             // The seat's names, read each pass (the alias map is held per roster, renames and lineage stat): a rename while
@@ -998,15 +964,6 @@ impl WakePlane {
                 }
                 if let Some(rel) = guard.moved_to(seat_lower, req.release.as_deref(), waiter_id) {
                     return Ok(WaitOutcome::empty(base_token.unwrap_or(tok), self.instance.clone(), false, Some(rel), false));
-                }
-                if let Some((pid, start)) = once.take() {
-                    if let Some(WaitListener(listener)) = guard.admit_once(waiter_id, mark) {
-                        drop(guard);
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            listener(req.seat.trim(), pid, start);
-                        }));
-                        continue; // Recheck in case the listener itself retired this wait.
-                    }
                 }
                 let mut prog: BTreeMap<String, ScanProgress> = BTreeMap::new();
                 let mut touched_seq = guard.scan_progress_seq;
@@ -1987,6 +1944,7 @@ impl WakePlane {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::sync::Arc;
 
     fn test_wait_req(seat: &str, primary: &str, follow: bool, kind: Option<&str>) -> WaitRequest {
         WaitRequest {
@@ -2322,7 +2280,6 @@ mod tests {
                         pid: Some(pid),
                         start: Some(start),
                         retired: false,
-                        once_mark: None,
                         carry_release: None,
                     },
                 );
@@ -2382,7 +2339,6 @@ mod tests {
                     pid: Some(4242),
                     start: Some(100),
                     retired: false,
-                    once_mark: None,
                     carry_release: None,
                 },
             );
@@ -2479,7 +2435,6 @@ mod tests {
                     pid: None,
                     start: None,
                     retired: false,
-                    once_mark: None,
                     carry_release: None,
                 },
             );
@@ -2620,7 +2575,6 @@ mod tests {
                 pid: None,
                 start: None,
                 retired: false,
-                once_mark: None,
                 carry_release: None,
             },
         );

@@ -12,9 +12,12 @@ use fleetd_infra::argv::{
 };
 use serde::{Deserialize, Serialize};
 
-const USAGE: &str = "usage: fab release follow [status | run [--timer] [--front-down SHA] | --break-glass SHA [--reason TEXT] [--actor NAME] [--ttl SECS]]\n\
-  | nightly [status | run] [--target NAME] [--repo PATH] [--trunk REF] [--public URL] [--gh-repo OWNER/NAME] [--hub-dir PATH] [--timer]\n\
-  | nightly --install-timer [--host HOST]\n\
+/// The old follower's pass and its hand flip are gone: one follower puts releases live.
+const RUN_GONE: &str = "fab release follow run is gone, nothing flipped: the release follower puts releases live from its own timer, \
+fleet-release-follow; `fab release follow status --channel current` says where it stands, and an urgent one is asked for with \
+`fab release follow --break-glass SHA --actor NAME --reason TEXT --channel current`";
+const USAGE: &str = "usage: fab release follow [status | --break-glass SHA [--reason TEXT] [--actor NAME] [--ttl SECS]]\n\
+  | daily\n\
   | export follow [status | run [--timer] [--dry-run] [--force] [--json] | run --public-cut [--repo PATH] [--json]]\n\
   | export <sha> [--repo PATH] [--to BARE_REPO] [--check [--onto MAIN | --all-tracked] | --dry-run] [--names-file PATH] [--needles-file PATH] [--pull TEXT] [--json]\n\
   | door <subcommand> [options]";
@@ -36,23 +39,6 @@ const FOLLOW_GRAMMAR: Grammar<'static> = Grammar {
         val_flag("--actor", Repeat::Reject),
         val_flag("--ttl", Repeat::Reject),
         val_flag("--rollback", Repeat::Reject),
-    ],
-    positionals: Positionals::Intermixed,
-    unknown: UnknownOption::Reject,
-    terminator: Terminator::DoubleDash,
-};
-
-const NIGHTLY_GRAMMAR: Grammar<'static> = Grammar {
-    flags: &[
-        val_flag("--target", Repeat::Reject),
-        val_flag("--repo", Repeat::Reject),
-        val_flag("--trunk", Repeat::Reject),
-        val_flag("--public", Repeat::Reject),
-        val_flag("--gh-repo", Repeat::Reject),
-        val_flag("--hub-dir", Repeat::Reject),
-        switch_flag("--timer", Repeat::Reject),
-        switch_flag("--install-timer", Repeat::Reject),
-        val_flag("--host", Repeat::Reject),
     ],
     positionals: Positionals::Intermixed,
     unknown: UnknownOption::Reject,
@@ -128,29 +114,14 @@ const DOOR_GRAMMAR: Grammar<'static> = Grammar {
     terminator: Terminator::DoubleDash,
 };
 
-/// Parsed options for `fab release nightly [status | run]`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NightlyOptions {
-    pub target: Option<String>,
-    pub repo: Option<String>,
-    pub trunk: Option<String>,
-    pub public_url: Option<String>,
-    pub gh_repo: Option<String>,
-    pub hub_dir: Option<String>,
-    pub timer: bool,
-    pub dry_run: bool,
-}
-
 /// Strongly typed result of parsing `fab release ...` argv.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ParsedReleaseCommand {
     FollowStatus,
-    FollowRun { timer: bool, front_down: Option<String> },
     FollowBreakGlass(BreakGlassRequest),
     FollowHandRollback { target_sha: String, actor: String, reason: String },
-    NightlyStatus(NightlyOptions),
-    NightlyRun(NightlyOptions),
-    NightlyInstallTimer { host: Option<String> },
+    /// The candidate of the next public release (daily.rs).
+    Daily,
     ExportFollowStatus,
     ExportFollowRun { timer: bool, #[serde(default)] dry_run: bool, #[serde(default)] force: bool, #[serde(default)] public_cut: bool, #[serde(default)] public_repo: Option<String> },
     /// Read-only inventory, never an export target or a merge verdict.
@@ -217,7 +188,6 @@ impl ParsedReleaseCommand {
         matches!(
             self,
             Self::FollowStatus
-                | Self::NightlyStatus(_)
                 | Self::ExportFollowStatus
                 | Self::ExportNameCounts { .. }
                 | Self::ExportTree { check: true, .. }
@@ -236,14 +206,15 @@ impl ParsedReleaseCommand {
     }
 }
 
-/// Parse argv after `fab release` (e.g., `["follow", "status"]` or `["nightly", "run", "--trunk", "main"]`).
+/// Parse argv after `fab release` (e.g., `["follow", "status"]` or `["export", "follow"]`).
 pub fn parse_release_argv(args: &[String]) -> Result<ParsedReleaseCommand, ReleaseError> {
     let Some(head) = args.first().map(String::as_str) else {
         return Err(ReleaseError::Usage(USAGE.to_owned()));
     };
     match head {
         "follow" => parse_follow(&args[1..]),
-        "nightly" => parse_nightly(&args[1..]),
+        "daily" if args.len() == 1 => Ok(ParsedReleaseCommand::Daily),
+        "nightly" => Err(ReleaseError::Usage("fab release nightly is gone: fab release daily, one unit's pass a day, prepares the next public release and never publishes it".to_owned())),
         "export" => {
             if args.get(1).map(String::as_str) == Some("follow") {
                 parse_export_follow(&args[2..])
@@ -260,13 +231,14 @@ fn parse_follow(args: &[String]) -> Result<ParsedReleaseCommand, ReleaseError> {
     let parsed = argv::parse(FOLLOW_GRAMMAR, args)
         .map_err(|err| ReleaseError::Usage(err.to_string()))?;
     let pos: Vec<&str> = parsed.remaining.iter().map(|t| t.text.as_str()).collect();
-    let timer = has_flag(&parsed, "--timer");
-    let front_down = flag_value(&parsed, "--front-down");
+    if pos.first() == Some(&"run") || has_flag(&parsed, "--timer") || flag_value(&parsed, "--front-down").is_some() {
+        return Err(ReleaseError::Usage(RUN_GONE.to_owned()));
+    }
     let break_glass = flag_value(&parsed, "--break-glass");
     let rollback = flag_value(&parsed, "--rollback");
 
     if let Some(target_sha) = rollback {
-        if !pos.is_empty() || timer || front_down.is_some() || break_glass.is_some() {
+        if !pos.is_empty() || break_glass.is_some() {
             return Err(ReleaseError::Usage(
                 "usage: fab release follow --rollback SHA --actor NAME --reason TEXT".to_owned(),
             ));
@@ -279,7 +251,7 @@ fn parse_follow(args: &[String]) -> Result<ParsedReleaseCommand, ReleaseError> {
     }
 
     if let Some(sha) = break_glass {
-        if !pos.is_empty() || timer || front_down.is_some() {
+        if !pos.is_empty() {
             return Err(ReleaseError::Usage(
                 "usage: fab release follow --break-glass SHA [--reason TEXT] [--actor NAME] [--ttl SECS]"
                     .to_owned(),
@@ -309,70 +281,7 @@ fn parse_follow(args: &[String]) -> Result<ParsedReleaseCommand, ReleaseError> {
     }
 
     match pos.as_slice() {
-        [] | ["status"] => {
-            if timer || front_down.is_some() {
-                return Err(ReleaseError::Usage(
-                    "--timer and --front-down require `follow run`".to_owned(),
-                ));
-            }
-            Ok(ParsedReleaseCommand::FollowStatus)
-        }
-        ["run"] => Ok(ParsedReleaseCommand::FollowRun { timer, front_down }),
-        _ => Err(ReleaseError::Usage(USAGE.to_owned())),
-    }
-}
-
-fn parse_nightly(args: &[String]) -> Result<ParsedReleaseCommand, ReleaseError> {
-    let parsed = argv::parse(NIGHTLY_GRAMMAR, args)
-        .map_err(|err| ReleaseError::Usage(err.to_string()))?;
-    let pos: Vec<&str> = parsed.remaining.iter().map(|t| t.text.as_str()).collect();
-    let install_timer = has_flag(&parsed, "--install-timer");
-    let host = flag_value(&parsed, "--host");
-
-    let opts = NightlyOptions {
-        target: flag_value(&parsed, "--target"),
-        repo: flag_value(&parsed, "--repo"),
-        trunk: flag_value(&parsed, "--trunk"),
-        public_url: flag_value(&parsed, "--public"),
-        gh_repo: flag_value(&parsed, "--gh-repo"),
-        hub_dir: flag_value(&parsed, "--hub-dir"),
-        timer: has_flag(&parsed, "--timer"),
-        dry_run: false,
-    };
-
-    if install_timer {
-        if !pos.is_empty()
-            || opts.target.is_some()
-            || opts.repo.is_some()
-            || opts.trunk.is_some()
-            || opts.public_url.is_some()
-            || opts.gh_repo.is_some()
-            || opts.hub_dir.is_some()
-            || opts.timer
-        {
-            return Err(ReleaseError::Usage(
-                "usage: fab release nightly --install-timer [--host HOST]".to_owned(),
-            ));
-        }
-        return Ok(ParsedReleaseCommand::NightlyInstallTimer { host });
-    }
-
-    if host.is_some() {
-        return Err(ReleaseError::Usage(
-            "--host is only valid with --install-timer".to_owned(),
-        ));
-    }
-
-    match pos.as_slice() {
-        [] | ["status"] => {
-            if opts.hub_dir.is_some() || opts.timer {
-                return Err(ReleaseError::Usage(
-                    "--hub-dir/--timer are only valid with `nightly run`".to_owned(),
-                ));
-            }
-            Ok(ParsedReleaseCommand::NightlyStatus(opts))
-        }
-        ["run"] => Ok(ParsedReleaseCommand::NightlyRun(opts)),
+        [] | ["status"] => Ok(ParsedReleaseCommand::FollowStatus),
         _ => Err(ReleaseError::Usage(USAGE.to_owned())),
     }
 }

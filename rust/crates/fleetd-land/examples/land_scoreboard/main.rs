@@ -1344,6 +1344,8 @@ fn write_change(s: &Settings, toy: &Toy, p: &Plan, i: usize, desk: &Desk, writer
         read: c.wide.then(|| ReadFirst { family: "readers".into(), tip: oid(&commit) }),
         tip: oid(&commit),
         through: None,
+        message: None,
+        because: None,
     };
     Some((base, change))
 }
@@ -1560,6 +1562,11 @@ fn run_in(s: &Settings, engine: &dyn Engine, rate: &str, over: Option<&Path>) ->
         publish_after: Default::default(),
         joined: serde_json::from_value(s.0["joined"].clone()).unwrap_or_default(),
         readers: Default::default(),
+        families: Default::default(),
+        commits: Default::default(),
+        tests_behind: Default::default(),
+        judge: vec![],
+        person: None,
         job: Vec::new(),
         jobs: Default::default(),
         guard: None,

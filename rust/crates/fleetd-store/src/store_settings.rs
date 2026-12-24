@@ -296,12 +296,28 @@ mod tests {
     use super::*;
     use crate::store_cmd_argv::parse_argv;
     use crate::store_cmd_write::{cmd_add, cmd_lifecycle};
-    use crate::store_model::{write_entry_cas, StoreEntry, STATUS_LIVE};
-    use crate::store_verbs::{self, AddRequest};
+    use crate::store_model::{
+        load_all_rows, split_gate, write_entry_cas, StoreEntry, STATUS_LIVE,
+    };
+    use crate::store_verbs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    /// Resolve one entry by `id` or `type:id`, the way `store get` does: exact slug, typed head honoured.
+    fn get_row(root: &Path, query: &str, project: Option<&str>, now: f64) -> Option<StoreEntry> {
+        let (want_type, want_slug) = split_gate(query);
+        load_all_rows(root, project, now)
+            .into_iter()
+            .filter(|e| e.slug == want_slug && want_type.is_none_or(|t| e.entry_type == t))
+            .min_by_key(|e| {
+                crate::store_model::TYPE_ORDER
+                    .iter()
+                    .position(|t| *t == e.entry_type)
+                    .unwrap_or(crate::store_model::TYPE_ORDER.len())
+            })
+    }
 
     /// The global store of a fleet home of its own: a project's store is its sibling, so a root right under the temp dir
     /// left `<temp>/alpha/premises/prior-cap-ok.md` behind and every later run found it live.
@@ -433,21 +449,17 @@ mod tests {
         );
         assert_eq!(rc, 0, "dated scoped routing prior under cap should succeed: {err}");
 
-        // Evidence nudges confidence up but caps at custom 0.55.
-        let ns = parse_argv(
-            "evidence",
-            &["2026-12-18T00:00:00Z", "cap-ok", "0.30", "confirmed in replay"],
-        )
-        .unwrap();
-        let (_out, err, rc) = cmd_lifecycle(&root, "evidence", &ns, Some("alpha"), "seat-a", false, now);
-        assert_eq!(rc, 0, "err={err}");
-        let loaded = store_verbs::get(&root, "cap-ok", Some("alpha"), now).unwrap();
-        assert!((loaded.confidence - 0.55).abs() < 1e-6, "got {}", loaded.confidence);
-
-        // store_verbs::evidence also honors the custom cap.
-        let (nudged, _) =
-            store_verbs::evidence(&root, "cap-ok", Some("alpha"), "second replay", now).unwrap();
-        assert!((nudged.confidence - 0.55).abs() < 1e-6, "got {}", nudged.confidence);
+        // Each evidence nudge honors the custom cap: 0.50 + 0.30 would be 0.80, but the cap holds it at 0.55.
+        for (ts, reason) in [
+            ("2026-12-18T00:00:00Z", "confirmed in replay"),
+            ("2026-12-18T00:01:00Z", "second replay"),
+        ] {
+            let ns = parse_argv("evidence", &[ts, "cap-ok", "0.30", reason]).unwrap();
+            let (_out, err, rc) = cmd_lifecycle(&root, "evidence", &ns, Some("alpha"), "seat-a", false, now);
+            assert_eq!(rc, 0, "err={err}");
+            let loaded = get_row(&root, "cap-ok", Some("alpha"), now).unwrap();
+            assert!((loaded.confidence - 0.55).abs() < 1e-6, "got {}", loaded.confidence);
+        }
 
         // Lowering cap to 0.40 causes lint to flag cap-ok.
         write_settings(
@@ -531,26 +543,14 @@ mod tests {
     fn dup_note_thresholds_overrides_control_near_duplicate_note_on_add() {
         let root = temp_root("dup-note");
         let now = 1_765_000_000.0;
-        store_verbs::add(
+        let (_out_seed, err_seed, rc_seed) = cmd_add(
             &root,
-            AddRequest {
-                entry_type: "prior".into(),
-                id: "orig-thermal".into(),
-                statement: "Check thermal valve gauge".into(),
-                keywords: "thermal valve, coolant manifold".into(),
-                gloss: String::new(),
-                gates: String::new(),
-                load_class: "jit".into(),
-                status: STATUS_LIVE.into(),
-                confidence: 0.7,
-                pin: false,
-                project: None,
-                valid_until: String::new(),
-                body: String::new(),
-            },
+            &["prior", "orig-thermal | Check thermal valve gauge | 0.7 | thermal valve, coolant manifold"],
+            None,
+            "seat-a",
             now,
-        )
-        .unwrap();
+        );
+        assert_eq!(rc_seed, 0, "seed add failed: {err_seed}");
 
         // With default min_words=5, 4 shared words ("thermal valve" + "coolant manifold") prints no note.
         let (out_def, err_def, rc_def) = cmd_add(
@@ -656,7 +656,7 @@ mod tests {
         );
         assert_eq!(rc, 1, "default refuse must reject placeholder source");
         assert!(err.contains("--source"), "refusal must name --source cure: {err}");
-        assert!(store_verbs::get(&root, "w-refused", None, now).is_none());
+        assert!(get_row(&root, "w-refused", None, now).is_none());
 
         // Template slot is also refused; real warrant succeeds.
         let (_out, _err, rc_tpl) = cmd_add(
@@ -770,7 +770,7 @@ mod tests {
         let ns_c1 = parse_argv("confirm", &["c-warranted"]).unwrap();
         let (_out, err_cf1, rc_cf1) = cmd_lifecycle(&root, "confirm", &ns_c1, None, "seat-a", false, now + 6.0);
         assert_eq!(rc_cf1, 0, "err={err_cf1}");
-        let e1 = store_verbs::get(&root, "c-warranted", None, now + 6.0).unwrap();
+        let e1 = get_row(&root, "c-warranted", None, now + 6.0).unwrap();
         assert_eq!(e1.display.source, "owner 2026-12-18: keep this warrant");
 
         let (_out, err_c2, rc_c2) = cmd_add(
@@ -790,7 +790,7 @@ mod tests {
         let ns_c2 = parse_argv("confirm", &["c-stub"]).unwrap();
         let (_out, err_cf2, rc_cf2) = cmd_lifecycle(&root, "confirm", &ns_c2, None, "seat-a", false, now + 6.0);
         assert_eq!(rc_cf2, 0, "err={err_cf2}");
-        let e2 = store_verbs::get(&root, "c-stub", None, now + 6.0).unwrap();
+        let e2 = get_row(&root, "c-stub", None, now + 6.0).unwrap();
         assert_eq!(e2.display.source, "explicit");
 
         drop_root(&root);

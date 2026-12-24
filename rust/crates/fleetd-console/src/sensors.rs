@@ -687,6 +687,14 @@ fn freshness_within(now: f64, at: Option<f64>, fresh_s: f64) -> &'static str {
 }
 
 /// How old a reading may be that the timer of the fleet setting `every` writes; None when that interval does not read.
+/// The release follower's state, in the estate the fleet's settings name.
+fn follower_state(global: &Path) -> PathBuf {
+    use fleetd_store::settings::{catalog::Catalog, products::Product};
+    let named = Product::fleet(global, None, Catalog::shipped_fleet_arc()).lookup("release.follow.estate_root", None);
+    let raw = named.and_then(|(v, _)| v.as_str().map(str::to_owned)).unwrap_or_default().replace("{global}", &global.to_string_lossy());
+    fleetd_infra::fabhome::absolute(&raw, std::env::var("HOME").ok().as_deref(), None).join(fleetd_infra::release_flips::STATE)
+}
+
 fn timer_fresh_s(global: &Path, every: &str) -> Option<f64> {
     use fleetd_store::settings::{catalog::Catalog, products::Product, val};
     let (value, _) = Product::fleet(global, None, Catalog::shipped_fleet_arc()).lookup(every, None)?;
@@ -807,14 +815,21 @@ fn read_readings(
         Ok(None) => unk_reading("score", "fab score".into(), "score:refresh", "score snapshot not found"),
         Err(why) => unk_reading("score", "fab score".into(), "score:refresh", why),
     });
-    let rf_path = global.join(".state/release-follow/last-decision.json");
-    out.push(match read_opt(&rf_path, 64 << 10, false) {
-        Ok(Some((bytes, _))) => {
-            let at = file_mtime(&rf_path);
-            json!({"name": "release follower", "verb": "fab release follow status", "producer": "fabd/releasefollow.py decide", "state": "ok", "freshness": freshness(now, at), "at": at, "text": String::from_utf8_lossy(&bytes).into_owned(), "path": rf_path.display().to_string(), "why": null})
-        }
-        Ok(None) => unk_reading("release follower", "fab release follow status".into(), "fabd/releasefollow.py decide", "last-decision.json not found"),
-        Err(why) => unk_reading("release follower", "fab release follow status".into(), "fabd/releasefollow.py decide", why),
+    let (rf_path, rf_verb) = (follower_state(global), "fleet jobs list");
+    let rf_unk = |why: &str| unk_reading("release follower", rf_verb.into(), "release_follow", why);
+    out.push(match read_json_opt(&rf_path, cap) {
+        // One tick's whole account runs to many KiB: its opening says what it did.
+        Ok(Some((doc, _))) => match doc.get("last").filter(|l| l.is_object()) {
+            Some(last) => {
+                let at = parse_epoch(last.get("at"));
+                let said: String = last.get("said").and_then(Value::as_str).unwrap_or("").chars().take(400).collect();
+                let text = json!({"action": last.get("action"), "at": at, "live": last.get("live"), "candidate": last.get("candidate"), "said": said}).to_string();
+                json!({"name": "release follower", "verb": rf_verb, "producer": "release_follow", "state": "ok", "freshness": freshness(now, at), "at": at, "text": text, "path": rf_path.display().to_string(), "why": null})
+            }
+            None => rf_unk("follow-state.json names no last tick"),
+        },
+        Ok(None) => rf_unk("follow-state.json not found"),
+        Err(why) => rf_unk(&why),
     });
     out.push(notary_reading(seat, now, signing_seats));
     (out, off)

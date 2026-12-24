@@ -18,13 +18,6 @@
       "max": 86400,
       "doc": "Seconds after which the published vitals document is STALE, never current. Read by the runtime module holder."
     },
-    "vitals.interval_s": {
-      "type": "int",
-      "default": 120,
-      "min": 30,
-      "max": 3600,
-      "doc": "Seconds between two `fleet vitals collect` passes: the schema-1 contract's two-minute publisher cadence. Read by the runtime module install_timer."
-    },
     "vitals.timer_argv": {
       "type": "words",
       "default": [
@@ -38,7 +31,7 @@
     "vitals.timer_every": {
       "type": "text",
       "default": "120s",
-      "doc": "How often the vitals pass starts (systemd OnUnitActiveSec in fleet-vitals-collect.timer): vitals.interval_s's 120 s as a time span."
+      "doc": "How often the vitals pass starts (systemd OnUnitActiveSec in fleet-vitals-collect.timer): the two-minute cadence of the vitals document."
     },
     "vitals.timer_timeout_s": {
       "type": "int",
@@ -51,8 +44,8 @@
       "type": "text",
       "default": "",
       "empty_ok": true,
-      "doc": "Path of a TOML of [[device]] rows (host, label, kind, probe, ssh_host, useful_for,...) read as data to name the boxes vitals show beside the fab nodes; empty reads the fab nodes and this box only. Read by the runtime module load_devices.",
-      "not_a_switch": "empty reads the fab nodes and this box"
+      "doc": "Path of a TOML whose [[device]] rows (host, drives) say what drives a box holds, in the words of the person who put them in: the Disks page shows them for a box no pass has read yet, and the box's own reading takes their place. Empty: nothing is declared. Read by fleetd-housekeeping vitals.rs declared_drives.",
+      "not_a_switch": "empty declares no drives"
     },
     "vitals.claim_file": {
       "type": "text",

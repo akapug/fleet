@@ -8,6 +8,19 @@ pub const PEER_HEADER: &str = "(a peer seat, not the owner) ";
 /// names.py SERVICE_HEADER: the same, for a row from a fleet subsystem label rather than a person or a seat.
 pub const SERVICE_HEADER: &str = "(a fleet service, not the owner) ";
 
+/// What a read shows beside his name on a message he typed in his signed-in console: this, the record's id and ")".
+pub const TYPED_MARK: &str = "(typed in the signed-in console; record ";
+/// What the header of a message he typed in his signed-in console opens with, before the start of its record id
+/// (`wake::speaker_header`, [`owner_header`]).
+pub const OWNER_HEADER: &str = "(the owner, typed in the signed-in console; record ";
+
+/// The owner's header at the start of `body`, its record id with it; "" when none stands there.
+pub fn owner_header(body: &str) -> &str {
+    let id = body.strip_prefix(OWNER_HEADER).and_then(|rest| rest.split_once(") ")).map_or("", |(id, _)| id);
+    let is_id = !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit());
+    if is_id { &body[..OWNER_HEADER.len() + id.len() + 2] } else { "" }
+}
+
 /// names.py _SEAT_TOKEN: `[A-Za-z0-9._-]{1,64}`, what an @mention can say.
 pub fn is_seat_token(s: &str) -> bool {
     (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
@@ -116,10 +129,10 @@ mod tests {
 
     #[test]
     fn suggest_is_difflibs_nearest() {
-        let names = vec!["fleet-claude".to_string(), "seat-b".to_string(), "seat-a".to_string()];
+        let names = vec!["fleet-demopb-claude".to_string(), "seat-b".to_string(), "seat-a".to_string()];
         assert_eq!(fleetd_infra::argv::suggest("seat-c", &names), " — did you mean 'seat-b'?");
         assert_eq!(fleetd_infra::argv::suggest("zzzz", &names), "");
-        assert_eq!(fleetd_infra::argv::suggest("claude", &names), " — did you mean 'fleet-claude'?");
+        assert_eq!(fleetd_infra::argv::suggest("claude", &names), " — did you mean 'fleet-demopb-claude'?");
     }
 
     #[test]

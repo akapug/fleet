@@ -1133,8 +1133,7 @@ pub fn read_chat_beacon_with(ctx: &LiveFactContext, proc: &dyn fleetd_seats::cen
     let arm = PathBuf::from(format!("{}.arm", latch.display()));
     let word = |p: &Path| read_regular(p).ok().map(|b| String::from_utf8_lossy(&b).trim().to_string());
     let (last, last_epoch) = (word(&latch), word(&arm));
-    let hold_s = store.settings().int("chat.wait_hold_ms").max(0) as f64 / 1000.0;
-    if let Some(held) = fleetd_chat::look::rest_holds_waits(&store, &seat, ctx.now_epoch, hold_s) {
+    if let Some(held) = fleetd_chat::look::rest_holds_waits(&store, &seat, ctx.now_epoch) {
         if let Some(rec) = rec { rec.word("beacon.rest", Some(&held)); }
         let epoch = last_epoch.clone().unwrap_or_else(|| "0".into());
         if last.as_deref() == Some("resting") {
@@ -2185,15 +2184,47 @@ fn read_proc_pgrp_sid(path: &Path) -> Option<(u32, u32)> {
 
 #[cfg(target_os = "linux")]
 fn count_pkill_matches(q: &PkillQuery, re: Option<&fleetd_infra::regex::Regex>) -> Option<u64> {
+    count_pkill_matches_in(Path::new("/proc"), q, re)
+}
+
+#[cfg(target_os = "linux")]
+fn count_pkill_matches_in(proc_root: &Path, q: &PkillQuery, re: Option<&fleetd_infra::regex::Regex>) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt as _;
     let self_pid = std::process::id();
-    let entries = fs::read_dir("/proc").ok()?;
+    let entries = fs::read_dir(proc_root).ok()?;
+    let real_proc = proc_root == Path::new("/proc");
     let need_status = q.euid.is_some() || q.ruid.is_some() || q.ppid.is_some();
     let need_stat = q.pgid.is_some() || q.sid.is_some();
+    let check_pattern_first = !q.inverse && re.is_some();
     let mut count = 0u64;
     for entry in entries.flatten() {
         let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else { continue };
         if pid == self_pid { continue; }
         let base = entry.path();
+        if real_proc {
+            if let Some(want) = q.euid.as_ref() {
+                if let Ok(meta) = fs::metadata(&base) {
+                    let dir_uid = meta.uid();
+                    if dir_uid != 0 && !want.contains(&dir_uid) {
+                        continue;
+                    }
+                }
+            }
+        }
+        if check_pattern_first {
+            let Some(regex) = re else { continue };
+            let hay = if q.full {
+                let Ok(raw) = read_regular(&base.join("cmdline")) else { continue };
+                if raw.is_empty() { continue; }
+                String::from_utf8_lossy(&raw).replace('\0', " ").trim().to_string()
+            } else {
+                let Ok(raw) = read_regular(&base.join("comm")) else { continue };
+                String::from_utf8_lossy(&raw).trim().to_string()
+            };
+            if !regex.is_match(&hay) {
+                continue;
+            }
+        }
         let mut ppid_ok = true;
         if need_status {
             let Some((ruid, euid, ppid)) = read_proc_status_ids(&base.join("status")) else { continue };
@@ -2207,19 +2238,23 @@ fn count_pkill_matches(q: &PkillQuery, re: Option<&fleetd_infra::regex::Regex>) 
             if q.pgid.as_ref().is_some_and(|want| !want.contains(&pgid)) { pgrp_ok = false; }
             if q.sid.as_ref().is_some_and(|want| !want.contains(&sid)) { pgrp_ok = false; }
         }
-        let pat_ok = match re {
-            Some(regex) => {
-                let hay = if q.full {
-                    let Ok(raw) = read_regular(&base.join("cmdline")) else { continue };
-                    if raw.is_empty() { continue; }
-                    String::from_utf8_lossy(&raw).replace('\0', " ").trim().to_string()
-                } else {
-                    let Ok(raw) = read_regular(&base.join("comm")) else { continue };
-                    String::from_utf8_lossy(&raw).trim().to_string()
-                };
-                regex.is_match(&hay)
+        let pat_ok = if check_pattern_first {
+            true
+        } else {
+            match re {
+                Some(regex) => {
+                    let hay = if q.full {
+                        let Ok(raw) = read_regular(&base.join("cmdline")) else { continue };
+                        if raw.is_empty() { continue; }
+                        String::from_utf8_lossy(&raw).replace('\0', " ").trim().to_string()
+                    } else {
+                        let Ok(raw) = read_regular(&base.join("comm")) else { continue };
+                        String::from_utf8_lossy(&raw).trim().to_string()
+                    };
+                    regex.is_match(&hay)
+                }
+                None => true,
             }
-            None => true,
         };
         let sel_match = ppid_ok && pgrp_ok && pat_ok;
         if if q.inverse { !sel_match } else { sel_match } {
@@ -4093,5 +4128,42 @@ mod stop_ordered_tests {
         ] {
             assert!(!orders_a_stop(prompt), "{prompt:?} orders no stop");
         }
+    }
+
+    /// danger: stuck: pkill pattern queries must check comm/cmdline before reading every PID's /proc/<pid>/status so non-matching processes do not cost ~3 MB per rulehost call.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn pkill_matches_skips_proc_status_for_nonmatching_comm_on_positive_query() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let fake_proc = std::env::temp_dir().join(format!("fleetd-hooks-pkill-io-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&fake_proc).unwrap();
+        let uid = current_euid().unwrap_or(1000);
+        let pad_status = format!("Name:\tother\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\nPPid:\t1\n{}\n", "VmPad:\t123456 kB\n".repeat(220));
+        assert!(pad_status.len() > 3500);
+        for pid in 50_000..50_300u32 {
+            let pdir = fake_proc.join(pid.to_string());
+            std::fs::create_dir_all(&pdir).unwrap();
+            std::fs::write(pdir.join("status"), &pad_status).unwrap();
+            let comm = if pid == 50_123 { "target_daemon\n" } else { "unrelated_proc\n" };
+            std::fs::write(pdir.join("comm"), comm).unwrap();
+        }
+        let q = parse_pkill_argv(&["target_daemon".to_owned()], Some(uid)).expect("parse pkill");
+        let re = fleetd_infra::regex::python("target_daemon").unwrap();
+        let rchar = || {
+            std::fs::read_to_string("/proc/thread-self/io")
+                .unwrap()
+                .lines()
+                .find_map(|l| l.strip_prefix("rchar:")?.trim().parse::<u64>().ok())
+                .unwrap()
+        };
+        let r0 = rchar();
+        let matched = count_pkill_matches_in(&fake_proc, &q, Some(&re)).expect("count");
+        let delta = rchar().saturating_sub(r0);
+        let _ = std::fs::remove_dir_all(&fake_proc);
+        assert_eq!(matched, 1, "exactly one matching pid must be counted");
+        assert!(
+            delta < 128 * 1024,
+            "count_pkill_matches_in read {delta} B across 300 pids (expected < 128 KiB by checking comm before status)"
+        );
     }
 }

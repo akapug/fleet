@@ -346,7 +346,9 @@ pub fn fmt(m: &Row, v: &Verifier, idx: Option<&Index>, body: Option<&str>) -> St
     let n = idx.and_then(|i| i.replies.get(&tkey(m)).copied()).unwrap_or(0);
     let thread = if n > 0 { format!(" \u{21a9}{n}") } else { String::new() };
     let text = body.map(str::to_string).unwrap_or_else(|| field(m, "text", ""));
-    let from = dsan_field(m, "from", "?");
+    // Beside the name, where no row's text can put it.
+    let his = if owner_origin(m) && crate::needs_act::owner_message(m, &v.store.settings()) { crate::ownerproof::typed_record(&v.store.settings(), m) } else { None };
+    let from = dsan_field(m, "from", "?") + &his.map_or(String::new(), |id| format!(" {}{id})", crate::names::TYPED_MARK));
     if truthy(m.get("dm")) {
         let to = if truthy(m.get("dm_display")) { dsan_field(m, "dm_display", "") } else { dsan_field(m, "dm", "") };
         return format!("{stamp} {from}{quote} -> @{to} (dm): {text}{thread}{tag}");

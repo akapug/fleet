@@ -359,7 +359,12 @@ fn source_blob(bare: &Path, tree: &str, path: &str, timeout: Duration) -> Result
     source_blob_with_mode(bare, tree, path, timeout, false)
 }
 
+#[cfg(test)]
+thread_local! { static GIT_STARTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 fn source_git(bare: &Path) -> Command {
+    #[cfg(test)]
+    GIT_STARTS.with(|n| n.set(n.get() + 1));
     let mut cmd = Command::new("git");
     cmd.args(fleetd_infra::child::QUIET_GIT).env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_NO_REPLACE_OBJECTS", "1").env("GIT_NO_LAZY_FETCH", "1")
         .env_remove("GIT_DIR").env_remove("GIT_WORK_TREE").env_remove("GIT_COMMON_DIR")
@@ -450,17 +455,87 @@ fn module_sources(bare: &Path, entries: &BTreeMap<String, (String, usize)>, modu
         input.push('\n');
         frames.push((path, format!("{oid} blob {size}\n"), *size));
     }
-    let cap = total + frames.iter().map(|(_, header, _)| header.len() + 1).sum::<usize>();
-    let batch = capped(source_git(bare).args(["cat-file", "--batch"]), Some(input.as_bytes()), timeout, cap + 1)
+    let batch = capped(source_git(bare).args(["cat-file", "--batch"]), Some(input.as_bytes()), timeout, frames_len(&frames) + 1)
         .map_err(|_| module_read_error())?;
-    if !batch.ok() || !batch.err.is_empty() || batch.out.len() != cap { return Err(module_read_error()); }
-    let mut rest = batch.out.as_slice();
-    for (path, header, size) in frames {
-        let (body, tail) = rest.strip_prefix(header.as_bytes()).and_then(|data| data.split_at_checked(size)).ok_or_else(module_read_error)?;
-        rest = tail.strip_prefix(b"\n").ok_or_else(module_read_error)?;
+    if !batch.ok() || !batch.err.is_empty() { return Err(module_read_error()); }
+    for (path, body) in batch_bodies(&batch.out, frames).ok_or_else(module_read_error)? {
         sources.insert(path.clone(), String::from_utf8_lossy(body).into_owned());
     }
     Ok(sources)
+}
+
+/// What `git cat-file --batch` prints for `frames`: each blob's header line, its bytes and a newline.
+fn frames_len<P>(frames: &[(P, String, usize)]) -> usize { frames.iter().map(|(_, header, size)| header.len() + size + 1).sum() }
+
+/// The bodies of one `cat-file --batch` answer, in the asked order; None unless it is those blobs whole and nothing else.
+fn batch_bodies<P>(out: &[u8], frames: Vec<(P, String, usize)>) -> Option<Vec<(P, &[u8])>> {
+    let (mut rest, mut bodies) = (out, Vec::with_capacity(frames.len()));
+    for (path, header, size) in frames {
+        let (body, tail) = rest.strip_prefix(header.as_bytes())?.split_at_checked(size)?;
+        rest = tail.strip_prefix(b"\n")?;
+        bodies.push((path, body));
+    }
+    rest.is_empty().then_some(bodies)
+}
+
+/// The files of a source tree every Rust submit asks for, some by several of its checks: read together, once per tree.
+const STANDING_FILES: [&str; 4] = ["Cargo.toml", "rust/Cargo.toml", "rust-toolchain", "rust-toolchain.toml"];
+/// How many files of source trees are kept, each at most SCRIPT_LIMIT bytes.
+const SOURCE_FILES_KEPT: usize = 256;
+
+/// What a tree holds at a path. The tree's id names it for good, so a read one is kept (`source_file`).
+#[derive(Clone)]
+enum SourceFile {
+    Absent,
+    Text(std::sync::Arc<str>),
+    /// A link, a directory, or a blob past SCRIPT_LIMIT or not UTF-8.
+    Unreadable,
+}
+
+type KeptFile = ((std::path::PathBuf, String, String), SourceFile);
+static SOURCE_FILES: std::sync::Mutex<std::collections::VecDeque<KeptFile>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// `path` in `tree`: kept from an earlier read, or read now by one listing and one `cat-file --batch` for all it
+/// asks. Ok(None): git answered no such tree or not those blobs whole. That, and an error (no git, a timeout), is
+/// never kept.
+fn source_file(bare: &Path, tree: &str, path: &str, timeout: Duration) -> Result<Option<SourceFile>, &'static str> {
+    let is = |k: &KeptFile, p: &str| k.0.0 == bare && k.0.1 == tree && k.0.2 == p;
+    if let Some((_, held)) = SOURCE_FILES.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|k| is(k, path)) { return Ok(Some(held.clone())); }
+    let asked = if STANDING_FILES.contains(&path) { STANDING_FILES.to_vec() } else { vec![path] };
+    let listing = capped(source_git(bare).args(["--literal-pathspecs", "ls-tree", "-zl", tree, "--"]).args(&asked), None, timeout, 8 * 1024).map_err(|_| "failed")?;
+    if !listing.finished() { return Err("timed out"); }
+    if listing.code() != Some(0) { return Ok(None); }
+    let Ok(rows) = std::str::from_utf8(&listing.out) else { return Ok(None) };
+    let mut found: BTreeMap<&str, SourceFile> = asked.iter().map(|p| (*p, SourceFile::Absent)).collect();
+    let (mut input, mut frames) = (String::new(), Vec::new());
+    for row in rows.split_terminator('\0') {
+        let Some((head, name)) = row.split_once('\t') else { return Ok(None) };
+        let Some(slot) = found.get_mut(name) else { return Ok(None) };
+        *slot = SourceFile::Unreadable;
+        let ["100644" | "100755", "blob", oid, size] = head.split_ascii_whitespace().collect::<Vec<_>>()[..] else { continue };
+        let Ok(size) = size.parse::<usize>() else { return Ok(None) };
+        if fleetd_judge::GitOid::from_hex(oid).is_none() { return Ok(None); }
+        if size > SCRIPT_LIMIT { continue; }
+        input.push_str(oid);
+        input.push('\n');
+        frames.push((name, format!("{oid} blob {size}\n"), size));
+    }
+    if !frames.is_empty() {
+        let batch = capped(source_git(bare).args(["cat-file", "--batch"]), Some(input.as_bytes()), timeout, frames_len(&frames) + 1).map_err(|_| "failed")?;
+        if !batch.finished() { return Err("timed out"); }
+        let Some(bodies) = batch_bodies(&batch.out, frames).filter(|_| batch.ok()) else { return Ok(None) };
+        for (name, body) in bodies {
+            if let Ok(text) = std::str::from_utf8(body) { found.insert(name, SourceFile::Text(text.into())); }
+        }
+    }
+    let wanted = found.get(path).cloned();
+    let mut kept = SOURCE_FILES.lock().unwrap_or_else(|e| e.into_inner());
+    for (name, file) in found {
+        if kept.iter().any(|k| is(k, name)) { continue; }
+        if kept.len() >= SOURCE_FILES_KEPT { kept.pop_front(); }
+        kept.push_back(((bare.to_owned(), tree.to_owned(), name.to_owned()), file));
+    }
+    Ok(wanted)
 }
 
 fn source_blob_with_mode(bare: &Path, tree: &str, path: &str, timeout: Duration, strict: bool) -> Result<Option<String>, FabError> {
@@ -469,31 +544,23 @@ fn source_blob_with_mode(bare: &Path, tree: &str, path: &str, timeout: Duration,
         || path.split('/').any(|part| part.is_empty() || part == "." || part == ".." || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))) {
         return Ok(None);
     }
-    let git = || source_git(bare);
     let fail = |why: &str| FabError::new(ErrorCode::PlacementUnknown, format!("source script inspection {why} for '{path}'"));
-    let row = capped(git().args(["ls-tree", "-z", tree, "--", &format!(":(literal){path}")]), None, timeout, 1024).map_err(|_| fail("failed"))?;
-    if !row.finished() { return Err(fail("timed out")); }
-    let unreadable = || if strict { Err(fail("could not read a bounded regular blob")) } else { Ok(None) };
-    if row.code() != Some(0) { return unreadable(); }
-    if row.out.is_empty() { return Ok(None); }
-    let Some((head, _)) = std::str::from_utf8(&row.out).ok().and_then(|s| s.split_once('\t')) else { return unreadable(); };
-    let Some(oid) = head.strip_prefix("100644 blob ").or_else(|| head.strip_prefix("100755 blob ")) else { return unreadable(); };
-    if fleetd_judge::GitOid::from_hex(oid).is_none() { return unreadable(); }
-    let blob = capped(git().args(["cat-file", "blob", oid]), None, timeout, SCRIPT_LIMIT + 1).map_err(|_| fail("failed"))?;
-    if !blob.finished() { return Err(fail("timed out")); }
-    if blob.code() != Some(0) || blob.out.len() > SCRIPT_LIMIT { return unreadable(); }
-    match String::from_utf8(blob.out) {
-        Ok(text) => Ok(Some(text)),
-        Err(_) => unreadable(),
+    match source_file(bare, tree, path, timeout).map_err(fail)? {
+        Some(SourceFile::Text(text)) => Ok(Some(text.as_ref().to_owned())),
+        Some(SourceFile::Absent) => Ok(None),
+        _ if strict => Err(fail("could not read a bounded regular blob")),
+        _ => Ok(None),
     }
 }
 
 /// `--require probe=NAME`: a node holds NAME while its periodic probe, run as the job login, finds every path and program
 /// `node.capability_probes` lists for NAME. The probe measures it each pass; no inventory word stands in for it.
 pub(crate) const PROBE: &str = "probe";
-/// The setting: `{ NAME: { rw: [PATH], present: [PATH], programs: [PROGRAM] } }`. `rw`: the job login can read and write
-/// PATH (a device such as /dev/kvm, a socket); `present`: PATH exists (/run/systemd/system: systemd is PID 1);
-/// `programs`: on the job PATH (`~/.cargo/bin:~/.elan/bin:~/.local/bin` ahead of the login's).
+/// The setting: `{ NAME: { rw: [PATH], present: [PATH], programs: [PROGRAM], versions: [PROGRAM@VERSION] } }`. `rw`: the
+/// job login can read and write PATH (a device such as /dev/kvm, a socket); `present`: PATH exists (/run/systemd/system:
+/// systemd is PID 1); `programs`: on the job PATH (`~/.cargo/bin:~/.elan/bin:~/.local/bin` ahead of the login's);
+/// `versions`: PROGRAM reports exactly VERSION (scripts/package-release --needs prints the compilers a release build
+/// needs in this form, so a package job places only on a box that has those exact versions).
 pub(crate) const CAPABILITY_PROBES_SETTING: &str = "node.capability_probes";
 /// `host_fact=FACT`: a fact of the node's host that a test reading the real host needs, measured by the probe's
 /// `host_fact FACT...` line (`-` for none), printed beside the `probe` line whatever the setting names, so it is the only
@@ -567,6 +634,25 @@ const MAX_CAPABILITY_PROBES: usize = 64;
 // The tag and newline plus one space and at most 128 literal bytes per name.
 pub(crate) const PROBE_LINE_LIMIT: usize = PROBE.len() + 1 + MAX_CAPABILITY_PROBES * 129;
 
+/// `PROGRAM@VERSION` of a `versions` item: the program the login runs and the exact version it must report. A version is
+/// the token the program prints (`rustc 1.100.0 (…)` holds 1.100.0, and not 1.100), so a near version does not hold.
+fn version_pair(s: &str) -> Option<(&str, &str)> {
+    let (program, version) = s.split_once('@')?;
+    (literal(program) && literal(version) && !program.contains('/')).then_some((program, version))
+}
+
+/// $1 the program, $2 the version it must report: the first line of `--version`, else of `version` (what zig prints),
+/// holding only when $2 stands as a whole token of it. Bounded so no compiler can hold the probe.
+const VERSION_SH: &str = r#"  fab_probe_version() {
+    local V
+    V=$(timeout -k 1 5 "$1" --version 2>&1 </dev/null | head -c 256 | head -n 1)
+    case " $V " in *" $2 "*) return 0 ;; esac
+    V=$(timeout -k 1 5 "$1" version 2>&1 </dev/null | head -c 256 | head -n 1)
+    case " $V " in *" $2 "*) return 0 ;; esac
+    return 1
+  }
+"#;
+
 fn probe_path(s: &str) -> bool {
     s.starts_with('/') && s.len() <= 256 && crate::node_runner::valid_browsers_dir(s)
 }
@@ -578,34 +664,49 @@ pub(crate) fn capability_probes_sh(setting: Option<&Value>) -> Result<String, St
     let mut sh = String::from("(\n  H=\"${FABD_LOGIN_HOME:-$HOME}\"; PATH=\"$H/.cargo/bin:$H/.elan/bin:$H/.local/bin:$PATH\"; L=\n");
     let probes = match setting {
         None | Some(Value::Null) => None,
-        Some(v) => Some(v.as_object().ok_or_else(|| bad("must be an object of NAME: {rw, present, programs}"))?),
+        Some(v) => Some(v.as_object().ok_or_else(|| bad("must be an object of NAME: {rw, present, programs, versions}"))?),
     };
     if probes.is_some_and(|p| p.len() > MAX_CAPABILITY_PROBES) { return Err(bad("names at most 64 probes")); }
+    // A name's tests, then the version measure only when a name asks for one: a box that probes no version runs no extra
+    // program in its periodic probe (the probe runs on every admission).
+    let mut lines = Vec::new();
+    let mut measured_versions = false;
     for (name, spec) in probes.into_iter().flatten() {
         if !known_literal(name) { return Err(bad(&format!("name '{name}' must be a literal other than the reserved word unknown"))); }
-        let spec = spec.as_object().ok_or_else(|| bad(&format!("{name} must be an object of rw, present and programs lists")))?;
+        let spec = spec.as_object().ok_or_else(|| bad(&format!("{name} must be an object of rw, present, programs and versions lists")))?;
         let mut tests = Vec::new();
         for (key, items) in spec {
-            if !matches!(key.as_str(), "rw" | "present" | "programs") {
-                return Err(bad(&format!("{name} has unknown key '{key}' (rw, present, programs)")));
+            if !matches!(key.as_str(), "rw" | "present" | "programs" | "versions") {
+                return Err(bad(&format!("{name} has unknown key '{key}' (rw, present, programs, versions)")));
             }
             let items = items.as_array().filter(|a| a.len() <= 16).ok_or_else(|| bad(&format!("{name}.{key} must be a list of at most 16 strings")))?;
             for item in items {
                 let s = item.as_str().ok_or_else(|| bad(&format!("{name}.{key} must hold strings")))?;
                 let q = format!("'{s}'");
-                tests.push(match key.as_str() {
-                    "rw" if probe_path(s) => format!("[ -r {q} ] && [ -w {q} ]"),
-                    "present" if probe_path(s) => format!("[ -e {q} ]"),
-                    "programs" if literal(s) => format!("command -v {q} >/dev/null 2>&1"),
+                match key.as_str() {
+                    "versions" => {
+                        let Some((program, version)) = version_pair(s) else {
+                            return Err(bad(&format!("{name}.versions '{s}' must be PROGRAM@VERSION, a program name and the exact version it must report")));
+                        };
+                        measured_versions = true;
+                        tests.push(format!("fab_probe_version '{program}' '{version}'"));
+                    }
+                    "rw" if probe_path(s) => tests.push(format!("[ -r {q} ] && [ -w {q} ]")),
+                    "present" if probe_path(s) => tests.push(format!("[ -e {q} ]")),
+                    "programs" if literal(s) => tests.push(format!("command -v {q} >/dev/null 2>&1")),
                     "rw" | "present" => return Err(bad(&format!("{name}.{key} '{s}' must be an absolute plain path"))),
                     "programs" => return Err(bad(&format!("{name}.programs '{s}' must be a program name, not a path"))),
-                    _ => return Err(bad(&format!("{name} has unknown key '{key}' (rw, present, programs)"))),
-                });
+                    _ => return Err(bad(&format!("{name} has unknown key '{key}' (rw, present, programs, versions)"))),
+                }
             }
         }
         if tests.is_empty() { return Err(bad(&format!("{name} lists nothing to probe"))); }
-        sh.push_str(&format!("  if {}; then L=\"$L {name}\"; fi\n", tests.join(" && ")));
+        lines.push(format!("  if {}; then L=\"$L {name}\"; fi\n", tests.join(" && ")));
     }
+    // The measure runs a program and reads the first line it prints, bounded: a compiler that hangs or floods cannot hold
+    // the liveness probe, and a name whose program is absent reads absent.
+    if measured_versions { sh.push_str(VERSION_SH); }
+    sh.extend(lines);
     sh.push_str("  printf 'probe%s\\n' \"${L:- -}\"\n");
     sh.push_str(HOST_FACTS_SH);
     sh.push_str(LEAN_TOOLCHAINS_SH);
@@ -688,6 +789,50 @@ pub(crate) fn recorded(extra: &std::collections::BTreeMap<String, Value>) -> Vec
 #[cfg(test)]
 mod hardening_tests {
     use super::*;
+
+    /// One listing and one batch now serve every check of a tree, a second submit of it starts none, another tree gets
+    /// its own files, and a read that failed is asked again. danger: refusal: without it a job is placed by another
+    /// commit's toolchain pin, or refused for good after one failed read.
+    #[test]
+    fn a_trees_standing_files_are_read_once_and_never_for_another_tree() {
+        let dir = std::env::temp_dir().join(format!("fab-standing-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"]).args(args).current_dir(&dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-q"]);
+        let tree_with = |channel: &str| {
+            std::fs::write(dir.join("Cargo.toml"), "[workspace]\n").unwrap();
+            std::fs::write(dir.join("rust-toolchain.toml"), format!("[toolchain]\nchannel = \"{channel}\"\n")).unwrap();
+            git(&["add", "."]);
+            git(&["write-tree"])
+        };
+        let (bare, wait) = (dir.join(".git"), Duration::from_secs(60));
+        let read = |tree: &str| STANDING_FILES.map(|path| source_blob_with_mode(&bare, tree, path, wait, true).unwrap());
+        let starts = || GIT_STARTS.with(|n| n.replace(0));
+        starts();
+        let first = tree_with("1.90.0");
+        let want = |channel: &str| [Some("[workspace]\n".to_owned()), None, None, Some(format!("[toolchain]\nchannel = \"{channel}\"\n"))];
+        assert_eq!(read(&first), want("1.90.0"));
+        assert_eq!(starts(), 2, "one listing, one batch");
+        assert_eq!(read(&first), want("1.90.0"));
+        assert_eq!(starts(), 0, "a tree's files never change");
+        // A tree the store does not hold yet reads as nothing, and is asked again once it is there.
+        std::fs::write(dir.join("rust-toolchain.toml"), "[toolchain]\nchannel = \"1.91.0\"\n").unwrap();
+        git(&["add", "."]);
+        let blob = git(&["hash-object", "rust-toolchain.toml"]);
+        let second = git(&["write-tree"]);
+        let object = bare.join("objects").join(&blob[..2]).join(&blob[2..]);
+        std::fs::rename(&object, dir.join("aside")).unwrap();
+        assert!(source_blob_with_mode(&bare, &second, "rust-toolchain.toml", wait, true).is_err());
+        std::fs::rename(dir.join("aside"), &object).unwrap();
+        assert_eq!(read(&second), want("1.91.0"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn effective_unsandboxed_not_masked_by_invalid_sibling_requirement() {

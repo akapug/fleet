@@ -5,6 +5,7 @@ use fleetd_infra::fs::{open_no_follow, read_regular, replace_atomic, ReplaceOpti
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -15,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-pub const BRIDGE_CHUNK: usize = 1 << 20;
+pub const BRIDGE_CHUNK: usize = 64 << 10;
 pub const BRIDGE_UNAVAILABLE_EXIT: i32 = 75;
 pub const DOOR_BRIDGE_FLAG: &str = "--door-bridge";
 const BRIDGE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -509,6 +510,7 @@ impl GatewayDaemon {
             .stderr(Stdio::from(log_err));
         // Bind sshd lifetime to the supervisor thread so SIGKILL on fabd never orphans sshd.
         fleetd_infra::proc::configure_pdeathsig_term(&mut cmd);
+        fleetd_infra::nofile::restore_in_child(&mut cmd);
         cmd.spawn()
             .map_err(|e| FabError::internal(format!("spawn gateway sshd '{}': {e}", self.cfg.sshd_bin)))
     }
@@ -680,7 +682,11 @@ pub fn gateway_key_line(bridge_argv: &[String], bridge_socket: &str, key_id: &st
 /// Run compiled `--door-bridge <socket> <key_id>` entrypoint (`client/cmd/fabc/doorbridge.go`).
 pub fn run_door_bridge(socket_path: &Path, key_id: &str) -> i32 {
     match connect_bridge(socket_path, key_id) {
-        Ok(sock) => pump_bidirectional(io::stdin(), io::stdout(), sock).unwrap_or_else(|rc| rc),
+        // The descriptors themselves: std's own stdin and stdout hold bytes back in buffers poll(2) cannot see.
+        Ok(sock) => match (io::stdin().as_fd().try_clone_to_owned(), io::stdout().as_fd().try_clone_to_owned()) {
+            (Ok(client_in), Ok(client_out)) => pump_bidirectional(client_in, client_out, sock).unwrap_or_else(|rc| rc),
+            _ => BRIDGE_UNAVAILABLE_EXIT,
+        },
         Err((rc, msg)) => { eprintln!("{msg}"); rc }
     }
 }
@@ -722,51 +728,64 @@ fn connect_bridge_with_timeout(
     Ok(sock)
 }
 
-/// Pump bytes bidirectionally between `(client_in, client_out)` and `fabd_sock`.
-/// Client EOF half-closes the write side of `fabd_sock` so any trailing reply still reaches `client_out`.
-pub fn pump_bidirectional<R, W>(
-    mut client_in: R,
-    mut client_out: W,
-    mut fabd_sock: UnixStream,
-) -> Result<i32, i32>
-where
-    R: Read + Send + 'static,
-    W: Write,
-{
-    let mut sock_writer = fabd_sock.try_clone().map_err(|_| BRIDGE_UNAVAILABLE_EXIT)?;
-    let _uplink = thread::spawn(move || {
-        let mut buf = vec![0u8; BRIDGE_CHUNK];
-        loop {
-            match client_in.read(&mut buf) {
-                Ok(0) => {
-                    let _ = sock_writer.shutdown(Shutdown::Write);
-                    break;
-                }
-                Ok(n) => {
-                    if sock_writer.write_all(&buf[..n]).is_err() {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-    });
+/// The most one write to the client asks for: what poll(2) says a pipe takes at once (PIPE_BUF).
+const CLIENT_WRITE: usize = 4096;
 
-    let mut buf = vec![0u8; BRIDGE_CHUNK];
-    let rc = loop {
-        match fabd_sock.read(&mut buf) {
-            Ok(0) => break Ok(0),
-            Ok(n) => {
-                if client_out.write_all(&buf[..n]).is_err() {
-                    break Err(BRIDGE_UNAVAILABLE_EXIT);
+/// Pump bytes bidirectionally between `(client_in, client_out)` and `fabd_sock`, on this one thread. Client EOF
+/// half-closes the write side of `fabd_sock` so any trailing reply still reaches `client_out`; it returns 0 the
+/// moment fabd closes, whatever the client still holds open. Neither side's bytes ever wait for the other's to
+/// move.
+pub fn pump_bidirectional(client_in: OwnedFd, client_out: OwnedFd, mut fabd_sock: UnixStream) -> Result<i32, i32> {
+    let lost = |_: io::Error| BRIDGE_UNAVAILABLE_EXIT;
+    let (mut client_in, mut client_out) = (fs::File::from(client_in), fs::File::from(client_out));
+    let (stdin, stdout, sock) = (client_in.as_raw_fd(), client_out.as_raw_fd(), fabd_sock.as_raw_fd());
+    fabd_sock.set_nonblocking(true).map_err(lost)?;
+    let again = |e: &io::Error| matches!(e.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock);
+    let (mut up, mut down) = (vec![0u8; BRIDGE_CHUNK], vec![0u8; BRIDGE_CHUNK]);
+    // What each buffer holds unsent, and whether the client may still send.
+    let (mut up_left, mut down_left, mut client_open) = (0..0, 0..0, true);
+    loop {
+        let ready = fleetd_infra::wait::ready(&[
+            (client_open && up_left.is_empty()).then_some((stdin, false)),
+            (!up_left.is_empty()).then_some((sock, true)),
+            down_left.is_empty().then_some((sock, false)),
+            (!down_left.is_empty()).then_some((stdout, true)),
+        ], None).map_err(lost)?;
+        if ready[0] {
+            match client_in.read(&mut up) {
+                Ok(n) if n > 0 => up_left = 0..n,
+                Err(e) if again(&e) => {}
+                ended => {
+                    client_open = false;
+                    if ended.is_ok() { let _ = fabd_sock.shutdown(Shutdown::Write); }
                 }
-                let _ = client_out.flush();
             }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => break Err(BRIDGE_UNAVAILABLE_EXIT),
         }
-    };
-    rc
+        if ready[1] {
+            match fabd_sock.write(&up[up_left.clone()]) {
+                Ok(n) => up_left.start += n,
+                Err(e) if again(&e) => {}
+                // fabd reads no more: its answer may still come.
+                Err(_) => (up_left, client_open) = (0..0, false),
+            }
+        }
+        if ready[2] {
+            match fabd_sock.read(&mut down) {
+                Ok(0) => return Ok(0),
+                Ok(n) => down_left = 0..n,
+                Err(e) if again(&e) => {}
+                Err(e) => return Err(lost(e)),
+            }
+        }
+        if ready[3] {
+            let end = down_left.end.min(down_left.start + CLIENT_WRITE);
+            match client_out.write(&down[down_left.start..end]) {
+                Ok(n) => down_left.start += n,
+                Err(e) if again(&e) => {}
+                Err(e) => return Err(lost(e)),
+            }
+        }
+    }
 }
 
 #[cfg(test)]

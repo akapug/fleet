@@ -6,8 +6,9 @@ use crate::render::{ago_words, esc};
 use crate::settings::ConsoleSettings;
 use fleetd_chat::meld;
 use fleetd_chat::needs_act::sender_is_machine;
+use fleetd_chat::owneraway;
 use fleetd_chat::ownerread;
-use fleetd_chat::post::{dm as chat_dm, owner_react, post, reply as chat_reply, PostOptions};
+use fleetd_chat::post::{dm as chat_dm, owner_react, post, reply as chat_reply, PostOptions, Typed};
 use fleetd_chat::postop::{self, Caller, Poster};
 use fleetd_chat::readop::partial_rooms;
 use fleetd_chat::render::{ack_ids, ack_runs, cut_line, foreign_note, run_line, truthy, Index, Prefix, Row, Verifier};
@@ -16,6 +17,7 @@ use fleetd_chat::store::{dm_room, slug, ChatStore};
 use fleetd_chat::types::ChatRow;
 use fleetd_chat::wait::WakePlane;
 use fleetd_infra::fs::{open_no_follow, read_regular, HeldDirectory, ReplaceOptions};
+use fleetd_infra::ownerwords::{Sender, SentFrom};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
@@ -28,6 +30,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const DM_PREFIX: &str = "dm-";
+const CONSOLE_DOOR: &str = "web";
 /// Bytes held right before `covered` to prove same-inode growth is an append rather than an in-place overwrite.
 const PROOF_BYTES: usize = 64;
 /// Same cap as `fleetd_chat::ownerread::MARK_MAX_BYTES`.
@@ -170,6 +173,66 @@ fn err_json(status: u16, why: impl std::fmt::Display) -> (u16, Value) {
 
 fn web_opts() -> PostOptions {
     PostOptions { origin: Some("web".into()), ..Default::default() }
+}
+
+const LIFT_VERB: &str = "/back";
+/// The fleet notice's file, the same one the away card writes (`DecisionStore::write_notice`).
+const NOTICE_FILE: &str = "owner-notice";
+
+/// `away.prompt_verbs`, the shipped words, read through the catalog's own default: the engine refuses `value` for a key
+/// this crate's catalog does not carry, so a missing row would answer none and turn the door off.
+fn prompt_verbs(settings: &ChatSettings) -> Vec<String> {
+    let shipped = fleetd_store::settings::catalog::Catalog::shipped_fleet_arc()
+        .default_of("away.prompt_verbs")
+        .map(fleetd_store::settings::val::to_serde)
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default();
+    settings.foreign("away.prompt_verbs")
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or(shipped)
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The one away writer, the same one the away card and the pane's prompt door use: `owneraway::declare` publishes and
+/// `owneraway::lift` lifts, so what a console chat reads back is the flag every other reader reads. Words after the word are
+/// the fleet notice, as a pane's `/away <message>` writes it, capped at `away.notice_max` and folded onto one line.
+fn posture_by_word(chat_dir: &Path, owner: &str, word: &str, rest: &str) -> Result<String, String> {
+    if word == LIFT_VERB {
+        return Ok(if owneraway::lift(chat_dir)? { "Welcome back." } else { "You were not marked away." }.to_owned());
+    }
+    let notice = rest.trim();
+    if !notice.is_empty() {
+        let max = fleetd_store::settings::catalog::Catalog::shipped_fleet_arc()
+            .default_of("away.notice_max")
+            .and_then(|v| fleetd_store::settings::val::to_serde(v).as_u64())
+            .unwrap_or(240) as usize;
+        let text: String = notice.chars().take(max).collect();
+        let rec = json!({"v": 1, "text": text, "by": owner, "door": "web", "ts": now_s()});
+        let mut bytes = serde_json::to_vec(&rec).map_err(|e| format!("encode notice: {e}"))?;
+        bytes.push(b'\n');
+        fleetd_infra::fs::replace_atomic(&owneraway::private_parent(chat_dir)?.join(NOTICE_FILE), &bytes, fleetd_infra::fs::ReplaceOptions { mode: 0o600 })
+            .map_err(|e| format!("could not write notice: {e}"))?;
+    }
+    match owneraway::declare(chat_dir, owner, &format!("{}console", owneraway::PROMPT_DOOR_PREFIX))? {
+        owneraway::Declared::Published => Ok("You are marked away. No agent is told or woken: say it to the one that should know.".to_owned()),
+        owneraway::Declared::Standing(_) => Ok("You were already marked away.".to_owned()),
+    }
+}
+
+/// `answer` with what he is told beside it; none when there is nothing to tell.
+fn noted(mut answer: Value, note: String) -> Value {
+    if !note.is_empty() {
+        answer["note"] = json!(note);
+    }
+    answer
+}
+
+/// `opts` with what the record of his words keeps of the message; an approved window (None) keeps nothing.
+fn typed_opts(opts: &PostOptions, to: Option<&str>, from: Option<Sender>) -> PostOptions {
+    PostOptions { typed: from.map(|from| Typed { to: to.map(str::to_owned), from }), ..opts.clone() }
 }
 
 fn set_proof(summary: &mut RoomSummary, covered: u64, tail: &[u8]) {
@@ -746,7 +809,6 @@ pub struct ChatPage {
     store: ChatStore,
     settings: ChatSettings,
     rows: RoomRows,
-    scoreboard: OnceLock<Arc<dyn Fn() -> Value + Send + Sync>>,
     briefing: OnceLock<Arc<dyn Fn() -> crate::voice_front::LiveBriefing + Send + Sync>>,
     voice_front: Arc<crate::voice_front::VoiceFront>,
     /// Disambiguates voice turn captures written inside the same clock tick.
@@ -845,7 +907,6 @@ impl ChatPage {
             store: ChatStore::new(chat_dir, state_root).with_settings_root(settings_root),
             settings: ChatSettings::new(settings_root),
             rows: RoomRows::default(),
-            scoreboard: OnceLock::new(),
             briefing: OnceLock::new(),
             voice_front: Arc::new(crate::voice_front::VoiceFront::new(
                 chat_dir.to_path_buf(),
@@ -863,13 +924,6 @@ impl ChatPage {
         fleetd_chat::activity::refresh(&self.store.chat_dir, &self.store.settings(), &cache)
     }
 
-    /// Bind the live scoreboard reader (the served console's release-gate card) for the fast voice front digest.
-    pub fn bind_scoreboard(&self, reader: Arc<dyn Fn() -> Value + Send + Sync>) {
-        if self.scoreboard.set(reader).is_err() {
-            // First binding wins (matching ConsoleDuty::bind_boards).
-        }
-    }
-
     /// Bind the live operational briefing reader (stack, land-flow, capacity load, open directives,
     /// top P0 tasks) for the fast voice front.
     pub fn bind_briefing(&self, reader: Arc<dyn Fn() -> crate::voice_front::LiveBriefing + Send + Sync>) {
@@ -878,13 +932,9 @@ impl ChatPage {
         }
     }
 
-    /// Build a bounded live status digest from the scoreboard, `loop.md` NOW, and cached room summaries.
+    /// Build a bounded live status digest from `loop.md` NOW and cached room summaries.
     fn voice_front_digest(&self, cfg: &crate::voice_front::FrontConfig) -> crate::voice_front::LiveDigest {
-        let scoreboard = self
-            .scoreboard
-            .get()
-            .map(|read| crate::voice_front::summarize_scoreboard(&read()))
-            .unwrap_or_default();
+        let scoreboard = String::new();
         let loop_now = crate::voice_front::extract_loop_now(Path::new(&cfg.loop_md));
         let (roster, _) = fleetd_chat::roster::roster_checked(&self.store);
         let roster_seats: HashSet<String> = roster.keys().map(|k| k.to_lowercase()).collect();
@@ -1281,6 +1331,12 @@ impl ChatPage {
 
     pub fn controls(&self, data: &mut Map<String, Value>, cs: &ConsoleSettings) {
         let me = self.owner_name();
+        // Which device each message of his came from, for him alone: one he did not send stands out to him.
+        if let Some(room) = data.get_mut("room").filter(|r| r.is_object()) {
+            let ids: Vec<&str> = room["ids"].as_array().into_iter().flatten().map(|id| id.as_str().unwrap_or("")).collect();
+            let from = fleetd_chat::ownerproof::sent_from(&self.settings, &ids);
+            room["sent_from"] = json!(from);
+        }
         let (roster, failed) = fleetd_chat::roster::roster_checked(&self.store);
         let mut names: Vec<String> = roster.keys().filter(|n| **n != me).cloned().collect();
         let vf_cfg = self.voice_front.config();
@@ -1296,23 +1352,19 @@ impl ChatPage {
         if let Some(room) = data.get_mut("room").filter(|r| truthy(r.get("dm"))) {
             let lane = room["name"].as_str().unwrap_or("").to_owned();
             room["seat"] = json!(names.iter().find(|n| dm_room(n) == lane));
-            if room["seat"].is_string() && cs.write_routes.contains("/api/owner/dm") {
+            if room["seat"].is_string() && cs.write_routes.contains("/api/owner/dm") && self.voice_off().is_none() {
                 let on = |k: &str, d: bool| self.settings.foreign(k).and_then(|v| v.as_bool()).unwrap_or(d);
                 let mode = self.settings.foreign("console.voice_tts");
-                let tts = if cs.write_routes.contains("/api/owner/voice/tts")
-                    && mode.as_ref().and_then(Value::as_str) == Some("kokoro")
-                {
-                    "kokoro"
-                } else {
-                    "browser"
+                let tts = match mode.as_ref().and_then(Value::as_str) {
+                    Some("none") => "none",
+                    Some("kokoro") if cs.write_routes.contains("/api/owner/voice/tts") => "kokoro",
+                    _ => "browser",
                 };
                 let stt_mode = self.settings.foreign("console.voice_stt");
-                let stt = if cs.write_routes.contains("/api/owner/voice/stt")
-                    && stt_mode.as_ref().and_then(Value::as_str) == Some("parakeet")
-                {
-                    "parakeet"
-                } else {
-                    "browser"
+                let stt = match stt_mode.as_ref().and_then(Value::as_str) {
+                    Some("none") => "none",
+                    Some("parakeet") if cs.write_routes.contains("/api/owner/voice/stt") => "parakeet",
+                    _ => "browser",
                 };
                 voice = json!({"browser_speech": on("console.voice_browser_speech", false),
                                "auto_send": on("console.voice_auto_send", true),
@@ -1325,6 +1377,9 @@ impl ChatPage {
                     && self.voice_eot_url().is_some()
                 {
                     voice["eot"] = json!(true);
+                }
+                if let Some(db) = self.settings.foreign("console.voice_tts_loudness_db").and_then(|v| v.as_f64()) {
+                    voice["tts_loudness_db"] = json!(db.clamp(-40.0, -6.0));
                 }
                 for (key, out, min, max) in [
                     ("console.voice_stt_redemption_ms", "stt_redemption_ms", 0, VOICE_STT_MAX_TIMING_MS),
@@ -1372,34 +1427,86 @@ impl ChatPage {
         fields.insert("text".into(), json!(format!("[{mark}] {text}")));
         let opts = PostOptions { origin: Some(fleetd_chat::needs_act::WINDOW_ORIGIN.into()), ..Default::default() };
         match path {
-            "/api/owner/chat" => self.post_with(fields, &opts),
-            "/api/owner/reply" => self.reply_with(fields, &opts),
-            "/api/owner/dm" => self.dm_with(fields, &opts),
+            "/api/owner/chat" => self.post_with(fields, &opts, None),
+            "/api/owner/reply" => self.reply_with(fields, &opts, None),
+            "/api/owner/dm" => self.dm_with(fields, &opts, None),
             _ => err_json(403, "Not a chat message"),
         }
     }
 
     /// POST /api/owner/chat: his post in a room, as his (his name, origin \`web\`). -> (status, answer).
-    pub fn post(&self, payload: &Map<String, Value>) -> (u16, Value) {
-        self.post_with(payload, &web_opts())
+    pub fn post(&self, payload: &Map<String, Value>, from: impl Into<Sender>) -> (u16, Value) {
+        self.post_with(payload, &web_opts(), Some(from.into()))
     }
 
-    /// Keep what he typed as the record keeps his prompts, so a seat that quotes it can be read as proven. Only his signed-in
-    /// session (origin `web`) proves him: an approved window sends chat and supplies no owner authorization
-    /// (`needs_act::WINDOW_ORIGIN`). The message is out already, so a record that does not write is said, never a failed send.
-    fn keep_typed(&self, row: &ChatRow, room: &str, text: &str, to: Option<&str>, opts: &PostOptions) -> String {
-        if opts.origin != web_opts().origin {
-            return String::new();
+    /// Keep what he typed as the record keeps his prompts, with where it was sent from: a device of his proves him, the hub's
+    /// own address is kept and proves nothing (`ownerwords::attributed`). None is an approved window, which sends chat and supplies no owner
+    /// authorization (`needs_act::WINDOW_ORIGIN`). The post kept it before its row ([`typed_opts`]) and this finds it there; the
+    /// message is out already, so a record that does not write is said, never a failed send.
+    /// -> the answer's note, which the page shows ([`noted`]): why the message does not count as his typed word, or "".
+    fn keep_typed(&self, row: &ChatRow, room: &str, text: &str, typed: Option<&Typed>) -> String {
+        let Some(typed) = typed else { return String::new() };
+        let kept = match fleetd_chat::ownerproof::keep_typed(&self.store, &self.settings, row, room, text, typed) {
+            Ok(_) => String::new(),
+            Err(e) => format!("It was not kept in the record of your words ({e}), so a seat quoting it can't prove it."),
+        };
+        match typed.from.from {
+            SentFrom::Device => kept,
+            SentFrom::Hub => "It does not count as your typed word: this is the hub's own address, where no device is known. Send it from your own phone or laptop, signed in.".into(),
         }
-        match fleetd_chat::ownerproof::keep_typed(&self.store, &self.settings, row, room, text, to) {
+    }
+
+    /// The words are `away.prompt_verbs` as that setting spells them (shipped `/away`, `/afk`, `/back`); a word matches as
+    /// a WHOLE token of the message, so `/awayx` is not `/away`, and a word inside a code span is text he quoted rather
+    /// than his word (`owneraway::verb_of` over `address::strip_code_spans`, the reading the door already uses for an
+    /// addressee). A word that declares sets the flag through the one keeper, under the door the console's own away card
+    /// writes (`web`), so the card reads the same state a typed one does.
+    ///
+    /// -> a note when the flag could not be moved, or "". The message is out already, so a refusal is said, never a failed
+    /// send (the rule [`ChatPage::keep_typed`] already follows for the record).
+    fn posture_of(&self, text: &str, typed: Option<&Typed>) -> String {
+        if typed.is_none_or(|typed| typed.from.from != SentFrom::Device) { return String::new(); }
+        let verbs = self.posture_verbs();
+        let word = owneraway::verb_of(&fleetd_chat::address::strip_code_spans(text), &verbs);
+        let moved = match word.as_deref() {
+            Some(owneraway::LIFT_VERB) => owneraway::lift(&self.store.chat_dir).map(|_| ()),
+            // A word that declares wins inside this message; a message of his naming no word of his ends what came before.
+            Some(_) => owneraway::declare(&self.store.chat_dir, &self.owner_name(), CONSOLE_DOOR).map(|_| ()),
+            None => owneraway::lift(&self.store.chat_dir).map(|_| ()),
+        };
+        match moved {
             Ok(()) => String::new(),
-            Err(e) => format!(" It was not kept in the record of your words ({e}), so a seat quoting it can't prove it."),
+            Err(why) => format!(" Your away posture was not moved ({why})."),
         }
     }
 
-    fn post_with(&self, payload: &Map<String, Value>, opts: &PostOptions) -> (u16, Value) {
+    /// `away.prompt_verbs` as that setting spells them (shipped `/away`, `/afk`, `/back`). A key no catalog carries is read
+    /// through `foreign`, not `value`: `value` panics on a key its own catalog does not define, and this key belongs to
+    /// the hooks' away door, which `decisions.rs` also reads this way. A setting that does not read leaves the shipped
+    /// words, never an empty door.
+    fn posture_verbs(&self) -> Vec<String> {
+        match self.settings.foreign(owneraway::PROMPT_VERBS_KEY).and_then(|v| v.as_array().cloned()) {
+            Some(items) if !items.is_empty() => items.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect(),
+            _ => owneraway::PROMPT_VERBS.iter().map(|s| (*s).to_owned()).collect(),
+        }
+    }
+
+    fn post_with(&self, payload: &Map<String, Value>, opts: &PostOptions, from: Option<Sender>) -> (u16, Value) {
         let room = match self.room_of(payload) { Ok(r) => r, Err(why) => return err_json(400, why) };
         let Some(text) = trimmed_str(payload, "text") else { return err_json(400, "text is required"); };
+        // The words he opens a pane prompt with (`away.prompt_verbs`) do here what they do in a pane: /away and /afk stand the
+        // away flag, /back lifts it, and the word is his posture, not a chat row. Only a device of his does it — never the hub's
+        // own address — the same bar his typed word counts under, and a word counts as the whole first token.
+        if matches!(from, Some(Sender { from: SentFrom::Device, .. })) {
+            let (word, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+            let verbs = prompt_verbs(&self.settings);
+            if verbs.iter().any(|v| v == word) {
+                return match posture_by_word(self.chat_dir(), &self.owner_name(), word, rest) {
+                    Ok(said) => (200, json!({"ok": true, "said": said, "room": room})),
+                    Err(why) => err_json(503, format!("the posture was not written: {why}")),
+                };
+            }
+        }
         // The idle beacon requires an address, even for owner messages. Name just the
         // room's lead (or stand-in), never an unrelated fallback or the whole room.
         let mut said = format!("Posted in {room}.");
@@ -1418,27 +1525,30 @@ impl ChatPage {
                 text
             }
         } else { text };
-        match post(&self.store, &room, &self.owner_name(), text, opts) {
+        let opts = typed_opts(opts, None, from);
+        match post(&self.store, &room, &self.owner_name(), text, &opts) {
             Ok(row) => {
-                said.push_str(&self.keep_typed(&row, &room, typed, None, opts));
-                (200, json!({"ok": true, "said": said, "room": room, "id": row.id}))
+                let note = self.keep_typed(&row, &room, typed, opts.typed.as_ref());
+                let note = format!("{note}{}", self.posture_of(typed, opts.typed.as_ref()));
+                (200, noted(json!({"ok": true, "said": said, "room": room, "id": row.id}), note))
             }
             Err(e) => err_json(503, format!("the post was not written: {e}")),
         }
     }
 
     /// POST /api/owner/chat/open: open a room by writing its first owner row in-process. -> (status, answer).
-    pub fn open(&self, payload: &Map<String, Value>) -> (u16, Value) {
+    pub fn open(&self, payload: &Map<String, Value>, from: impl Into<Sender>) -> (u16, Value) {
         let raw = trimmed_field(payload, "room");
         if let Err(why) = postop::validate_room_name(&raw) { return err_json(400, why); }
         let room = raw.strip_prefix('#').unwrap_or(&raw).to_string();
         if room.starts_with(DM_PREFIX) { return err_json(400, "a dm-* lane is opened by writing to its seat, never as a room"); }
         let Some(text) = trimmed_str(payload, "text") else { return err_json(400, "text is required"); };
-        let opts = web_opts();
+        let opts = typed_opts(&web_opts(), None, Some(from.into()));
         match post(&self.store, &room, &self.owner_name(), text, &opts) {
             Ok(row) => {
-                let unkept = self.keep_typed(&row, &room, text, None, &opts);
-                (200, json!({"ok": true, "said": format!("Opened {room}.{unkept}"), "room": room, "id": row.id}))
+                let note = self.keep_typed(&row, &room, text, opts.typed.as_ref());
+                let note = format!("{note}{}", self.posture_of(text, opts.typed.as_ref()));
+                (200, noted(json!({"ok": true, "said": format!("Opened {room}."), "room": room, "id": row.id}), note))
             }
             Err(e) => err_json(503, format!("the post was not written: {e}")),
         }
@@ -1513,20 +1623,22 @@ impl ChatPage {
         }
     }
 
-    pub fn reply(&self, payload: &Map<String, Value>) -> (u16, Value) {
-        self.reply_with(payload, &web_opts())
+    pub fn reply(&self, payload: &Map<String, Value>, from: impl Into<Sender>) -> (u16, Value) {
+        self.reply_with(payload, &web_opts(), Some(from.into()))
     }
 
-    fn reply_with(&self, payload: &Map<String, Value>, opts: &PostOptions) -> (u16, Value) {
+    fn reply_with(&self, payload: &Map<String, Value>, opts: &PostOptions, from: Option<Sender>) -> (u16, Value) {
         let room = match self.room_of(payload) { Ok(r) => r, Err(why) => return err_json(400, why) };
         let to = trimmed_field(payload, "to");
         let (false, Some(text)) = (to.is_empty(), trimmed_str(payload, "text")) else {
             return err_json(400, "to and text are required");
         };
-        match chat_reply(&self.store, &room, &self.owner_name(), &to, text, opts) {
+        let opts = typed_opts(opts, None, from);
+        match chat_reply(&self.store, &room, &self.owner_name(), &to, text, &opts) {
             Ok(row) => {
-                let unkept = self.keep_typed(&row, &room, text, None, opts);
-                (200, json!({"ok": true, "said": format!("Replied in {room}.{unkept}"), "room": room, "id": row.id}))
+                let note = self.keep_typed(&row, &room, text, opts.typed.as_ref());
+                let note = format!("{note}{}", self.posture_of(text, opts.typed.as_ref()));
+                (200, noted(json!({"ok": true, "said": format!("Replied in {room}."), "room": room, "id": row.id}), note))
             }
             Err(e) => err_json(400, e),
         }
@@ -1562,11 +1674,11 @@ impl ChatPage {
         }
     }
 
-    pub fn dm(&self, payload: &Map<String, Value>) -> (u16, Value) {
-        self.dm_with(payload, &web_opts())
+    pub fn dm(&self, payload: &Map<String, Value>, from: impl Into<Sender>) -> (u16, Value) {
+        self.dm_with(payload, &web_opts(), Some(from.into()))
     }
 
-    fn dm_with(&self, payload: &Map<String, Value>, opts: &PostOptions) -> (u16, Value) {
+    fn dm_with(&self, payload: &Map<String, Value>, opts: &PostOptions, from: Option<Sender>) -> (u16, Value) {
         let seat = trimmed_field(payload, "seat");
         if !valid_seat(&seat) { return err_json(400, "seat is a seat's name"); }
         let Some(text) = trimmed_str(payload, "text") else { return err_json(400, "text is required"); };
@@ -1585,17 +1697,19 @@ impl ChatPage {
             seat
         };
         let owner = self.owner_name();
-        match chat_dm(&self.store, &target_seat, &owner, text, opts) {
+        let opts = typed_opts(opts, Some(&target_seat), from);
+        match chat_dm(&self.store, &target_seat, &owner, text, &opts) {
             Ok((room, row)) => {
                 // The one record of a voice turn too: the front's forward (`voice_front`) is its own row and keeps nothing.
-                let unkept = self.keep_typed(&row, &room, text, Some(&target_seat), opts);
+                let note = self.keep_typed(&row, &room, text, opts.typed.as_ref());
+                let note = format!("{note}{}", self.posture_of(text, opts.typed.as_ref()));
                 if is_voice_front {
                     let mut digest = self.voice_front_digest(&vf_cfg);
                     digest.dm_history = self.voice_front_dm_history(&vf_cfg, &owner, row.id.as_deref());
                     digest.ask_id = row.id.clone().unwrap_or_default();
                     self.voice_front.dispatch_turn(owner, text.to_owned(), digest, vf_cfg);
                 }
-                let mut answer = json!({"ok": true, "said": format!("Sent to {target_seat}.{unkept}"), "id": row.id});
+                let mut answer = noted(json!({"ok": true, "said": format!("Sent to {target_seat}."), "id": row.id}), note);
                 if truthy(payload.get("open")) { answer["room"] = json!(room); }
                 (200, answer)
             }
@@ -1603,8 +1717,19 @@ impl ChatPage {
         }
     }
 
+    /// What every `/api/owner/voice/*` route answers when both engines are "none".
+    fn voice_off(&self) -> Option<(u16, Value)> {
+        let none = |k: &str| self.settings.foreign(k).as_ref().and_then(Value::as_str) == Some("none");
+        (none("console.voice_tts") && none("console.voice_stt")).then(|| {
+            (503, json!({"error": "Voice is off: console.voice_tts and console.voice_stt are both none."}))
+        })
+    }
+
     pub fn voice_tts(&self, fields: &Map<String, Value>) -> VoiceTts {
         let json = |status: u16, body: Value| VoiceTts::Json(status, body);
+        if let Some((status, body)) = self.voice_off() {
+            return json(status, body);
+        }
         let Some(text) = trimmed_str(fields, "text") else {
             return json(400, json!({"error": "text is required"}));
         };
@@ -1695,6 +1820,9 @@ impl ChatPage {
 
     pub fn voice_stt(&self, audio: &[u8], content_type: &str, turn: Option<&VoiceTurnMeta>) -> (u16, Value) {
         let json = |status: u16, body: Value| (status, body);
+        if let Some(off) = self.voice_off() {
+            return off;
+        }
         if audio.is_empty() {
             return json(400, json!({"error": "an audio body is required"}));
         }
@@ -1792,6 +1920,9 @@ impl ChatPage {
     }
 
     pub fn voice_eot(&self, audio: &[u8], content_type: &str) -> (u16, Value) {
+        if let Some(off) = self.voice_off() {
+            return off;
+        }
         if audio.is_empty() {
             return (400, json!({"error": "an audio body is required"}));
         }
@@ -1997,7 +2128,7 @@ fn automatic(row: &Row) -> bool {
 }
 
 /// One row of an opened room, as `room_view`'s parallel lists hold it.
-struct Msg<'a> { line: &'a str, ts: &'a Value, id: Option<&'a str>, foreign: bool, reply_to: Option<&'a str>, reacts: &'a Value, reactors: &'a Value, owner_names: &'a [String], quote: &'a Value, kind: &'a str, cut: bool, full: bool, most: usize, faces: Option<&'a Map<String, Value>>, same: bool, tone: Option<usize> }
+struct Msg<'a> { line: &'a str, ts: &'a Value, id: Option<&'a str>, foreign: bool, reply_to: Option<&'a str>, reacts: &'a Value, reactors: &'a Value, owner_names: &'a [String], quote: &'a Value, kind: &'a str, cut: bool, full: bool, most: usize, faces: Option<&'a Map<String, Value>>, same: bool, tone: Option<usize>, sent_from: Option<&'a str> }
 
 /// More than this and a message is drawn shortened, with a link that opens it in place: twelve lines on a wide page.
 const LONG_CHARS: usize = 1_100;
@@ -2016,6 +2147,9 @@ impl Msg<'_> {
         let Some((_, stamp, who, text)) = split_line(self.line) else {
             return format!(r#"<article class="{foreign}{}"><div class="txt">{}{badge}</div></article>"#, self.kind, esc(self.line));
         };
+        // The proof beside his name is for agents that read the row; his own page shows his words.
+        let text = (self.kind == "mine").then(|| text.strip_prefix(fleetd_chat::names::TYPED_MARK)?.split_once(')')).flatten()
+            .map_or(text, |(_, words)| words.strip_prefix(':').unwrap_or(words).trim_start());
         let when = self.ts.as_str().map_or_else(|| esc(stamp), |t| format!(r#"<time datetime="{}">{}</time>"#, esc(t), esc(stamp)));
         let (mut text, mut tags, mut quote) = (text, String::new(), String::new());
         if let (Some(from), Some(said)) = (self.quote[0].as_str(), self.quote[1].as_str()) {
@@ -2032,6 +2166,7 @@ impl Msg<'_> {
             text = &words;
             tags = format!(r#" <span class="pill">{}</span>"#, fleetd_chat::owner_cards::WINDOW_DOOR);
         }
+        if let Some(device) = self.sent_from { tags.push_str(&format!(" <small>from {}</small>", esc(device))); }
         // What the reader's check said of the row stands at its end. It is taken off first, so shortening a long message can
         // never cut away the mark that says its signature is bad.
         while let Some((rest, note)) = text.strip_suffix(']').and_then(|t| t.rsplit_once(" [")) {
@@ -2266,7 +2401,7 @@ fn rows_html(room: &Value, total: u64, tones: &HashMap<&str, usize>) -> String {
             tone: tones.get(who).copied(),
             line: line.as_str().unwrap_or(""), ts: at("ts", i), id: at("ids", i).as_str(), foreign: truthy(Some(at("foreign", i))),
             reply_to: at("reply_to", i).as_str(), reacts: at("reacts", i), reactors: at("reactors", i), owner_names: &owner_names, quote: at("quotes", i), kind: at("kinds", i).as_str().unwrap_or(""), cut: truthy(Some(at("cut", i))),
-            full: truthy(room.get("full")), most: most[i], faces,
+            full: truthy(room.get("full")), most: most[i], faces, sent_from: at("sent_from", i).as_str(),
         };
         if msg.kind == "auto" {
             auto.push((who, msg.html()));
@@ -2689,7 +2824,7 @@ mod room_rows_cap_tests {
         assert_eq!(code, 200, "{answer}");
         assert!(!dir.0.join(".state/owner-words.jsonl").exists(), "a window's words are no proof of his");
         fields.insert("text".into(), json!("land it tomorrow"));
-        assert_eq!(page.dm(&fields).0, 200);
+        assert_eq!(page.dm(&fields, SentFrom::Device).0, 200);
         assert!(std::fs::read_to_string(dir.0.join(".state/owner-words.jsonl")).unwrap().contains("land it tomorrow"));
     }
 

@@ -45,19 +45,9 @@ impl MachineTell {
         told(fleetd_chat::post::machine_row(&self.store, room, self.sender, text, seed.as_ref(), key))
     }
 
-    fn post_room_ambient(&self, room: &str, text: &str, key: Option<&str>) -> Result<(), String> {
-        let seed = fleetd_chat::agreement::load_machine_seed(&self.store).map_err(|e| format!("the machine key does not read: {e}"))?;
-        told(fleetd_chat::post::machine_row_sealed(&self.store, room, self.sender, text, seed.as_ref(), key, None, true))
-    }
-
     fn post(&self, to: &str, text: &str, key: Option<&str>) -> Result<(), String> {
         let lane = self.store.resolve_dm_target(&dm_room(to)).map_err(|e| e.to_string())?;
         self.post_room(&lane, text, key)
-    }
-
-    fn post_ambient(&self, to: &str, text: &str, key: Option<&str>) -> Result<(), String> {
-        let lane = self.store.resolve_dm_target(&dm_room(to)).map_err(|e| e.to_string())?;
-        self.post_room_ambient(&lane, text, key)
     }
 }
 
@@ -357,13 +347,6 @@ pub fn bones(chat_dir: &Path, state_root: &Path) -> fleetd_bones::bnw::Tell {
     Arc::new(move |to: &str, text: &str, key: &str| door.post(to, text, Some(key)))
 }
 
-/// Duty 5's quiet (record-only, non-waking) DM door over the same store, from the `bones` sender:
-/// writes the keyed machine row with `ambient: true` so it is recorded without waking the recipient.
-pub fn bones_quiet(chat_dir: &Path, state_root: &Path) -> fleetd_bones::bnw::Tell {
-    let door = MachineTell { store: ChatStore::new(chat_dir, state_root), sender: BONES };
-    Arc::new(move |to: &str, text: &str, key: &str| door.post_ambient(to, text, Some(key)))
-}
-
 pub fn bones_room(chat_dir: &Path, state_root: &Path) -> fleetd_seats::duty::RoomNotice {
     let door = MachineTell { store: ChatStore::new(chat_dir, state_root), sender: BONES };
     Arc::new(move |room: &str, text: &str, key: &str| door.post_room(room, text, Some(key)))
@@ -480,36 +463,30 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    /// Driven through the recovery digest over a real store: the duty already told is told, the next one still goes
-    /// out, and a store that takes no row is still a failure. The store itself goes on refusing other words under a
-    /// written key.
+    /// Driven through the bones DM door over a real store: the duty already told is told, the next one still goes out,
+    /// and a store that takes no row is still a failure. The store itself goes on refusing other words under a written
+    /// key.
     #[test]
     fn a_key_already_said_with_other_words_is_told_and_the_next_still_goes_out() {
-        use fleetd_actuators::obligation_digest::{tick, RecoveryReader};
         use fleetd_chat::store::{dm_room, ChatStore};
         let root = std::env::temp_dir().join(format!("g5-landtell-reused-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let (chat, state) = (root.join("chat"), root.join("state"));
         std::fs::create_dir_all(&chat).unwrap();
         std::fs::create_dir_all(&state).unwrap();
-        let duties = |whys: &[(&str, &str)]| -> RecoveryReader {
-            let rows: Vec<_> = whys.iter().map(|(id, why)| serde_json::json!({"id": id, "owner": "seat-a", "why": why, "deadline": 1.0, "state": "breached"})).collect();
-            std::sync::Arc::new(move || Ok(rows.clone()))
-        };
         let tell = super::bones(&chat, &state);
-        // Each pass starts with an empty memory, as after a restart.
-        let pass = |whys: &[(&str, &str)]| tick(&duties(whys), &tell, &mut Default::default(), std::time::SystemTime::now(), 8);
-        assert_eq!(pass(&[("one", "P1, no first commit")]), Ok(1));
-        assert_eq!(pass(&[("one", "P2, no first commit"), ("two", "late")]), Ok(2));
+        assert_eq!(tell("seat-a", "P1, no first commit", "bones/one"), Ok(()));
+        assert_eq!(tell("seat-a", "P2, no first commit", "bones/one"), Ok(()));
+        assert_eq!(tell("seat-a", "late", "bones/two"), Ok(()));
         let store = ChatStore::new(&chat, &state);
         let said: Vec<_> = fleetd_chat::read::read_room_all(&store, &dm_room("seat-a")).unwrap().into_iter().map(|r| r.text).collect();
         assert_eq!(said.len(), 2, "{said:?}");
         assert!(format!("{said:?}").contains("P1") && !format!("{said:?}").contains("P2"), "the first words stand: {said:?}");
-        let other = fleetd_chat::post::machine_row(&store, &dm_room("seat-a"), super::BONES, "other words", None, Some("recovery/one"));
+        let other = fleetd_chat::post::machine_row(&store, &dm_room("seat-a"), super::BONES, "other words", None, Some("bones/one"));
         assert!(matches!(other, Err(fleetd_chat::error::ChatError::KeyReused(_))), "{other:?}");
         std::fs::remove_dir_all(&chat).unwrap();
         std::fs::write(&chat, "not a directory").unwrap();
-        pass(&[("three", "late")]).expect_err("a store that takes no row told nobody");
+        tell("seat-a", "late", "bones/three").expect_err("a store that takes no row told nobody");
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -86,7 +86,9 @@ pub fn normalize_remote(url: &str) -> String {
         if let Some(rest) = u.strip_prefix(scheme) { u = rest.to_string(); break; }
     }
     if let Some(host_path) = scp_remote(&u) { u = host_path; }
-    u = u.rsplit('@').next().unwrap_or("").to_string();
+    // A user name stands before the first `/`. An `@` behind it is part of the path, and the host stays.
+    let host_end = u.find('/').unwrap_or(u.len());
+    if let Some(at) = u[..host_end].rfind('@') { u.drain(..=at); }
     if u.starts_with('/') || u.starts_with('.') || u.starts_with('~') {
         u = realpath_lossy(Path::new(&expanduser(&u))).to_string_lossy().into_owned();
     }

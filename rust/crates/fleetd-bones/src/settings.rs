@@ -216,24 +216,12 @@ const SPECS: &[Spec] = &[
     Spec { key: "stack.hub.births_parent_short_bar_per_s", kind: Kind::Number { default: 15.0, min: 0.0, max: 1_000_000.0 } },
     Spec { key: "stack.hub.births_parent_short_window_s", kind: Kind::Count { default: 20, min: 0, max: 86_400 } },
     Spec {
-        key: "bones.conflict.unanswered_min",
-        kind: Kind::Count {
-            default: 720,
-            min: 1,
-            max: 10_080,
-        },
-    },
-    Spec {
         key: "bones.deferred_retry_s",
         kind: Kind::Number {
             default: 60.0,
             min: 1.0,
             max: 86_400.0,
         },
-    },
-    Spec {
-        key: "bones.conflict.unbound_dir",
-        kind: Kind::File { default: "fleetd-front" },
     },
     Spec {
         key: "heal.enabled",
@@ -261,19 +249,6 @@ const SPECS: &[Spec] = &[
     Spec { key: "heal.max_open", kind: Kind::Count { default: 10, min: 0, max: 1000 } },
     Spec { key: "heal.answer_hours", kind: Kind::Number { default: 24.0, min: 0.1, max: 720.0 } },
     Spec { key: "heal.lead_seat", kind: Kind::Text { default: "" } },
-    Spec { key: "heal.log_settle_s", kind: Kind::Count { default: 120, min: 0, max: 86_400 } },
-    Spec {
-        key: "heal.drift_paths",
-        kind: Kind::Words {
-            default: &["tests/*", "gateaudits.json", "gateaudits.d/*", "fleetd/pieces.json", "fleetd/authority_keys.json", "docs/port-census.json", "*allow*", "*.md"],
-        },
-    },
-    Spec {
-        key: "heal.product_paths",
-        kind: Kind::Words {
-            default: &["fleetd/*", "fabd/*", "land/*", "client/*", "bin/*", "scripts/*", "culture/*", "entry-points/*", "export/*", "keysig.py", "routes.json"],
-        },
-    },
     Spec {
         key: "heal.guard_source_paths",
         kind: Kind::Words { default: &["*.py", "*.go", ":(exclude)tests/**", ":(exclude)staging/**", ":(exclude)*_test.go"] },
@@ -344,7 +319,7 @@ const SPECS: &[Spec] = &[
     Spec { key: "stack.hook_recent_window_s", kind: Kind::Count { default: 900, min: 60, max: 7200 } },
     Spec { key: "stack.hook_recent_min_calls", kind: Kind::Count { default: 100, min: 100, max: 100_000 } },
     // Desktop-stall receipt hub readings (`timer-wake p99`, `keystroke echo`; stack_pass/stall.rs).
-    Spec { key: "bones.goal.stall_receipt_file", kind: Kind::Text { default: "staging/desktop-stall-1108-full.json" } },
+    Spec { key: "bones.goal.stall_receipt_file", kind: Kind::Text { default: "{global}/staging/desktop-stall-1108-full.json" } },
     Spec { key: "stack.hub.stall_run_max_age_s", kind: Kind::Count { default: 604_800, min: 60, max: 31_536_000 } },
     Spec { key: "stack.hub.stall_runs_judged", kind: Kind::Count { default: 4, min: 1, max: 64 } },
     Spec { key: "stack.hub.timer_wake_p99_ms", kind: Kind::Number { default: 2.0, min: 0.1, max: 10_000.0 } },
@@ -390,6 +365,8 @@ const SPECS: &[Spec] = &[
     Spec { key: "box_weight.tool_io_weight", kind: Kind::Count { default: 1, min: 0, max: 10_000 } },
     Spec { key: "box_weight.tool_watch", kind: Kind::Bool { default: true } },
     Spec { key: "box_weight.tool_pass_s", kind: Kind::Count { default: 5, min: 1, max: 60 } },
+    Spec { key: "box_weight.tool_stall_pct", kind: Kind::Count { default: 20, min: 0, max: 100 } },
+    Spec { key: "box_weight.tool_stall_s", kind: Kind::Count { default: 300, min: 0, max: 86_400 } },
     Spec { key: "bones.afteronly.enabled", kind: Kind::Bool { default: true } },
     Spec { key: "bones.afteronly.sample_s", kind: Kind::Count { default: 60, min: 15, max: 3600 } },
     Spec { key: "bones.afteronly.page_seat", kind: Kind::Text { default: "" } },
@@ -630,10 +607,7 @@ pub struct Settings {
     pub bnw_owed_file: String,
     pub heal_enabled: bool,
     pub heal_window: Duration,
-    pub conflict_unanswered: Duration,
     pub deferred_retry: Duration,
-    /// The conflict latch's unbound watch dir, relative to the fleet global dir (`bones.conflict.unbound_dir`).
-    pub conflict_unbound_dir: String,
     pub release_flip_actions: Vec<String>,
     /// Whether the look clock's jobs run on their own thread.
     pub look_clock: bool,
@@ -699,12 +673,7 @@ impl Settings {
             bnw_owed_file: get("bones.bnw.owed_file")?.as_str().expect("checked as a file").to_owned(),
             heal_enabled: get("heal.enabled")?.as_bool().expect("checked as a bool"),
             heal_window: secs("heal.window_days")?.mul_f64(86_400.0),
-            conflict_unanswered: Duration::from_secs(count("bones.conflict.unanswered_min")? * 60),
             deferred_retry: secs("bones.deferred_retry_s")?,
-            conflict_unbound_dir: get("bones.conflict.unbound_dir")?
-                .as_str()
-                .expect("checked as a file")
-                .to_owned(),
             release_flip_actions: get("bones.release.flip_actions")?
                 .as_array()
                 .expect("checked as words")
@@ -750,6 +719,15 @@ impl Settings {
     pub fn words(&self, key: &str) -> Vec<String> {
         self.value(key).as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default()
     }
+}
+
+/// A Text key's named default, read from the SPEC rather than copied into a caller. A writer that hardcodes its own
+/// copy silently disagrees with the reader's default when the spec changes.
+pub fn default_text(key: &str) -> Option<String> {
+    SPECS.iter().find(|s| s.key == key).and_then(|s| match &s.kind {
+        Kind::Text { default } => Some((*default).to_owned()),
+        _ => None,
+    })
 }
 
 fn checked(spec: &Spec, given: Option<&Value>) -> Result<Value, String> {

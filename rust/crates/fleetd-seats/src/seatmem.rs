@@ -35,7 +35,7 @@ pub const NODES_KEY: &str = "seat.devin_resume_max_nodes";
 /// What process `pid` still holds that ending it would end: its open tool calls ([`crate::gather::open_calls`]) and the
 /// live subagents of the agy conversation `session` it holds. Err: a part that did not read, which is never none.
 pub fn held_work(duty: &SeatsDuty, pid: i64, session: &str) -> Result<Vec<String>, String> {
-    let calls = crate::gather::open_calls(duty.proc_dir(), pid).ok_or("its process tree did not list")?;
+    let calls = crate::gather::open_calls(duty.process_table().as_ref(), pid).ok_or("its process tree did not list")?;
     let mut what: Vec<String> = calls.into_iter().map(|(call, line)| format!("tool call pid {call} ({line})")).collect();
     let count = subagents(duty, pid, session)?;
     if count > 0 {
@@ -91,10 +91,14 @@ pub fn what_ends(duty: &SeatsDuty, record: &Map<String, Value>, pids: &[i32]) ->
     ends
 }
 
-/// {conversation: its running subagents} of every Devin conversation the seat's processes hold that has some, by the CLI's
-/// own store; none where the CLI never made a store. A conversation no lock proves, or a data home its record does not
-/// name, is Err: what nobody can name nobody can count, and an uncounted one ends no process.
+/// {conversation: its running subagents} of every Devin conversation the seat's processes hold that has some, by the
+/// bound `census.rs` reader (`HelperCensus::devin_sessions`), falling back to `devin_census` in crate-local unit tests.
+/// None where the CLI never made a store. A conversation no lock proves, or a data home its record does not name, is
+/// Err: what nobody can name nobody can count, and an uncounted one ends no process.
 fn devin_subagents(duty: &SeatsDuty, record: &Map<String, Value>, pids: &[i32]) -> Result<BTreeMap<String, u64>, String> {
+    if let Some(hc) = duty.helper_census() {
+        return (hc.devin_sessions)(record, pids, duty.proc_dir());
+    }
     let store = crate::devinstore::store_of(record).ok_or("its record names no Devin data home")?;
     if matches!(std::fs::symlink_metadata(&store), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
         return Ok(BTreeMap::new());

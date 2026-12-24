@@ -937,16 +937,25 @@ pub struct StoreChat {
     chat_dir: PathBuf,
     state_root: PathBuf,
     settings_root: Option<PathBuf>,
+    /// What he typed for this one press, and the signed-in device he typed it on.
+    said: Option<(fleetd_infra::ownerwords::Sender, String)>,
 }
 
 impl StoreChat {
     pub fn new(chat_dir: &Path, state_root: &Path) -> StoreChat {
-        StoreChat { chat_dir: chat_dir.to_path_buf(), state_root: state_root.to_path_buf(), settings_root: None }
+        StoreChat { chat_dir: chat_dir.to_path_buf(), state_root: state_root.to_path_buf(), settings_root: None, said: None }
     }
 
     /// Bind the estate's `_global` settings root onto the underlying `ChatStore`.
     pub fn with_settings_root(mut self, settings_root: &Path) -> StoreChat {
         self.settings_root = Some(settings_root.to_path_buf());
+        self
+    }
+
+    /// The words he typed for this press, which the row to the seat then carries with their record. Only a signed-in device of
+    /// his gives them; from anywhere else the row says what it always said.
+    pub fn with_said(mut self, from: Option<&fleetd_infra::ownerwords::Sender>, words: &str) -> StoreChat {
+        self.said = from.filter(|f| f.from == fleetd_infra::ownerwords::SentFrom::Device && !words.is_empty()).map(|f| (f.clone(), words.to_owned()));
         self
     }
 
@@ -962,6 +971,13 @@ impl StoreChat {
 impl Chat for StoreChat {
     fn dm(&self, to: &str, text: &str, sender: &str) -> Result<String, String> {
         let store = self.store();
+        if let Some((from, words)) = &self.said {
+            match crate::ownerproof::dm_with_said(&store, to, sender, text, from, words) {
+                Ok(id) => return Ok(id),
+                // A record that does not write holds nothing back: the seat is told as before, and no record is named.
+                Err(why) => eprintln!("chat: his words on a card were not kept in the record of his words: {why}"),
+            }
+        }
         let (_, row) = chat_dm(&store, to, sender, text, &PostOptions::default()).map_err(|e| e.to_string())?;
         Ok(row.id.unwrap_or_default())
     }
@@ -1942,10 +1958,9 @@ impl Cards {
         let (mut rows, mut requests, mut closed): (Vec<(&Row, bool)>, Vec<&Row>, Vec<&Row>) = (Vec::new(), Vec::new(), Vec::new());
         let mut sent: Vec<&Row> = Vec::new();
         for r in self.book.rows.values() {
+            // His own requests are in every projection: an answer he sent about a task takes its card off the count.
             if filed_by_owner(r) {
-                if chat.is_some() {
-                    requests.push(r);
-                }
+                requests.push(r);
                 continue;
             }
             if matches!(s(r, "status"), WITHDRAWN | DISMISSED) {

@@ -1073,7 +1073,11 @@ pub fn accounts(cfg: &Cfg, facts: &mut super::Facts, now: f64) -> super::adapter
     }
     for (key, native) in records.iter() {
         let homed_pool = cfg.homed_pools.contains_key(&(FAMILY.to_owned(), key.clone()));
-        if native["homed"] == false || (native["excluded"] == true && !homed_pool) {
+        // Held: an account of the pool's plan that only the owner's exclusion keeps out. It is read like the others and marked,
+        // for the pool's order walk (holds.rs); the producer keeps it out of every pool.
+        let held = native["excluded"] == true && !homed_pool && native["effective_plan"]["state"] != "excluded"
+            && native["plan"].as_str().is_some_and(|p| p.starts_with(&rule.pool_plan));
+        if !held && (native["homed"] == false || (native["excluded"] == true && !homed_pool)) {
             continue;
         }
         let mut rec = native.clone();
@@ -1233,6 +1237,9 @@ pub fn accounts(cfg: &Cfg, facts: &mut super::Facts, now: f64) -> super::adapter
                        ("assumable", json!(aged && carry.is_none())), ("quota_read_issue", live["quota_read_issue"].clone()),
                        ("drawn", if has_live { json!(live["active"] == true) } else { Value::Null })] {
             acct[k] = v;
+        }
+        if held {
+            acct["held"] = json!(true);
         }
         out.push(acct);
     }

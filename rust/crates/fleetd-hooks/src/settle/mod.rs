@@ -106,7 +106,7 @@ pub(super) const LOCK_STEP: Duration = Duration::from_millis(5);
 pub struct Settlement {
     pub call_id: String,
     pub event: Event,
-    pub payload: Map<String, Value>,
+    pub payload: crate::payload::Payload,
     /// The answer as written: its stdout, its stderr, and its exit.
     pub action: String,
     pub stderr: String,
@@ -156,10 +156,10 @@ pub fn call_id(event: Event, attempt: Option<&str>, payload: &Map<String, Value>
     }
 }
 
-pub fn settle_key(call_id: &str, payload: &Map<String, Value>) -> String {
-    match fleetd_infra::json::encode(payload) {
-        Ok(bytes) => format!("{call_id}#{}", &fleetd_infra::crypto::sha256_hex(&bytes)[..16]),
-        Err(_) => call_id.to_string(),
+pub fn settle_key(call_id: &str, payload: &crate::payload::Payload) -> String {
+    match payload.digest() {
+        Some(digest) => format!("{call_id}#{digest}"),
+        None => call_id.to_string(),
     }
 }
 
@@ -296,12 +296,19 @@ pub fn answered(env: &record::Env<'_>, s: &Settlement, delivered: bool, fold_wai
     // subagent's own record has not appeared yet, so dropping it would let the next launch in. The census's take read
     // settles it once a live record correlates with it, and the TTL covers a launch that never records.
     let kept = delivered && !s.denied && s.exit == 0 && !blocks(&s.action, s.exit);
+    let hooks_root = crate::hubcost::trap_root(env.global_dir);
     for effect in s.after.iter().filter(|e| e.op == "spawn_reservation") {
         let Some(id) = effect.args.get("id").and_then(serde_json::Value::as_str) else { continue };
         if kept {
             continue;
         }
-        let _ = crate::spawnreserve::release(env.state_root, id);
+        // chains.rs reserves and releases under ChainConfig::state_root (hubcost::trap_root(global_dir)),
+        // while env.state_root is the front's state root; release from trap_root first and also env.state_root
+        // if a caller used it directly.
+        let _ = crate::spawnreserve::release(&hooks_root, id);
+        if env.state_root != hooks_root {
+            let _ = crate::spawnreserve::release(env.state_root, id);
+        }
     }
     for effect in s.after.iter().filter(|e| e.op == crate::answer_limit::HELD && !delivered) {
         crate::answer_limit::settle(env.state_root, effect);
@@ -328,7 +335,6 @@ fn fallback_bound(env: &record::Env<'_>) -> bool {
 pub fn rung_writes(env: &record::Env<'_>, s: &Settlement, key: Option<&str>) -> Result<(), String> {
     if s.event == Event::Stop {
         stopreads::record(env, s);
-        autofold_turn_ended(env, s);
         // `edit_check.*`: the turn end runs every still-pending check for the session at once.
         crate::editcheck::settle_stop(env.global_dir, s);
         return Ok(());
@@ -372,11 +378,13 @@ pub fn rung_writes(env: &record::Env<'_>, s: &Settlement, key: Option<&str>) -> 
     // payload for the settlement key, replay, and any other consumer of the wire evidence.
     if payload.get("tool_name").and_then(Value::as_str) == Some("Bash") {
         let id = s.payload.get("tool_use_id").and_then(Value::as_str).unwrap_or_default();
-        if let Some(Value::String(cmd)) = payload.get_mut("tool_input").and_then(|v| v.get_mut("command")) {
-            if let Some(inner) = crate::hubcost::recorded_operand(env.global_dir, id, cmd) {
-                *cmd = inner;
-            } else {
-                *cmd = fleetd_chat::delivery::without_own_call(cmd).to_owned();
+        let given = s.payload.get("tool_input").and_then(|v| v.get("command")).and_then(Value::as_str);
+        let meant = given.map(|cmd| crate::hubcost::recorded_operand(env.global_dir, id, cmd)
+            .unwrap_or_else(|| fleetd_chat::delivery::without_own_call(cmd).to_owned()));
+        // Written only when it differs: a change makes the payload a copy of its own.
+        if let Some(meant) = meant.filter(|m| given != Some(m.as_str())) {
+            if let Some(cmd) = payload.get_mut("tool_input").and_then(|v| v.get_mut("command")) {
+                *cmd = Value::String(meant);
             }
         }
     }
@@ -423,53 +431,6 @@ pub(crate) fn rung_writes_prompt_observed(
         }
     }
     ticket
-}
-
-fn autofold_turn_ended(env: &record::Env<'_>, s: &Settlement) {
-    if blocks(&s.action, s.exit) || s.denied || !s.chat_name.as_deref().is_some_and(|n| !n.is_empty()) {
-        return;
-    }
-    let fold_auto = env.settings.get("compaction.fold_auto").and_then(Value::as_bool).unwrap_or(true);
-    let fold_words = env
-        .settings
-        .get("compaction.fold_seat_words")
-        .and_then(Value::as_array)
-        .is_some_and(|a| !a.is_empty());
-    if !fold_auto && !fold_words {
-        return;
-    }
-    let state_dir = env.global_dir.join(".state");
-    if std::fs::create_dir_all(&state_dir).is_err() {
-        return;
-    }
-    let gate_path = env.global_dir.join(".state/autofold-gate.json");
-    if std::fs::symlink_metadata(&gate_path).is_err() {
-        if let Ok(_held) = LockGuard::exclusive_until(
-            &state_dir.join("autofold-gate.json.lock"),
-            Instant::now() + LOCK_WAIT,
-            LOCK_STEP,
-        ) {
-            if std::fs::symlink_metadata(&gate_path).is_err() {
-                let doc = serde_json::json!({"moving": [], "stops": {}});
-                let body = format!("{}\n", pyjson::dumps_spaced(&PyJson::from(&doc)));
-                let _ = atomic_write_no_sync(&gate_path, body.as_bytes(), 0o600);
-            }
-        }
-    }
-    let fill_path = env.global_dir.join(".state/autofold-fill.json");
-    if std::fs::symlink_metadata(&fill_path).is_err() {
-        if let Ok(_held) = LockGuard::exclusive_until(
-            &state_dir.join("autofold-fill.json.lock"),
-            Instant::now() + LOCK_WAIT,
-            LOCK_STEP,
-        ) {
-            if std::fs::symlink_metadata(&fill_path).is_err() {
-                let doc = serde_json::json!({});
-                let body = format!("{}\n", pyjson::dumps_spaced(&PyJson::from(&doc)));
-                let _ = atomic_write_no_sync(&fill_path, body.as_bytes(), 0o600);
-            }
-        }
-    }
 }
 
 /// `record.session_dir`: `<global>/.state/reflex-state/<session_key>`, the key [A-Za-z0-9_-] with every other char '_',
@@ -939,6 +900,54 @@ mod session_cache_tests {
         let text = format!("{}\n", pyjson::dumps_indented(&seed, 2));
         replace_unsynced(&sd.join("counters.json"), text.as_bytes(), ReplaceOptions { mode: 0o644 }).unwrap();
         assert_eq!(py_int(read_counters(&sd.join("counters.json")).unwrap().get("passive-streak")), 77);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // danger: refusal: a refused or undelivered spawn leaks its reservation for 120s and falsely refuses the seat's next start
+    #[test]
+    fn refused_spawn_releases_reservation_under_hooks_trap_root() {
+        let dir = std::env::temp_dir().join(format!("g5-settle-reserve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let global = dir.join("global");
+        let front = dir.join("front");
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::create_dir_all(&front).unwrap();
+        let hooks_root = crate::hubcost::trap_root(&global);
+        let at = 1_800_000_000.0;
+        let payload = serde_json::json!({"session_id": "s", "tool_use_id": "devin-refused-1"})
+            .as_object()
+            .unwrap()
+            .clone();
+        let take = crate::spawnreserve::reserve(&hooks_root, 2, || Some(0), &payload, Some("dv"), 120.0, at)
+            .unwrap()
+            .expect("reservation succeeds");
+        assert_eq!(fleetd_infra::spawnreserve::takes(&hooks_root, 120.0, at).unwrap().len(), 1);
+        let settings = BTreeMap::new();
+        let env = record::Env { global_dir: &global, state_root: &front, settings: &settings, home: None };
+        let mut args = Map::new();
+        args.insert("id".into(), Value::String(take.id));
+        let settlement = Settlement {
+            call_id: "c1".into(),
+            event: Event::PreToolUse,
+            payload: payload.into(),
+            stderr: String::new(),
+            action: String::new(),
+            exit: 0,
+            denied: true,
+            at,
+            after: vec![ValidatedEffect { op: "spawn_reservation".into(), args }],
+            friction: Default::default(),
+            reads: None,
+            chat_name: None,
+            chat_dir: None,
+            canonical: None,
+            held_notes: Vec::new(),
+        };
+        answered(&env, &settlement, true, std::time::Duration::from_millis(1));
+        assert!(
+            fleetd_infra::spawnreserve::takes(&hooks_root, 120.0, at).unwrap().is_empty(),
+            "refused spawn must release its reservation under hooks trap_root, not only front state_root"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

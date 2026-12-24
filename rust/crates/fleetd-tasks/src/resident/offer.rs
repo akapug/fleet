@@ -6,6 +6,8 @@
 //!
 //! A ROW is held out ([`held_out_why`]) while the door, a stand-down, its own moved clock, a blocker, a named person or
 //! the owner holds it: it is work for no seat.
+//! A ROW whose next act or criterion waits for a date still ahead is neither offered nor started. A row that says no done
+//! criterion is offered like any other, and only fleet starts no work on it ([`Rules::not_ready_why`]: lane-fill, the mover).
 //! A SEAT is refused a row ([`Rules::refusal`]) it reviews, one that needs a strong family, and, while an order keeps its
 //! family advisory (`bones.idleseat.advisory_modes`), any row but a read-only one.
 
@@ -46,6 +48,7 @@ pub struct Rules {
     owner: String,
     owner_phrases: Vec<String>,
     ask: Option<Regex>,
+    global: Option<PathBuf>,
     records_dir: Option<PathBuf>,
     fresh_start_drain_h: f64,
 }
@@ -64,6 +67,7 @@ impl Rules {
             owner: fleetd_infra::owner_wait::owner_name(v),
             owner_phrases: list(v, super::ownerwait::PHRASES, fleetd_infra::owner_wait::DEFAULT_PHRASES)?,
             ask: ask_pattern.and_then(|p| fleetd_infra::regex::python(p).ok()),
+            global: None,
             records_dir: None,
             fresh_start_drain_h: fleetd_seats::relaunchqueue::fresh_start_drain_h(v),
         })
@@ -97,6 +101,7 @@ impl Rules {
             owner: fleetd_infra::owner_wait::owner_name(v),
             owner_phrases,
             ask,
+            global: None,
             records_dir: None,
             fresh_start_drain_h: fleetd_seats::relaunchqueue::fresh_start_drain_h(v),
         }
@@ -108,8 +113,9 @@ impl Rules {
         Self::of_values(&v, None).with_global(root)
     }
 
-    /// Bind the fleet global dir whose `fleetd-front/seats` holds queued relaunch records.
+    /// Bind the fleet global dir whose custody book holds live lane leases and `fleetd-front/seats` holds queued relaunch records.
     pub fn with_global(mut self, root: &Path) -> Self {
+        self.global = Some(root.to_path_buf());
         self.records_dir = Some(root.join("fleetd-front/seats"));
         self
     }
@@ -133,12 +139,38 @@ impl Rules {
         seat_held_out_why(dir, seat, now, self.fresh_start_drain_h)
     }
 
+    pub fn standing_lane_why(&self, row: &Map<String, Value>, now: f64) -> Option<String> {
+        let global = self.global.as_deref()?;
+        let id = row.get("id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?;
+        let owner = row.get("owner").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?;
+        let at = if now > 1_000_000_000.0 { now } else { crate::clock::now() };
+        match crate::custody::standing_lanes_for_seat_at(global, owner, at) {
+            Ok(standing) => standing.get(id).map(|lanes| {
+                let noun = if lanes.len() == 1 { "lane" } else { "lanes" };
+                format!("standing {noun} {} held by {owner}", lanes.join(", "))
+            }),
+            Err(why) => Some(format!("standing lanes did not read ({why})")),
+        }
+    }
+
     /// The ONE judge for whether an open row may be offered or started now, shared by `rowmove::Clear::why_not_offer`,
-    /// `idleassigned`, and `lanecap`: returns `Some(why)` when the row is held, blocked, claimed/dispatched, or waits
-    /// on the owner; `None` when a seat may take/start it.
+    /// `idleassigned`, and `lanecap`: returns `Some(why)` when the row is held, blocked, claimed/dispatched, stands on
+    /// a live lane of its owner, or waits on the owner; `None` when a seat may take/start it.
     pub fn why_not_offer(&self, row: &Value, now: f64) -> Option<String> {
         let map = row.as_object()?;
-        crate::actuator::offer_hold(row).or_else(|| self.held_why(map, now))
+        crate::actuator::offer_hold(row)
+            .or_else(|| self.standing_lane_why(map, now))
+            .or_else(|| self.held_why(map, now))
+            .or_else(|| date_why(map, now))
+    }
+
+    /// Why fleet may start no work of its own on the open row, though nothing holds it: it says no done criterion, or waits
+    /// for a date. Lane-fill asks it beside [`Rules::held_why`], the mover beside [`Rules::why_not_offer`].
+    pub fn not_ready_why(&self, row: &Map<String, Value>, now: f64) -> Option<String> {
+        if !has_done_criterion(row) {
+            return Some("it does not say what done is".to_owned());
+        }
+        date_why(row, now)
     }
 
     /// The open rows of `rows` no seat can take at `now`.
@@ -210,11 +242,85 @@ pub(crate) fn needs_person<'r>(mut refs: impl Iterator<Item = &'r str>) -> bool 
 }
 
 /// Whether a row says what done is: a criterion, a check, or an owner-criteria goal.
-pub fn has_done_criterion(rec: &Map<String, Value>) -> bool {
+fn has_done_criterion(rec: &Map<String, Value>) -> bool {
     use fleetd_infra::json::truthy;
     let said = |v: &Value| v.as_str().map_or_else(|| truthy(v), |t| !t.trim().is_empty());
     rec.get("criteria").and_then(Value::as_array).is_some_and(|c| c.iter().any(said))
         || ["check", "criteria_goal"].iter().any(|k| rec.get(*k).is_some_and(said))
+}
+
+const MONTHS: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+const WEEKDAYS: [&str; 7] = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"];
+
+fn date_why(row: &Map<String, Value>, now: f64) -> Option<String> {
+    date_ahead(row, now).map(|day| format!("its next act or criterion waits for {day}"))
+}
+
+/// The first day still ahead that the next act or the criterion waits for, as `YYYY-MM-DD`: "not before", or an
+/// "after" that says a start or a wait (it opens a clause, or follows such a verb), then an ISO date, MM-DD, a
+/// month with a day, or a weekday. No other words wait: they held good rows. A day with no year is the one nearest
+/// to the last act of writing (the moved clock, else the filing), and a bare weekday the first one after it.
+fn date_ahead(row: &Map<String, Value>, now: f64) -> Option<String> {
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        let month = r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)(?:uary|ruary|ch|il|e|y|ust|t|tember|ober|ember)?\b\.?";
+        let weekday = WEEKDAYS.join("|");
+        fleetd_infra::regex::python(&format!(
+            r"(?i)(?:\bnot before|(?:^|[.;:(\n—])\s*after|\b(?:start|begin|run|read|land|merge|check|close|wait|hold|held|resume|retry|confirmed|seen|only)(?:s|ed)?\s+(?:it\s+)?after)\s+(?:the\s+)?(?:(?P<wd>{weekday})\b,?\s*)?(?:(?:(?P<iso>\d{{4}}-\d\d-\d\d)(?:[Tt]\d\d:\d\d(?::\d\d)?(?:[Zz]|[+-]\d\d:?\d\d)?)?|(?P<md>\d\d-\d\d)|(?P<m1>{month})\s*(?P<d1>\d{{1,2}})(?:st|nd|rd|th)?|(?P<d2>\d{{1,2}})(?:st|nd|rd|th)?\s+(?P<m2>{month}))(?P<tail>[\w-]|:\d)?)?"
+        ))
+        .expect("static date regex")
+    });
+    let stamp = |v: Option<&Value>| v.and_then(fleetd_bones::seat_passes::parse_ts_epoch);
+    let written = stamp(row.get("clock_move").and_then(|m| m.get("at")))
+        .into_iter()
+        .chain(stamp(row.get("created")).or_else(|| stamp(row.get("ts"))))
+        .reduce(f64::max)
+        .unwrap_or(now);
+    let written_day = (written / 86_400.0).floor() as i64;
+    let today = (now / 86_400.0).floor() as i64;
+    let mut texts: Vec<&str> = ["next", "check", "criteria_goal"].iter().filter_map(|k| row.get(*k).and_then(Value::as_str)).collect();
+    texts.extend(row.get("criteria").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str));
+    texts.iter().flat_map(|t| re.captures_iter(t).map(move |c| (t, c))).filter_map(|(t, c)| day_of(&c, &t[c.get(0)?.end()..], written_day)).find(|day| *day > today).map(|day| {
+        let (y, m, d) = fleetd_infra::time::civil_from_days(day);
+        format!("{y:04}-{m:02}-{d:02}")
+    })
+}
+
+/// Quantity/duration units after `NN-NN` that mark a numeric range, not a month-day.
+const RANGE_UNITS: &str = "second seconds sec secs minute minutes min mins hour hours hr hrs day days week weeks row rows run runs retry retries turn turns";
+
+/// The day (since 1970-01-01) one match of [`date_ahead`]'s pattern names, None when it names none.
+fn day_of(c: &fleetd_infra::regex::Captures<'_>, after: &str, written_day: i64) -> Option<i64> {
+    use fleetd_infra::time::{civil_from_days, days_from_civil};
+    let text = |k: &str| c.name(k).map(|m| m.as_str());
+    let number = |s: &str| s.parse::<i64>().ok();
+    let valid = |y, m, d| Some(days_from_civil(y, m, d)).filter(|day| civil_from_days(*day) == (y, m, d));
+    // A time, a range or a longer number: no date.
+    if text("tail").is_some() {
+        return None;
+    }
+    let (month, day) = if let Some(iso) = text("iso") {
+        let mut parts = iso.split('-').filter_map(number);
+        return valid(parts.next()?, parts.next()?, parts.next()?);
+    } else if let Some(md) = text("md") {
+        let rest = after.trim_start();
+        let word_end = rest.find(|ch: char| !ch.is_ascii_alphabetic()).unwrap_or(rest.len());
+        if RANGE_UNITS.split(' ').any(|u| rest[..word_end].eq_ignore_ascii_case(u)) {
+            return None;
+        }
+        let (m, d) = md.split_once('-')?;
+        (number(m)?, number(d)?)
+    } else if let Some(name) = text("m1").or_else(|| text("m2")) {
+        let prefix = name.get(..3)?.to_ascii_lowercase();
+        let month = MONTHS.iter().position(|m| *m == prefix)? as i64 + 1;
+        (month, number(text("d1").or_else(|| text("d2"))?)?)
+    } else {
+        let want = WEEKDAYS.iter().position(|w| text("wd").is_some_and(|wd| wd.eq_ignore_ascii_case(w)))? as i64;
+        // 1970-01-01 was a Thursday, 3 days after a Monday.
+        return Some(written_day + 1 + (want - (written_day + 4)).rem_euclid(7));
+    };
+    let year = civil_from_days(written_day).0;
+    (year - 1..=year + 1).filter_map(|y| valid(y, month, day)).min_by_key(|d| (d - written_day).abs())
 }
 
 /// The fields [`held_out_why`] and the owner's wait read, beside the comments.
@@ -307,6 +413,48 @@ mod tests {
     }
 
     #[test]
+    fn a_row_with_no_criterion_or_a_date_ahead_is_not_started() {
+        let r = rules(json!({}));
+        let (now, filed) = (1_798_113_600.0, 1_798_113_600.0);
+        let why = |next: &str| r.why_not_offer(&json!({"status": "open", "created": filed, "criteria": ["it works"], "next": next}), now);
+        let bare = json!({"status": "open", "criteria": [" "]});
+        assert!(r.not_ready_why(bare.as_object().unwrap(), now).unwrap().contains("what done is"));
+        assert_eq!(r.why_not_offer(&bare, now), None, "no criterion keeps no row from an offer");
+        for (next, day) in [
+            ("NOT before 12-28: merge", "2026-12-28"),
+            ("not before 2026-12-28: merge", "2026-12-28"),
+            ("After 12-26 1 PM, read it", "2026-12-26"),
+            ("hold after Dec 31st", "2026-12-31"),
+            ("read it only after 2 January", "2027-01-02"),
+            ("merged. After Monday, look", "2026-12-28"),
+            ("not before Friday, 12-25", "2026-12-25"),
+            ("n9 shows a seat lease horizon later than 2027-01-31 with a transfer confirmed after 2027-01-04.", "2027-01-04"),
+            ("NOT before 12-28: our fork line of cli-proxy-api merged", "2026-12-28"),
+            ("not before 2027-01-04T12:00Z", "2027-01-04"),
+            ("confirmed after 2027-01-04T00:00:00Z", "2027-01-04"),
+        ] {
+            assert_eq!(why(next), Some(format!("its next act or criterion waits for {day}")), "{next}");
+        }
+        for next in [
+            "after 12-20 nothing changed",
+            "not before 2026-12-24",
+            "waits for the owner's word on 12-30",
+            "Live with x2 (up to 2x usage until 2027-01-03 4 PM PT).",
+            "usage is doubled after 2027-01-03",
+            "from 12-30 the meter reads twice",
+            "not before 10-200 rows",
+            "After 12-30 minutes, retry",
+            "check after 01-02 retries",
+            "not before 12-30 rows",
+            "after task/24000 lands",
+            "due 12-30",
+        ] {
+            assert_eq!(why(next), None, "{next}");
+        }
+        assert!(r.why_not_offer(&json!({"status": "open", "criteria": ["seen live, not before 12-28"]}), now).is_some());
+    }
+
+    #[test]
     fn a_seat_is_refused_what_its_family_or_an_order_keeps_from_it() {
         let r = rules(json!({}));
         let row = |refs: Value| json!({"refs": refs}).as_object().unwrap().clone();
@@ -321,5 +469,26 @@ mod tests {
         assert!(r.refusal("s", None, "task/1", &strong).is_some(), "an unread family is no strong one");
         assert!(r.refusal("s", None, "task/1", &row(json!(["reader:s"]))).is_some());
         assert_eq!(rules(json!({"bones.idleseat.advisory_modes": []})).refusal("s", Some(&of("codex", "SIP")), "task/1", &plain), None);
+    }
+
+    #[test]
+    fn why_not_offer_holds_row_with_standing_live_lane_of_owner() {
+        let dir = std::env::temp_dir().join(format!("g5-offer-standing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("chat")).unwrap();
+        let exp = fleetd_infra::time::UtcTimestamp::now().unwrap().as_unix_f64() + 3600.0;
+        std::fs::write(dir.join("chat/.claims.json"), json!({
+            "_fence": 1,
+            "worktree:fleet:neon-14583-fix-1224": {
+                "holder": "fleet-demozb", "session": null, "lease": "aa11", "fence": 1,
+                "exp_wall": exp, "exp_mono": 999999999.0, "ts": "2026-12-24T12:12:00Z"
+            }
+        }).to_string()).unwrap();
+        let r = Rules::of_root(&dir);
+        let held = json!({"id": "task/24583", "owner": "fleet-demozb", "status": "open", "refs": [], "criteria": ["done"]});
+        let free = json!({"id": "task/24584", "owner": "fleet-demozb", "status": "open", "refs": [], "criteria": ["done"]});
+        assert!(r.why_not_offer(&held, 100.0).is_some_and(|w| w.contains("neon-14583-fix-1224")));
+        assert_eq!(r.why_not_offer(&free, 100.0), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

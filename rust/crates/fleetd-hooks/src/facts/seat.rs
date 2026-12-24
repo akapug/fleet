@@ -694,7 +694,7 @@ fn read_compaction_carry(ctx: &LiveFactContext, _: &Value) -> Result<Value, Stri
     // `sessionstart.answer` fact, read again here; it plans the join and writes nothing). The whole answer is held
     // inside the seat's inline cap, never this note alone (crate::powercompact::fold_carry).
     let compact = ctx.payload.get("source").and_then(Value::as_str) == Some("compact");
-    let beside = if inject_on && compact {
+    let beside = if compact {
         read_sessionstart_answer(ctx, &Value::Null)
             .ok()
             .and_then(|v| v.get("line").and_then(Value::as_str).map(str::len))
@@ -805,6 +805,17 @@ fn read_compaction_carry(ctx: &LiveFactContext, _: &Value) -> Result<Value, Stri
     } else {
         None
     };
+    // With injection off the person's own words still come back, and nothing else of the fold does.
+    let words = match (&caller_seat, carried) {
+        (crate::powercompact::CallerSeat::Seat(seat), Some(sid)) if !inject_on && compact => {
+            let kept = crate::answer_limit::limit(&ctx.settings, crate::answer_limit::CLAUDE).unwrap_or(usize::MAX);
+            let cap = if inline_cap == 0 { kept } else { inline_cap.min(kept) };
+            let transcript = ctx.payload.get("transcript_path").and_then(Value::as_str).unwrap_or("");
+            crate::powercompact::fallback::words_alone(ctx.front_state_root(), &ctx.global_dir, &ctx.settings, &ctx.environ, sid, transcript, seat.as_deref(), cap.saturating_sub(beside + folded.len() + 4))
+        }
+        _ => String::new(),
+    };
+    let folded = [folded, words].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n");
     let taken = folded.len() + delegated.as_ref().map(|d| d.len() + 2).unwrap_or(0) + beside;
     let typed_room = if inline_cap == 0 { usize::MAX } else { inline_cap.saturating_sub(taken + 2) };
     let typed = typed_pane_block(ctx, typed_room);

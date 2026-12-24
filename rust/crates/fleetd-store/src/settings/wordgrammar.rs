@@ -6,8 +6,8 @@ use super::val::{self, Value};
 pub const INT_STR_DIGITS: usize = 4300;
 
 /// Grammar names a catalog entry's `word_grammar` may carry.
-pub(crate) const GRAMMARS: [&str; 11] = [
-    "capword", "family_lanes", "plan_lanes", "outward_allowed", "job_kind", "fraction", "profile", "profile_of", "rules_of", "engine_of", "role_traits",
+pub(crate) const GRAMMARS: [&str; 13] = [
+    "capword", "family_lanes", "plan_lanes", "outward_allowed", "job_kind", "fraction", "waiting_ceiling_x", "profile", "profile_of", "rules_of", "engine_of", "role_traits", "launch_env",
 ];
 
 const WORD_UNTIL: [&str; 2] = ["valid_until", "until"];
@@ -95,7 +95,9 @@ fn form(grammar: &str) -> &'static str {
         "outward_allowed" => "<owner>/<repo> | push:<owner>/<repo>[@<RFC3339>] | release:<owner>/<repo>#<tag>:commit=<40-hex>:sums=<64-hex>@<RFC3339> | public:<owner>/<repo>@<RFC3339>",
         "job_kind" => "<kind>={\"<column>\":<value>,...} (e.g. timed-test={\"own_cores\":1})",
         "fraction" => "<seat, @seat, family or *>=<a number above 0 and below 1> (e.g. qwen4=0.25)",
+        "waiting_ceiling_x" => "<seat, @seat, family, tier or *>=<a number from 1 to 16> (e.g. *=2, fleet-democc-qwen-2=1)",
         "profile" => "<profile>:<key>=<value> (e.g. short:compaction.carry_max_pct=27)",
+        "launch_env" => "<family>:<NAME>=<VALUE> or @<seat>:<NAME>=<VALUE>",
         "profile_of" => "<seat, @seat, family, tier or *>=<profile> (e.g. always-on=short)",
         "rules_of" => "<seat, @seat, family, tier or *>=<record id>[#<sentence>][,...] (e.g. qwen4=1b2c3d4e,5f6a7b8c#2)",
         "engine_of" => "<seat, @seat, family, tier or *>=<model>@http://<host:port>[/v1] (e.g. qwen4=qwen4-35b@http://box:8000)",
@@ -330,6 +332,11 @@ pub fn word_error(grammar: &str, word: &str) -> Option<String> {
             Some((_, value)) => fleetd_infra::scoped_words::fraction(value.trim()).is_none().then(|| format!("{} is no number above 0 and below 1", r(value))),
             None => Some("the word gives no value".to_string()),
         },
+        "waiting_ceiling_x" => match word.split_once('=') {
+            Some((who, _)) if who.trim().trim_start_matches('@').is_empty() => Some("the word names no seat, family or tier".to_string()),
+            Some((_, value)) => fleetd_infra::scoped_words::waiting_ceiling_x(value.trim()).is_none().then(|| format!("{} is no number from 1 to 16", r(value))),
+            None => Some("the word gives no value".to_string()),
+        },
         "profile" => fleetd_infra::scoped_words::profile_row(word).err(),
         "profile_of" => match word.split_once('=') {
             Some((who, name)) if !who.trim().trim_start_matches('@').is_empty() && !name.trim().is_empty() => None,
@@ -344,6 +351,10 @@ pub fn word_error(grammar: &str, word: &str) -> Option<String> {
             Some((_, engine)) => fleetd_infra::scoped_words::engine(engine.trim()).is_none().then(|| format!("{} is no <model>@http://<host:port>", r(engine))),
             None => Some("the word names no engine".to_string()),
         },
+        "launch_env" => (word.split_once(':').and_then(|(_, rest)| rest.split_once('=')).map(|(name, _)| name) == Some("CLAUDE_CODE_AUTO_COMPACT_WINDOW")).then(|| {
+            "a seat's compaction window is set in one place: `fleet seat window <seat> <tokens>` for a seat, and for a family a row of \
+             compaction.profiles (<profile>:compaction.seat_windows=<tokens>) with <family>=<profile> in compaction.profile_of".to_string()
+        }),
         "role_traits" => fleetd_infra::role_traits::row_error(word),
         _ => plan_lanes_why(word),
     }
@@ -457,4 +468,19 @@ pub fn refusal(key: &str, entry: Option<&Value>, old: &Value, new: &Value) -> Op
     }
     let noun = if bad.len() == 1 { "this word" } else { "these words" };
     Some(format!("{key}'s reader would read {noun} malformed: {}", bad.join("; ")))
+}
+
+#[cfg(test)]
+mod launch_env {
+    // danger: refusal: a word that stands must not lock the whole list, and a new one gets the way on.
+    #[test]
+    fn a_new_window_word_is_refused_with_the_way_on_and_a_standing_one_is_left() {
+        let entry = super::val::loads_strict(r#"{"word_grammar":"launch_env"}"#).unwrap();
+        let old = "zai:CLAUDE_CODE_AUTO_COMPACT_WINDOW=1000000";
+        let list = |words: &[&str]| super::Value::Array(words.iter().map(|w| super::Value::Str((*w).to_string())).collect());
+        let refusal = |new: &[&str]| super::refusal("seat.env", Some(&entry), &list(&[old]), &list(new));
+        assert_eq!(refusal(&[old, "zai:CLAUDE_CODE_RETRY_WATCHDOG=1"]), None);
+        let said = refusal(&["@seat-a:CLAUDE_CODE_AUTO_COMPACT_WINDOW=300000"]).unwrap();
+        assert!(said.contains("fleet seat window") && said.contains("compaction.profile_of"), "{said}");
+    }
 }

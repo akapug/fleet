@@ -15,10 +15,10 @@ use serde_json::{json, Value};
 
 pub const LEDGER: &str = "proxy-usage.jsonl";
 
-/// The shape `familylanes::Activity` consumes: a seat's `(is it spending, why/what)` over one window.
+/// The shape `capacity::Activity` consumes: a seat's `(is it spending, why/what)` over one window.
 pub type SeatActivity = BTreeMap<String, (Option<bool>, String)>;
 
-/// A reader over many seats in one pass: `familylanes::gone_activity` takes this, so the ledger is read once per round.
+/// A reader over many seats in one pass: `capacity::gone_activity` takes this, so the ledger is read once per round.
 pub type ProxyReader = Arc<dyn Fn(&[String], f64) -> SeatActivity + Send + Sync>;
 
 pub const DEFAULT_WINDOW_MIN: i64 = 3;

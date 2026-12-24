@@ -787,7 +787,8 @@ fn parse_hunk_counts(line: &str) -> Option<(usize, usize)> {
     Some((count(old_part)?, count(new_part)?))
 }
 
-fn parse_patch_path(raw: &str, strip_prefix: &str) -> Option<String> {
+/// A path of a patch's header; with `strip`, without its first part, whatever that is (a/, b/, c/), as git apply takes it.
+fn parse_patch_path(raw: &str, strip: bool) -> Option<String> {
     let trimmed = raw.split('\t').next().unwrap_or(raw).trim_end_matches('\r');
     let unquoted = trimmed
         .strip_prefix('"')
@@ -796,7 +797,7 @@ fn parse_patch_path(raw: &str, strip_prefix: &str) -> Option<String> {
     if unquoted.is_empty() || unquoted == "/dev/null" {
         return None;
     }
-    let rel = unquoted.strip_prefix(strip_prefix).unwrap_or(unquoted);
+    let rel = if strip { unquoted.split_once('/').map_or(unquoted, |(_, rest)| rest) } else { unquoted };
     let norm = posix_normpath("", rel);
     (!norm.is_empty()).then_some(norm)
 }
@@ -882,8 +883,8 @@ pub(crate) fn dangling_kept_client_patches(
             }
             if let Some(raw_src) = line.strip_prefix("--- ") {
                 if let Some(raw_dst) = lines.get(i + 1).and_then(|l| l.strip_prefix("+++ ")) {
-                    let src = parse_patch_path(raw_src, "a/");
-                    let dst = parse_patch_path(raw_dst, "b/");
+                    let src = parse_patch_path(raw_src, true);
+                    let dst = parse_patch_path(raw_dst, true);
                     if let Some(rel) = &src {
                         check_source(rel, i + 1, &created, &deleted, &mut seen_missing, &mut out);
                     }
@@ -902,22 +903,22 @@ pub(crate) fn dangling_kept_client_patches(
                     continue;
                 }
             } else if let Some(raw_src) = line.strip_prefix("rename from ") {
-                if let Some(rel) = parse_patch_path(raw_src, "") {
+                if let Some(rel) = parse_patch_path(raw_src, false) {
                     check_source(&rel, i + 1, &created, &deleted, &mut seen_missing, &mut out);
                     created.remove(&rel);
                     deleted.insert(rel);
                 }
             } else if let Some(raw_dst) = line.strip_prefix("rename to ") {
-                if let Some(rel) = parse_patch_path(raw_dst, "") {
+                if let Some(rel) = parse_patch_path(raw_dst, false) {
                     deleted.remove(&rel);
                     created.insert(rel);
                 }
             } else if let Some(raw_src) = line.strip_prefix("copy from ") {
-                if let Some(rel) = parse_patch_path(raw_src, "") {
+                if let Some(rel) = parse_patch_path(raw_src, false) {
                     check_source(&rel, i + 1, &created, &deleted, &mut seen_missing, &mut out);
                 }
             } else if let Some(raw_dst) = line.strip_prefix("copy to ") {
-                if let Some(rel) = parse_patch_path(raw_dst, "") {
+                if let Some(rel) = parse_patch_path(raw_dst, false) {
                     deleted.remove(&rel);
                     created.insert(rel);
                 }

@@ -10,12 +10,17 @@ runs those tests ROUNDS times and prints a line with "passed" for every answer. 
 from when it is linked, beside the others: 17,957 tests on 12 cores of one box, all crates built anew, took 370 s and 7,383
 core-seconds, against 1,356 s and 7,771 with up to twelve builds one after the other (12-23).
 
+A test that reads the source of other crates by path (checks/treereaders.go derives them, by file) reads the whole tree: its
+digest moves with every change, so an old pass never answers for it. Where the derivation fails, that holds for every test; a
+project without one keeps the crate's digest alone.
+
 BUILD says how it builds in a place that is kept warm: without incremental compile, so that what one job compiled is the
 next one's through the box's compile cache. Measured 12-23 on one box, 20 landings later, 13 crates changed: 970
 core-seconds incremental, 931 to 998 without when the cache has none of them, 529 when it has all, and 7.7 GB written
 against 2.8. Where no cache is, incremental is better: one line changed in every crate cost 850 against 2,661. Debug info
 is the workspace's own word (rust/Cargo.toml, [profile.dev]).
 """
+import concurrent.futures
 import contextlib
 import hashlib
 import heapq
@@ -155,19 +160,85 @@ def reads(top, packages=None):
     return out
 
 
-def programs(top, only, targets=None):
-    """Builds the test programs of these crates (or specific targets of them), or of all, and gives (folder, target, program) of each as it is linked."""
+TREE_READER = re.compile(r"-p (\S+) (--lib|--(?:test|bin|example|bench) (\S+))(?: -- (\S.*))?")
+
+
+def tree_readers(top, packages):
+    """{(crate folder name, target name): the starts of the names of its tests that read the tree}, as checks/ derives it, or
+    None where it fails: what cannot be told counts as one, so then every test does. A project without checks/ has none."""
+    root = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=top, stdout=subprocess.PIPE, text=True, check=True).stdout.strip()
+    checks = os.path.join(root, "checks")
+    if not os.path.exists(os.path.join(checks, "treereaders.go")):
+        return {}
+    env = {**os.environ, "GOFLAGS": "-mod=readonly", "GOTOOLCHAIN": "local"}
+    try:
+        told = subprocess.run(["go", "run", ".", "-root", root, "-tree-readers"], cwd=checks, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    except OSError as e:
+        print(f"the tests that read the tree are not known, so all count as such: {e}", file=sys.stderr)
+        return None
+    # It ends in 1 with a finding, and gives the whole set all the same.
+    lines = told.stdout.splitlines()
+    rows = [TREE_READER.fullmatch(line) for line in lines]
+    if told.returncode not in (0, 1) or not rows or not all(rows):
+        print(f"the tests that read the tree are not known, so all count as such: exit {told.returncode}\n{told.stderr[-2000:]}", file=sys.stderr)
+        return None
+    if told.stderr:
+        sys.stderr.write(told.stderr)
+    out = {}
+    for pkg, kind, name, starts in (row.groups() for row in rows):
+        for (crate, target), (package, flags) in target_selectors(packages).items():
+            if package == pkg and (name == target if name else kind in flags):
+                out.setdefault((crate, target), []).extend(starts.split() if starts else [""])
+    return out
+
+
+class Digests:
+    """What each single test reads: its crate's digest (reads), and for a test that reads the tree that of all files beside it."""
+
+    def __init__(self, top, packages):
+        self.crates = reads(top, packages)
+        # Beside the build, which takes longer.
+        self.readers = concurrent.futures.ThreadPoolExecutor(1).submit(tree_readers, top, packages)
+        self.tree = subprocess.run(["git", "rev-parse", "HEAD^{tree}"], cwd=top, stdout=subprocess.PIPE, text=True, check=True).stdout.strip()
+
+    def of(self, folder, target, name):
+        crate = self.crates[folder]
+        readers = self.readers.result()
+        starts = [""] if readers is None else readers.get((os.path.basename(folder), target), ())
+        return hashlib.sha256((crate + self.tree).encode()).hexdigest() if name.startswith(tuple(starts)) else crate
+
+
+def programs(top, only, targets=None, packages=()):
+    """Builds the test programs of these crates (or specific targets of them), or of all, and gives (folder, target, program, bins)
+    of each as it is linked. Cargo links a crate's tests/ programs without waiting for the crate's own binaries, which they
+    start (CARGO_BIN_EXE_name): of a crate in packages, such a program is given when those are there, and bins names them."""
     which = [w for name in sorted(only) for w in ("--package", name)] if only else ["--workspace"]
     if targets:
         which.extend(targets)
     build = ["cargo", "test", *which, "--no-run", "--offline", "--message-format", "json-render-diagnostics"]
     built = subprocess.Popen(build, cwd=top, stdout=subprocess.PIPE, text=True, env=build_env())
     done = False
+    owed = {os.path.dirname(p["manifest_path"]): {t["name"] for t in p["targets"] if "bin" in t["kind"]} for p in packages}
+    bins, held = {}, {}
     try:
         for line in built.stdout:
             row = json.loads(line) if line.startswith("{") else {}
-            if row.get("reason") == "compiler-artifact" and row.get("executable") and row["profile"]["test"]:
-                yield os.path.dirname(row["manifest_path"]), row["target"]["name"], row["executable"]
+            if row.get("reason") != "compiler-artifact" or not row.get("executable"):
+                continue
+            folder, target, kinds = os.path.dirname(row["manifest_path"]), row["target"]["name"], set(row["target"].get("kind", ()))
+            if row["profile"]["test"]:
+                if not kinds & {"test", "bench"}:
+                    yield folder, target, row["executable"], ()
+                elif owed.get(folder):
+                    held.setdefault(folder, []).append((target, row["executable"]))
+                else:
+                    yield folder, target, row["executable"], bins.get(folder, ())
+            elif "bin" in kinds:
+                bins.setdefault(folder, []).append(row["executable"])
+                owed.get(folder, set()).discard(target)
+                if not owed.get(folder):
+                    for name, program in held.pop(folder, ()):
+                        yield folder, name, program, bins[folder]
         done = True
     finally:
         if built.stdout is not None:
@@ -181,6 +252,10 @@ def programs(top, only, targets=None):
                 built.wait()
     if built.wait():
         sys.exit(3)
+    # Cargo ended well, so it left out a binary whose features nobody asked for.
+    for folder, waited in held.items():
+        for name, program in waited:
+            yield folder, name, program, bins.get(folder, ())
 
 
 FAILED = re.compile(r"^    (\S.*)$", re.M)
@@ -234,8 +309,10 @@ def own_tmp():
         _rmtree_force(own)
 
 
-def ask_timed(program, folder, tests, wall, test_threads=None):
-    """({name: passed}, per_test_core_ms) of one run of a program; (None, 0) if it did not end cleanly or cannot be parsed."""
+def ask_timed(program, folder, tests, wall, test_threads=None, bins=()):
+    """({name: passed}, per_test_core_ms) of one run of a program; (None, 0) if it did not end cleanly or cannot be parsed, or
+    a test failed and one of bins, the binaries it starts, was not there all along: that says nothing of the test."""
+    found = files_now(bins)
     env = dict(os.environ, CARGO_MANIFEST_DIR=folder, CARGO_PKG_NAME=os.path.basename(folder))
     if test_threads is not None:
         env["RUST_TEST_THREADS"] = str(test_threads)
@@ -279,22 +356,37 @@ def ask_timed(program, folder, tests, wall, test_threads=None):
                     pass
             ran.returncode = os.waitstatus_to_exitcode(status) if status is not None else -signal.SIGKILL
         wall_ms = (time.monotonic() - t0) * 1000.0
-        if timed_out or ran.returncode not in (0, 101):
-            return None, 0
         cap.seek(0)
         out = cap.read().decode("utf-8", "replace")
+
+    def lost(why):
+        if len(tests) > 1:
+            with TELL_LOCK:
+                sys.stderr.write(f"land-tests-cargo: {os.path.basename(folder)} {os.path.basename(program)}: a run of {len(tests)} tests {why}, so each is asked alone; it ended with:\n")
+                sys.stderr.write("".join("| " + line + "\n" for line in out[-2000:].replace('{"test"', '{ "test"').splitlines()))
+                sys.stderr.flush()
+        return None, 0
+
+    if timed_out or ran.returncode not in (0, 101):
+        return lost(f"took over {wall} s" if timed_out else f"ended with {ran.returncode}")
     cpu_ms = ((used.ru_utime + used.ru_stime) * 1000.0) if used is not None else 0.0
     core_ms = max(1, int(round(max(cpu_ms, wall_ms) / max(1, len(tests)))))
     if ran.returncode == 0:
         # A name that is ignored by now is listed, does not run, and the program ends well all the same.
         ok = re.findall(r"^test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored", out, re.M)
-        return (dict.fromkeys(tests, True), core_ms) if ok and ok[-1] == (str(len(tests)), "0", "0") else (None, 0)
+        return (dict.fromkeys(tests, True), core_ms) if ok and ok[-1] == (str(len(tests)), "0", "0") else lost("did not run them all")
     body, _, tail = out.rpartition("\nfailures:\n")
     red = set(FAILED.findall(tail)) & set(tests)
     said = re.findall(r"^test result: FAILED\. (\d+) passed; (\d+) failed; (\d+) ignored", out, re.M)
     if not said or said[-1][2] != "0" or int(said[-1][1]) != len(red) or int(said[-1][0]) + len(red) != len(tests):
-        return None, 0
+        return lost("did not say which are red")
     crate = os.path.basename(folder)
+    moved = [path for path, was, now in zip(bins, found, files_now(bins)) if was is None or was != now]
+    if moved:
+        with TELL_LOCK:
+            sys.stderr.write(f"land-tests-cargo: could not run {len(red)} tests of {crate} {os.path.basename(program)}: {', '.join(moved)} was gone or replaced\n")
+            sys.stderr.flush()
+        return None, 0
     err_lines = [f"| crate: {crate}\n"]
     for name in sorted(red):
         m = re.search(rf"^---- {re.escape(name)} stdout ----$", body, re.M)
@@ -314,6 +406,7 @@ def ask(program, folder, tests, wall):
     return ask_timed(program, folder, tests, wall)[0]
 
 
+ALONE = 8  # so many tests of a program that did not end well are asked at once, each in a process of its own
 EARLY = 128  # so many of the names first asked, the likely reds, have a run of their own before the rest of their program
 ONE_CALL_CRATES, ONE_CALL_TARGETS = 8, 12
 
@@ -421,6 +514,18 @@ class SideBySide:
             hand.join()
 
 
+def files_now(paths):
+    """What stands at these paths: None for one with no file."""
+    out = []
+    for path in paths:
+        try:
+            st = os.stat(path)
+            out.append((st.st_ino, st.st_size, st.st_mtime_ns))
+        except OSError:
+            out.append(None)
+    return out
+
+
 def run_some(top, rounds, names_file):
     """Builds what is asked in as few cargo calls as can be, and runs each program from when it is linked, side by side."""
     with open(names_file, encoding="utf-8") as text:
@@ -428,7 +533,7 @@ def run_some(top, rounds, names_file):
     if not ordered:
         return 0
     packages = workspace_meta(top)
-    digests = reads(top, packages)
+    digests = Digests(top, packages)
     selectors = target_selectors(packages)
     asked = {}  # by (crate, target): the first rank, the names of the likely reds, the others
     for rank, (crate, target, name) in enumerate(ordered):
@@ -436,38 +541,44 @@ def run_some(top, rounds, names_file):
             asked.setdefault((crate, target), (rank, [], []))[1 if rank < EARLY else 2].append(name)
     jobs, threads = bulk_parallelism(len(asked))
 
+    def tell_row(folder, crate, target, name, passed, ms):
+        say({"test": [crate, target, name], "passed": passed, "reads": digests.of(folder, target, name), "core_ms": ms})
+
     def run_tests(task):
-        (crate, target), (folder, program), there, tests, then = task
+        (crate, target), (folder, program, bins), there, tests, then = task
         if there is None:
             # One that is ignored there would end without an error, and that is no pass.
             there = set(names(program, folder)) - set(names(program, folder, "--ignored"))
         tests = [t for t in tests if t in there]
         for _ in range(rounds if tests else 0):
-            said, batch_ms = ask_timed(program, folder, tests, ALL_S, test_threads=threads)
+            said, batch_ms = ask_timed(program, folder, tests, ALL_S, test_threads=threads, bins=bins)
             if said is None:
-                alone = [(t, res, ms) for t in tests for res, ms in (ask_timed(program, folder, [t], ONE_S, test_threads=1),)]
-                said = {t: res[t] for t, res, _ in alone if res}
-                per_ms = {t: ms for t, res, ms in alone if res}
-            else:
-                per_ms = dict.fromkeys(said, batch_ms)
+                # Side by side: one after the other, a program of 836 tests held the whole round for 12 minutes.
+                with concurrent.futures.ThreadPoolExecutor(ALONE) as side:
+                    asks = {side.submit(ask_timed, program, folder, [t], ONE_S, test_threads=1, bins=bins): t for t in tests}
+                    for done in concurrent.futures.as_completed(asks):
+                        name, (res, ms) = asks[done], done.result()
+                        if res:
+                            tell_row(folder, crate, target, name, res[name], ms)
+                continue
             # The reds first, for who reads along.
             for name in sorted((t for t in tests if t in said), key=lambda t: said[t]):
-                say({"test": [crate, target, name], "passed": said[name], "reads": digests[folder], "core_ms": per_ms[name]})
+                tell_row(folder, crate, target, name, said[name], batch_ms)
         if then:
-            pool.add((1, -len(then)), ((crate, target), (folder, program), there, then, None))
+            pool.add((1, -len(then)), ((crate, target), (folder, program, bins), there, then, None))
 
     linked = set()
     linked_cts = set()
 
     def build(only, flags):
         try:
-            for folder, target, program in programs(top, only, flags):
+            for folder, target, program, bins in programs(top, only, flags, packages):
                 ct = (os.path.basename(folder), target)
                 if ct in asked and (ct, program) not in linked:
                     linked.add((ct, program))
                     linked_cts.add(ct)
                     rank, first, rest = asked[ct]
-                    pool.add((0, rank) if first else (1, -len(rest)), (ct, (folder, program), None, first or rest, rest if first else None))
+                    pool.add((0, rank) if first else (1, -len(rest)), (ct, (folder, program, bins), None, first or rest, rest if first else None))
             return True
         except SystemExit:
             return False
@@ -501,9 +612,9 @@ def main():
     top = os.path.abspath(args.pop(0) if args and not args[0].startswith("--") else ".")
     if args[:1] == ["--run"]:
         return run_some(top, int(args[1]), args[2])
-    digests = reads(top)
+    digests = Digests(top, workspace_meta(top))
     marked = {}
-    for folder, target, program in list(programs(top, None)):
+    for folder, target, program, _ in list(programs(top, None)):
         if folder not in marked:
             marked[folder] = dangers(folder)
         ignored = set(names(program, folder, "--ignored"))
@@ -514,7 +625,7 @@ def main():
             danger = any(fn == path[-1] and (stem in path or stem in ("lib", "main", target)) for stem, fn in marked[folder])
             run = ["env", "CARGO_MANIFEST_DIR=" + folder, "CARGO_PKG_NAME=" + os.path.basename(folder), program, "--exact", name]
             test = [os.path.basename(folder), target, name]
-            say({"test": test, "run": run, "cwd": os.path.relpath(folder, here), "danger": danger, "reads": digests[folder]})
+            say({"test": test, "run": run, "cwd": os.path.relpath(folder, here), "danger": danger, "reads": digests.of(folder, target, name)})
     return 0
 
 

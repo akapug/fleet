@@ -55,9 +55,11 @@ pub fn usage(spelling: &str) -> String {
 /// The front's lookup of an already-proved project/repository pair in its operator registry: None when it binds none.
 pub(super) type RepoBinding = dyn Fn(&str, &str) -> Result<Option<PathBuf>, Refusal> + Send + Sync;
 
+type EstatePair = dyn Fn(&str, &str) -> bool + Send + Sync;
+
 struct BoundLane {
     lane: PathBuf,
-    /// Canonical roots that served file operands (`hook-evidence --file`, `batch` patch files) must stay within.
+    /// Canonical roots that served file operands (`batch` patch files) must stay within.
     /// Empty for trusted in-process `LandDuty::answer` callers; non-empty for served `Duty::call` requests.
     file_roots: Vec<PathBuf>,
 }
@@ -117,7 +119,7 @@ fn read_checked_patch(bound: &BoundLane, cand: &Path) -> Result<(String, Vec<u8>
 type LaneCheck<'a> = dyn Fn(PathBuf) -> Result<BoundLane, CliAnswer> + 'a;
 
 /// What a served caller with no operator-bound repository is told by a verb that writes or runs in its lane.
-const UNBOUND: &str = "UNKNOWN: canonical land project/repository binding absent for this caller (the front's operator registry-bindings.json binds no repository to its project and repository ids), so no verb that writes or runs in a lane is served to it (an install of one project binds it with `fleet projects add <checkout> --apply`, then `fleetd --registry-binding-home <checkout>`); `fleet land check` and `fleet land meter` answer it from the measured checkout";
+const UNBOUND: &str = "UNKNOWN: canonical land project/repository binding absent for this caller (the front's operator registry-bindings.json binds no repository to its project and repository ids), so no verb that writes or runs in a lane is served to it (an install of one project binds it with `fleet projects add <checkout> --apply`, then a restart of the server: `systemctl --user restart` with the login service's unit name, or `fleetd --registry-binding-home <checkout>` by hand); `fleet land check` and `fleet land meter` answer it from the measured checkout";
 
 const LANDPROJ_USAGE: &str = "usage: fleet landproj [--tick | --force | --status] [--json]\n  Whether fleet's land view is current: fleetd's land meter folds every land and keeper verdict on the kernel's own\n  clock (land.meter.every_s), so --tick and --force write nothing and report its last pass; --status prints OK or\n  UNKNOWN with its age against landproj.stale_after_s. `fleet land meter` has the numbers.";
 const LANDPROJ_FLAGS: [&str; 5] = ["--tick", "--force", "--status", "--json", "--install-timer"];
@@ -133,6 +135,8 @@ fn refused(reason: &str, detail: &str) -> CliAnswer {
 pub struct LandDuty {
     pub(crate) lander: Lander,
     repo_binding: Option<std::sync::Arc<RepoBinding>>,
+    /// Whether a proved pair is the one this front's own store has (no other estate's, and none issued for one repository).
+    estate_pair: Option<Box<EstatePair>>,
     /// The release tree the measured checkout is found from (escalation `measured_repo`): what `check` and `meter`
     /// read for a served caller the operator bindings name no repository for.
     release_tree: Option<PathBuf>,
@@ -153,7 +157,7 @@ impl LandDuty {
 
     pub fn with(lander: Lander) -> LandDuty {
         let desk = fleetd_land::desk::Desk::new(lander.fleet_home());
-        LandDuty { lander, repo_binding: None, release_tree: None, desk, parts: std::sync::Arc::new(super::next::door), fab: None, seal: None }
+        LandDuty { lander, repo_binding: None, estate_pair: None, release_tree: None, desk, parts: std::sync::Arc::new(super::next::door), fab: None, seal: None }
     }
 
     /// The service entering changes through `parts`, its jobs sent by the client `fab`.
@@ -169,6 +173,11 @@ impl LandDuty {
 
     pub fn with_repo_binding(mut self, resolve: impl Fn(&str, &str) -> Result<Option<PathBuf>, Refusal> + Send + Sync + 'static) -> Self {
         self.repo_binding = Some(std::sync::Arc::new(resolve));
+        self
+    }
+
+    pub fn with_estate_pair(mut self, own: impl Fn(&str, &str) -> bool + Send + Sync + 'static) -> Self {
+        self.estate_pair = Some(Box::new(own));
         self
     }
 
@@ -241,7 +250,7 @@ impl LandDuty {
     }
 
     /// `unbound`: a served caller the operator bindings name no repository for. Every verb that writes or runs in a lane
-    /// refuses it through `check_lane`; `check` and `meter` (not `--late`) answer it from the measured checkout instead.
+    /// refuses it through `check_lane`; `check` and `meter` answer it from the measured checkout instead.
     fn answer_checked(&self, args: &[String], cwd: &Path, seat: Option<&str>, check_lane: &LaneCheck<'_>, unbound: bool) -> CliAnswer {
         super::git::with_env(&self.lander.git_env, || self.answer_checked_inner(args, cwd, seat, check_lane, unbound))
     }
@@ -275,15 +284,6 @@ impl LandDuty {
             }
             if first == "export-check" {
                 return self.export_check(&args[1..], cwd, check_lane);
-            }
-            if first == "push-select" {
-                return self.push_select(&args[1..], cwd, check_lane);
-            }
-            if first == "live-probe" {
-                return self.live_probe(&args[1..], cwd, check_lane);
-            }
-            if first == "hook-evidence" {
-                return self.hook_evidence(&args[1..], cwd, check_lane);
             }
         }
         let (apply, repo) = match plain_words(args, spelling) {
@@ -488,39 +488,20 @@ impl LandDuty {
 
     /// `fleet land meter`: a bound caller's call runs the pass over its checkout; a caller with no land binding reads the
     /// clock's last published pass over the measured checkout (lander/meter.rs `meter_kept`), since a pass keeps the meter's
-    /// state and steps band rows. `--late` reads the caller's lane and stays bound.
+    /// state and steps band rows.
     fn meter(&self, rest: &[String], cwd: &Path, spelling: &str, check_lane: &LaneCheck<'_>, unbound: bool) -> CliAnswer {
         use super::lander::meter::{self, MeterArgs};
-        if rest.first().map(String::as_str) == Some("--late") {
-            let where_ = match rest.iter().position(|a| a == "--repo").and_then(|i| rest.get(i + 1)) {
-                Some(r) if Path::new(r).is_absolute() => PathBuf::from(r),
-                Some(r) => cwd.join(r),
-                None => cwd.to_owned(),
-            };
-            let bound = match check_lane(where_) { Ok(bound) => bound, Err(refusal) => return refusal };
-            let flights: Vec<meter::LateFlight> = Vec::new();
-            let at = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs_f64())
-                .unwrap_or(0.0);
-            let lines = self.lander.meter_late(&bound.lane, at, &flights);
-            return CliAnswer::out(0, lines);
-        }
         match meter::parse_args(rest, cwd, spelling) {
             Err(got) => CliAnswer { lines: got.lines, notes: got.notes, rc: got.rc },
             Ok(MeterArgs::Help) => CliAnswer::out(0, vec![meter::USAGE.into()]),
-            Ok(MeterArgs::Run { days, json_out, .. }) if unbound => {
+            Ok(MeterArgs::Run { json_out, .. }) if unbound => {
                 let measured = match self.measured() { Ok(m) => m, Err(refusal) => return refusal };
-                let got = self.lander.meter_kept(&measured, days, json_out);
+                let got = self.lander.meter_kept(&measured, json_out);
                 CliAnswer { lines: got.lines, notes: got.notes, rc: got.rc }
             }
-            Ok(MeterArgs::Run { where_, days, json_out }) => {
+            Ok(MeterArgs::Run { where_, json_out }) => {
                 let bound = match check_lane(where_) { Ok(bound) => bound, Err(refusal) => return refusal };
                 let mut checked = Vec::new();
-                if let Some(d) = days {
-                    checked.push("--days".to_owned());
-                    checked.push(d.to_string());
-                }
                 if json_out {
                     checked.push("--json".to_owned());
                 }
@@ -655,78 +636,6 @@ impl LandDuty {
         match dec {
             ExportDecision::Pass { via, detail } => CliAnswer::out(0, vec![format!("{via}: {detail}")]),
             ExportDecision::Refuse { reason } => refusal(reason),
-        }
-    }
-
-    /// Push-tests lane-receipt-before-selection subverb wiring (`land/pushhook/selection.rs`).
-    fn push_select(&self, rest: &[String], cwd: &Path, check_lane: &LaneCheck<'_>) -> CliAnswer {
-        use super::pushhook::selection::{
-            self, LaneReceipt, NodeSelectionAnswer, NodeSelectionRequest,
-        };
-        use std::collections::{BTreeMap, BTreeSet};
-        let cwd = match check_lane(cwd.to_owned()) { Ok(bound) => bound.lane, Err(refusal) => return refusal };
-        let bounds = super::pushhook::GitBounds::load(self.lander.fab_home());
-        let base = rest.first().map(String::as_str).unwrap_or("origin/main");
-        let head = rest.get(1).map(String::as_str).unwrap_or("HEAD");
-        let res = selection::plan_push_selection(
-            &cwd,
-            base,
-            head,
-            bounds.call,
-            |_trees| (Vec::<LaneReceipt>::new(), Vec::new()),
-            |_req: &NodeSelectionRequest| {
-                Ok(NodeSelectionAnswer { selected: BTreeSet::new(), plan_reruns: BTreeMap::new() })
-            },
-            |_plan| Ok(BTreeSet::new()),
-        );
-        match res {
-            Ok(out) => CliAnswer::out(0, vec![format!("to_run={} covered={} hub_reruns={}", out.to_run.len(), out.covered.len(), out.hub_reruns)]),
-            Err(e) => CliAnswer { lines: Vec::new(), notes: vec![e], rc: 1 },
-        }
-    }
-
-    /// After-land console probe subverb wiring (`land/live.rs`).
-    fn live_probe(&self, rest: &[String], cwd: &Path, check_lane: &LaneCheck<'_>) -> CliAnswer {
-        let cwd = match check_lane(cwd.to_owned()) { Ok(bound) => bound.lane, Err(refusal) => return refusal };
-        let head = rest.first().map(String::as_str).unwrap_or("HEAD");
-        let mut notes = Vec::new();
-        let report = super::live::after_land(&cwd, head, self.lander.fleet_home(), self.lander.fab_home(), &mut |l| notes.push(l));
-        CliAnswer { lines: vec![report.to_json().to_string()], notes, rc: 0 }
-    }
-
-    /// Hook evidence reader and after-land evaluator subverb wiring (`land/hook_evidence.rs`).
-    fn hook_evidence(&self, rest: &[String], cwd: &Path, check_lane: &LaneCheck<'_>) -> CliAnswer {
-        use super::hook_evidence::{self, VerdictChannel};
-        let bound = match check_lane(cwd.to_owned()) { Ok(bound) => bound, Err(refusal) => return refusal };
-        if rest.len() >= 4 && rest[0] == "--file" {
-            let file = match bound.check_file(&bound.lane.join(&rest[1])) {
-                Ok(path) => path,
-                Err(refusal) => return refusal,
-            };
-            let git_ref = rest.get(4).map(String::as_str).unwrap_or("refs/heads/main");
-            let out = if bound.file_roots.is_empty() {
-                hook_evidence::read_file_evidence(&file, &rest[2], &rest[3], git_ref, String::new())
-            } else {
-                let raw = read_held_file(&file, hook_evidence::LIMIT as u64).map(|(_, bytes)| bytes);
-                hook_evidence::evidence_from_read(raw, &rest[2], &rest[3], git_ref, String::new())
-            };
-            let mut notes = Vec::new();
-            let err_val = hook_evidence::evaluate_landed_evidence(&out, None).map(|ne| {
-                notes.extend(ne.lines.clone());
-                ne.to_json()
-            });
-            let line = serde_json::json!({"notes": out.notes(), "proved_green": out.proved_green(), "note_error": err_val}).to_string();
-            return CliAnswer { lines: vec![line], notes, rc: i32::from(err_val.is_some()) };
-        }
-        let head = rest.first().map(String::as_str).unwrap_or("");
-        let branch = rest.get(1).map(String::as_str).unwrap_or("main");
-        match VerdictChannel::create(head, branch) {
-            Ok(ch) => {
-                let env: Vec<String> = ch.env_vars().into_iter().map(|(k, v)| format!("{k}={v}")).collect();
-                let out = ch.read_output(String::new());
-                CliAnswer { lines: env, notes: out.error.into_iter().collect(), rc: 0 }
-            }
-            Err(e) => CliAnswer { lines: Vec::new(), notes: vec![e.to_string()], rc: 1 },
         }
     }
 }
@@ -900,7 +809,10 @@ impl LandDuty {
         let own = super::custody::caller_root(caller, self.repo_binding.as_deref()).ok().flatten();
         // A key issued for one repository (identity.scope.issue) stays in it; the estate's own pair has no such name.
         let issued = call.caller_text("project_id").is_none_or(|id| id.starts_with("fleetd-scope-v1:"));
-        let who = right::Caller { name: call.caller_text("name").unwrap_or(""), own: own.as_deref(), teams: own.is_some() && !issued };
+        // With several projects no one checkout is the key's own; a team that names the seat lets it into each of them.
+        let pair = (caller.get("project_id").and_then(Value::as_str), caller.get("repo_id").and_then(Value::as_str));
+        let estate = own.is_some() || matches!((pair, &self.estate_pair), ((Some(project), Some(repo)), Some(is_ours)) if is_ours(project, repo));
+        let who = right::Caller { name: call.caller_text("name").unwrap_or(""), own: own.as_deref(), teams: estate && !issued };
         self.facts(|facts| ask(&who, facts))
     }
 
@@ -911,6 +823,8 @@ impl LandDuty {
             fab_home: self.lander.fab_home(),
             trunk: &super::lander::trunk_of,
             slug: &crate::commitguard::hostpath::github_slug,
+            anon_probe: None,
+            native: &|| super::next::native_family(&self.next_settings()),
             now: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64()),
         })
     }
@@ -921,10 +835,9 @@ impl LandDuty {
         }
         let root = super::custody::caller_root(caller, self.repo_binding.as_deref());
         let unbound = matches!(root, Ok(None));
-        let late = rest.first().map(String::as_str) == Some("--late");
         let cwd = match call.request.get("cwd").and_then(Value::as_str) {
             Some(c) if Path::new(c).is_absolute() => PathBuf::from(c),
-            _ if unbound && !late => PathBuf::from("/"),
+            _ if unbound => PathBuf::from("/"),
             _ => return Err(Refusal::with("invalid_request", "fleet land needs the caller's absolute working directory (cwd)")),
         };
         let check_lane = |where_: PathBuf| match &root {
@@ -1105,56 +1018,5 @@ mod tests {
             homes_with(explicit_state_root, &env_of(&[("FAB_HOME", "/alt/fab"), ("HOME", "/estate")])),
             (PathBuf::from("/estate/.fleet"), PathBuf::from("/alt/fab"))
         );
-    }
-
-    #[test]
-    fn hook_evidence_file_subverb_validates_raw_evidence_through_live_path() {
-        let dir = std::env::temp_dir().join(format!("land-duty-hook-ev-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let duty = super::LandDuty::new(&dir.join("_global"));
-
-        let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        let git_ref = "refs/heads/main";
-        let nonce = "0123456789abcdef0123456789abcdef";
-        let id = "fedcba9876543210fedcba9876543210";
-        let path = dir.join("verdict.jsonl");
-        let start = serde_json::json!({
-            "v": 1, "nonce": nonce, "head": head, "ref": git_ref,
-            "phase": "start", "id": id, "tip": head
-        });
-        let finish = serde_json::json!({
-            "v": 1, "nonce": nonce, "head": head, "ref": git_ref,
-            "phase": "finish", "id": id, "tip": head,
-            "exit": 0, "messages": ["EXECUTED GREEN: tests.a", "PASS: 1 test"], "overflow": false
-        });
-        std::fs::write(&path, format!("{start}\n{finish}\n")).unwrap();
-
-        let args: Vec<String> = [
-            "hook-evidence",
-            "--file",
-            &path.to_string_lossy(),
-            nonce,
-            head,
-            git_ref,
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-        let ok = duty.answer(&args, &dir, None);
-        assert_eq!(ok.rc, 0, "valid evidence must pass: {:?}", ok.notes);
-        let doc: serde_json::Value = serde_json::from_str(&ok.lines[0]).unwrap();
-        assert_eq!(doc["proved_green"], serde_json::json!(["tests.a"]));
-        assert!(doc["note_error"].is_null());
-
-        // Wrong nonce fails closed through read_file_evidence -> validate_raw -> evaluate_landed_evidence.
-        let mut bad_args = args;
-        bad_args[3] = "deadbeef".to_owned();
-        let bad = duty.answer(&bad_args, &dir, None);
-        assert_eq!(bad.rc, 1);
-        let bad_doc: serde_json::Value = serde_json::from_str(&bad.lines[0]).unwrap();
-        assert!(bad_doc["note_error"]["why"].as_str().is_some_and(|w| w.contains("wrong invocation")));
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

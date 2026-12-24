@@ -12,6 +12,7 @@ use fleetd_infra::duty::CliAnswer;
 use fleetd_infra::fs::{configwrite, read_no_follow};
 use serde_json::Value;
 
+use crate::secret_names::is_secret_filename;
 use crate::settings_ops::SettingsEngine;
 use crate::store_obs;
 
@@ -154,24 +155,6 @@ fn config_kind(path: &Path) -> Option<&'static str> {
         Some("txt") => Some("text"),
         _ => None,
     }
-}
-
-fn is_secret_filename(path: &Path) -> bool {
-    let lower = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    lower.ends_with(".key")
-        || lower.ends_with(".pem")
-        || lower.starts_with(".env")
-        || lower.contains("secret")
-        || lower.contains("token")
-        || lower.contains("credentials")
-        || matches!(
-            lower.as_str(),
-            "auth.json" | "ownerweb.json" | "ownerweb.token" | "owner-sessions.json"
-        )
 }
 
 fn is_project_modules_json(fleet_home: &Path, path: &Path) -> bool {

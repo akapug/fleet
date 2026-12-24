@@ -122,7 +122,7 @@ const ANSWER_FROM: &str = "To answer, open this page on a phone or laptop that i
 /// The card above a page for a reader who is not signed in: what signing in allows, and the one way to do it from here.
 pub(crate) fn sign_in_card(entry: Entry<'_>, card: Option<&str>) -> String {
     let body = match entry {
-        Entry::Device => "<h2>Sign in to answer</h2><p>You can look around, and nothing here changes until you do. Signing in lets this device answer questions and change settings.</p>\
+        Entry::Device => "<h2>Fleet runs the AI agents that work for you. Sign in to answer what they ask.</h2>\
             <button type=\"button\" data-win id=\"owner-device-sign-in\">Sign in on this device</button><noscript><p class=\"sub\">The button needs JavaScript, which is off in this browser.</p></noscript>".to_owned(),
         Entry::Viewer => return format!(r#"<section class="signin compact"><p><strong>You can look around here, but not answer.</strong> {ANSWER_FROM}</p></section>"#),
         Entry::Unidentified(why) => return format!(r#"<section class="signin compact"><p><strong>You can look around here, but not answer.</strong> {ANSWER_FROM}</p><details><summary>Why</summary><p>Fleet could not identify this device on the tailnet: {}.</p></details></section>"#, esc(why)),
@@ -130,7 +130,7 @@ pub(crate) fn sign_in_card(entry: Entry<'_>, card: Option<&str>) -> String {
         Entry::Hub(base, None) => {
             let url = hub_on_you(base, card);
             let (href, text) = (esc(&url), break_url(&url));
-            format!(r#"<h2>Sign in to answer</h2><p>This window is drawn on the hub, the computer fleet runs on, so it only reads. Open <a href="{href}" rel="noreferrer">{text}</a> in your laptop’s or phone’s own browser, not in an Orca tab, and press <strong>Sign in on this device</strong> there.</p>"#)
+            format!(r#"<h2>Fleet runs the AI agents that work for you. Sign in to answer what they ask.</h2><p>This window is drawn on the hub, the computer fleet runs on, so it only reads. Open <a href="{href}" rel="noreferrer">{text}</a> in your laptop’s or phone’s own browser, not in an Orca tab, and press <strong>Sign in on this device</strong> there.</p>"#)
         }
         Entry::Hub(base, Some(ttl)) => {
             let url = hub_on_you(base, card);
@@ -139,9 +139,9 @@ pub(crate) fn sign_in_card(entry: Entry<'_>, card: Option<&str>) -> String {
             // One line and its button, above every page: what happens after the press is said after the press.
             return format!(r#"<section class="signin window"><div class="windows" id="hub-window"><p role="status">Press <strong>Request approval</strong>, then approve this window from your phone or laptop to write here {span}.</p>
                 <button type="button" data-win id="ask-window">Request approval</button><button type="button" data-win id="use-window" hidden>Use my approved window here</button><button type="button" data-win id="check-window" hidden>Check approval</button><span class="remaining"></span>
-                <details><summary>How it works</summary><p>This window is drawn on the hub, so it only reads until you approve it. On your phone or laptop, open <a href="{href}" rel="noreferrer">{text}</a> in its own browser, not in an Orca tab, and press <strong>Sign in on this device</strong> there. Open <strong>Windows</strong> and approve only if the code and address match. Then come back here and press <strong>Check approval</strong>.</p></details></div></section>"#);
+                <details><summary>How it works</summary><p>This window is drawn on the hub, so it only reads until you approve it. On your phone or laptop, open <a href="{href}" rel="noreferrer">{text}</a> in its own browser, not in an Orca tab, and press <strong>Sign in on this device</strong> there. Open <strong>Windows</strong> at the foot of the page and approve only if the code and address match. Then come back here and press <strong>Check approval</strong>.</p></details></div></section>"#);
         }
-        Entry::Here => r#"<h2>Sign in to answer</h2><p>You can look around, and nothing here changes until you do. Run <code>fleet door</code> <button type="button" data-win id="copy-door">Copy command</button> in a terminal on this computer and open the private link it prints in this browser. Anyone with that link can sign in, so don’t share it.</p>"#.to_owned(),
+        Entry::Here => r#"<h2>Fleet runs the AI agents that work for you. Sign in to answer what they ask.</h2><p>Run <code>fleet door</code> <button type="button" data-win id="copy-door">Copy command</button> in a terminal on this computer and open the private link it prints in this browser. Anyone with that link can sign in, so don’t share it.</p>"#.to_owned(),
     };
     format!("<section class=\"signin\">{body}</section>")
 }
@@ -209,7 +209,7 @@ pub(crate) fn door_shell(title: &str, console: &str, main: &str) -> String {
         esc(if console.is_empty() { "/" } else { console }), esc(title), CSS.as_str(), column_css(&ConsoleSettings::default()), DOOR_CSS.as_str(),
         crate::navplan::ROWS[0].path(false),
     );
-    nav_into(&crate::due_truth::PAGE, &[], false, &mut html);
+    nav_into(&crate::due_truth::PAGE, &[], false, None, &mut html);
     let _ = write!(html, "</nav></header><main data-page=\"door\"><div class=\"sheet\">{main}</div></main></body></html>");
     html
 }
@@ -281,16 +281,11 @@ pub fn render_html_with_meta(
     let _ = write!(html, "<a class=\"brand{}\" href=\"{}\">fleet</a>", if brand.holds(page.key) { " on" } else { "" }, brand.path(false));
     html.push_str("<input type=\"checkbox\" id=\"menu\" aria-label=\"Menu\"><label for=\"menu\">Menu</label><nav>");
     let board = !opts.extras.is_empty();
-    nav_into(page, meta.badges, board, &mut html);
-    let _ = write!(
-        html,
-        "<a class=\"adv-toggle{}\" href=\"?advanced={}\" aria-pressed=\"{}\">Advanced: {}</a></nav>\
+    nav_into(page, meta.badges, board, Some(opts.advanced), &mut html);
+    html.push_str(
+        "</nav>\
          <button type=\"button\" id=\"palette-open\" aria-haspopup=\"dialog\" aria-controls=\"palette\" \
          aria-keyshortcuts=\"Control+k Meta+k\">Find</button><span class=\"asof\">as of ",
-        if opts.advanced { " on" } else { "" },
-        u8::from(!opts.advanced),
-        if opts.advanced { "true" } else { "false" },
-        if opts.advanced { "on" } else { "off" },
     );
     // The themes stand between the menu and Find.
     let mut themes = String::new();
@@ -304,15 +299,17 @@ pub fn render_html_with_meta(
         let _ = write!(html, "<div id=\"push\" data-push-key=\"{}\"><button type=\"button\"></button> <span role=\"status\"></span></div>", esc(key));
     }
     let hub_https = meta.hub_https.filter(|s| s.starts_with("https://") && s.len() > "https://".len());
+    // How the page got here is for whoever wonders about the browser's warning: folded, after the page.
+    let mut foot = String::new();
     if meta.tailnet_http {
-        html.push_str(r#"<p class="sub">Tailscale encrypts this connection, but this page uses HTTP, not HTTPS."#);
+        foot.push_str(r#"<details class="sub"><summary>About this connection</summary><p>Tailscale encrypts this connection, but this page uses HTTP, not HTTPS."#);
         if let Some(base) = hub_https {
             let url = format!("{base}{}", page.path);
-            let _ = write!(html, r#" With HTTPS: <a href="{}" rel="noreferrer">{}</a>"#, esc(&url), break_url(&url));
+            let _ = write!(foot, r#" With HTTPS: <a href="{}" rel="noreferrer">{}</a>"#, esc(&url), break_url(&url));
         } else if !meta.https_off.is_empty() {
-            let _ = write!(html, " HTTPS is off: {}.", esc(meta.https_off));
+            let _ = write!(foot, " HTTPS is off: {}.", esc(meta.https_off));
         }
-        html.push_str("</p>");
+        foot.push_str("</p></details>");
     }
     if opts.reading_only_notice {
         let door = crate::listen::validate_tailnet_door(&settings.tailnet_bind, &settings.tailnet_peers).ok().flatten();
@@ -334,7 +331,7 @@ pub fn render_html_with_meta(
         if framed { html.push_str("<div class=\"sheet\">"); }
         html.push_str(&label_cells(main));
         if framed { html.push_str("</div>"); }
-        close_page(page, opts, &mut html);
+        close_page(page, opts, &foot, &mut html);
         return html;
     }
     let _ = write!(html, "<h1>{}</h1><p class=\"sub\">{}</p>", esc(page.title), esc(page.cli));
@@ -344,7 +341,7 @@ pub fn render_html_with_meta(
         let _ = write!(html, "<section id=\"part-{p}\" class=\"part\" data-part=\"{p}\"><h2>{p}</h2><p class=\"sub\">Loaded on demand via ?part={p}</p></section>");
     }
     facts_into(data, settings.compact_fact_chars, &mut html);
-    close_page(page, opts, &mut html);
+    close_page(page, opts, &foot, &mut html);
     html
 }
 
@@ -460,7 +457,7 @@ fn themes_into(now: &Theme, out: &mut String) {
     out.push_str("</div></details>");
 }
 
-fn nav_into(current: &Page, badges: &[(&str, &str)], board: bool, out: &mut String) {
+fn nav_into(current: &Page, badges: &[(&str, &str)], board: bool, advanced: Option<bool>, out: &mut String) {
     let badge = |key: &str| badges.iter().find(|(k, _)| *k == key).map_or("", |(_, v)| *v);
     for row in &crate::navplan::ROWS[1..] {
         let on = row.holds(current.key);
@@ -471,6 +468,9 @@ fn nav_into(current: &Page, badges: &[(&str, &str)], board: bool, out: &mut Stri
         let _ = write!(out, "<details class=\"group experimental\"{}><summary>{}</summary><div class=\"drop\">", if on { " open" } else { "" }, esc(row.label));
         for page in row.pages() {
             link_into(page.path, page.title, page.key == current.key, badge(page.key), out);
+        }
+        if let Some(adv) = advanced {
+            let _ = write!(out, "<a class=\"adv-toggle{}\" href=\"?advanced={}\" aria-pressed=\"{adv}\">Advanced: {}</a>", if adv { " on" } else { "" }, u8::from(!adv), if adv { "on" } else { "off" });
         }
         out.push_str("</div></details>");
     }
@@ -491,8 +491,9 @@ fn palette_into(advanced: bool, extras: &[&Page], out: &mut String) {
     out.push_str("<p class=\"palette-empty sub\">No matching views.</p></div><p id=\"palette-help\" class=\"sub\">Choose a view, or submit words or an address to search the Map. Use arrow keys and Enter for views. Escape closes. Ctrl/Meta-K opens from any page.</p><div class=\"palette-actions\"><button id=\"palette-go\" type=\"submit\">Go</button><button id=\"palette-close\" type=\"submit\" formmethod=\"dialog\">Close</button></div></form></dialog>");
 }
 
-fn close_page(page: &Page, opts: RenderOptions<'_>, html: &mut String) {
+fn close_page(page: &Page, opts: RenderOptions<'_>, foot: &str, html: &mut String) {
     html.push_str("</main>");
+    html.push_str(foot);
     palette_into(opts.advanced, opts.extras, html);
     let home = if page.key == "home" && opts.script.is_empty() { HOME_JS.as_str() } else { "" };
     let _ = write!(html, "<script>{}{home}{}</script><script src=\"/console_push.js\"></script></body></html>", opts.script, PALETTE_JS.as_str());

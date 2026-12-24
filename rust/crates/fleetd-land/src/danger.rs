@@ -78,9 +78,59 @@ pub fn only_tests(before: &[u8], after: &[u8]) -> bool {
     program(before).is_some_and(|b| program(after) == Some(b))
 }
 
-/// The words of a file of Rust, without the modules at its top level that are built for tests alone.
+/// Every comment that says SAFETY, with the lines that go on from it: the words of a file hold no comments. Read off the
+/// lines, so one in a string or in a test module counts too, which only asks a reader more.
+fn safety(text: &str) -> String {
+    let (mut said, mut run, mut depth) = (String::new(), String::new(), 0usize);
+    let keep = |run: &mut String, said: &mut String| {
+        if run.contains("SAFETY") {
+            said.push_str(run);
+        }
+        run.clear();
+    };
+    for line in text.lines().map(str::trim) {
+        let had_open = depth > 0;
+        if !had_open && !line.starts_with("//") {
+            keep(&mut run, &mut said);
+        }
+        let bytes = line.as_bytes();
+        let (mut i, mut saw_comment) = (0, had_open);
+        while i < bytes.len() {
+            if depth == 0 {
+                if bytes[i..].starts_with(b"//") {
+                    saw_comment = true;
+                    break;
+                }
+                if bytes[i..].starts_with(b"/*") {
+                    depth += 1;
+                    saw_comment = true;
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+            } else if bytes[i..].starts_with(b"/*") {
+                depth += 1;
+                i += 2;
+            } else if bytes[i..].starts_with(b"*/") {
+                depth -= 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        if saw_comment {
+            run.push_str(line);
+            run.push('\n');
+        }
+    }
+    keep(&mut run, &mut said);
+    said
+}
+
+/// The words of a file of Rust, without the modules at its top level that are built for tests alone, and its SAFETY comments.
 fn program(text: &[u8]) -> Option<String> {
-    let all: Vec<TokenTree> = std::str::from_utf8(text).ok()?.parse::<TokenStream>().ok()?.into_iter().collect();
+    let text = std::str::from_utf8(text).ok()?;
+    let all: Vec<TokenTree> = text.parse::<TokenStream>().ok()?.into_iter().collect();
     let sharp = |t: &TokenTree| matches!(t, TokenTree::Punct(p) if p.as_char() == '#');
     let within = |t: &TokenTree, by| matches!(t, TokenTree::Group(g) if g.delimiter() == by);
     let for_tests = |t: &TokenTree| t.to_string().split_whitespace().collect::<String>() == "[cfg(test)]";
@@ -116,7 +166,7 @@ fn program(text: &[u8]) -> Option<String> {
         }
         rest = &rest[upto..];
     }
-    Some(kept.to_string())
+    Some(format!("{kept}\n{}", safety(text)))
 }
 
 /// Whether `pattern` (already validated by `Pattern::try_from`, so only `*`, `?`, and whole-segment `**` are special)

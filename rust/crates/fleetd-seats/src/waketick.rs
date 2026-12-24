@@ -856,6 +856,7 @@ impl Tick {
         lost.extend(self.duty.node_drains_as_kernel());
         // A HOME THE LAST FLIP'S PASS MET IN THE MIDDLE OF A TURN (crate::duty::desk): judged once its seat is between turns.
         lost.extend(self.duty.desks_again());
+        lost.extend(self.duty.desk_waits());
         if !lost.is_empty() { hold(&self.state).relaunch = Some(lost.join("; ").chars().take(400).collect()); }
         let boot = host_boot_id();
         let btime = host_btime();

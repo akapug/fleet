@@ -72,7 +72,7 @@ fn char_class(c: char, p: &[char], start: usize) -> Option<(bool, usize)> {
 
 #[cfg(test)]
 mod tests {
-    use super::fnmatch_case;
+    use super::{fnmatch_case, glob_matches};
 
     #[test]
     fn a_name_matches_as_pythons_fnmatchcase_says() {
@@ -85,6 +85,15 @@ mod tests {
             (&long, "*a*a*a*a*a*a*a*a*b", false),
         ] {
             assert_eq!(fnmatch_case(name, pat), want, "{name:?} against {pat:?}");
+        }
+    }
+
+    #[test]
+    fn glob_character_classes_match_python_caret_and_bang() {
+        // Python fnmatchcase treats a leading caret literally; only `!` negates.
+        for (path, pat, want) in [("labels/^", "labels/[^x]", true), ("labels/x", "labels/[^x]", true), ("labels/y", "labels/[^x]", false),
+            ("labels/y", "labels/[!x]", true), ("labels/x", "labels/[!x]", false)] {
+            assert_eq!(glob_matches(path, pat), want, "{path:?} against {pat:?}");
         }
     }
 }

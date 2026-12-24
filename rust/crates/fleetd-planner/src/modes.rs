@@ -16,6 +16,24 @@ const HOUR: f64 = 3600.0;
 const BUILTIN: [&str; 4] = ["WALLED", "UNKNOWN", "EMPTY", "RESERVED"];
 pub(crate) const LOUD: [&str; 3] = ["WALLED", "EMPTY", "RESERVED"];
 const WHOLE_BURN: &str = "measured as the pool's whole burn";
+/// Vendor plan constant setting (`<family>=<N>[:basis=<slug>]`).
+pub const PLAN_KEY: &str = "subagent_cap.family_plan_lanes";
+
+/// (N, basis) of `family`'s vendor plan constant (`<family>=<N>[:basis=<slug>]`), or None.
+pub fn plan_lanes(family: &str, s: &Settings) -> Option<(u64, String)> {
+    for word in s.words(PLAN_KEY) {
+        let Some((fam, rest)) = word.split_once('=') else { continue };
+        let mut parts = rest.split(':');
+        let head = parts.next().unwrap_or("");
+        let Ok(n) = head.parse::<u64>() else { continue };
+        if fam != family || !head.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let basis = parts.find_map(|c| c.strip_prefix("basis=")).filter(|b| !b.is_empty());
+        return Some((n, format!("{n} in {PLAN_KEY}{}", basis.map_or_else(String::new, |b| format!(" ({b})")))));
+    }
+    None
+}
 
 /// One `capacity.mode_table` row: `NAME:when=COND|COND:pace=breakeven|until|zero:share=X:reserve=N:quiet:says=TEXT`.
 #[derive(Clone, Debug)]
@@ -2743,7 +2761,7 @@ impl Ctx<'_> {
             return (lanes, why);
         }
         let words = p.room.get("meter_models").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
-        match words.into_iter().find_map(|w| crate::familylanes::plan_lanes(w.trim(), self.s)) {
+        match words.into_iter().find_map(|w| plan_lanes(w.trim(), self.s)) {
             Some((n, said)) => (i64::try_from(n).ok(), format!("plan constant {said}, the free meter's ({why})")),
             None => (lanes, why),
         }
@@ -2879,14 +2897,7 @@ impl Ctx<'_> {
 }
 
 pub(crate) fn minute_epoch(u: &str) -> Option<f64> {
-    let b = u.as_bytes();
-    if b.len() != 14 || b[8] != b'T' || b[13] != b'Z' {
-        return None;
-    }
-    let n = |r: std::ops::Range<usize>| u.get(r).filter(|t| t.bytes().all(|c| c.is_ascii_digit()))?.parse::<i64>().ok();
-    let (h, mi) = (n(9..11)?, n(11..13)?);
-    let (y, mo, d) = fleetd_infra::time::parse_date(&format!("{}-{}-{}", u.get(0..4)?, u.get(4..6)?, u.get(6..8)?))?;
-    (h <= 23 && mi <= 59).then(|| (fleetd_infra::time::days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60) as f64)
+    fleetd_infra::time::basic_instant(u)
 }
 
 pub fn sense_state(p: &Pool, now: f64) -> Value {
@@ -3827,7 +3838,7 @@ mod spend_override_width {
             "lanes": 6, "lanes_since": NOW - 7200.0, "read_pct": 20.0, "pool": "codex pool",
             "why": "override until 2026-12-28T04:00:00Z", "basis": "measured over 2 running"
         }))]);
-        let seats = [Spender { name: "fleet-demopb-codex", family: Some("codex"), project: Some("fleet-main"), running: Some(2), refused: None }];
+        let seats = [Spender { name: "fleet-demoqb-codex", family: Some("codex"), project: Some("fleet-main"), running: Some(2), refused: None }];
         let empty = Pool::of(&json!({
             "name": "codex pool", "pool_id": "codex pool", "family": "codex", "scope": "shared", "capacity_pct": 100.0,
             "state": "WALL", "quota_known": true, "remaining_pct": 0.0, "burn_pct_h": 4.0,
@@ -3862,5 +3873,17 @@ mod spend_override_width {
         assert_eq!(m.lanes, Some(6), "second reading steps 4 -> 6");
         assert_eq!((m.lanes_asking, m.lanes_asking_since), (None, None),
                    "arriving at target must clear lanes_asking so a later single blip cannot skip the two-reading gate");
+    }
+
+    #[test]
+    fn plan_lanes_reads_vendor_plan_constant() {
+        let s = Settings::from_doc(serde_json::Map::from_iter([(
+            PLAN_KEY.into(),
+            json!(["devin-swe2f=7:basis=swe-2-flash-free-plan-rate-limited-at-7-concurrent-subagents-measured-11-22"]),
+        )]));
+        let (n, said) = plan_lanes("devin-swe2f", &s).expect("devin-swe2f plan constant");
+        assert_eq!(n, 7);
+        assert!(said.starts_with("7 in subagent_cap.family_plan_lanes (swe-2-flash-free-plan"), "{said}");
+        assert_eq!(plan_lanes("other", &s), None);
     }
 }

@@ -125,7 +125,7 @@ pub fn seat_down_on(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], units: &
     }
     let raw = if duty.fact_settings.is_some() { None } else { read_settings_map(&duty.global_dir).ok() };
     let setting = setting_lookup(duty, &raw);
-    let wait_s = setting("seats.exit_wait_s").and_then(|v| v.as_f64()).unwrap_or(30.0);
+    let wait_s = setting("seats.exit_wait_s").and_then(|v| v.as_f64()).unwrap_or_else(|| super::settings::shipped_num("seats.exit_wait_s"));
     let setting_fn: crate::proxy::Setting<'_> = &setting;
     match crate::proxy::stop(&record, setting_fn, wait_s, &duty.proc_root, units, effects) {
         Err(exc) => CliAnswer::refuse(1, format!("fleet seat down: {seat} is marked desired-down, and its proxy did not stop: {exc}{drop_note}")),
@@ -233,7 +233,7 @@ impl SeatsDuty {
                 if stopped(&record, seat) { continue; }
                 let done = crate::proxy::start(&record, setting_fn, &self.proc_root, units);
                 if self.register().get_map(seat).ok().flatten().is_some_and(|r| crate::wake::rest::down_of(&r).is_some()) {
-                    let wait_s = setting("seats.exit_wait_s").and_then(|v| v.as_f64()).unwrap_or(30.0);
+                    let wait_s = setting("seats.exit_wait_s").and_then(|v| v.as_f64()).unwrap_or_else(|| super::settings::shipped_num("seats.exit_wait_s"));
                     crate::proxy::stop(&record, setting_fn, wait_s, &self.proc_root, units, &crate::proxy::RealStop)?;
                     continue;
                 }

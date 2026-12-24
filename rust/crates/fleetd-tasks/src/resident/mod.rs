@@ -8,7 +8,6 @@ pub mod asks;
 pub mod autoqueue;
 pub mod follows;
 pub mod goalround;
-pub mod helperpool;
 pub mod idleassigned;
 pub mod idleseat;
 pub mod lanecap;
@@ -21,6 +20,7 @@ pub mod pushretry;
 pub mod ownerwait;
 pub mod rowclock;
 pub mod saiddone;
+pub mod standdownwatch;
 
 /// One keyed DM to a seat (seat, text, key): duty 9's machine post, as the front binds it.
 pub type Tell = fleetd_bones::bnw::Tell;
@@ -119,4 +119,103 @@ pub(crate) fn safe_system_time(epoch: f64) -> SystemTime {
 /// Up to the first 12 Unicode scalar values of `s`, never slicing mid-codepoint or past `s.len()`.
 pub(crate) fn short12(s: &str) -> &str {
     s.char_indices().nth(12).map_or(s, |(i, _)| &s[..i])
+}
+
+/// A task row ended by its `state` or `status`.
+pub(super) fn row_ended(row: &Map<String, Value>) -> bool {
+    const ENDED: [&str; 4] = ["closed", "done", "archived", "abandoned"];
+    ["state", "status"]
+        .iter()
+        .any(|f| row.get(*f).and_then(Value::as_str).map(str::trim).is_some_and(|s| ENDED.contains(&s)))
+}
+
+/// Format an epoch instant to `YYYY-MM-DDTHH:MMZ` for resident watch pages.
+pub(super) fn stamp_minute(epoch: f64) -> String {
+    fleetd_infra::time::UtcTimestamp::from_unix_parts(epoch as i64, 0)
+        .map_or_else(|| "?".into(), |t| format!("{}Z", &t.format_utc_seconds()[..16]))
+}
+
+/// Deliver one keyed watch page once: records `key` in `told` on send (`Ok(Some(key))`) or `REUSED` (`Ok(None)`).
+pub(super) fn tell_once(
+    tell: &Tell,
+    told: &mut std::collections::BTreeSet<String>,
+    to: &str,
+    text: &str,
+    key: String,
+    id: &str,
+) -> Result<Option<String>, String> {
+    match tell(to, text, &key) {
+        Ok(()) => {
+            told.insert(key.clone());
+            Ok(Some(key))
+        }
+        Err(why) if why.starts_with(fleetd_bones::bnw::REUSED) => {
+            told.insert(key);
+            Ok(None)
+        }
+        Err(why) => Err(format!("{id}: page undelivered ({why})")),
+    }
+}
+
+/// Mount a periodic task-row watch tick sharing one `told` set across passes.
+pub(super) fn mount_row_watch<F>(
+    bones: &fleetd_bones::Bones,
+    tick: &str,
+    doc: &str,
+    first_look_s: f64,
+    run_pass: F,
+) -> Result<(), String>
+where
+    F: FnMut(&Path, f64, &mut std::collections::BTreeSet<String>) -> (f64, fleetd_bones::clock::Outcome) + Send + 'static,
+{
+    struct Watch<F> {
+        root: PathBuf,
+        told: std::collections::BTreeSet<String>,
+        run_pass: F,
+    }
+    impl<F> fleetd_bones::clock::Body for Watch<F>
+    where
+        F: FnMut(&Path, f64, &mut std::collections::BTreeSet<String>) -> (f64, fleetd_bones::clock::Outcome) + Send + 'static,
+    {
+        fn run(&mut self, ctx: &mut fleetd_bones::clock::Ctx) -> fleetd_bones::clock::Outcome {
+            let (next_s, outcome) = (self.run_pass)(&self.root, secs(ctx.now), &mut self.told);
+            ctx.wake_in(safe_duration(next_s));
+            outcome
+        }
+    }
+    let root = bones.state_root().to_path_buf();
+    bones.mount(
+        tick,
+        fleetd_bones::clock::Mount {
+            inputs: Vec::new(),
+            due_in: Some(safe_duration(first_look_s)),
+            at_start: false,
+            doc: doc.into(),
+            body: Box::new(Watch { root, told: std::collections::BTreeSet::new(), run_pass }),
+        },
+    )
+}
+
+#[cfg(test)]
+pub(super) mod watch_test_support {
+    use super::{rowclock::LeadOf, Tell};
+    use std::sync::{Arc, Mutex};
+
+    pub(super) type Said = Arc<Mutex<Vec<(String, String, String)>>>;
+
+    pub(super) fn lead() -> LeadOf {
+        Arc::new(|p: &str| Ok(format!("{p}-lead")))
+    }
+
+    pub(super) fn sink() -> (Tell, Said) {
+        let said: Said = Arc::default();
+        let log = Arc::clone(&said);
+        (
+            Arc::new(move |to: &str, text: &str, key: &str| {
+                log.lock().unwrap().push((to.into(), text.into(), key.into()));
+                Ok(())
+            }),
+            said,
+        )
+    }
 }

@@ -726,6 +726,10 @@ pub struct Pass {
     seat_rows: Option<SeatRows>,
     /// Duty 14's owner push, for an unused account's missed keepalive (held for the digest); None posts nothing.
     push: Option<crate::Push>,
+    /// A machine's row in a chat room, for the one notice before the first keepalive; None says nothing.
+    notice: Option<crate::NoticePost>,
+    /// This process has seen that notice stand in its room.
+    noticed: bool,
     run: Run,
     tell: Tell,
 }
@@ -733,7 +737,8 @@ pub struct Pass {
 impl Pass {
     pub fn new(root: &Path, user_home: Option<&Path>, kept: KeptCopies, run: Run, tell: Tell) -> Pass {
         Pass { root: root.to_path_buf(), user_home: user_home.map(Path::to_path_buf), kept, actives: BTreeMap::new(),
-               keepalives: BTreeMap::new(), history_fold: HistoryFold::default(), seat_rows: None, push: None, run, tell }
+               keepalives: BTreeMap::new(), history_fold: HistoryFold::default(), seat_rows: None, push: None, notice: None, noticed: false,
+               run, tell }
     }
 
     /// Bind duty 2's census rows: the stale-read alarm then reads an account no seat runs on as unused.
@@ -745,6 +750,12 @@ impl Pass {
     /// Bind duty 14's owner push: an unused account whose keepalive did not run is listed once in the owner's digest.
     pub fn with_push(mut self, push: crate::Push) -> Pass {
         self.push = Some(push);
+        self
+    }
+
+    /// Bind duty 9's room row: the user reads of the keepalive, and how to stop it, before the first one is sent.
+    pub fn with_notice(mut self, notice: crate::NoticePost) -> Pass {
+        self.notice = Some(notice);
         self
     }
 
@@ -936,7 +947,7 @@ impl Pass {
         });
         let (ran, said) = match home {
             None => (false, Some("no home holds the login the host read".to_owned())),
-            Some(home) => match self.start(&client, home, timeout) {
+            Some(home) => match self.say_first(s, &client, min_s).and_then(|()| self.start(&client, home, timeout)) {
                 Ok(()) => {
                     // A start that answers rc=0 renews what a sign-in-end warning held ended: the owner re-logged in.
                     entry["login_ends"] = Value::Null;
@@ -957,6 +968,20 @@ impl Pass {
         entry["keepalive_ran"] = json!(ran);
     }
 
+    /// Before the first keepalive on this machine: one row in `chat.alerts_room` that says what is sent and how to stop it. The
+    /// room takes its key once, so a restart adds none. A row that cannot be written holds the request back until the next try.
+    fn say_first(&mut self, s: &Settings, client: &str, min_s: f64) -> Result<(), String> {
+        let Some(post) = self.notice.as_ref().filter(|_| !self.noticed && which(client).is_some()) else { return Ok(()) };
+        let room = Some(s.text("chat.alerts_room")).filter(|r| !r.is_empty()).unwrap_or_else(|| "alerts".to_owned());
+        let text = format!("[FYI] The sign-in of a Claude account no agent uses is about to run out, so fleet now sends one short \
+            request to Haiku from that account, and again whenever it is about to run out, at most every {} minutes. That renews \
+            the sign-in and uses a little of the account's quota. This is said once. To stop it: \
+            fleet settings set usageread.keepalive_client '' --because 'no keepalive'", (min_s / 60.0).ceil() as i64);
+        post(&room, &text, "usageread/keepalive-first").map_err(|why| format!("not sent: the notice before the first keepalive was not written ({why})"))?;
+        self.noticed = true;
+        Ok(())
+    }
+
     fn start(&self, client: &str, home: &Path, timeout: f64) -> Result<(), String> {
         let program = which(client).ok_or_else(|| format!("no `{client}` on PATH"))?;
         let scratch = Scratch::seeded(&self.root.join(".state"), home)?;
@@ -965,7 +990,8 @@ impl Pass {
         }).collect();
         env.extend([("CLAUDE_CONFIG_DIR".to_owned(), scratch.0.to_string_lossy().into_owned()),
                     ("CLAUDE_SECURESTORAGE_CONFIG_DIR".to_owned(), home.to_string_lossy().into_owned()),
-                    ("DISABLE_AUTOUPDATER".to_owned(), "1".to_owned())]);
+                    ("DISABLE_AUTOUPDATER".to_owned(), "1".to_owned()),
+                    ("DISABLE_TELEMETRY".to_owned(), "1".to_owned()), ("DO_NOT_TRACK".to_owned(), "1".to_owned())]);
         let argv = [program.to_string_lossy().as_ref(), "-p", "ok", "--model", "haiku"].map(str::to_owned).to_vec();
         match (self.run)(&Start { argv, env, cwd: scratch.0.clone(), timeout_s: timeout }) {
             Ok(Ended::Code(0, _)) => Ok(()),
@@ -1158,7 +1184,7 @@ fn keepalive_missed(entry: &Value) -> String {
 pub const RECORD_NAME: &str = "usage-reader.json";
 
 fn load_record(path: &Path) -> Result<Option<Value>, String> {
-    let bytes = match fleetd_infra::fs::read_regular(path) {
+    let bytes = match fleetd_infra::filecache::read_bounded(path, 4 << 20) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("the usage reader's record did not read ({e})")),

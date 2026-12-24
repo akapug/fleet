@@ -13,6 +13,7 @@ import (
 const (
 	logPageLimit   = 1 << 20
 	waitTimeoutMS  = 30000
+	pageWaitMS     = 5000 // between two pages of a running job's log, where fabd holds no log reads
 	UnknownExitEnv = "FABD_EXIT_UNKNOWN"
 )
 
@@ -90,8 +91,8 @@ func waitJobDoc(jobID string, reply map[string]any) (map[string]any, any, error)
 	if !ok {
 		return nil, nil, fmt.Errorf("fabd job.wait reply carried no job object")
 	}
-	if Str(job["job_id"]) != jobID {
-		return nil, nil, foreignRecord(jobID, job["job_id"])
+	if err := checkJobIdentity("job.wait", jobID, job); err != nil {
+		return nil, nil, err
 	}
 	revision, ok := job["revision"]
 	if !ok {
@@ -100,18 +101,18 @@ func waitJobDoc(jobID string, reply map[string]any) (map[string]any, any, error)
 	return job, revision, nil
 }
 
-// foreignRecord is a follow of asked whose job.wait answered a record that is not asked's (another job's, or one naming
-// no job): never this follow's answer, whatever its state or exit says. Every transport a follow rides (its own channel, a
-// job.wait.mux stream, a push rung's broker) ends here, so this one check holds for all of them. It is the UNKNOWN a lost
-// answer is (Unreachable: exit 94, or the front's FABD_EXIT_UNKNOWN), so every reader reads it as neither red nor green,
-// and it names both ids.
-func foreignRecord(asked string, named any) *Unreachable {
+// checkJobIdentity leaves a follow UNKNOWN when a reply names another job or no job.
+func checkJobIdentity(op, asked string, job map[string]any) error {
+	id := Str(job["job_id"])
+	if id != "" && id == asked {
+		return nil
+	}
 	got := "a record with no job id"
-	if id := Str(named); id != "" {
+	if id != "" {
 		got = id + "'s record"
 	}
-	return &Unreachable{Msg: fmt.Sprintf("job.wait %s: fabd answered with %s, not this job's; %s's outcome is UNKNOWN"+
-		" to this client, and `fab job wait %s` follows it again", asked, got, asked, asked)}
+	return &Unreachable{Msg: fmt.Sprintf("%s %s: fabd answered with %s, not this job's; %s's outcome is UNKNOWN"+
+		" to this client, and `fab job wait %s` follows it again", op, asked, got, asked, asked)}
 }
 
 // FollowSeeingVia follows with a caller-supplied wait transport.
@@ -449,9 +450,22 @@ func lastLines(b *Binding, project, jobID string, n int, out io.Writer) error {
 	return nil
 }
 
-// Tail reads from the same job.log source as PrintLog/PrintWholeLog, reconnects across fabd
-// restarts via CallFollowing (matching Follow/wait), exits cleanly when the job reaches a
-// terminal state, and never fabricates a nonexistent `node:~/fab/logs/<job>` path.
+// readJob is the job's record now, across a restart of fabd.
+func readJob(b *Binding, project, jobID string) (map[string]any, error) {
+	reply, err := CallFollowing(b, Request{Op: "job.get", Fields: map[string]any{
+		"project": project, "job": jobID,
+	}})
+	if err != nil {
+		return nil, err
+	}
+	doc, ok := reply["job"].(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("fab: job.get reply carried no job")
+	}
+	return doc, checkJobIdentity("job.get", jobID, doc)
+}
+
+// Tail prints the last lines of a job's log, or with none asked its whole log, followed to the job's end (FollowLog).
 func Tail(b *Binding, project, jobID string, lines int, hasLines bool, out, errOut io.Writer) (int, error) {
 	if hasLines && lines < 0 {
 		return 0, fmt.Errorf("fab: --lines must be non-negative (got %d)", lines)
@@ -459,54 +473,138 @@ func Tail(b *Binding, project, jobID string, lines int, hasLines bool, out, errO
 	if project == "" {
 		project = b.Project
 	}
-	getReply, err := CallFollowing(b, Request{Op: "job.get", Fields: map[string]any{
-		"project": project, "job": jobID,
-	}})
+	if !hasLines {
+		return FollowLog(b, project, jobID, 0, out, errOut)
+	}
+	doc, err := readJob(b, project, jobID)
 	if err != nil {
 		return 0, err
 	}
-	doc, ok := getReply["job"].(map[string]any)
-	if !ok {
-		return 0, fmt.Errorf("fab: job.get reply carried no job")
+	page, err := CallFollowing(b, Request{Op: "job.log", Fields: map[string]any{
+		"project": project, "job": jobID, "lines": lines,
+	}})
+	var refused *Refused
+	if errors.As(err, &refused) && refused.Code == "TOO_LARGE" {
+		err = lastLines(b, project, jobID, lines, out)
 	}
-	if hasLines {
-		page, err := CallFollowing(b, Request{Op: "job.log", Fields: map[string]any{
-			"project": project, "job": jobID, "lines": lines,
+	if err != nil {
+		return 0, err
+	}
+	data, err := B64Decode(Str(page["text"]))
+	if err != nil {
+		return 0, fmt.Errorf("fab: job.log lines page is not base64: %v", err)
+	}
+	if len(data) > 0 {
+		if _, err := out.Write(data); err != nil {
+			return 0, err
+		}
+	}
+	if p := VerifiedLogPath(doc, page); p != "" && errOut != nil {
+		fmt.Fprintf(errOut, "fab: log %s\n", p)
+	}
+	return 0, nil
+}
+
+// FollowLog writes a job's log to out from byte offset on, as it grows, until the job ends, and answers the job's exit. It
+// is one stream for as long as the job runs: fabd answers each read once there are bytes past the offset or the job
+// ended, and a stream that is lost is opened again from the byte reached. What is not the job's own output goes to
+// errOut: a log that cannot be read now, and an attempt that began again, whose log is written from its start.
+func FollowLog(b *Binding, project, jobID string, offset int64, out, errOut io.Writer) (int, error) {
+	if project == "" {
+		project = b.Project
+	}
+	waits, end := FollowScope(b, project)
+	defer end()
+	if waits.waitMux == nil {
+		return pageFollow(b, waits, project, jobID, offset, out, errOut)
+	}
+	say := func(format string, args ...any) {
+		if errOut != nil {
+			fmt.Fprintf(errOut, "fab: "+format+"\n", args...)
+		}
+	}
+	attempt, unread, answered := "", false, false
+	for {
+		reply, err := CallFollowing(waits, Request{Op: "job.log", Fields: map[string]any{
+			"project": project, "job": jobID, "offset": offset, "attempt": attempt, "unread": unread, "wait_ms": waitTimeoutMS,
 		}})
 		var refused *Refused
-		if errors.As(err, &refused) && refused.Code == "TOO_LARGE" {
-			err = lastLines(b, project, jobID, lines, out)
+		if errors.Is(err, errNoLogWait) || errors.As(err, &refused) && (refused.Code == codeNoLogWait || !answered && refused.Code == "NOT_FOUND") {
+			// An older fabd, or a log that is not in its results: the paged read finds it, or says where it went.
+			return pageFollow(b, waits, project, jobID, offset, out, errOut)
 		}
 		if err != nil {
 			return 0, err
 		}
-		data, err := B64Decode(Str(page["text"]))
+		answered = true
+		if now := Str(reply["attempt"]); now != "" {
+			if attempt != "" && now != attempt {
+				say("%s began again as %s; its log follows from the start", jobID, now)
+				offset = 0
+			}
+			attempt = now
+		}
+		data, err := B64Decode(Str(reply["text"]))
 		if err != nil {
-			return 0, fmt.Errorf("fab: job.log lines page is not base64: %v", err)
+			return 0, fmt.Errorf("fabd job.log answer is not base64: %v", err)
 		}
 		if len(data) > 0 {
 			if _, err := out.Write(data); err != nil {
 				return 0, err
 			}
 		}
-		if p := VerifiedLogPath(doc, page); p != "" && errOut != nil {
-			fmt.Fprintf(errOut, "fab: log %s\n", p)
+		if offset, err = nextLogOffset(reply, offset, true, "job.log answer"); err != nil {
+			return 0, err
 		}
-		return 0, nil
+		why := Str(reply["unread"])
+		if why != "" && !unread {
+			say("the log of %s cannot be read now: %s; following on from byte %d", jobID, why, offset)
+		} else if why == "" && unread {
+			say("the log of %s is read again", jobID)
+		}
+		unread = why != ""
+		if Str(reply["state"]) == "UNKNOWN" && len(data) == 0 {
+			return pageFollow(b, waits, project, jobID, offset, out, errOut) // it says what is known of it and ends
+		}
+		if Truthy(reply["ended"]) {
+			doc, ok := reply["job"].(map[string]any)
+			if !ok {
+				return 0, fmt.Errorf("fabd job.log end carried no job")
+			}
+			if err := checkJobIdentity("job.log", jobID, doc); err != nil {
+				return 0, err
+			}
+			return logEnd(doc, reply, say), nil
+		}
 	}
-	// Drain available log bytes via job.log; for a live job, follow revision changes via
-	// CallFollowing on job.wait (reconnecting across fabd restarts) until terminal or UNKNOWN.
-	offset, _, lastReply, err := pageJobLog(b, project, jobID, 0, nil, false, CallFollowing, out)
+}
+
+func logEnd(doc, reply map[string]any, say func(string, ...any)) int {
+	if p := VerifiedLogPath(doc, reply); p != "" {
+		say("log %s", p)
+	}
+	how := strings.ToLower(PyStr(doc["state"]))
+	if code, ok := NumIntOK(doc["exit_code"]); ok {
+		how = fmt.Sprintf("exit %d", code)
+	}
+	say("%s finished, %s", Str(doc["job_id"]), how)
+	return ExitFor(doc)
+}
+
+// pageFollow is FollowLog against a fabd that holds no log reads: a page of the log after each wait on the job.
+func pageFollow(b, waits *Binding, project, jobID string, offset int64, out, errOut io.Writer) (int, error) {
+	doc, err := readJob(b, project, jobID)
 	if err != nil {
 		return 0, err
 	}
-	// The waits share one job.wait.mux stream (FollowScope); the log pages between them stay calls of their own.
-	waits, end := FollowScope(b, project)
-	defer end()
+	offset, _, lastReply, err := pageJobLog(b, project, jobID, offset, nil, false, CallFollowing, out)
+	if err != nil {
+		return 0, err
+	}
 	var seen any
 	for !Truthy(doc["terminal"]) {
 		reply, err := CallFollowing(waits, Request{Op: "job.wait", Fields: map[string]any{
-			"project": project, "job": jobID, "seen_revision": seen, "timeout_ms": waitTimeoutMS,
+			"project": project, "job": jobID, "seen_revision": seen, "timeout_ms": pageWaitMS,
 		}})
 		if err != nil {
 			return 0, err
@@ -523,8 +621,9 @@ func Tail(b *Binding, project, jobID string, lines int, hasLines bool, out, errO
 			break
 		}
 	}
-	if p := VerifiedLogPath(doc, lastReply); p != "" && errOut != nil {
-		fmt.Fprintf(errOut, "fab: log %s\n", p)
-	}
-	return ExitFor(doc), nil
+	return logEnd(doc, lastReply, func(format string, args ...any) {
+		if errOut != nil {
+			fmt.Fprintf(errOut, "fab: "+format+"\n", args...)
+		}
+	}), nil
 }

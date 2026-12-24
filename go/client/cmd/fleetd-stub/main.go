@@ -1,6 +1,6 @@
 // fleetd-stub — a STAND-IN fleetd for client budget tests only.
 //
-// This is NOT fleetd. fleetd is fleet-demopb-codex's skeleton slice (socket,
+// This is NOT fleetd. fleetd is fleet-demoqb-codex's skeleton slice (socket,
 // handshake, SQLite, chat domain). This stub exists so the client has a
 // peer to measure against before fleetd lands: it implements hello/ping/hook
 // from client/PROTOCOL.md and answers hook with a fixed action string.

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use fleetd_infra::fs::{open_no_follow, read_regular, replace_atomic, ReplaceOptions};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use super::{Settlement, EVENTS};
 use crate::effects::ValidatedEffect;
@@ -199,7 +199,7 @@ pub fn retention_s(settings: &BTreeMap<String, Value>) -> f64 {
 pub struct Wire {
     pub call_id: String,
     pub event: String,
-    pub payload: Map<String, Value>,
+    pub payload: crate::payload::Payload,
     pub action: String,
     pub stderr: String,
     pub exit: i64,
@@ -457,7 +457,7 @@ impl Drop for Syncer {
     }
 }
 
-fn serialize_row(row: &Value) -> Option<Vec<u8>> {
+fn serialize_row(row: &impl Serialize) -> Option<Vec<u8>> {
     let mut line = serde_json::to_vec(row).ok()?;
     line.push(b'\n');
     Some(line)
@@ -539,7 +539,7 @@ pub struct AppendedRow {
 
 fn append_row_indexed_inner(
     path: &Path,
-    row: &Value,
+    row: &impl Serialize,
     at: f64,
     syncer: &Syncer,
     write_mu: &Mutex<()>,
@@ -579,10 +579,17 @@ pub fn journal_queued_indexed(
     write_mu: &Mutex<()>,
     on_written: impl FnOnce(&AppendedRow),
 ) -> Option<u64> {
+    /// Written straight from the settlement: a row built as a value first would copy the call's whole payload into it.
+    #[derive(Serialize)]
+    struct Pending<'a> {
+        at: f64,
+        k: &'a str,
+        op: &'a str,
+        s: Wire,
+        t: &'a str,
+    }
     let at = now();
-    let row = serde_json::json!({
-        "op": "pending", "k": key, "t": token, "s": to_wire(s), "at": at,
-    });
+    let row = Pending { at, k: key, op: "pending", s: to_wire(s), t: token };
     append_row_indexed_inner(&path(state_root), &row, at, syncer, write_mu, on_written)
 }
 
@@ -2423,7 +2430,7 @@ mod tests {
         Settlement {
             call_id: "PostToolUse:sess:turn".into(),
             event: Event::PostToolUse,
-            payload: Map::new(),
+            payload: Default::default(),
             action: String::new(),
             stderr: String::new(),
             exit: 0,

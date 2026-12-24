@@ -552,7 +552,7 @@ impl Product {
         let new_val = Value::Array(new_words.iter().cloned().map(Value::Str).collect());
 
         if let Some(why) = catalog::value_error(canon, &new_val, entry, Some(&self.state_root))
-            .or_else(|| catalog::write_error(canon, &new_val, entry))
+            .or_else(|| catalog::write_error_against(canon, Some(&old_val), &new_val, entry))
             .or_else(|| wordgrammar::refusal(canon, Some(entry), &old_val, &new_val))
         {
             return Err(WriteErr::Refused(why));
@@ -746,7 +746,14 @@ impl Product {
         };
 
         if let Some(why) = catalog::value_error(canon, &new_val, entry, Some(&self.state_root))
-            .or_else(|| catalog::write_error(canon, &new_val, entry))
+            .or_else(|| catalog::write_error_against(canon, Some(&old_val), &new_val, entry))
+            .or_else(|| {
+                under_end.as_ref().and_then(|held| {
+                    held.after
+                        .as_ref()
+                        .and_then(|after| catalog::write_error_against(canon, Some(&held.prior), after, entry))
+                })
+            })
             .or_else(|| wordgrammar::refusal(canon, Some(entry), &old_val, &new_val))
         {
             return Err(WriteErr::Refused(why));

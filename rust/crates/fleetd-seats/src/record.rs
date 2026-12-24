@@ -152,33 +152,6 @@ pub fn record_path(state_root: &Path, seat: &str) -> PathBuf {
     state_root.join("seats").join(format!("{seat}.json"))
 }
 
-/// Where `seat`'s record is read from by a reader that holds the two roots: `<state_root>/seats/<seat>.json`, the file
-/// `fleet seat where` reads; only when nothing stands there, the one a front or an import whose state root was the fleet
-/// global left at `<global>/seats/<seat>.json`. A record that stands but will not read is never passed over.
-pub fn record_file(global: &Path, state_root: &Path, seat: &str) -> PathBuf {
-    let own = record_path(state_root, seat);
-    if fs::symlink_metadata(&own).is_ok() { own } else { record_path(global, seat) }
-}
-
-/// Every seat either tree holds a record of, by name, each at the file [`record_file`] answers. A tree that does not list
-/// adds nothing.
-pub fn record_files(global: &Path, state_root: &Path) -> BTreeMap<String, PathBuf> {
-    [global, state_root].into_iter()
-        .flat_map(|root| read_dir_names(&root.join("seats")).unwrap_or_default())
-        .map(|seat| { let at = record_file(global, state_root, &seat); (seat, at) })
-        .collect()
-}
-
-/// The `<global>/seats` records that are passed by because the seat has its record under `state_root`.
-pub fn leftovers_passed_by(global: &Path, state_root: &Path) -> usize {
-    if global.join("seats") == state_root.join("seats") {
-        return 0;
-    }
-    read_dir_names(&global.join("seats")).unwrap_or_default().iter()
-        .filter(|seat| fs::symlink_metadata(record_path(state_root, seat)).is_ok())
-        .count()
-}
-
 /// Seat record field recording the live fleet release commit a seat launched on (`<state_root>/seats/<seat>.json`).
 /// Strictly additive: absent when no valid live release was resolved at launch time, never fabricated.
 pub const RELEASE_COMMIT_FIELD: &str = "release_commit";
@@ -954,6 +927,14 @@ impl Register {
     /// The fenced write `put` and the note writers share: strip view fields, stamp `v`/`seat`/`updated`, write atomically.
     // writes: fleet's own
     fn write_map(&self, seat: &str, map: &mut Map) -> Result<(), Error> {
+        // `<fleet global>/seats` holds seats' folders. Records there, beside a live register, are a second store every
+        // reader of the live one misses: an import run with the global as the state root wrote 108 of them.
+        if let Some(global) = self.records.parent().filter(|g| self.records.ends_with("_global/seats") && g.join("fleetd-front/seats").is_dir()) {
+            return Err(Error::refused(format!(
+                "seat {seat}: not written: the state root is the fleet global {}, whose records are in fleetd-front/seats",
+                global.display()
+            )));
+        }
         map.remove("source");
         map.remove("error");
         self.keep_session_prev(seat, map);
@@ -1465,7 +1446,8 @@ pub const DRIFT: &str = "DRIFT";
 pub const KEPT: &str = "KEPT";
 pub const UNKNOWN: &str = "UNKNOWN";
 pub const NAME_FAMILIES_KEY: &str = "seats.name_families";
-const STARTED: [&str; 7] = ["session", "session_seen", "pty_id", "session_pid", "boot_id", "onboarding", "imported_from"];
+/// What a start leaves in a record. `started_at` stands alone where the start proved no process and saved no session.
+const STARTED: [&str; 8] = ["session", "session_seen", "pty_id", "session_pid", "boot_id", "onboarding", "imported_from", "started_at"];
 pub const DEFAULT_NAME_FAMILIES: [&str; 17] = [
     "claude=claude", "claude-native=claude", "codex=codex", "cursor=cursor", "deepseek=deepseek", "devin=devin",
     "gemini=gemini", "gemini-agy=gemini", "gemini-4-neon=neon", "gemini-4-neon-high=neon",
@@ -1804,6 +1786,8 @@ pub fn admit_new_seat_mode(global_dir: &Path, register: &Register, seat: &str, r
                     else { serde_json::json!({"via": "replace", "at": now_epoch(), "was": null}) };
                 record.insert("session_seen".into(), seen);
             }
+            // The one mark a run without a saved session leaves: dropped, the seat read as one nobody ever started.
+            if let Some(at) = held.get("started_at").filter(|at| at.is_number()) { record.insert("started_at".into(), at.clone()); }
             if !dry_run { register.write_map(seat, record)?; }
             return Ok(());
         }
@@ -1869,8 +1853,8 @@ pub fn read_lineage_pub(path: &Path) -> Result<(Map, Option<Vec<u8>>), Error> {
 }
 
 fn read_lineage(path: &Path) -> Result<(Map, Option<Vec<u8>>), Error> {
-    let raw = match fleetd_infra::fs::read_no_follow(path, MAX_RECORD_BYTES, false) {
-        Ok((raw, _)) => raw,
+    let raw = match fleetd_infra::filecache::read_bounded(path, MAX_RECORD_BYTES) {
+        Ok(raw) => raw.to_vec(),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             let mut doc = Map::new();
             doc.insert("v".into(), 1.into());
@@ -2686,27 +2670,5 @@ mod model_family_tests {
         ] {
             assert_eq!(model_family(model, &words).as_deref(), family, "{model}");
         }
-    }
-}
-
-#[cfg(test)]
-mod one_record_tests {
-    use super::*;
-
-    #[test]
-    fn a_leftover_is_read_only_for_a_seat_with_no_record_and_is_counted() {
-        let root = std::env::temp_dir().join(format!("one-record-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let (global, state) = (root.join("_global"), root.join("_global/fleetd-front"));
-        for (dir, seat) in [(&global, "two"), (&state, "two"), (&global, "lone")] {
-            fs::create_dir_all(dir.join("seats")).unwrap();
-            fs::write(record_path(dir, seat), "{}").unwrap();
-        }
-        let files = record_files(&global, &state);
-        assert_eq!(files.get("two"), Some(&record_path(&state, "two")));
-        assert_eq!(files.get("lone"), Some(&record_path(&global, "lone")));
-        assert_eq!(leftovers_passed_by(&global, &state), 1);
-        assert_eq!(leftovers_passed_by(&global, &global), 0);
-        let _ = fs::remove_dir_all(&root);
     }
 }

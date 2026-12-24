@@ -35,19 +35,50 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
-/// A transcript's `session-owner` and `derived-from` rows, the whole file read a line at a time. A row that names either and
-/// does not parse is an `Err`, never a row passed over; a last line still being written is left out.
+/// A transcript's `session-owner` and `derived-from` rows, cached incrementally via `filecache::AppendLogCache`
+/// so repeated passes over large transcripts read 0 bytes when settled and only newly appended complete lines on growth.
+/// A row that names either and does not parse is an `Err`, never a row passed over; a last line still being written is left out.
 pub(super) fn provenance(path: &Path) -> Result<Vec<Value>, String> {
-    let file = fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true).map_err(|e| e.to_string())?;
-    let (mut reader, mut line, mut rows) = (BufReader::with_capacity(1 << 20, file), Vec::new(), Vec::new());
+    use fleetd_infra::filecache::{AppendLogCache, FileStamp};
+    use std::io::{Seek, SeekFrom};
+    use std::sync::OnceLock;
+
+    const PROVENANCE_CACHE_CAP: usize = 32;
+    static CACHE: OnceLock<AppendLogCache<Vec<Value>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| AppendLogCache::new(PROVENANCE_CACHE_CAP));
+
+    if let Some(rows) = cache.settled_hit(path) {
+        return Ok(rows);
+    }
+
+    let mut file = fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true)
+        .map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("not a regular file".to_owned());
+    }
+    let post_stamp = FileStamp::from_meta(&meta);
+
+    let (mut rows, mut read_to) = match cache.resume_or_hit(path, &mut file, post_stamp) {
+        Ok(rows) => return Ok(rows),
+        Err(resume) => resume,
+    };
+
+    file.seek(SeekFrom::Start(read_to)).map_err(|e| e.to_string())?;
+    let (mut reader, mut line) = (BufReader::with_capacity(64 << 10, &file), Vec::new());
     while reader.read_until(b'\n', &mut line).map_err(|e| e.to_string())? > 0 && line.ends_with(b"\n") {
+        let n = line.len() as u64;
         let text = String::from_utf8_lossy(&line);
         if text.contains("\"session-owner\"") || text.contains("\"derived-from\"") {
             let row: Value = serde_json::from_str(&text).map_err(|e| format!("a row of it does not read ({e})"))?;
-            if row["type"] == "session-owner" || row["type"] == "derived-from" { rows.push(row); }
+            if row["type"] == "session-owner" || row["type"] == "derived-from" {
+                rows.push(row);
+            }
         }
+        read_to = read_to.saturating_add(n);
         line.clear();
     }
+    cache.store(path, &mut file, post_stamp, read_to, rows.clone());
     Ok(rows)
 }
 
@@ -65,9 +96,9 @@ fn unproven(key: DialogKey, option: &str) -> String {
 }
 
 /// The row of a question fleet answered: the seat's copied session is owed its name, and its helpers when it had any
-/// ([`helpers::before_copy`]).
-fn answered(bound: &Value, after: &Option<DialogBinding>, helpers: &Value, at: f64) -> Value {
-    let mut row = json!({"binding": bound, "after": after, "kind": "answered", "name": "owed", "at": at});
+/// ([`helpers::before_copy`]). `email` is the account it was copied to: the next switch asks again, for another one.
+fn answered(bound: &Value, after: &Option<DialogBinding>, helpers: &Value, email: &Value, at: f64) -> Value {
+    let mut row = json!({"binding": bound, "after": after, "kind": "answered", "email": email, "name": "owed", "at": at});
     if !helpers.is_null() { row["helpers"] = helpers.clone(); }
     row
 }
@@ -264,8 +295,11 @@ impl Pass<'_> {
         let binding = pane.binding.as_ref().filter(|b| b.known());
         let bound = binding.map_or_else(|| json!({"session": rec["session"]}), |b| json!(b));
         let id = question_id(rec.as_object().unwrap_or(&Map::new()), Some(&question.email));
-        // What was told holds for that question alone: an unproven owner names no generation, and a rehome keeps the session.
-        let told = |r: &Value| r["kind"] != "told" || r["question"].is_null() || same_question(&r["question"], &id);
+        let told = |r: &Value| match r["kind"].as_str() {
+            Some("told") => r["question"].is_null() || same_question(&r["question"], &id),
+            Some("answered") => r["email"].is_null() || r["email"] == json!(question.email),
+            _ => true,
+        };
         let held = asked.get(seat).filter(|r| (r["binding"] == bound || r["after"] == bound) && told(r)).cloned().unwrap_or(Value::Null);
         let on = self.s.flag("autoswitch.account_copy_auto_send");
         let lists = lists_read(|key| Some(self.s.get(key)));
@@ -307,7 +341,7 @@ impl Pass<'_> {
         }) {
             Ok(after) => {
                 forget_told(&self.root, seat);
-                asked.insert(seat.to_owned(), answered(&bound, &after.binding, &ran, self.now));
+                asked.insert(seat.to_owned(), answered(&bound, &after.binding, &ran, &json!(question.email), self.now));
                 lines.push(format!("account question {seat}: its session was copied to {} and goes on there", question.email));
                 let settle = safe_secs(self.num("autoswitch.dialog_settle_s"), 60.0, 0.0);
                 self.helpers_follow(seat, rec, after.binding.as_ref(), asked, lines);
@@ -391,6 +425,16 @@ needs: {choice}. Move the cursor there before Enter: it starts on \"{first_at}\"
             row.remove("unknown");
             if row.is_empty() { asked.remove(seat); }
         }
+    }
+
+    /// Fast screen-only check matching [`Self::unknown_page`]'s screen predicate: true when the screen is not a live
+    /// Claude box or limit dialog and looks like an unknown account-choice page.
+    pub(super) fn screen_may_be_unknown(&self, screen: &str, known: &[fleetd_seats::cliprompt::Prompt]) -> bool {
+        if claude_box_live(screen) || rule::dialog_state(screen, self.num("autoswitch.dialog_last_rows").max(1.0) as usize) != "none" {
+            return false;
+        }
+        let (max, pages) = (self.num("autoswitch.account_question_rows_max").max(0.0) as usize, self.pages());
+        unknown(screen, max, &pages, known).is_some()
     }
 
     pub(super) fn unknown_page(&self, seat: &str, home: Option<&Path>, pane: &DialogPane, known: &[fleetd_seats::cliprompt::Prompt], asked: &mut Map<String, Value>, lines: &mut Vec<String>) -> bool {
@@ -534,6 +578,8 @@ needs: {choice}. Move the cursor there before Enter: it starts on \"{first_at}\"
                 },
             },
         };
+        // The words of the last try, whatever was logged: a reason that changed within its kind would stand nowhere else.
+        row["name_said"] = json!(why);
         if row["name_why"] != kind {
             row["name_why"] = json!(kind);
             lines.push(format!("session name {seat}: {why}; typed nothing, a later pass names its copied session"));
@@ -607,7 +653,45 @@ needs: {choice}. Move the cursor there before Enter: it starts on \"{first_at}\"
             return;
         }
         forget_told(&self.root, seat);
-        *row = answered(&row["binding"], &pane.binding, &row["helpers"], self.now);
+        *row = answered(&row["binding"], &pane.binding, &row["helpers"], &row["question"]["email"], self.now);
         lines.push(format!("account question {seat}: its session was copied after all: the question is gone and the same process shows its input box; pressed nothing"));
+    }
+}
+
+#[cfg(test)]
+mod provenance_cache_tests {
+    use super::*;
+    use std::io::Write as _;
+
+    #[test]
+    fn provenance_caches_settled_transcript_and_reads_only_growth() {
+        let dir = std::env::temp_dir().join(format!("aq-prov-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tx = dir.join("sess.jsonl");
+        let pad = "p".repeat(32_768);
+        let body = format!("{}\n{}\n", json!({"type": "session-owner", "account": "a"}), json!({"type": "user", "pad": pad}));
+        std::fs::write(&tx, &body).unwrap();
+        let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(5));
+        assert_eq!(provenance(&tx).unwrap().len(), 1);
+        #[cfg(target_os = "linux")]
+        {
+            let rchar = || -> u64 {
+                std::fs::read_to_string("/proc/thread-self/io")
+                    .ok()
+                    .and_then(|t| t.lines().find_map(|l| l.strip_prefix("rchar:")?.trim().parse().ok()))
+                    .unwrap_or(0)
+            };
+            let before = rchar();
+            for _ in 0..10 {
+                assert_eq!(provenance(&tx).unwrap().len(), 1);
+            }
+            let delta = rchar().saturating_sub(before);
+            assert!(delta < 32_768, "10 settled provenance calls must hit cache (read {delta} bytes)");
+        }
+        std::fs::OpenOptions::new().append(true).open(&tx).unwrap()
+            .write_all(format!("{}\n", json!({"type": "derived-from", "sessions": [{"id": "old"}]})).as_bytes()).unwrap();
+        assert_eq!(provenance(&tx).unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

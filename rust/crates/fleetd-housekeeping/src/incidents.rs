@@ -1,4 +1,21 @@
 //! Data-driven resident incident watch (`timer:pass:incidents`, Duty 13).
+//!
+//! Covers the 22 live estate incidents (5 bounded auto-repairs + 17 probe+row/page sensors;
+//! 3 retired rows explicitly listed) under a single 7-rule repair controller:
+//! 1. Cheapest first: Tier 1 links/files -> Tier 2 in-process listener -> Tier 3 restart.
+//! 2. Two failed looks >= 60 s apart; probe timeout under host I/O or memory PSI grades
+//!    `"cannot say"` (`UNKNOWN`) and never acts.
+//! 3. One repair at a time, hub-wide, under one file lock; never during handover, release flip,
+//!    declared darkness, or < 5 min after target unit start.
+//! 4. Durable 2 tries in 6 hours on disk (`incident-episodes.json`); exhaustion pages owner once
+//!    with both tries and what each left behind.
+//! 5. Pre-act audit row written + synced to `incident-repairs.jsonl` BEFORE the act (failure
+//!    blocks the act); post-act result row written AFTER follow-up live re-probe; exit-ok with
+//!    still-RED re-probe counts as FAILED.
+//! 6. Hard NEVER list (never touch panes/sessions, `fabd` while gating, databases, or noncanonical
+//!    links) + `agent-link-stomped` 24-hour anti-fight (re-stomp within 24 h pages instead of fighting).
+//! 7. `incidents.effects_enabled = false` switches all repairs to `"report-only"` while probes and
+//!    status publication keep running.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
@@ -12,12 +29,12 @@ use serde_json::{json, Value};
 
 use crate::incidents_dark::{dark_covers, dark_file_path, dark_live, DarkRecord};
 pub use crate::incidents_probes::{
-    evaluate_paused_past_due, evaluate_timer_failed, extract_board_findings, load_pause_registry,
-    probe_agent_link, probe_baseload_switch_log, board_reading_oks, BOARD_OWNERS_SETTING,
+    evaluate_paused_past_due, evaluate_timer_failed, load_pause_registry,
+    probe_agent_link, probe_baseload_switch_log,
     probe_dead_lead, probe_front_socket_hello, probe_hog_tool_child, probe_hook_homes_drift,
     probe_hub_power_on_ac, probe_kernel_oom, probe_login_expiry,
     probe_quota_underburn, read_host_pressure, repair_agent_link, restart_residents_systemd,
-    scan_hog_tool_children, BoardFinding, PauseRegistryLoad,
+    scan_hog_tool_children, PauseRegistryLoad,
 };
 use crate::settings::Settings;
 use crate::{atomic_write_bytes, CommandOutput};
@@ -42,6 +59,10 @@ pub const RETIRED_INCIDENTS: &[(&str, &str)] = &[
     (
         "runner-drift",
         "legacy fabric runner/bin + deploy-runner.sh retired; native release follow owns drift",
+    ),
+    (
+        "board-unowned-red",
+        "the 0.1 rollout gate board is retired; live health, land, and timer watches cover operational faults",
     ),
 ];
 
@@ -95,7 +116,7 @@ pub struct IncidentSpec {
     pub every_s: Option<f64>,
 }
 
-/// The 23 live incident specifications (5 bounded auto-repairs + 18 probe+row/page sensors).
+/// The 22 live incident specifications (5 bounded auto-repairs + 17 probe+row/page sensors).
 pub const ENTRIES: &[IncidentSpec] = &[
     // --- 5 bounded auto-repairs ---
     IncidentSpec {
@@ -241,7 +262,7 @@ pub const ENTRIES: &[IncidentSpec] = &[
     },
     IncidentSpec {
         id: "dead-lead",
-        summary: "lead seats free of failed delivery streaks, API errors, and >85% context",
+        summary: "every lead seat answers, by seat-health's last look",
         repair_tier: None,
         fallback_tier: None,
         owner: AlertOwner::Owner,
@@ -295,16 +316,6 @@ pub const ENTRIES: &[IncidentSpec] = &[
         repair_tier: None,
         fallback_tier: None,
         owner: AlertOwner::Owner,
-        units: &[],
-        self_probe: false,
-        every_s: None,
-    },
-    IncidentSpec {
-        id: "board-unowned-red",
-        summary: "board digest free of standing FAIL, DISAGREE, UNKNOWN, or rested-owner findings",
-        repair_tier: None,
-        fallback_tier: None,
-        owner: AlertOwner::FleetLead,
         units: &[],
         self_probe: false,
         every_s: None,
@@ -441,11 +452,8 @@ pub struct QuotaRoom {
 #[derive(Debug, Clone)]
 pub struct LeadSample {
     pub seat: String,
-    pub trailing_failed_deliveries: usize,
-    pub newest_api_error: bool,
-    pub context_pct: Option<f64>,
-    /// Why a running lead's transcript or context did not read: that lead is UNKNOWN, never healthy.
-    pub unread: Option<String>,
+    /// Why it does not answer, by seat-health's last look (duty 2's `why_no_answer`): empty when it does, None when unread.
+    pub why_no_answer: Option<Vec<String>>,
     pub rewind_path: Option<PathBuf>,
 }
 
@@ -469,8 +477,6 @@ pub type LeadSamplesFn = Arc<dyn Fn() -> Result<Vec<LeadSample>, String> + Send 
 pub type VitalsReadingFn = Arc<dyn Fn(f64) -> ProbeReading + Send + Sync>;
 pub type LoginCredPathsFn = Arc<dyn Fn() -> Vec<(String, PathBuf)> + Send + Sync>;
 pub type HogCandidatesFn = Arc<dyn Fn(f64) -> Result<Vec<HogCandidate>, String> + Send + Sync>;
-pub type BoardDigestFn = Arc<dyn Fn(f64) -> Result<Value, String> + Send + Sync>;
-pub type SeatRestedFn = Arc<dyn Fn(&str, f64) -> Option<bool> + Send + Sync>;
 
 #[derive(Clone, Default)]
 pub struct IncidentSeams {
@@ -502,8 +508,6 @@ pub struct IncidentSeams {
     pub vitals_reading: Option<VitalsReadingFn>,
     pub login_cred_paths: Option<LoginCredPathsFn>,
     pub hog_candidates: Option<HogCandidatesFn>,
-    pub board_digest: Option<BoardDigestFn>,
-    pub seat_is_rested: Option<SeatRestedFn>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -530,28 +534,10 @@ struct EpisodeState {
     tier2_attempted_in_episode: bool,
 }
 
-const BOARD_FINDINGS_MAX: usize = 256;
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct BoardFindingState {
-    first_seen_at: f64,
-    last_seen_at: f64,
-    #[serde(default)]
-    paged: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    paged_target: Option<String>,
-}
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct EpisodeStore {
     v: u32,
     episodes: BTreeMap<String, EpisodeState>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    board_findings: BTreeMap<String, BoardFindingState>,
-    /// When each gate reading's standing explicit ok began, by `gate:<n>:reading:<label>`. A reading that is not ok ends
-    /// it; one that says neither (UNKNOWN) neither starts nor ends it.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    board_ok_since: BTreeMap<String, f64>,
 }
 
 impl EpisodeState {
@@ -1035,17 +1021,13 @@ impl IncidentEngine {
                     &mut self.oom_prev,
                 )
             }
-            "dead-lead" => {
-                let failed_bar = settings.int("incidents.dead_lead_failed_deliveries").max(1) as usize;
-                let ctx_bar = settings.number("incidents.dead_lead_context_pct");
-                match &self.seams.lead_samples {
-                    Some(f) => match f() {
-                        Ok(leads) => probe_dead_lead(&leads, failed_bar, ctx_bar),
-                        Err(why) => ProbeReading::unknown(format!("not read: {why}")),
-                    },
-                    None => ProbeReading::unknown("not read: lead seat sampler not bound"),
-                }
-            }
+            "dead-lead" => match &self.seams.lead_samples {
+                Some(f) => match f() {
+                    Ok(leads) => probe_dead_lead(&leads),
+                    Err(why) => ProbeReading::unknown(format!("not read: {why}")),
+                },
+                None => ProbeReading::unknown("not read: lead seat sampler not bound"),
+            },
             "land-still" | "main-red" => match &self.seams.landing {
                 Some(f) => {
                     let [still, red] = f(now);
@@ -1079,7 +1061,6 @@ impl IncidentEngine {
                 },
                 None => ProbeReading::unknown("not read: hog-tool-child scanner not bound"),
             },
-            "board-unowned-red" => self.probe_board_unowned_red(settings, now),
             "start-history-silent" => crate::incidents_probes::probe_start_history(
                 &self.global.join(".state/start-history.jsonl"),
                 settings.int("incidents.start_history.window_s").max(1) as f64,
@@ -1108,142 +1089,6 @@ impl IncidentEngine {
         } else {
             crate::incidents_probes::probe_http_json_bounded(addr, "/health?format=json", timeout, cap)
         }
-    }
-
-    fn probe_board_unowned_red(&mut self, settings: &Settings, now: f64) -> ProbeReading {
-        let Some(read) = &self.seams.board_digest else {
-            return ProbeReading::unknown("not read: board digest source not bound");
-        };
-        let doc = match read(now) {
-            Ok(v) => v,
-            Err(why) => return ProbeReading::unknown(format!("not read: {why}")),
-        };
-
-        let seat_rest_cb = self.seams.seat_is_rested.as_ref();
-        let is_rested = |seat: &str| seat_rest_cb.and_then(|cb| cb(seat, now));
-        let board_owners = fleetd_infra::duties::parse(Some(&json!(settings.words(BOARD_OWNERS_SETTING))));
-        let findings = extract_board_findings(&doc, &is_rested, &board_owners);
-
-        let present: BTreeSet<String> = findings.iter().map(|f| f.id.clone()).collect();
-        self.store.board_findings.retain(|k, _| present.contains(k));
-        for (reading, ok) in board_reading_oks(&doc) {
-            if !ok {
-                self.store.board_ok_since.remove(&reading);
-            } else if self.store.board_ok_since.len() < BOARD_FINDINGS_MAX {
-                self.store.board_ok_since.entry(reading).or_insert(now);
-            }
-        }
-
-        let threshold_s = settings.int("incidents.board_unowned_red_after_s").max(0) as f64;
-        let owned_bar_s = settings.int("incidents.board_owned_red_after_s").max(0) as f64;
-        let mut standing_desc: Vec<String> = Vec::new();
-        let mut pending_count = 0usize;
-        let mut owned_count = 0usize;
-        // Group unpaged standing findings by routing target: `Some(live_owner)` or `None` (lead).
-        let mut pages_by_target: BTreeMap<Option<String>, (Vec<String>, Vec<String>)> = BTreeMap::new();
-
-        for f in &findings {
-            let entry = if let Some(existing) = self.store.board_findings.get_mut(&f.id) {
-                existing.last_seen_at = now;
-                existing
-            } else if self.store.board_findings.len() < BOARD_FINDINGS_MAX {
-                self.store.board_findings.entry(f.id.clone()).or_insert(BoardFindingState {
-                    first_seen_at: now,
-                    last_seen_at: now,
-                    paged: false,
-                    paged_target: None,
-                })
-            } else {
-                continue;
-            };
-
-            let recorded_live_owner = f.owner_recorded
-                && f.owner
-                    .as_deref()
-                    .is_some_and(|seat| !f.owner_rested && is_rested(seat) != Some(true));
-            let age_s = (now - entry.first_seen_at).max(0.0);
-            // An owned line is its owner's to mend: past the owned bar with the line still red, the owner is told once.
-            if recorded_live_owner && (owned_bar_s <= 0.0 || age_s + 1e-6 < owned_bar_s) {
-                owned_count += 1;
-                entry.paged = false;
-                entry.paged_target = None;
-                continue;
-            }
-
-            if !recorded_live_owner && age_s + 1e-6 < threshold_s {
-                pending_count += 1;
-                continue;
-            }
-
-            let target_seat = match &f.owner {
-                Some(seat) if !f.owner_rested && is_rested(seat) != Some(true) => Some(seat.clone()),
-                _ => None,
-            };
-            let route_note = match (&f.owner, &target_seat) {
-                (_, Some(live)) => format!("owner @{live}"),
-                (Some(rested), None) => format!("owner {rested} rested -> lead"),
-                (None, None) => "unowned -> lead".to_string(),
-            };
-            let line = format!("{} (standing {:.0}s, {route_note})", f.summary, age_s);
-            standing_desc.push(line.clone());
-
-            if !entry.paged || entry.paged_target != target_seat {
-                let bucket = pages_by_target.entry(target_seat).or_default();
-                bucket.0.push(f.id.clone());
-                bucket.1.push(line);
-            }
-        }
-
-        if standing_desc.is_empty() {
-            if owned_count > 0 && pending_count > 0 {
-                return ProbeReading::green(format!(
-                    "board digest clean ({owned_count} owned red(s), {pending_count} finding(s) under {:.0}s threshold)",
-                    threshold_s
-                ));
-            }
-            if owned_count > 0 {
-                return ProbeReading::green(format!(
-                    "board digest clean ({owned_count} owned red(s))"
-                ));
-            }
-            if pending_count == 0 {
-                return ProbeReading::green("board digest clean");
-            }
-            return ProbeReading::green(format!(
-                "board digest clean ({pending_count} finding(s) under {:.0}s threshold)",
-                threshold_s
-            ));
-        }
-
-        let summary_head: Vec<&str> = standing_desc.iter().take(6).map(String::as_str).collect();
-        let extra = standing_desc.len().saturating_sub(summary_head.len());
-        let detail = if extra > 0 {
-            format!("{} (+{extra} more)", summary_head.join("; "))
-        } else {
-            summary_head.join("; ")
-        };
-
-        let pages_json: Vec<Value> = pages_by_target
-            .into_iter()
-            .map(|(target, (ids, lines))| {
-                let shown: Vec<&str> = lines.iter().take(6).map(String::as_str).collect();
-                let more = lines.len().saturating_sub(shown.len());
-                let body = if more > 0 {
-                    format!("{} (+{more} more)", shown.join("; "))
-                } else {
-                    shown.join("; ")
-                };
-                json!({
-                    "target_seat": target,
-                    "ids": ids,
-                    "summary": body,
-                })
-            })
-            .collect();
-
-        let mut reading = ProbeReading::red(detail);
-        reading.meta = Some(json!({ "board_pages": pages_json }));
-        reading
     }
 
     fn agent_link_paths(&self) -> (PathBuf, PathBuf) {
@@ -1466,59 +1311,7 @@ impl IncidentEngine {
                         .and_then(|m| m.get("elsewhere_only"))
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
-                    if spec.id == "board-unowned-red" {
-                        if effects_enabled {
-                            let pages = reading
-                                .meta
-                                .as_ref()
-                                .and_then(|m| m.get("board_pages"))
-                                .and_then(Value::as_array)
-                                .cloned()
-                                .unwrap_or_default();
-                            for page in pages {
-                                let target_seat = page
-                                    .get("target_seat")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_owned);
-                                let summary = page
-                                    .get("summary")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or(&reading.detail);
-                                let msg = match &target_seat {
-                                    Some(seat) => format!(
-                                        "[ACT] @{seat} [incident {}] RED: {summary}",
-                                        spec.id
-                                    ),
-                                    None => format!(
-                                        "[ACT] [incident {}] RED: {summary}",
-                                        spec.id
-                                    ),
-                                };
-                                if Self::deliver_alert_to(
-                                    &self.seams,
-                                    now,
-                                    spec.id,
-                                    AlertOwner::FleetLead,
-                                    target_seat.clone(),
-                                    msg,
-                                ) {
-                                    ep.paged = true;
-                                    for fid in page
-                                        .get("ids")
-                                        .and_then(Value::as_array)
-                                        .into_iter()
-                                        .flatten()
-                                        .filter_map(Value::as_str)
-                                    {
-                                        if let Some(st) = self.store.board_findings.get_mut(fid) {
-                                            st.paged = true;
-                                            st.paged_target = target_seat.clone();
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    } else if spec.repair_tier.is_none() || elsewhere_only {
+                    if spec.repair_tier.is_none() || elsewhere_only {
                         let needs_page = effects_enabled && !ep.paged;
                         if needs_page {
                             let msg = format!("[incident {}] RED: {}", spec.id, reading.detail);

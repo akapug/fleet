@@ -179,6 +179,10 @@ pub(crate) struct Write {
     pub(crate) observed_rank: &'static str,
     /// The lead's close ends a pending proposal, which is the check a hold asks for (`close::Decision::confirms`).
     pub(crate) confirms: bool,
+    /// What a close on the project lead's word over a row that names no path is proved on: the one honest line, kept
+    /// on the row as `closed_on_word` and said in the answer. Set inside the write, which is where the row's own
+    /// scope reads; None for every other write.
+    answered: Option<String>,
 }
 
 impl Write {
@@ -221,6 +225,7 @@ impl Write {
             fold,
             now: now(),
             proof,
+            answered: None,
             held: None,
             found: None,
             claimed_by_you: None,
@@ -322,6 +327,17 @@ impl Write {
             return Err(format!("{id} is already {status}; nothing was recorded"));
         }
         let note = self.note.clone();
+        // A routed row that names no path of its own closes on the project lead's word, and a machine proof of an unpathed
+        // row does not exist: the row keeps the one honest line beside the close it just made. The routed ledger writes no
+        // `closed_on_lead_word` of its own (only the native record does), so the caller tells this write that the close
+        // was on the lead's word; `confirms` is the same fact already carried here.
+        let on_word = self.closing
+            && self.confirms
+            && !crate::commitproof::has_close_scope(prev)
+            && self.verb == "close";
+        if on_word {
+            self.answered = Some(crate::commitproof::ON_YOUR_WORD.to_owned());
+        }
         let land = prev.get("landed").filter(|l| l.is_object()).cloned().unwrap_or_else(|| json!({}));
         if self.verb == "observed" && !self.closing {
             if let Some(o) = prev.get("observed").filter(|o| o.is_object()) {
@@ -377,6 +393,9 @@ impl Write {
         if self.verb == "close" {
             if let Some(proof) = &self.proof {
                 row.insert("closed_commit".into(), proof.clone());
+            }
+            if let Some(line) = &self.answered {
+                row.insert("closed_on_word".into(), json!(line));
             }
         }
         if self.verb == "close" && !text::specific(&note) && !row_evidence(&prev) {
@@ -454,7 +473,7 @@ impl Write {
                 (Some(_), paths) => format!("corrected {id}'s ref to {}", paths.join(", ")),
                 (None, _) => format!("updated {id}"),
             },
-            _ => format!("closed {id}"),
+            _ => format!("closed {id}{}", self.answered.as_deref().map_or(String::new(), |line| format!(" ({line})"))),
         }
     }
 }
