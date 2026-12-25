@@ -1,8 +1,10 @@
 
+use fleetd_infra::duty::CliAnswer;
+use fleetd_release::argv::ParsedReleaseCommand;
 use fleetd_release::follow::{BreakGlassLedgerEntry, BreakGlassPhase, BreakGlassRequest};
 use fleetd_release::release_follower::{self as follower, Host, RealHost, ReleaseFollowerSettings};
 use serde_json::{json, Map, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// How many commits the page offers, the newest first.
@@ -14,24 +16,70 @@ pub(crate) fn op(global: PathBuf, owner: String) -> fleetd_console::LocalOp {
         let now = fleetd_release::now_epoch_secs().ok_or("the clock did not read")?;
         let s = crate::tick::follower_settings(&global, now);
         let mut host = RealHost { timeout_s: 10, lag_page: &|_, _, _| Err("a press pages nobody".to_owned()) };
-        let (live, newer) = newer(&s, &mut host)?;
-        let open = follower::open_intent(&s, now)?;
         if op == "read" {
+            let (live, newer) = newer(&s, &mut host)?;
+            // A repeat for a commit that went live meanwhile waits for nothing.
+            let open = follower::open_intents(&s, now)?.into_iter().find(|i| newer.iter().any(|c| c["sha"] == i.sha.as_str()));
             return Ok(json!({"live": live, "commits": newer.iter().take(SHOWN).collect::<Vec<_>>(), "last": last(&s, open)?, "off": !s.enabled, "check_min": s.canary_s.div_ceil(60)}));
         }
         let word = |k: &str| request.get(k).and_then(Value::as_str).unwrap_or("").trim().to_owned();
         let (sha, reason) = (word("sha"), word("reason"));
         if op != "press" || reason.is_empty() { return Err("say in one line why".to_owned()); }
-        if !s.enabled { return Err("automatic releases are switched off (release.follow.enabled), so nothing would pick it up".to_owned()); }
-        if !newer.iter().any(|c| c["sha"] == sha.as_str()) { return Err("that commit is live already, was tried and taken back, or is not on main".to_owned()); }
-        if open.is_some_and(|i| i.sha == sha) { return Ok(json!({"said": format!("{} was asked for already and is on its way. Nothing was added.", &sha[..12])})); }
-        let row = follower::record_break_glass(&s, &BreakGlassRequest { sha, actor: owner.clone(), reason, ttl_secs: None }, now)?;
-        // The follower's own unit, started now; where it does not start, or runs already, its timer has it within a tick.
-        let tick = follower::TICK_S / 60;
-        let start = ["systemctl", "--user", "start", "--no-block", &format!("{}.service", follower::UNIT_BASE)].map(str::to_owned);
-        let when = if host.run(&start, &s.estate_root).0 == 0 { "now".to_owned() } else { format!("within {tick} minutes") };
-        Ok(json!({"said": format!("{} goes next. Fleet starts on it {when}, or within {tick} minutes of the end of a release it is already making. It is built, put live and checked for {} minutes, and taken back if the check fails. How it ended will stand here.", &row.sha[..12], s.canary_s.div_ceil(60))}))
+        Ok(json!({"said": ask(&s, &mut host, BreakGlassRequest { sha, actor: owner.clone(), reason, ttl_secs: None }, now)?.1}))
     })
+}
+
+/// Record the ask and start the follower's own unit. -> whether systemd took the start, and what to tell the caller: a taken
+/// start is a request and no proof that the unit lived, and a refused one is said, on a repeat too. An error is an ask that
+/// left no row.
+fn ask(s: &ReleaseFollowerSettings, host: &mut dyn Host, req: BreakGlassRequest, now: u64) -> Result<(bool, String), String> {
+    if !s.enabled { return Err("automatic releases are switched off (release.follow.enabled, or release.watch is none), so nothing would pick it up".to_owned()); }
+    let ahead = |newer: &[Value]| newer.iter().any(|c| c["sha"] == req.sha.as_str());
+    if !ahead(&newer(s, host)?.1) {
+        // It may have landed since main was last read here.
+        follower::read_main(s, host)?;
+        if !ahead(&newer(s, host)?.1) { return Err("that commit is live already, was tried and taken back, or is not on main".to_owned()); }
+    }
+    let name = req.sha[..12].to_owned();
+    let asked = follower::open_intents(s, now)?.into_iter().find(|i| i.sha == req.sha);
+    let already = if asked.is_some() { ", asked for before; nothing was added" } else { "" };
+    let row = match asked { Some(row) => row, None => follower::record_break_glass(s, &req, now)? };
+    let (zone, tick) = (fleetd_infra::time::Zone::local(), follower::TICK_S / 60);
+    let until = i64::try_from(row.expires_at).unwrap_or(i64::MAX);
+    let until = format!("{} {}", zone.day_clock(until, zone.date_at(i64::try_from(now).unwrap_or(i64::MAX))), zone.abbr_at(until));
+    let recorded = format!("{name} is recorded until {until}{already}");
+    let start = ["systemctl", "--user", "start", "--no-block", &format!("{}.service", follower::UNIT_BASE)].map(str::to_owned);
+    match host.run(&start, &s.estate_root) {
+        (0, _) => Ok((true, format!("{recorded}. Start requested, not confirmed: fleet takes it now, or within {tick} minutes of the end of a release it is already making. It is built, put live and checked for {} minutes, and taken back if the check fails. How it ended will stand on the console's Landed page.", s.canary_s.div_ceil(60)))),
+        (code, why) => {
+            let why = why.lines().map(str::trim).find(|l| !l.is_empty()).map_or_else(|| format!("systemctl ended with {code} and said nothing"), str::to_owned);
+            Ok((false, format!("{recorded}; start failed: {why}. The release follower's timer, every {tick} minutes, may still take it; see that it runs.")))
+        }
+    }
+}
+
+/// `fab release follow` in the follower's own words: its status, and a commit asked for by name. A caller who names no
+/// `--actor` is the one the front proved.
+pub(crate) fn words(global: &Path, cmd: &ParsedReleaseCommand, caller: Option<&str>, now: u64) -> CliAnswer {
+    let s = crate::tick::follower_settings(global, now);
+    let said: Result<(bool, String), String> = match cmd {
+        ParsedReleaseCommand::FollowBreakGlass(req) => {
+            let mut req = req.clone();
+            if let Some(why) = fleetd_release::follow::typed_owner(global, &req.actor) { return CliAnswer::refuse(1, why); }
+            if let (true, Some(who)) = (req.actor.trim().is_empty(), caller) { req.actor = who.to_owned(); }
+            let mut host = RealHost { timeout_s: 60, lag_page: &|_, _, _| Err("an ask pages nobody".to_owned()) };
+            ask(&s, &mut host, req, now).map_err(|why| format!("nothing recorded: {why}"))
+        }
+        ParsedReleaseCommand::FollowStatus => follower::status(&s).map(|doc| {
+            let last = [&doc["last"]["said"], &doc["last"]["why"]].into_iter().find_map(Value::as_str).unwrap_or("nothing yet");
+            (true, format!("follow status: {}\nlast: {}: {last}", doc["says"].as_str().unwrap_or_default(), doc["last"]["action"].as_str().unwrap_or("none")))
+        }),
+        _ => follower::status(&s).map(|doc| (true, serde_json::to_string_pretty(&doc).unwrap_or_default())),
+    };
+    match said {
+        Ok((started, line)) => CliAnswer::out(i32::from(!started), line.lines().map(str::to_owned).collect()),
+        Err(why) => CliAnswer::refuse(1, format!("fab release follow: {why}")),
+    }
 }
 
 /// The live release, and main's commits ahead of it that the follower would deploy, newest first: on main's first-parent
@@ -68,9 +116,53 @@ fn last(s: &ReleaseFollowerSettings, open: Option<BreakGlassLedgerEntry>) -> Res
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Value::Null),
             Err(e) => return Err(format!("the last press did not read: {e}")),
         };
-        let Some(row) = raw.split(|b| *b == b'\n').rev().find_map(|l| serde_json::from_slice::<BreakGlassLedgerEntry>(l).ok()) else { return Ok(Value::Null) };
-        let state = match (&row.phase, row.succeeded) { (BreakGlassPhase::Outcome, Some(true)) => "live", (BreakGlassPhase::Outcome, _) => "failed", _ => "ran out" };
+        let Some(row) = raw.split(|b| *b == b'\n').filter_map(|l| serde_json::from_slice::<BreakGlassLedgerEntry>(l).ok()).max_by_key(|r| r.ts) else { return Ok(Value::Null) };
+        let state = match (&row.phase, row.succeeded) { (BreakGlassPhase::Outcome, Some(true)) => "live", (BreakGlassPhase::Outcome, _) if !row.detail.as_deref().is_some_and(|d| d.starts_with(follower::RAN_OUT)) => "failed", _ => "ran out" };
         (row, state)
     };
     Ok(json!({"sha": row.sha, "by": row.actor, "reason": row.reason, "at": row.ts, "state": state, "detail": row.detail}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The request is recorded all the same, so neither answer may say that nothing was, and both name the first one's
+    /// end. danger: release: a cure somebody asked for by name is lost and nobody hears of it.
+    #[test]
+    fn an_ask_whose_unit_does_not_start_says_so_each_time_and_until_when_it_is_recorded() {
+        const LIVE: &str = "1111111111111111111111111111111111111111";
+        const CURE: &str = "2222222222222222222222222222222222222222";
+        struct Systemd(i32);
+        impl Host for Systemd {
+            fn run(&mut self, argv: &[String], _: &Path) -> (i32, String) {
+                let has = |w: &str| argv.iter().any(|a| a == w);
+                if has("systemctl") { return (self.0, if self.0 == 0 { String::new() } else { "Failed to start: the unit is masked\nmore".to_owned() }); }
+                (0, if has("log") { format!("{CURE}\t1000\ta cure\n") } else { format!("{CURE}\n") })
+            }
+            fn sleep(&mut self, _: u64) {}
+            fleetd_release::front_process!(none);
+        }
+        let dir = std::env::temp_dir().join(format!("front-ask-{}", std::process::id()));
+        let now = 1_798_000_000;
+        // A lifetime set under two ticks is two ticks.
+        let s = ReleaseFollowerSettings { enabled: true, estate_root: dir.join("estate"), repo: dir.clone(), unit_dir: dir.join("units"), breakglass_ttl_s: 60, ..crate::tick::follower_settings(&dir.join("_global"), now) };
+        let drop_in = s.unit_dir.join(format!("{}.d", s.front_unit));
+        std::fs::create_dir_all(&drop_in).expect("units");
+        std::fs::create_dir_all(&s.estate_root).expect("estate");
+        std::fs::write(drop_in.join("30-front.conf"), format!("[Service]\nExecStart=\nExecStart=/x/releases/{LIVE}/bin/fleetd\n")).expect("drop-in");
+        let asked = |code: i32, at: u64| {
+            let req = BreakGlassRequest { sha: CURE.to_owned(), actor: "seat".to_owned(), reason: "a cure".to_owned(), ttl_secs: None };
+            ask(&s, &mut Systemd(code), req, at).expect("recorded")
+        };
+        let (first, again, taken) = (asked(1, now), asked(1, now + 120), asked(0, now + 180));
+        let open = follower::open_intents(&s, now + 599).expect("ledger");
+        assert_eq!((open.len(), open[0].expires_at), (1, now + 2 * follower::TICK_S), "one row, its first end");
+        let zone = fleetd_infra::time::Zone::local();
+        let until = format!("recorded until {} {}", zone.clock_12h(now as i64 + 600), zone.abbr_at(now as i64 + 600));
+        for (started, said) in [&first, &again] { assert!(!started && said.contains(&until) && said.contains("start failed: Failed to start: the unit is masked."), "{said}"); }
+        assert!(again.1.contains("nothing was added"), "{}", again.1);
+        assert!(taken.0 && taken.1.contains(&until) && taken.1.contains("requested, not confirmed"), "{}", taken.1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

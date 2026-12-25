@@ -43,16 +43,67 @@ impl Acts {
     }
 }
 
+/// Try answering `saiddone.turn` from a suffix window. Returns `None` only when the window was
+/// truncated AND no turn boundary was found inside it, signalling the caller to widen the window.
+fn eval_turn_window(raw: &[u8], truncated: bool, acts: Option<&Acts>, final_window: bool) -> Option<Value> {
+    let lines = tail_slices(raw, truncated);
+    if is_agy(&lines) {
+        if !truncated || final_window {
+            return Some(agy_turn(&lines, acts));
+        }
+        let has_opener = lines.iter().rev().any(|line| {
+            contains(line, b"\"USER_INPUT\"") && load(line).is_some_and(|d| type_is(&d, "USER_INPUT"))
+        });
+        return has_opener.then(|| agy_turn(&lines, acts));
+    }
+    let val = claude_turn(&lines, acts);
+    if !val.is_null() || !truncated || final_window {
+        Some(val)
+    } else {
+        None
+    }
+}
+
 /// `saiddone.turn`.
 pub(super) fn read_turn(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
     let want = "saiddone.turn wants {path, scan_bytes, whole?}";
-    let (Some(path), Some(scan)) = (args.get("path").and_then(Value::as_str), args.get("scan_bytes").and_then(Value::as_i64)) else {
+    let (Some(path_str), Some(scan)) = (args.get("path").and_then(Value::as_str), args.get("scan_bytes").and_then(Value::as_i64)) else {
         return Err(want.into());
     };
     let acts = (args.get("whole") != Some(&Value::Bool(true))).then(|| Acts::of(&ctx.settings));
-    let Ok(tail) = crate::transcript_tail::read_tail(Path::new(path), scan.max(0) as u64, &ctx.settings) else { return Ok(Value::Null) };
-    let lines = tail_slices(tail.as_slice(), tail.truncated);
-    Ok(if is_agy(&lines) { agy_turn(&lines, acts.as_ref()) } else { claude_turn(&lines, acts.as_ref()) })
+    let path = Path::new(path_str);
+    let scan_u64 = scan.max(0) as u64;
+    if scan_u64 == 0 {
+        return Ok(Value::Null);
+    }
+    let mut tried = 0u64;
+    if let Some(warm) = crate::transcript_tail::read_warm_suffix(path, &ctx.settings) {
+        let full = warm.as_slice();
+        let take = full.len().min(scan_u64 as usize);
+        let skip = full.len() - take;
+        let raw = &full[skip..];
+        let truncated = warm.file_start.saturating_add(skip as u64) > 0;
+        let final_window = !truncated || take as u64 >= scan_u64;
+        if let Some(val) = eval_turn_window(raw, truncated, acts.as_ref(), final_window) {
+            return Ok(val);
+        }
+        tried = take as u64;
+    }
+    for step in [256 << 10, 1 << 20, 4 << 20, scan_u64] {
+        let want_bytes = step.min(scan_u64);
+        if want_bytes <= tried {
+            continue;
+        }
+        let Ok(tail) = crate::transcript_tail::read_tail(path, want_bytes, &ctx.settings) else {
+            return Ok(Value::Null);
+        };
+        let final_window = !tail.truncated || want_bytes >= scan_u64;
+        if let Some(val) = eval_turn_window(tail.as_slice(), tail.truncated, acts.as_ref(), final_window) {
+            return Ok(val);
+        }
+        tried = want_bytes;
+    }
+    Ok(Value::Null)
 }
 
 /// `saiddone.state`.

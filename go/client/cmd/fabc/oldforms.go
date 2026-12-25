@@ -99,12 +99,11 @@ func cmdNodes(argv []string) int {
 	return 0
 }
 
-const nodesRow = "%-12s %-4s %-7s %-6s %-7s %-7s %-12s %-7s %-5s %-24s %s\n"
+const nodesRow = "%-12s %-4s %-7s %-6s %-7s %-7s %-12s %-7s %-5s %-24s %-20s %s\n"
 
-// renderNodes is cmd_nodes's table: one row a node, then its pending probe, browser builds and data volumes.
 func renderNodes(nodes []any) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, nodesRow, "NODE", "UP", "THREADS", "LOAD", "MEM-GB", "DISK-GB", "HOT-ON", "TMP-GB", "JOBS", "HOLD", "ROLES")
+	fmt.Fprintf(&b, nodesRow, "NODE", "UP", "THREADS", "LOAD", "MEM-GB", "DISK-GB", "HOT-ON", "TMP-GB", "JOBS", "HOLD", "SERVES", "ROLES")
 	for _, raw := range nodes {
 		row, _ := raw.(map[string]any)
 		late := fabd.Str(row["probe_state"]) == "LATE"
@@ -133,7 +132,7 @@ func renderNodes(nodes []any) string {
 		}
 		fmt.Fprintf(&b, nodesRow, fabd.PyStr(row["node"]), upWord, orDash(row, "threads"), orDash(row, "load"),
 			gbWord(row, "mem_free_mb"), gbWord(row, "disk_free_mb"), hotWord(row), gbWord(row, "scratch_free_mb"),
-			fabd.PyStr(row["jobs"]), holdWord(row), last)
+			fabd.PyStr(row["jobs"]), holdWord(row), serveWords(row), last)
 		if fabd.Truthy(row["probe_pending"]) && !late {
 			fmt.Fprintf(&b, "  %s %s\n", fabd.PyStr(row["node"]), fabd.PyStr(row["probe_pending_reason"]))
 		}
@@ -160,6 +159,18 @@ func renderNodes(nodes []any) string {
 		}
 	}
 	return b.String()
+}
+
+func serveWords(row map[string]any) string {
+	list, ok := row["serves"].([]any)
+	if !ok || len(list) == 0 {
+		return "-"
+	}
+	names := make([]string, 0, len(list))
+	for _, word := range list {
+		names = append(names, fabd.PyStr(word))
+	}
+	return strings.Join(names, ", ")
 }
 
 // orDash is row.get(name, "-") printed: an absent key reads -, a present null reads None, as str() does.

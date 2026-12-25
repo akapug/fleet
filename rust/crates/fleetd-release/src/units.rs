@@ -343,6 +343,223 @@ pub fn render_front_socket(spec: &FrontSocketSpec, settings: &UnitsSettings) -> 
 }
 
 // ---------------------------------------------------------------------------
+// Per-project landing engine template (`land-engine@.service`)
+// ---------------------------------------------------------------------------
+
+const LAND_ENGINE_UNIT_TEMPLATE: &str = "land-engine@.service";
+const LAND_ENGINE_BIN_REL: &str = "bin/fleet-land";
+const LAND_ENGINE_SLICE: &str = "app.slice";
+const LAND_ENGINE_CPU_WEIGHT: u32 = 500;
+const LAND_ENGINE_MEMORY_HIGH: &str = "8G";
+const LAND_ENGINE_RESTART_SEC: u32 = 5;
+const LAND_ENGINE_TIMEOUT_STOP_SEC: u64 = 60;
+const LAND_ENGINE_TEMPLATE_SRC: &str = include_str!("land-engine@.service");
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LandEngineUnitSpec {
+    pub working_directory: String,
+    pub exec_start: String,
+    pub path_input: UnitPathInput,
+    pub extra_env: BTreeMap<String, String>,
+    pub slice: String,
+    pub cpu_weight: u32,
+    pub memory_high: String,
+    pub restart_sec: u32,
+    pub timeout_stop_sec: u64,
+}
+
+impl LandEngineUnitSpec {
+    /// Build a `land-engine@.service` template spec pointing at `<release_dir>/bin/fleet-land`.
+    pub fn for_release(release_dir: &Path) -> Self {
+        let mut path_input = UnitPathInput::installing_user();
+        path_input.install_path = Some(release_dir.join("entry-points").display().to_string());
+        path_input.extra_dirs.push(release_dir.join("bin").display().to_string());
+        Self {
+            working_directory: release_dir.display().to_string(),
+            exec_start: release_dir.join(LAND_ENGINE_BIN_REL).display().to_string(),
+            path_input,
+            extra_env: BTreeMap::new(),
+            slice: LAND_ENGINE_SLICE.to_owned(),
+            cpu_weight: LAND_ENGINE_CPU_WEIGHT,
+            memory_high: LAND_ENGINE_MEMORY_HIGH.to_owned(),
+            restart_sec: LAND_ENGINE_RESTART_SEC,
+            timeout_stop_sec: LAND_ENGINE_TIMEOUT_STOP_SEC,
+        }
+    }
+}
+
+/// Derive the systemd instance unit name for one project's landing engine (`land-engine@PROJECT.service`).
+fn land_engine_unit_instance(project: &str) -> Result<String, ReleaseError> {
+    let name = project.trim();
+    let ok = !name.is_empty()
+        && !name.starts_with('-')
+        && !name.contains("..")
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':' | b'.'));
+    if !ok {
+        return Err(ReleaseError::Usage(format!("invalid land-engine project name {project:?}")));
+    }
+    Ok(format!("land-engine@{name}.service"))
+}
+
+/// Resolve the user's systemd unit directory (`$FLEET_USER_UNIT_DIR`, else `$XDG_CONFIG_HOME/systemd/user`,
+/// else `$HOME/.config/systemd/user`), applying test-scoped overrides for `scope` when active.
+pub fn user_unit_dir_for(scope: Option<&Path>) -> Option<PathBuf> {
+    let mut env = BTreeMap::new();
+    for key in ["FLEET_USER_UNIT_DIR", "XDG_CONFIG_HOME", "HOME"] {
+        if let Ok(val) = std::env::var(key) {
+            env.insert(key.to_owned(), val);
+        }
+    }
+    if let Some(s) = scope {
+        fleetd_infra::scoped_env::apply(s, &mut env);
+    }
+    if let Some(raw) = env.get("FLEET_USER_UNIT_DIR").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if let Some(rest) = raw.strip_prefix("~/") {
+            if let Some(home) = env.get("HOME").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                return Some(PathBuf::from(home.trim_end_matches('/')).join(rest));
+            }
+        }
+        return Some(PathBuf::from(raw));
+    }
+    if let Some(xdg) = env.get("XDG_CONFIG_HOME").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(xdg).join("systemd/user"));
+    }
+    env.get("HOME")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|home| PathBuf::from(home).join(".config/systemd/user"))
+}
+
+/// One true line for `fleet projects add`: only when `land-engine@.service` is installed in `unit_dir`
+/// and the project's engine is not running. Silent when no template is installed or the engine is already on.
+pub fn land_engine_start_hint(unit_dir: &Path, project: &str, engine_running: bool) -> Option<String> {
+    if engine_running {
+        return None;
+    }
+    if !fs::metadata(unit_dir.join(LAND_ENGINE_UNIT_TEMPLATE)).is_ok_and(|m| m.is_file()) {
+        return None;
+    }
+    let unit = land_engine_unit_instance(project).ok()?;
+    let stem = unit.strip_suffix(".service").unwrap_or(&unit);
+    Some(format!("Landing engine: off. Start it: systemctl --user enable --now {stem}"))
+}
+
+fn unit_exec_start(text: &str) -> Option<String> {
+    let mut exec = None;
+    for line in logical_unit_lines(text) {
+        if unit_directive(&line) == Some("ExecStart") {
+            if let Some((_, rhs)) = line.split_once('=') {
+                let val = rhs.trim();
+                exec = (!val.is_empty()).then(|| val.to_owned());
+            }
+        }
+    }
+    exec
+}
+
+fn is_release_fleet_land_exec(exec: &str) -> bool {
+    use std::path::Component;
+    let Some(first) = exec.split_whitespace().next() else {
+        return false;
+    };
+    let bin = first.trim_start_matches(['-', '@', ':', '+', '!']);
+    if !bin.starts_with('/') {
+        return false;
+    }
+    let mut normals = Vec::new();
+    for comp in Path::new(bin).components() {
+        match comp {
+            Component::RootDir => {}
+            Component::Normal(part) => normals.push(part.to_string_lossy()),
+            Component::CurDir | Component::ParentDir | Component::Prefix(_) => return false,
+        }
+    }
+    let n = normals.len();
+    n >= 4
+        && matches!(normals[n - 4].as_ref(), "releases" | "releases-staging")
+        && !normals[n - 3].is_empty()
+        && normals[n - 2] == "bin"
+        && normals[n - 1] == "fleet-land"
+}
+
+fn existing_foreign_land_engine_exec(path: &Path) -> Result<Option<String>, ReleaseError> {
+    match fs::symlink_metadata(path) {
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.into()),
+        Ok(meta) if !meta.file_type().is_file() => {
+            let what = fs::read_link(path).map_or_else(
+                |_| "<non-regular file>".to_owned(),
+                |t| format!("symlink -> {}", t.display()),
+            );
+            Ok(Some(what))
+        }
+        Ok(_) => {
+            let raw = read_regular(path)?;
+            let text = String::from_utf8_lossy(&raw);
+            let exec = unit_exec_start(&text);
+            if exec.as_deref().is_some_and(is_release_fleet_land_exec) {
+                Ok(None)
+            } else {
+                Ok(Some(exec.unwrap_or_else(|| "<none>".to_owned())))
+            }
+        }
+    }
+}
+
+/// Render the shipped `land-engine@.service` unit template for a release folder.
+/// The unit stays out of `fleet-*.service` (so `fleet-.service.d/` caps do not apply) and touches no running unit.
+pub fn render_land_engine_unit(
+    spec: &LandEngineUnitSpec,
+    settings: &UnitsSettings,
+) -> Result<String, ReleaseError> {
+    reject_unit_control("working_directory", &spec.working_directory)?;
+    reject_unit_control("exec_start", &spec.exec_start)?;
+    reject_unit_control("slice", &spec.slice)?;
+    reject_unit_control("memory_high", &spec.memory_high)?;
+    if spec.working_directory.trim().is_empty() {
+        return Err(ReleaseError::Usage("land-engine working_directory cannot be empty".to_owned()));
+    }
+    let exec = spec.exec_start.trim();
+    if exec.is_empty()
+        || !(exec.starts_with('/') || exec.starts_with("%h/"))
+        || exec.contains("..")
+        || exec.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    {
+        return Err(ReleaseError::Usage(format!("invalid land-engine exec_start {exec:?}")));
+    }
+    let slice = spec.slice.trim();
+    if slice.is_empty() || !slice.ends_with(".slice") || slice.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err(ReleaseError::ForbiddenSlice(spec.slice.clone()));
+    }
+    if spec.cpu_weight < settings.min_cpu_weight || spec.cpu_weight > settings.max_cpu_weight {
+        return Err(ReleaseError::InvalidCpuWeight(spec.cpu_weight));
+    }
+    let mem = spec.memory_high.trim();
+    if mem.is_empty() || mem.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err(ReleaseError::Usage(format!("invalid land-engine MemoryHigh {:?}", spec.memory_high)));
+    }
+    let mut extra_env = String::new();
+    for (k, v) in &spec.extra_env {
+        if k.is_empty() || k.contains('=') || k.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+            return Err(ReleaseError::Usage(format!("invalid unit Environment key {k:?}")));
+        }
+        reject_unit_control("extra_env", v)?;
+        extra_env.push_str(&format!("Environment={k}={v}\n"));
+    }
+    let env_path = unit_path_env_line(&spec.path_input, settings)?;
+    Ok(LAND_ENGINE_TEMPLATE_SRC
+        .replace("@WORKING_DIRECTORY@", spec.working_directory.trim())
+        .replace("@ENV_PATH@", &env_path)
+        .replace("@EXTRA_ENV@", &extra_env)
+        .replace("@FLEET_LAND_BIN@", exec)
+        .replace("@RESTART_SEC@", &spec.restart_sec.to_string())
+        .replace("@TIMEOUT_STOP_SEC@", &spec.timeout_stop_sec.to_string())
+        .replace("@SLICE@", slice)
+        .replace("@CPU_WEIGHT@", &spec.cpu_weight.to_string())
+        .replace("@MEMORY_HIGH@", mem))
+}
+
+// ---------------------------------------------------------------------------
 // restart-residents
 // ---------------------------------------------------------------------------
 
@@ -585,7 +802,12 @@ fn enforce_scope_guard(scope: Option<&str>, unit: &str) -> Result<(), ReleaseErr
 pub struct RenderedReleaseUnit { pub canonical_base: String, pub unit_name: String, pub body: String, pub restartable: bool }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReleaseUnitPlan { pub scope: Option<String>, pub units: Vec<RenderedReleaseUnit> }
+pub struct ReleaseUnitPlan {
+    pub scope: Option<String>,
+    pub units: Vec<RenderedReleaseUnit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<String>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnitRestartResult { pub unit: String, pub canonical_base: String, pub ok: bool, pub pid: Option<u32>, pub detail: String }
@@ -730,7 +952,37 @@ pub fn install_release_units(release_dir: &Path, unit_dir: &Path, scope: Option<
         atomic_write_file(&unit_dir.join(&unit_name), body.as_bytes())?;
         units.push(RenderedReleaseUnit { canonical_base: base, unit_name, body, restartable: true });
     }
-    Ok(ReleaseUnitPlan { scope: validated_scope, units })
+    let mut kept = Vec::new();
+    if validated_scope.is_none() {
+        let land_bin = release_dir.join(LAND_ENGINE_BIN_REL);
+        match fs::symlink_metadata(&land_bin) {
+            Ok(meta) if meta.file_type().is_file() => {
+                let target = unit_dir.join(LAND_ENGINE_UNIT_TEMPLATE);
+                if let Some(foreign_exec) = existing_foreign_land_engine_exec(&target)? {
+                    kept.push(format!("kept: {}, starts {foreign_exec}", target.display()));
+                } else {
+                    let body = render_land_engine_unit(&LandEngineUnitSpec::for_release(&real_release), settings)?;
+                    atomic_write_file(&target, body.as_bytes())?;
+                    units.push(RenderedReleaseUnit {
+                        canonical_base: "land-engine@".to_owned(),
+                        unit_name: LAND_ENGINE_UNIT_TEMPLATE.to_owned(),
+                        body,
+                        restartable: false,
+                    });
+                }
+            }
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("{LAND_ENGINE_BIN_REL} is not a regular file: {}", land_bin.display()),
+                )
+                .into());
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(ReleaseUnitPlan { scope: validated_scope, units, kept })
 }
 
 /// A bed's units of both families: what it ties to its life, stops and removes.
@@ -1736,5 +1988,161 @@ mod audit14_strict_json_tests {
             res_manifest.is_err(),
             "install_release_units must reject duplicate JSON keys in release-units.json, got {res_manifest:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod land_engine_unit_tests {
+    use super::*;
+
+    /// danger: release: a broken land-engine@.service template ships a unit pointing at a missing binary or wrong slice/limits
+    #[test]
+    fn render_land_engine_unit_renders_release_bin_and_settings_from_template() {
+        let settings = UnitsSettings::default();
+        let release = Path::new("/opt/fleet/releases/live");
+        let mut spec = LandEngineUnitSpec::for_release(release);
+        spec.path_input = UnitPathInput {
+            home: Some("/srv/user".to_owned()),
+            passwd_home: None,
+            install_path: Some("/opt/fleet/releases/live/entry-points".to_owned()),
+            extra_dirs: vec!["/opt/fleet/releases/live/bin".to_owned()],
+        };
+        let rendered = render_land_engine_unit(&spec, &settings).expect("render land-engine template");
+        assert!(rendered.contains("Description=landing engine for %i\n"), "{rendered}");
+        assert!(rendered.contains("StartLimitIntervalSec=0\n"), "{rendered}");
+        assert!(rendered.contains("WorkingDirectory=/opt/fleet/releases/live\n"), "{rendered}");
+        assert!(
+            rendered.contains("Environment=PATH=/opt/fleet/releases/live/entry-points:/opt/fleet/releases/live/bin:/srv/user/.local/bin:/srv/user/.cargo/bin:/usr/local/bin:/usr/bin:/bin\n"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("UnsetEnvironment=GIT_CONFIG_GLOBAL\n"), "{rendered}");
+        assert!(rendered.contains("EnvironmentFile=-%h/.config/land-engine/%i.env\n"), "{rendered}");
+        assert!(rendered.contains("ExecStart=/opt/fleet/releases/live/bin/fleet-land run %i\n"), "{rendered}");
+        assert!(rendered.contains("Restart=always\nRestartSec=5\n"), "{rendered}");
+        assert!(rendered.contains("KillMode=control-group\nTimeoutStopSec=60\n"), "{rendered}");
+        assert!(rendered.contains("Slice=app.slice\nCPUWeight=500\nMemoryHigh=8G\n"), "{rendered}");
+        assert!(rendered.contains("WantedBy=default.target\n"), "{rendered}");
+        for placeholder in [
+            "@WORKING_DIRECTORY@",
+            "@ENV_PATH@",
+            "@EXTRA_ENV@",
+            "@FLEET_LAND_BIN@",
+            "@RESTART_SEC@",
+            "@TIMEOUT_STOP_SEC@",
+            "@SLICE@",
+            "@CPU_WEIGHT@",
+            "@MEMORY_HIGH@",
+        ] {
+            assert!(!rendered.contains(placeholder), "unreplaced {placeholder}:\n{rendered}");
+        }
+
+        // Optional extra_env lines appear cleanly before UnsetEnvironment.
+        spec.extra_env.insert("FLEET_HOME".to_owned(), "%h/.fleet".to_owned());
+        let with_env = render_land_engine_unit(&spec, &settings).expect("render with extra_env");
+        assert!(
+            with_env.contains("Environment=FLEET_HOME=%h/.fleet\nUnsetEnvironment=GIT_CONFIG_GLOBAL\n"),
+            "{with_env}"
+        );
+
+        // Unscoped install_release_units writes land-engine@.service (restartable: false) when bin/fleet-land is present.
+        let dir = std::env::temp_dir().join(format!("land-engine-install-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let rel = dir.join("rel");
+        let udir = dir.join("units");
+        fs::create_dir_all(rel.join("bin")).unwrap();
+        fs::write(rel.join(LAND_ENGINE_BIN_REL), b"#!/bin/sh\n").unwrap();
+        let plan = install_release_units(&rel, &udir, None, &settings).expect("install unscoped with fleet-land");
+        let tmpl = plan.units.iter().find(|u| u.unit_name == LAND_ENGINE_UNIT_TEMPLATE).expect("land-engine template");
+        assert!(!tmpl.restartable, "template unit must never be restarted by release unit gate");
+        assert!(tmpl.body.contains("bin/fleet-land run %i\n"), "{}", tmpl.body);
+        assert_eq!(fs::read_to_string(udir.join(LAND_ENGINE_UNIT_TEMPLATE)).unwrap(), tmpl.body);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// danger: refusal: invalid exec_start, slice, cpu_weight, env, or project name must be refused fail-closed before writing a unit
+    #[test]
+    fn render_land_engine_unit_and_instance_name_reject_invalid_inputs() {
+        let settings = UnitsSettings::default();
+        let base = LandEngineUnitSpec::for_release(Path::new("/opt/fleet/live"));
+
+        let mut bad_exec = base.clone();
+        bad_exec.exec_start = "bin/fleet-land".to_owned();
+        assert!(render_land_engine_unit(&bad_exec, &settings).is_err());
+
+        let mut bad_exec_nl = base.clone();
+        bad_exec_nl.exec_start = "/opt/fleet/bin/fleet-land\nExecStartPost=/bin/true".to_owned();
+        assert!(render_land_engine_unit(&bad_exec_nl, &settings).is_err());
+
+        let mut bad_weight = base.clone();
+        bad_weight.cpu_weight = 0;
+        assert!(matches!(render_land_engine_unit(&bad_weight, &settings), Err(ReleaseError::InvalidCpuWeight(0))));
+
+        let mut bad_slice = base.clone();
+        bad_slice.slice = "not-a-slice".to_owned();
+        assert!(matches!(render_land_engine_unit(&bad_slice, &settings), Err(ReleaseError::ForbiddenSlice(_))));
+
+        let mut bad_env = base.clone();
+        bad_env.extra_env.insert("BAD=KEY".to_owned(), "1".to_owned());
+        assert!(render_land_engine_unit(&bad_env, &settings).is_err());
+
+        assert_eq!(land_engine_unit_instance("shop").unwrap(), "land-engine@shop.service");
+        assert_eq!(land_engine_unit_instance("demo-app").unwrap(), "land-engine@demo-app.service");
+        for bad in ["", " ", "-flag", "a/b", "a@b", "a..b", "a b", "a\nb"] {
+            assert!(land_engine_unit_instance(bad).is_err(), "expected refusal for {bad:?}");
+        }
+    }
+
+    /// danger: release: overwriting a hand-managed land-engine@.service would switch live projects to an unchosen binary
+    #[test]
+    fn install_release_units_keeps_foreign_land_engine_template_and_updates_release_owned() {
+        let settings = UnitsSettings::default();
+        let dir = std::env::temp_dir().join(format!("land-engine-keep-foreign-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let rel1 = dir.join("releases/rel1");
+        let rel2 = dir.join("releases/rel2");
+        let udir = dir.join("units-foreign");
+        for rel in [&rel1, &rel2] {
+            fs::create_dir_all(rel.join("bin")).unwrap();
+            fs::write(rel.join(LAND_ENGINE_BIN_REL), b"#!/bin/sh\n").unwrap();
+        }
+        fs::create_dir_all(&udir).unwrap();
+        let foreign_exec = "/home/op/land-dry/current/bin/fleet-land run %i";
+        let foreign_body = format!(
+            "# hand-owned unit\n[Unit]\nDescription=custom engine for %i\n\n[Service]\nExecStart={foreign_exec}\n"
+        );
+        let target = udir.join(LAND_ENGINE_UNIT_TEMPLATE);
+        fs::write(&target, &foreign_body).unwrap();
+
+        let plan = install_release_units(&rel1, &udir, None, &settings).expect("install with foreign unit");
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            foreign_body,
+            "foreign land-engine@.service must remain byte-for-byte untouched"
+        );
+        assert!(
+            !plan.units.iter().any(|u| u.unit_name == LAND_ENGINE_UNIT_TEMPLATE),
+            "kept foreign template must not be listed as installed"
+        );
+        let plan_json = serde_json::to_value(&plan).unwrap();
+        let want_kept = format!("kept: {}, starts {foreign_exec}", target.display());
+        let kept_list: Vec<&str> = plan_json["kept"]
+            .as_array()
+            .map(|a| a.iter().filter_map(serde_json::Value::as_str).collect())
+            .unwrap_or_default();
+        assert!(
+            kept_list.contains(&want_kept.as_str()),
+            "plan must record {want_kept:?}, got {plan_json}"
+        );
+
+        // Positive control: a release-owned land-engine@.service IS updated when a newer release installs.
+        let udir_rel = dir.join("units-release");
+        let p1 = install_release_units(&rel1, &udir_rel, None, &settings).expect("first release install");
+        assert!(p1.units.iter().any(|u| u.unit_name == LAND_ENGINE_UNIT_TEMPLATE));
+        assert!(fs::read_to_string(udir_rel.join(LAND_ENGINE_UNIT_TEMPLATE)).unwrap().contains("releases/rel1/bin/fleet-land run %i"));
+        let p2 = install_release_units(&rel2, &udir_rel, None, &settings).expect("second release install");
+        assert!(p2.units.iter().any(|u| u.unit_name == LAND_ENGINE_UNIT_TEMPLATE));
+        let body2 = fs::read_to_string(udir_rel.join(LAND_ENGINE_UNIT_TEMPLATE)).unwrap();
+        assert!(body2.contains("releases/rel2/bin/fleet-land run %i"), "release-owned unit must update:\n{body2}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

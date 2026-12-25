@@ -2,7 +2,7 @@
 
 use crate::auth::Identities;
 use crate::keys::ADMIN_KEY_FILE;
-use fleetd_gates::land::ports::{Filing, LandedStamp, TaskDoor};
+use fleetd_gates::land::ports::{Filing, TaskDoor};
 use fleetd_infra::duty::{Call, Duty};
 use fleetd_tasks::Tasks;
 use serde_json::{json, Map, Value};
@@ -209,14 +209,6 @@ impl TaskDoor for LandTasks {
             .map(|_| ())
     }
 
-    fn stamp_landed(&self, id: &str, rec: Value, by: &str) -> Result<Option<LandedStamp>, String> {
-        match self.tasks.stamp_landed(id, rec, by)? {
-            fleetd_tasks::landstamp::LandStampOutcome::NoGoLive { why, .. } => Ok(Some(LandedStamp::NoGoLive { why })),
-            fleetd_tasks::landstamp::LandStampOutcome::Stamped { wrote, go_live, room, owner, .. } => {
-                Ok(Some(LandedStamp::Stamped { wrote, go_live, room, owner }))
-            }
-        }
-    }
 }
 
 #[cfg(test)]

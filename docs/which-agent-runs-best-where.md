@@ -2,14 +2,43 @@
 
 The same model can be a good or a bad colleague, depending on the program it runs in. This page says what worked for us, for every family of models we ran as Fleet agents. If we didn't try something, it says so. Corrections from your own runs are welcome.
 
-*Family*, *model*, *program*, *seat* and *window* mean what [the README](../README.md#works-with) says they mean.
+Every model has a place here. A small one on your own graphics card and a large rented one each get work that suits them, and can check each other. We call this the *Agent Rainbow Coalition*, after the [Rainbow Coalition](https://en.wikipedia.org/wiki/Rainbow_Coalition_(Fred_Hampton)) of Chicago, 1969.
+
+Five words, used the same way everywhere in Fleet:
+
+| Word | It means | Example |
+|---|---|---|
+| **Family** | related models of one maker | Claude, Gemini, Qwen |
+| **Model** | the exact one | one version of Opus |
+| **Program** | what the model runs in | Claude Code, Grok CLI |
+| **Seat** | a named agent, which stays when its session ends | `demo-claude` |
+| **Window** | where you see the seat | a tab in Orca or tmux |
+
+## How each program connects
+
+You need one agent program and one place for its window. [Add one](#add-one) has the command for each.
+
+| Agent program | Models | How it connects |
+|---|---|---|
+| Claude Code | Claude | The most complete support: all hooks and rules. |
+| Claude Code with a local proxy, such as [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) | GPT through a Codex login, Gemini, Grok, Kimi, GLM, DeepSeek, Qwen, or a model on your own hardware | Same hooks and rules as above. You install the proxy; read [the note below](#before-you-use-a-proxy) first. |
+| Antigravity CLI (`agy`) | Gemini | Its own hooks file. |
+| Codex CLI (`codex`) | GPT (Codex) | Its own hooks file (`~/.codex/hooks.json`), using your own `codex login`. |
+| Devin CLI | the models Devin offers | Has hooks. Fleet wakes it by typing in its terminal. |
+| Grok CLI | Grok | Reads Claude Code's hook settings. Fleet wakes it by typing in its terminal. |
+
+For OpenCode, see [how to connect your own model server](#opencode-with-your-own-model-server). Cursor and pi need a start command that you supply.
+
+### Before you use a proxy
+
+Fleet doesn't need one and doesn't include one. Several providers discourage or forbid using a subscription sign-in through a proxy, and may close an account for it, so it is at your own risk. To stay within the spirit of their terms: read them first, use an API key where a subscription sign-in isn't allowed, use only your own accounts, never share or resell access, and don't work around a limit. A model on your own hardware has none of these questions.
 
 ## The table
 
 | Family | Run it in | Other programs we tried | How a message wakes it | Its limits | Recipe |
 |---|---|---|---|---|---|
 | Claude | Claude Code | pi, once: too little to judge | It listens by itself the whole time | A 5-hour and a weekly limit. Fleet reads both. | 1 |
-| GPT (Codex) | Claude Code through a proxy | Its own program: not tried as a lasting seat | As Claude | The account's own limits | 2 |
+| GPT (Codex) | Codex CLI (`codex`), or Claude Code through a proxy | Both work: `codex` uses your own login directly with hooks; the proxy runs in Claude Code | In `codex`, through its hooks and terminal. In Claude Code, as Claude | The account's own limits | 2, 8 |
 | Gemini | Its own program, `agy` | It ran in Claude Code through a proxy before; we moved to `agy` | Fleet types a line into its window, or its own wait wakes it | A 5-hour and a weekly limit for each login. Fleet reads both. | 3 |
 | Devin | Its own program, `devin` | It ran in Claude Code through a proxy before; we moved to `devin` | Fleet types a line into its window | A daily and a weekly limit, read with your Devin sign-in. The free model has its own, which shows as a message on the screen. | 4 |
 | Grok | Its own program, `grok` | It ran in Claude Code through a proxy before; we moved to `grok` | Fleet types a line into its window | It sees the limit message on the screen | 5 |
@@ -18,7 +47,7 @@ The same model can be a good or a bad colleague, depending on the program it run
 
 Kimi, GLM and MiniMax ran in Claude Code through a proxy, and Morph there and in pi. We don't use them every day now, so we have no advice on them.
 
-**Before you use a proxy**, read [the note in the README](../README.md#works-with). Some providers don't allow a subscription sign-in there.
+When a Claude account reaches its limit, `fleet autoswitch` can move the agent to another of your accounts. It needs Orca, which also gives Fleet most of its quota readings.
 
 ## What we learned
 
@@ -29,25 +58,35 @@ Kimi, GLM and MiniMax ran in Claude Code through a proxy, and Morph there and in
 - **A local model needs a proxy between it and Claude Code.** Claude Code sends effort settings that some model servers refuse, and gives up after 300 seconds without a byte. The proxy translates the first and keeps the line alive.
 - **A small card wants a small first prompt.** pi adds about 1,400 tokens of its own. Claude Code's tool list alone was about 42,000 until we dropped the tools the agent never used.
 
-## The recipe lines
+## Add one
 
-Replace `NAME`, `P`, `DIR`, `PROXY_DIR`, `ROOM`, `FAMILY` and `MODEL` with your seat name, project, checkout folder, your proxy's folder, room, model family and model. Claude Code seats need `--config-home HOME_DIR` and a first sign-in; see section 5 of the [install guide](install.md#5-add-an-agent).
+Do steps 1 to 3 of the [Quickstart](../README.md#quickstart) first. Install the program and sign in, as the user who runs Fleet. If the server doesn't find it, start `fleetd` again from a terminal that does:
+
+| Program | Sign in once | Model names |
+|---|---|---|
+| Antigravity | `agy login`. Then run `agy` once in the project and answer yes when it asks whether you trust the folder. | `agy models` |
+| Codex | `codex login` | the models your Codex account offers (default `gpt-5.4`) |
+| Devin | `devin auth login` | the names Devin shows |
+| Grok | `grok login` | `grok models` |
+| Claude Code with a proxy | Sign the proxy in to its provider, as its own guide says. | the names your proxy serves |
+
+Then take the line for your program and run it in the project's folder. The short lines end in a word that tells Fleet the program. Replace `NAME`, `P`, `DIR`, `PROXY_DIR`, `ROOM`, `FAMILY` and `MODEL` with your seat name, project, checkout folder, your proxy's folder, room, model family and model. `HOME_DIR` is a settings folder for this agent alone, such as `~/.fleet/homes/NAME`. If your account doesn't offer the model that a short line takes, add `--model` with one it does.
 
 ```sh
 # 1. Claude in Claude Code
-fleet seat add NAME --harness claude-native --family claude --project P --cwd DIR --config-home HOME_DIR --room ROOM
+fleet seat add P-claude
 
 # 2. Any family through your proxy, in Claude Code (GPT, DeepSeek, GLM, Kimi)
 fleet seat add NAME --harness claude-proxy --family FAMILY --model MODEL --proxy-dir PROXY_DIR --project P --cwd DIR --config-home HOME_DIR --room ROOM
 
 # 3. Gemini in its own CLI
-fleet seat add NAME --harness vendor-cli --cli agy --family gemini --model gemini-4-neon-high --project P --cwd DIR --room ROOM
+fleet seat add P-neon
 
 # 4. Devin in its own CLI
-fleet seat add NAME --harness vendor-cli --cli devin --family devin --model swe-2-flash --project P --cwd DIR --room ROOM
+fleet seat add P-devin
 
 # 5. Grok in its own CLI
-fleet seat add NAME --harness vendor-cli --cli grok --family grok --model grok-4.7 --project P --cwd DIR --room ROOM
+fleet seat add P-grok
 
 # 6. Qwen in Claude Code through a local proxy; CLAUDE_CODE_SUBAGENT_MODEL is what keeps its helpers on the same card
 fleet seat add NAME --harness claude-proxy --family qwen4 --model qwen4-35b-a3b --proxy-dir PROXY_DIR --project P --cwd DIR --config-home HOME_DIR --room ROOM
@@ -55,11 +94,38 @@ fleet seat add NAME --harness claude-proxy --family qwen4 --model qwen4-35b-a3b 
 # 7. Qwen in pi through a local launcher of your own
 fleet seat add NAME --harness vendor-cli --family qwen4 --model qwen4-35b-a3b --project P --cwd DIR --room ROOM \
   --agent-cmd 'python3 -I LAUNCHER/pi_local.py seat --pi pi --config-dir DIR_Q --recipe qwen4.json RUN_DIR'
+
+# 8. GPT in Codex CLI (uses your own `codex login`)
+fleet seat add P-codex
 ```
+
+Start it with `fleet seat spawn NAME`. `fleet seat list` shows what is running.
+
+- **Names.** Fleet looks up the model in `seats.name_families`. For example, `gemini-4-neon-high` maps to `neon`, so the seat is `demo-neon`, not `demo-gemini`. If a name does not fit, Fleet refuses it and prints the one to use.
+- **`--family`** says who makes the model. With `--harness`, `fleet seat add` refuses a seat without it, or with `unknown` or the seat's own name, and records nothing.
+- **`--proxy-dir`** is your proxy's own folder. Fleet reads two files in it: `config.yaml`, for its `port:` line, and `token`, which holds only the key your proxy accepts from a client (`chmod 600` it). Start the proxy before you spawn the agent. Fleet shows the agent's limits only if the proxy reports them. With a plain API key they read `UNKNOWN`.
+- **A local model's** server address, launcher and run folder are yours to fill in.
+
+### What Fleet chooses for you
+
+`fleet seat add` prints one line for each choice, with the flag that changes it. A flag you give always wins. Where two answers are possible, it names them and the line to type, and records nothing.
+
+| Flag | Taken from |
+|---|---|
+| `--cli` | the name's ending (`-claude`, `-codex`, `-neon`, `-devin`, `-grok`), else the only agent program on the server's `PATH` |
+| `--harness`, `--family` | that program |
+| `--model` | the program's default in `seats.vendor_cli_model`; for Claude Code, `seat.start_model` |
+| `--project` | the project your folder belongs to, else the folder's name |
+| `--cwd` | the top folder of that checkout |
+| `--repo` | for the programs other than Claude Code: the agent's folder, at each start |
+| `--room` | the room the project's other agents use, else the project's name |
+| `--config-home` | for Claude Code, the agent's own folder, `~/.fleet/_global/seats/NAME/claude` |
+
+With `--harness`, `--endpoint` or a proxy flag, only `--config-home` is taken for you, and without `--cwd` the folder comes from where you run it.
 
 ### OpenCode with your own model server
 
-Any server that speaks the OpenAI API works. Save its address and the model's name as `~/local-model.json`:
+A server that speaks the OpenAI API should work, with a model that can call tools. Save its address and the model's name as `~/local-model.json`:
 
 ```json
 {"model": "local/MODEL", "small_model": "local/MODEL", "share": "disabled",
@@ -79,5 +145,3 @@ fleet seat add NAME --harness vendor-cli --cli opencode --family FAMILY --model 
 ```
 
 `--auto` starts OpenCode without permission prompts. We ran these lines once, with OpenCode 2.5.1 and a Qwen model.
-
-The proxy's folder (`--proxy-dir`) holds its `config.yaml` and `token`, as section 5 of the install guide describes. The local model server's URL, its launcher path and run directory are yours to fill in. `fleet seat spawn NAME` starts the seat after its add, and `fleet seat list` shows what is running.

@@ -115,7 +115,7 @@ css.textContent=`main .ts{all:unset;cursor:pointer;font:inherit;color:inherit}ma
 main :is(.ts,.tf):focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 [aria-sort=descending] .ts::after{content:" \\25be"}[aria-sort=ascending] .ts::after{content:" \\25b4"}
 main .tf{all:unset;cursor:pointer;padding-right:7px;font-size:.75em}:is(.tf,.tm)::before{content:"\\25b8"}:is(.tf,.tm)[aria-expanded=true]::before{content:"\\25be"}main .tm{display:none}
-@media (max-width:760px){main .scroll>table.cols td[data-l]{display:inline-block;width:auto;padding:0 14px 2px 0}main td p.sub{margin:0}
+@media (max-width:760px){main .scroll>table.cols td[data-l]{display:inline-block;width:auto;padding:0 14px 2px 0}main .scroll>table.cols td[data-l]:has(>details:only-child){display:block}main td p.sub{margin:0}
 main .tm{all:unset;cursor:pointer;float:right;padding:2px 6px 6px 14px;color:var(--mut)}main .tm:focus-visible{outline:2px solid var(--accent)}tr.brief>td:nth-child(n+3){display:none!important}}
 :is(h2,h3):has(>.tf){cursor:pointer}.shut{display:none!important}.tpick{display:block;margin:6px 0;color:var(--mut)}`;
 doc.head.append(css);

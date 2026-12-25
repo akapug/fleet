@@ -1,7 +1,7 @@
-//! `fab release follow`: status, break glass and the hand rollback of the door's own estate. The pass that puts releases
-//! live is `release_follower`.
+//! `fab release follow`: status and the hand rollback of the door's own estate, and the shape of a break-glass row. The pass
+//! that puts releases live, and a commit asked for by name first, is `release_follower`.
 
-use crate::{append_jsonl_line, door, read_jsonl_lines, validate_sha, CommandOutput, ReleaseError, ReleaseSettings};
+use crate::{door, CommandOutput, ReleaseError, ReleaseSettings};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -15,7 +15,8 @@ pub struct FollowSettings {
 
 impl FollowSettings {
     pub const DEFAULT_BREAK_GLASS_DEFAULT_TTL_SECS: u64 = 7200;
-    pub const DEFAULT_BREAK_GLASS_MIN_TTL_SECS: u64 = 60;
+    /// Two ticks of the follower: a request that ran out before a tick could see it was lost.
+    pub const DEFAULT_BREAK_GLASS_MIN_TTL_SECS: u64 = 2 * crate::release_follower::TICK_S;
     pub const DEFAULT_BREAK_GLASS_MAX_TTL_SECS: u64 = 604_800;
     pub const DEFAULT_BREAK_GLASS_LOCK_WAIT_SECS: u64 = 300;
     pub const DEFAULT_BREAK_GLASS_LEDGER_FILENAME: &'static str = "break-glass.jsonl";
@@ -61,46 +62,12 @@ pub fn typed_owner(global: &Path, actor: &str) -> Option<String> {
         "break glass refused, nothing recorded: {} is the owner's name, and a typed one proves nobody. He presses Break glass on the console's Landed page, signed in", actor.trim()))
 }
 
-pub fn execute_break_glass(estate_root: &Path, req: &BreakGlassRequest, settings: &ReleaseSettings, now_secs: u64) -> Result<BreakGlassLedgerEntry, ReleaseError> {
-    validate_sha(&req.sha, settings.sha_hex_len)?;
-    if req.actor.trim().is_empty() { return Err(ReleaseError::Usage("break-glass requires non-empty actor".to_owned())); }
-    if req.reason.trim().is_empty() { return Err(ReleaseError::Usage("break-glass requires non-empty reason".to_owned())); }
-    let ttl = req.ttl_secs.unwrap_or(settings.follow.break_glass_default_ttl_secs);
-    if ttl == 0 || ttl > settings.follow.break_glass_max_ttl_secs {
-        return Err(ReleaseError::Blocked(format!("break-glass ttl {ttl}s outside 1..={}s", settings.follow.break_glass_max_ttl_secs)));
-    }
-    let (ledger_path, expires_at) = (estate_root.join(&settings.follow.break_glass_ledger_filename), now_secs.saturating_add(ttl));
-    let mk_entry = |phase, succeeded, detail, extra| BreakGlassLedgerEntry {
-        ts: now_secs, phase, sha: req.sha.clone(), actor: req.actor.clone(), reason: req.reason.clone(),
-        ttl_secs: ttl, expires_at, succeeded, detail: Some(detail), extra,
-    };
-    append_jsonl_line(&ledger_path, &mk_entry(BreakGlassPhase::Intent, None, "admitted".to_owned(), BTreeMap::new()))?;
-    let gates = crate::probes::run_pre_flip_gates(estate_root, door::Channel::Prod, &req.sha, settings);
-    match door::atomic_flip(estate_root, door::Channel::Prod, &req.sha, &gates, true, settings, now_secs) {
-        Ok(outcome) => {
-            let done = mk_entry(BreakGlassPhase::Outcome, Some(true), format!("flipped via {}", outcome.op_id), gate_extra(&gates));
-            append_jsonl_line(&ledger_path, &done)?;
-            Ok(done)
-        }
-        Err(err) => {
-            let _ = append_jsonl_line(&ledger_path, &mk_entry(BreakGlassPhase::Outcome, Some(false), err.to_string(), gate_extra(&gates)));
-            Err(err)
-        }
-    }
-}
-
-fn gate_extra(gates: &door::PreFlipGateReport) -> BTreeMap<String, serde_json::Value> {
-    BTreeMap::from([("gates".to_owned(), serde_json::to_value(gates).unwrap_or(serde_json::Value::Null))])
-}
-
 pub fn live_release_sha(estate_root: &Path, channel: door::Channel, settings: &door::DoorSettings) -> Option<String> {
     door::read_link_sha(&channel.front_link(estate_root, settings)).or_else(|| door::read_link_sha(&channel.current_link(estate_root, settings)))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum FollowAction {
-    Status,
-    BreakGlass(BreakGlassRequest),
     HandRollback { target_sha: String, actor: String, reason: String },
     CanaryCheck {
         channel: door::Channel, current_sha: String, rollback_target_sha: String,
@@ -108,30 +75,8 @@ pub enum FollowAction {
     },
 }
 
-pub(crate) fn write_last_decision(fab_home: Option<&Path>, subdir: &str, row: &serde_json::Value) {
-    let Some(fab) = fab_home.map(Path::to_path_buf).or_else(fleetd_infra::fabhome::fab_home) else { return };
-    let dir = fab.join("_global/.state").join(subdir);
-    if std::fs::create_dir_all(&dir).is_ok() {
-        let body = fleetd_infra::pyjson::dumps_value(row, Some(1), true);
-        let _ = fleetd_infra::fs::replace_atomic(&dir.join("last-decision.json"), body.as_bytes(), fleetd_infra::fs::ReplaceOptions { mode: 0o600 });
-    }
-}
-
 pub fn run_follow_action(estate_root: &Path, action: FollowAction, settings: &ReleaseSettings, now_secs: u64) -> Result<CommandOutput, ReleaseError> {
     match action {
-        FollowAction::Status => {
-            let current = door::read_link_sha(&door::Channel::Prod.current_link(estate_root, &settings.door));
-            let front = door::read_link_sha(&door::Channel::Prod.front_link(estate_root, &settings.door));
-            let ledger: Vec<BreakGlassLedgerEntry> = read_jsonl_lines(&estate_root.join(&settings.follow.break_glass_ledger_filename))?;
-            Ok(CommandOutput::ok(
-                format!("follow status: current={} front={} break_glass_entries={}", current.as_deref().unwrap_or("<none>"), front.as_deref().unwrap_or("<none>"), ledger.len()),
-                Some(serde_json::json!({ "current": current, "front": front, "break_glass_entries": ledger.len() })),
-            ))
-        }
-        FollowAction::BreakGlass(req) => {
-            let entry = execute_break_glass(estate_root, &req, settings, now_secs)?;
-            Ok(CommandOutput::ok(format!("break-glass applied sha={} actor={}", entry.sha, entry.actor), Some(serde_json::to_value(&entry)?)))
-        }
         FollowAction::HandRollback { target_sha, actor, reason } => {
             let outcome = door::hand_rollback(estate_root, door::Channel::Prod, &target_sha, &actor, &reason, settings, now_secs)?;
             Ok(CommandOutput::ok(format!("hand-rolled back production -> {} (actor={actor}){}", outcome.to_sha, door::RESTART_OWED), Some(serde_json::to_value(&outcome)?)))

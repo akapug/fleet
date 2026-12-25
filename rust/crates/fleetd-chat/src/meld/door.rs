@@ -8,9 +8,11 @@ use crate::render::{Line, Row};
 use crate::rows::read_checked;
 use crate::store::{seat_key, slug, ChatStore};
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+use fleetd_infra::filecache::FileStamp;
 use fleetd_infra::pyjson::{self, PyJson};
-use std::sync::OnceLock;
 
 type R<T> = Result<T, Refused>;
 
@@ -682,14 +684,184 @@ fn read_json(path: &std::path::Path) -> Option<Map<String, Value>> {
 
 type TipLines = (BTreeSet<String>, BTreeSet<String>);
 
+const MELD_ROOM_CACHE_MAX: usize = 128;
+const MELD_ROOM_CACHE_MAX_BYTES: usize = 16 << 20;
+
+/// Compact per-room active-epoch snapshot for `owed_melds` and `meeting_ended`: keeps only
+/// the epochs referenced by any seat's latest epoch or the newest seed (typically 1-2 epochs)
+/// instead of holding multi-MB historical standing meld transcripts in `chat.rows.hold`.
+struct CachedMeldRoom {
+    seat_epochs: HashMap<String, i64>,
+    newest_seed: (Option<i64>, Option<String>, Option<String>),
+    epochs: HashMap<i64, Arc<Room>>,
+    approx_bytes: usize,
+}
+
+struct MeldRoomEntry {
+    stamp: FileStamp,
+    room: Arc<CachedMeldRoom>,
+    entry_bytes: usize,
+    tick: u64,
+}
+
+#[derive(Default)]
+struct MeldRoomCache {
+    tick: u64,
+    total_bytes: usize,
+    entries: HashMap<PathBuf, MeldRoomEntry>,
+}
+
+static MELD_ROOM_CACHE: OnceLock<Mutex<MeldRoomCache>> = OnceLock::new();
+
+fn meld_room_cache() -> &'static Mutex<MeldRoomCache> {
+    MELD_ROOM_CACHE.get_or_init(Default::default)
+}
+
+fn build_cached_meld_room(room: &Room) -> CachedMeldRoom {
+    let mut seat_epochs: HashMap<String, i64> = HashMap::new();
+    let mut record = |seat: &str, ep: i64| {
+        seat_epochs
+            .entry(seat.to_owned())
+            .and_modify(|cur| {
+                if ep > *cur {
+                    *cur = ep;
+                }
+            })
+            .or_insert(ep);
+    };
+    for (ep, convener, _, _) in room.seeds() {
+        record(&convener, ep);
+    }
+    for s in room.said() {
+        if s.ready.is_some() && s.epoch == s.ready && s.marker.is_none() {
+            if let Some(ep) = s.epoch {
+                record(&s.from, ep);
+            }
+        }
+    }
+    for (from, ep) in room.door_turns() {
+        record(&from, ep);
+    }
+    let newest_seed = room.seed(None, false);
+    let mut keep_epochs: BTreeSet<i64> = seat_epochs.values().copied().collect();
+    if let Some(ep) = newest_seed.0 {
+        keep_epochs.insert(ep);
+    }
+    let mut epochs: HashMap<i64, Arc<Room>> = HashMap::with_capacity(keep_epochs.len());
+    let mut approx_bytes = std::mem::size_of::<CachedMeldRoom>()
+        .saturating_add(
+            seat_epochs
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(String, i64)>() + 8),
+        )
+        .saturating_add(seat_epochs.keys().map(String::capacity).sum::<usize>())
+        .saturating_add(newest_seed.1.as_ref().map_or(0, String::capacity))
+        .saturating_add(newest_seed.2.as_ref().map_or(0, String::capacity))
+        .saturating_add(
+            epochs
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(i64, Arc<Room>)>() + 8),
+        );
+    for ep in keep_epochs {
+        let sub = room.during(ep);
+        let row_bytes: usize = sub
+            .rows
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Row>())
+            .saturating_add(
+                sub.rows
+                    .iter()
+                    .map(|r| fleetd_infra::heap::json_object_bytes_unsampled(r) as usize)
+                    .sum::<usize>(),
+            );
+        let said_bytes: usize = sub
+            .said
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Option<Said>>())
+            .saturating_add(
+                sub.said
+                    .iter()
+                    .flatten()
+                    .map(|s| s.from.capacity().saturating_add(s.text.capacity()))
+                    .sum::<usize>(),
+            );
+        approx_bytes = approx_bytes
+            .saturating_add(std::mem::size_of::<Room>())
+            .saturating_add(row_bytes)
+            .saturating_add(said_bytes);
+        epochs.insert(ep, Arc::new(sub));
+    }
+    CachedMeldRoom { seat_epochs, newest_seed, epochs, approx_bytes }
+}
+
+fn load_cached_meld_room(store: &ChatStore, room_name: &str) -> Option<Arc<CachedMeldRoom>> {
+    let path = store.room_path(room_name);
+    let stamp = FileStamp::of_file(&path).filter(FileStamp::settled);
+    if let Some(stamp) = stamp {
+        let mut held = meld_room_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let next_tick = held.tick.wrapping_add(1);
+        if let Some(entry) = held.entries.get_mut(&path) {
+            if entry.stamp == stamp {
+                entry.tick = next_tick;
+                let hit = Arc::clone(&entry.room);
+                held.tick = next_tick;
+                return Some(hit);
+            }
+        }
+    }
+    let room = Room::read(store, room_name).ok()?;
+    let cached = Arc::new(build_cached_meld_room(&room));
+    let entry_bytes = cached
+        .approx_bytes
+        .saturating_add(path.as_os_str().len())
+        .saturating_add(std::mem::size_of::<MeldRoomEntry>());
+    let settled_post = stamp
+        .filter(|_| entry_bytes <= MELD_ROOM_CACHE_MAX_BYTES)
+        .filter(|&pre| FileStamp::of_file(&path).filter(FileStamp::settled) == Some(pre));
+    let mut held = meld_room_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(old) = held.entries.remove(&path) {
+        held.total_bytes = held.total_bytes.saturating_sub(old.entry_bytes);
+    }
+    if let Some(stamp) = settled_post {
+        held.tick = held.tick.wrapping_add(1);
+        let tick = held.tick;
+        held.total_bytes = held.total_bytes.saturating_add(entry_bytes);
+        held.entries.insert(
+            path,
+            MeldRoomEntry { stamp, room: Arc::clone(&cached), entry_bytes, tick },
+        );
+        while held.entries.len() > MELD_ROOM_CACHE_MAX || held.total_bytes > MELD_ROOM_CACHE_MAX_BYTES {
+            let Some(oldest) = held.entries.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| k.clone()) else {
+                break;
+            };
+            if let Some(gone) = held.entries.remove(&oldest) {
+                held.total_bytes = held.total_bytes.saturating_sub(gone.entry_bytes);
+            }
+        }
+    }
+    Some(cached)
+}
+
 /// Each (checkout, tip)'s diff lines, cleared whole past 64 tips.
 static TIP_LINES: OnceLock<std::sync::Mutex<BTreeMap<(String, String), TipLines>>> = OnceLock::new();
 
-/// The meld door's held tip diffs and the rapid meld's locks.
+/// The meld door's held tip diffs, active-epoch room cache, and rapid meld's locks.
 pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
     let mut out = rapid::census();
     if let Some(held) = TIP_LINES.get() {
         out.push(fleetd_infra::heap::Reading::new("chat.meld.tip_lines", "meld/door.rs:TIP_LINES", "64 tips, cleared whole").bound(64).read(held, |r, held| r.of(held.len(), held)));
+    }
+    if let Some(held) = MELD_ROOM_CACHE.get() {
+        out.push(
+            fleetd_infra::heap::Reading::new(
+                "chat.meld.room_cache",
+                "meld/door.rs:MELD_ROOM_CACHE",
+                "stat-keyed active-epoch meld room summaries for owed_melds/meeting_ended",
+            )
+            .bound(MELD_ROOM_CACHE_MAX)
+            .bound_bytes(MELD_ROOM_CACHE_MAX_BYTES as u64)
+            .read(held, |r, c| r.entries(c.entries.len()).bytes(c.total_bytes as u64)),
+        );
     }
     out
 }
@@ -1461,6 +1633,10 @@ impl Door<'_> {
         self.poster.seal(room, text, Some(&self.client), marker)
     }
 
+    fn seal_hold_why(&self, room: &str, text: &str, marker: Option<&str>, hold_why: Option<String>) -> R<Map<String, Value>> {
+        self.poster.seal_hold_why(room, text, Some(&self.client), marker, hold_why)
+    }
+
     fn refuse(&self, key: &str, kw: Kw) -> Refused {
         refuse(&self.via, key, kw)
     }
@@ -1901,19 +2077,19 @@ impl Door<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn close_row(&self, room: &str, epoch: i64, mention: &str, text: &str, marker: &str, seed: &str, held: &Room) -> R<Map<String, Value>> {
+    fn close_row(&self, room: &str, epoch: i64, mention: &str, text: &str, marker: &str, seed: &str, held: &Room, hold_why: Option<String>) -> R<Map<String, Value>> {
         let row = format!("{mention}[MELD e:{epoch}] {text} [{marker}]");
         if marker == "DONE" {
             if let Some(why) = self.done_refusal(room, &row, seed, Some((epoch, held))) {
                 return Err(refused(format!("fleet chat {}: {why}", self.via)));
             }
         }
-        self.seal(room, &row, Some(marker))
+        self.seal_hold_why(room, &row, Some(marker), hold_why)
     }
 
     /// `_say_past`: a close into a meld this seat has moved past; its live one is untouched.
     #[allow(clippy::too_many_arguments)]
-    fn say_past(&self, room_name: &str, room: &Room, epoch: i64, seed: &str, convener: &str, marker: &str, text: &str) -> R<Answer> {
+    fn say_past(&self, room_name: &str, room: &Room, epoch: i64, seed: &str, convener: &str, marker: &str, text: &str, hold_why: Option<String>) -> R<Answer> {
         let c = [kv("room", room_name), kv("epoch", epoch), kv("marker", marker), kv("seat", &self.seat)];
         let parties: BTreeSet<String> = std::iter::once(convener.to_string()).chain(invited(seed)).collect();
         if !matches!(marker, "DONE" | "ABORT") {
@@ -1937,7 +2113,7 @@ impl Door<'_> {
             cases::extract_case_lines(text).map_err(|why| self.refuse("case_malformed", &[kv("why", why)]))?;
         }
         let mention: String = parties.iter().filter(|p| **p != self.seat).map(|p| format!("@{} ", safe(p))).collect();
-        let post = self.close_row(room_name, epoch, &mention, text, marker, seed, room)?;
+        let post = self.close_row(room_name, epoch, &mention, text, marker, seed, room, hold_why)?;
         let mut lines = vec![t("past_said", &c)];
         if marker == "DONE" && converge::is_converge(seed) {
             if let Some(closing_row) = post.get("row").and_then(Value::as_object) {
@@ -1967,7 +2143,7 @@ impl Door<'_> {
     /// room, the meld room gets the sealed row that wakes nobody, and the say that seals the last required party's diagnosis
     /// posts the REVEAL with every diagnosis in it.
     #[allow(clippy::too_many_arguments)]
-    fn converge_say(&self, room_name: &str, epoch: i64, marker: &str, text: &str, st: &St, room: &Room, members: &BTreeSet<String>) -> R<Option<Answer>> {
+    fn converge_say(&self, room_name: &str, epoch: i64, marker: &str, text: &str, st: &St, room: &Room, members: &BTreeSet<String>, hold_why: Option<String>) -> R<Option<Answer>> {
         let c = [kv("via", &self.via), kv("room", room_name), kv("epoch", epoch), kv("seat", safe(&self.seat)), kv("marker", converge::MARKER)];
         let Some(window) = st.blind else {
             if marker == converge::MARKER {
@@ -2003,7 +2179,7 @@ impl Door<'_> {
         let req = converge::required_parties(st.convener.as_deref(), &st.invited);
         let n = req.iter().filter(|p| has(&sealed, p)).count();
         let diagnosis = converge::diagnosis_row(epoch as i128, &self.seat, text);
-        let mut blind = self.seal(&converge::blind_room(room_name, epoch as i128, &self.seat), &diagnosis, None)?;
+        let mut blind = self.seal_hold_why(&converge::blind_room(room_name, epoch as i128, &self.seat), &diagnosis, None, hold_why)?;
         let dropped = blind.get_mut("row").and_then(Value::as_object_mut).and_then(|r| r.remove("addressees")).is_some();
         if dropped {
             let sign = blind.get("row").map(crate::store::canonical_row_bytes).transpose().map_err(|e| refused(format!("chat.post: {e}")))?.unwrap_or_default();
@@ -2084,12 +2260,41 @@ impl Door<'_> {
         }
     }
 
-    /// `_say`: one chunk with its marker. A seat not yet in the meld joins it first.
-    fn say(&self, reference: &str, marker: &str, raw: &str) -> R<Answer> {
-        self.say_in_project(reference, marker, raw, None)
+    fn stale_run_refusal(&self, room_name: &str, read: &Room, want: Option<i64>, marker: &str) -> R<()> {
+        let (Some(current), newest_convener, newest_seed) = read.seed(None, false) else {
+            return Ok(());
+        };
+        let seat_epoch = read.seat_epoch(&self.seat);
+        let target = match want {
+            None => match seat_epoch {
+                Some(e) if e < current => e,
+                _ => return Ok(()),
+            },
+            Some(w) if w < current && !seat_epoch.is_some_and(|e| e > w) => {
+                let in_current = newest_convener.as_deref().is_some_and(|c| cf(c) == cf(&self.seat))
+                    || newest_seed.as_deref().is_some_and(|s| has(&invited(s), &self.seat));
+                if in_current { w } else { return Ok(()) }
+            }
+            Some(_) => return Ok(()),
+        };
+        Err(self.refuse(
+            "say_older_run",
+            &[
+                kv("room", room_name),
+                kv("via", &self.via),
+                kv("older", target),
+                kv("current", current),
+                kv("marker", marker),
+            ],
+        ))
     }
 
-    fn say_in_project(&self, reference: &str, marker: &str, raw: &str, explicit_project: Option<&str>) -> R<Answer> {
+    /// `_say`: one chunk with its marker. A seat not yet in the meld joins it first.
+    fn say(&self, reference: &str, marker: &str, raw: &str) -> R<Answer> {
+        self.say_in_project(reference, marker, raw, None, None)
+    }
+
+    fn say_in_project(&self, reference: &str, marker: &str, raw: &str, explicit_project: Option<&str>, hold_why: Option<String>) -> R<Answer> {
         let (room_name, want) = room_ref(reference, &self.via)?;
         let marker = marker.to_uppercase();
         if !MARKERS.contains(&marker.as_str()) && marker != converge::MARKER {
@@ -2101,9 +2306,10 @@ impl Door<'_> {
         if let Some(w) = want {
             let (convener, seed) = read.named_seed(&room_name, w, &self.via)?;
             if epoch.is_some_and(|e| e > w) {
-                return self.say_past(&room_name, &read, w, &seed, &convener, &marker, &say_text(raw, &self.via)?);
+                return self.say_past(&room_name, &read, w, &seed, &convener, &marker, &say_text(raw, &self.via)?, hold_why);
             }
         }
+        self.stale_run_refusal(&room_name, &read, want, &marker)?;
         let mut room = Room::of(read.rows.clone());
         if epoch.is_none_or(|e| want.is_some_and(|w| e < w)) {
             let (e, ready, joined) = self.join_plan(&room_name, want, &read)?;
@@ -2138,7 +2344,7 @@ impl Door<'_> {
             }
             text = self.typed_contests(raw, &text);
         }
-        if let Some(blind) = self.converge_say(&room_name, epoch, &marker, &text, &st, &room, &members)? {
+        if let Some(blind) = self.converge_say(&room_name, epoch, &marker, &text, &st, &room, &members, hold_why.clone())? {
             posts.extend(blind.posts);
             out.extend(blind.lines);
             return Ok(Answer { posts, lines: out, ..Answer::default() });
@@ -2184,7 +2390,7 @@ impl Door<'_> {
         if st.converge && matches!(marker.as_str(), "YIELD" | "HOLD" | "DONE") {
             text = self.with_tip_line(&room_name, &room.rows, epoch, &text, &marker, &mention);
         }
-        let post = self.close_row(&room_name, epoch, &mention, &text, &marker, &st.seed, &room)?;
+        let post = self.close_row(&room_name, epoch, &mention, &text, &marker, &st.seed, &room, hold_why)?;
         let row_id = post.get("row").and_then(|r| r.get("id")).and_then(Value::as_str).unwrap_or("").to_string();
         posts.push(post);
         out.push(t("said", &[kv("room", &room_name), kv("epoch", epoch), kv("seat", &self.seat), kv("marker", &marker)]));
@@ -2298,13 +2504,16 @@ impl Door<'_> {
             };
             format!("{submit}MELD OUTCOME: AGREED | BAR: {bar} | FALSIFIERS: {falsifiers} | FINDINGS: {findings} | TIP: {tip} | NEXT: {nxt}")
         } else {
+            if !standing::is_standing_room(&room_name) {
+                self.stale_run_refusal(&room_name, &room, epoch, "DONE")?;
+            }
             let at = epoch.or_else(|| room.seat_epoch(&self.seat)).or_else(|| room.seed(None, false).0);
             submit + &self.countersign(&room, at, &tip, &room_name, &reviewers, author)?
         };
         if let (None, Some(why)) = meldblock::parse_outcome(&line) {
             return Err(self.refuse("agree_bad", &[kv("why", why)]));
         }
-        let mut out = if standing::is_standing_room(&room_name) { self.standing_say(&room_name, &line, "DONE", None)? } else { self.say_in_project(&args[0], "DONE", &line, explicit_project.as_deref())? };
+        let mut out = if standing::is_standing_room(&room_name) { self.standing_say(&room_name, &line, "DONE", None, None)? } else { self.say_in_project(&args[0], "DONE", &line, explicit_project.as_deref(), None)? };
         let (stale, _) = self.stale_lines(Some(&tip));
         if !stale.is_empty() {
             let last = out.lines.pop();
@@ -2396,7 +2605,7 @@ fn status_team(settings: &crate::settings::Settings) -> meeting::Norms {
 /// What `owed_melds` and `meeting_ended` read of one room for `seat`: the room, the epoch, its parties and seed,
 /// the epoch's spoken rows, and the meeting lifecycle `status` reads.
 struct SeatMeeting {
-    room: Room,
+    room: Arc<Room>,
     epoch: i64,
     parties: Vec<String>,
     seed: String,
@@ -2409,13 +2618,17 @@ struct SeatMeeting {
 /// `fleet chat meld status` makes. None when the room does not read, holds no epoch for `seat`, or `seat` is no
 /// party of it: a caller keeps its reminder on None.
 fn seat_meeting(store: &ChatStore, team: &meeting::Norms, seat: &str, room_name: &str, epoch: Option<i64>, now: i64) -> Option<SeatMeeting> {
-    let room = Room::read(store, room_name).ok()?;
+    let cached = load_cached_meld_room(store, room_name)?;
     let epoch = epoch.or_else(|| {
-        room.seat_epoch(seat).or_else(|| {
-            let (e, _, seed) = room.seed(None, false);
-            seed.filter(|s| invited(s).iter().any(|i| i == seat)).and(e)
+        cached.seat_epochs.get(seat).copied().or_else(|| {
+            let (e, _, seed) = &cached.newest_seed;
+            seed.as_deref().filter(|s| invited(s).iter().any(|i| i == seat)).and(*e)
         })
     })?;
+    let room = match cached.epochs.get(&epoch) {
+        Some(sub) => Arc::clone(sub),
+        None => Arc::new(Room::read(store, room_name).ok()?),
+    };
     let (_, convener, seed) = room.seed(Some(epoch), true);
     let seed = seed.unwrap_or_default();
     let parties: Vec<String> = convener.into_iter().chain(invited(&seed)).collect();
@@ -2596,7 +2809,7 @@ fn verb_flags(verb: &str) -> Option<(&'static [&'static str], &'static [&'static
         "pull" => (&[], &[], Some(2), &[]),
         "advise" => (&[], &["--class", "--hold-class"], Some(2), &[]),
         "invite" => (&["--threshold", "--question", "--converge", "--no-converge", "--blind"], &["--into", "--ring", "--tip", "--topic", "--kind"], Some(1), &[]),
-        "say" => (&[], &["--marker", "--class", "--hold-class", "--project", "--fabd-repo"], Some(1), &[]),
+        "say" => (&[], &["--marker", "--class", "--hold-class", "--hold-why", "--project", "--fabd-repo"], Some(1), &[]),
         "join" | "leave" => (&[], &[], None, &[]),
         "status" => (&["--json"], &[], None, &[]),
         "recv" => (&[], &["--timeout"], None, &[]),
@@ -2799,17 +3012,18 @@ impl Door<'_> {
                 if hold_cls.is_some() && marker.as_deref().unwrap_or("").to_uppercase() != "HOLD" {
                     return Err(self.refuse("hold_class_marker", &[kv("what", format!("--marker {}", marker.as_deref().unwrap_or("none"))), kv("want", "--marker HOLD")]));
                 }
+                let hold_why = crate::postop::take_hold_why(&mut args, &format!("{} say", self.via))?;
                 if args.len() < 2 {
                     return Ok(Answer { notes: vec![usage(&self.via)], rc: 2, ..Answer::default() });
                 }
-                crate::postop::refuse_leading_words(&mut args, 2, &["--marker", "--seat", "--class", "--hold-class", "--project", "--fabd-repo"], &format!("{} say", self.via), "<room> [--marker M] [--class C] <text...>")?;
+                crate::postop::refuse_leading_words(&mut args, 2, &["--marker", "--seat", "--class", "--hold-class", "--hold-why", "--project", "--fabd-repo"], &format!("{} say", self.via), "<room> [--marker M] [--class C] [--hold-why REASON] <text...>")?;
                 let mut text = crate::postop::one_body(args[2..].join(" "), body, &format!("{} say", self.via))?;
                 if let Some(cls) = hold_cls {
                     text = crate::holdclass::format_hold_text(&text, cls).map_err(|why| refused(format!("fleet chat {}: {why}", self.via)))?;
                 }
                 let marker = marker.unwrap_or_default();
                 let standing_room = standing::is_standing_room(&args[1]);
-                door_notes(if standing_room { self.standing_say(&args[1], &text, &marker, None)? } else { self.say_in_project(&args[1], &marker, &text, explicit_project.as_deref())? })
+                door_notes(if standing_room { self.standing_say(&args[1], &text, &marker, None, hold_why)? } else { self.say_in_project(&args[1], &marker, &text, explicit_project.as_deref(), hold_why)? })
             }
             "agree" => self.agree(args[1..].to_vec()),
             "status" => {
@@ -2948,5 +3162,225 @@ mod prod_panic_audit2_tests {
     fn prod_panic_audit2_invite_flag_only_no_panic() {
         let out = run_meld(&["invite", "--into", "meld-1-x"]);
         assert_eq!(out.get("rc"), Some(&PyJson::int(2)));
+    }
+
+    /// danger: stuck: owed_melds re-reads multi-MB standing meld rooms from disk on every owed-by-refresh when chat.rows.hold evicts them
+    #[test]
+    fn owed_melds_caches_settled_standing_meld_rooms_and_invalidates_on_append() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!(
+            "fleet-owed-melds-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let global = dir.join("global");
+        let chat = dir.join("chat");
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::create_dir_all(&chat).unwrap();
+        // Force chat.rows.hold eviction pressure (256 KiB cap vs ~1.4 MiB standing meld room).
+        std::fs::write(
+            global.join("settings.json"),
+            serde_json::json!({"chat.rows_hold_bytes": 262144, "meld.owed_turn_window_h": 48}).to_string(),
+        )
+        .unwrap();
+        let store = ChatStore::new(&chat, &global);
+        let settings = crate::settings::Settings::new(&global);
+        let room = "meld-0-standing-seat-a-seat-b";
+        let rp = store.room_path(room);
+        let pad = "m".repeat(2048);
+        let now = crate::readop::now_epoch();
+        let iso = fleetd_infra::time::epoch_ts;
+        let mut body = String::new();
+        // 10 historical epochs (~1.3 MiB) + 1 live epoch 11 where seat-b owes a turn.
+        for ep in 1..=10i64 {
+            for j in 0..60usize {
+                let row = serde_json::json!({
+                    "id": format!("aa{ep:04x}{j:06x}"),
+                    "ts": iso(now - 86_400),
+                    "from": "seat-a",
+                    "text": format!("[MELD e:{ep}] old turn {j} {pad}"),
+                });
+                body.push_str(&row.to_string());
+                body.push('\n');
+            }
+        }
+        let seed_row = serde_json::json!({
+            "id": "cc0000000001",
+            "ts": iso(now - 7_200),
+            "from": "seat-a",
+            "text": "[MELD e:11] PROBLEM: standing cache check | convener=seat-a invited=seat-b | NORMS: style=pair stall=30m abandon=24h quote=on\n[HOLD]",
+            "meld_marker": "HOLD",
+        });
+        body.push_str(&seed_row.to_string());
+        body.push('\n');
+        let join_row = serde_json::json!({
+            "id": "cc0000000002",
+            "ts": iso(now - 7_100),
+            "from": "seat-b",
+            "text": "@seat-a [MELD e:11] READY:11 (seat-b joined)",
+        });
+        body.push_str(&join_row.to_string());
+        body.push('\n');
+        let take_row = serde_json::json!({
+            "id": "cc0000000003",
+            "ts": iso(now - 3_600),
+            "from": "seat-a",
+            "text": "@seat-b [MELD e:11] seat-a take [YIELD]",
+            "meld_marker": "YIELD",
+        });
+        body.push_str(&take_row.to_string());
+        body.push('\n');
+        std::fs::write(&rp, &body).unwrap();
+        std::fs::write(
+            chat.join(format!("{room}.meldread.{}.json", seat_key("seat-b"))),
+            serde_json::json!({"room": room}).to_string(),
+        )
+        .unwrap();
+        let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
+
+        let cold = owed_melds(&store, &settings, "seat-b", 300, now);
+        assert_eq!(cold.len(), 1, "expected seat-b to owe a take before close: {cold:?}");
+
+        let r0 = fleetd_infra::proc::thread_read_bytes().unwrap_or(0);
+        for _ in 0..10 {
+            let warm = owed_melds(&store, &settings, "seat-b", 300, now);
+            assert_eq!(warm.len(), 1);
+        }
+        let warm_rchar = fleetd_infra::proc::thread_read_bytes().unwrap_or(0).saturating_sub(r0);
+        eprintln!("[METRIC owed_melds_10x_standing] warm_rchar={warm_rchar}");
+        assert!(
+            warm_rchar < 128 * 1024,
+            "10x warm owed_melds over 1.3 MiB standing meld read {warm_rchar} B (expected < 128 KiB)"
+        );
+
+        // Appending an ABORT row must invalidate the cache immediately so seat-b no longer owes it.
+        let mut f = std::fs::OpenOptions::new().append(true).open(&rp).unwrap();
+        let abort = serde_json::json!({
+            "id": "cc0000000004",
+            "ts": iso(now - 30),
+            "from": "seat-a",
+            "text": "[MELD e:11] done [ABORT]",
+            "meld_marker": "ABORT",
+        });
+        f.write_all(format!("{abort}\n").as_bytes()).unwrap();
+        f.flush().unwrap();
+        let after = owed_melds(&store, &settings, "seat-b", 300, now + 60);
+        assert!(after.is_empty(), "aborted meld must clear owed_melds immediately: {after:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// danger: false-green: load_cached_meld_room keyed on unsettled FileStamp so a same-second rewrite could serve stale meld epochs
+    #[test]
+    fn load_cached_meld_room_requires_settled_stamp_and_does_not_cache_racy_writes() {
+        let dir = std::env::temp_dir().join(format!(
+            "fleet-meld-room-settled-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let global = dir.join("global");
+        let chat = dir.join("chat");
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::create_dir_all(&chat).unwrap();
+        let store = ChatStore::new(&chat, &global);
+        let room = "meld-0-racy-seat-a-seat-b";
+        let rp = store.room_path(room);
+        let now = crate::readop::now_epoch();
+        let iso = fleetd_infra::time::epoch_ts;
+        let row1 = serde_json::json!({
+            "id": "dd0000000001",
+            "ts": iso(now - 60),
+            "from": "seat-a",
+            "text": "[MELD e:1] PROBLEM: first | convener=seat-a invited=seat-b | NORMS: style=pair stall=30m abandon=24h quote=on\n[HOLD]",
+            "meld_marker": "HOLD",
+        });
+        std::fs::write(&rp, format!("{row1}\n")).unwrap();
+
+        // Inside the 2s racy window: load_cached_meld_room must read fresh and NOT insert into MELD_ROOM_CACHE.
+        let first = load_cached_meld_room(&store, room).expect("read racy room");
+        assert_eq!(first.newest_seed.0, Some(1));
+        assert!(
+            !meld_room_cache().lock().unwrap_or_else(|e| e.into_inner()).entries.contains_key(&rp),
+            "racy room file must not be cached inside the 2s settle window"
+        );
+
+        // Same-length rewrite inside the racy window must be observed immediately (epoch 2, not stale epoch 1).
+        let row2 = serde_json::json!({
+            "id": "dd0000000002",
+            "ts": iso(now - 60),
+            "from": "seat-a",
+            "text": "[MELD e:2] PROBLEM: edits | convener=seat-a invited=seat-b | NORMS: style=pair stall=30m abandon=24h quote=on\n[HOLD]",
+            "meld_marker": "HOLD",
+        });
+        std::fs::write(&rp, format!("{row2}\n")).unwrap();
+        let second = load_cached_meld_room(&store, room).expect("read rewritten racy room");
+        assert_eq!(second.newest_seed.0, Some(2));
+        assert!(
+            !meld_room_cache().lock().unwrap_or_else(|e| e.into_inner()).entries.contains_key(&rp),
+            "rewritten racy room file must remain uncached until settled"
+        );
+
+        // Once settled past the 2s racy window, load_cached_meld_room caches it and serves warm hits.
+        let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
+        let settled = load_cached_meld_room(&store, room).expect("read settled room");
+        assert_eq!(settled.newest_seed.0, Some(2));
+        assert!(
+            meld_room_cache().lock().unwrap_or_else(|e| e.into_inner()).entries.contains_key(&rp),
+            "settled room file must enter MELD_ROOM_CACHE"
+        );
+        let hit = load_cached_meld_room(&store, room).expect("warm hit");
+        assert!(Arc::ptr_eq(&settled, &hit), "warm settled load must hit MELD_ROOM_CACHE");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// danger: stuck: chat.meld.room_cache byte accounting omitted Said.text/from copies, undercounting heap memory by ~2x
+    #[test]
+    fn build_cached_meld_room_accounts_for_said_text_and_heap_strings() {
+        let now = crate::readop::now_epoch();
+        let iso = fleetd_infra::time::epoch_ts;
+        let payload = "z".repeat(100_000);
+        let rows: Vec<Row> = (0..10usize)
+            .map(|i| {
+                let mut m = Map::new();
+                m.insert("id".into(), json!(format!("ee000000{i:04x}")));
+                m.insert("ts".into(), json!(iso(now - 60)));
+                m.insert("from".into(), json!("seat-alpha-long-name"));
+                let text = if i == 0 {
+                    format!(
+                        "[MELD e:5] PROBLEM: {payload} | convener=seat-alpha-long-name invited=seat-beta | NORMS: style=pair stall=30m abandon=24h quote=on\n[HOLD]"
+                    )
+                } else {
+                    format!("[MELD e:5] turn {i} {payload} [YIELD]")
+                };
+                m.insert("text".into(), json!(text));
+                m.insert("meld_marker".into(), json!(if i == 0 { "HOLD" } else { "YIELD" }));
+                m
+            })
+            .collect();
+        let room = Room::of(rows);
+        let cached = build_cached_meld_room(&room);
+        let ep = cached.epochs.get(&5).expect("epoch 5 kept");
+        let row_bytes: usize = ep
+            .rows
+            .iter()
+            .map(|r| fleetd_infra::heap::json_object_bytes_unsampled(r) as usize)
+            .sum();
+        let said_string_bytes: usize = ep
+            .said
+            .iter()
+            .flatten()
+            .map(|s| s.from.capacity() + s.text.capacity())
+            .sum();
+        let seed_bytes = cached.newest_seed.1.as_ref().map_or(0, String::capacity)
+            + cached.newest_seed.2.as_ref().map_or(0, String::capacity);
+        assert!(
+            said_string_bytes >= 1_000_000,
+            "fixture must carry >= 1 MB of Said text: {said_string_bytes}"
+        );
+        assert!(
+            cached.approx_bytes >= row_bytes + said_string_bytes + seed_bytes,
+            "approx_bytes ({}) must include rows ({row_bytes}) + Said strings ({said_string_bytes}) + seed ({seed_bytes})",
+            cached.approx_bytes
+        );
     }
 }

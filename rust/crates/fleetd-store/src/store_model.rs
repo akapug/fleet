@@ -1779,11 +1779,11 @@ pub struct Fence {
 impl Fence {
     pub fn of(state_root: &Path) -> Self {
         let ms = |key: &str, default: u64| {
-            crate::settings_ops::raw_setting_value(state_root, key)
+            crate::settings::products::host_setting(state_root, key)
                 .and_then(|v| v.as_u64())
                 .unwrap_or(default)
         };
-        let mode = crate::settings_ops::raw_setting_value(state_root, "store.file_mode")
+        let mode = crate::settings::products::host_setting(state_root, "store.file_mode")
             .and_then(|v| v.as_u64())
             .and_then(|m| u32::try_from(m).ok())
             .filter(|m| m & !0o777 == 0)

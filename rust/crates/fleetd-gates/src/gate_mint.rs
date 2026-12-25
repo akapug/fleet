@@ -788,8 +788,7 @@ struct LockRow {
 /// The kernel's lock table, granted rows and still-waiting ones; an unreadable table is no lock evidence.
 fn lock_rows() -> Vec<LockRow> {
     // fail-open-allow: /proc/locks unreadable reads as no rows; the stall watch then ends as it did before this cure
-    let Ok((raw, _)) = read_no_follow(Path::new("/proc/locks"), 1 << 20, false) else { return Vec::new() };
-    parse_lock_rows(&String::from_utf8_lossy(&raw))
+    fleetd_infra::fs::lock_table(Path::new(fleetd_infra::fs::LOCK_TABLE)).map_or_else(|_| Vec::new(), |table| parse_lock_rows(&table))
 }
 
 fn parse_lock_rows(text: &str) -> Vec<LockRow> {

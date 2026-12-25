@@ -326,7 +326,7 @@ impl<'o, 'e> Reader<'o, 'e> {
     }
 
     fn cd(&mut self, target: Option<String>, sure: bool) {
-        for dir in self.folders.cd(target.as_deref(), sure) {
+        for dir in self.folders.cd(target.as_deref(), sure, self.out.dirs_on_disk) {
             // `cds` is None once a target cannot be said, or past the folders worth checking.
             match (&mut self.out.cds, dir) {
                 (Some(tried), Some(dir)) if tried.len() < 16 => {
@@ -1922,6 +1922,7 @@ fn read_inner(
     let mut out = Read {
         cap: cfg.max_bytes,
         cds: Some(Vec::new()),
+        dirs_on_disk: cfg.dirs_on_disk,
         cd_searches: environ.get("CDPATH").is_some_and(|v| !v.is_empty()),
         ..Read::default()
     };
@@ -2059,6 +2060,7 @@ mod tests {
             max_depth: 4,
             max_bytes: 1024,
             max_paren_frames: 990,
+            ..ShellReadConfig::default()
         };
         let err = read_with_config(&big, None, &env, cfg).expect_err("must stop past cap");
         assert!(err.counted > 1024);

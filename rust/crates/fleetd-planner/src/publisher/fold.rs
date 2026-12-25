@@ -475,7 +475,7 @@ pub(crate) fn refill_walk(draw: &[&Value], rate: f64, now: f64, window_h: f64, e
 }
 
 pub(crate) fn adjusted_forecast(fig: &Value, now: f64, rate: Option<f64>, promised: f64, debits: &BTreeMap<String, f64>)
-                                -> crate::pools::Forecast {
+                                -> (crate::pools::Forecast, Option<Value>) {
     use crate::pools::Forecast;
     let dry = &fig["dry"];
     let through = n(&dry["through"]);
@@ -489,18 +489,19 @@ pub(crate) fn adjusted_forecast(fig: &Value, now: f64, rate: Option<f64>, promis
         || drawable.iter().any(|r| n(&r["next_reset_at"]).is_some_and(|at| at <= now))
         || debits.iter().any(|(k, d)| *d != 0.0 && !drawable.iter().any(|r| r["key"].as_str() == Some(k.as_str())));
     if unread {
-        return Forecast { through, why: Some("current refill inputs for quota adjustments unread".into()),
-                          adjustment_unread: true, ..Forecast::default() };
+        return (Forecast { through, why: Some("current refill inputs for quota adjustments unread".into()),
+                           adjustment_unread: true, ..Forecast::default() }, None);
     }
     let walk = refill_walk(&drawable, rate.unwrap_or_default(), now, window_h, promised, debits);
-    Forecast {
+    let fc = Forecast {
         break_even: n(&walk["break_even_pct_per_h"]),
         dry_at: n(&walk["dry_at"]),
         through: n(&walk["through"]),
         known: walk["known"] == Value::Bool(true),
         why: walk["why"].as_str().filter(|w| !w.is_empty()).map(str::to_owned),
         adjustment_unread: walk["known"] != Value::Bool(true),
-    }
+    };
+    (fc, Some(walk))
 }
 
 #[cfg(test)]

@@ -461,6 +461,33 @@ fn owner_seat_verb(seats: Arc<dyn Duty>, roster: Arc<dyn fleetd_infra::duty::Ros
     owner_seat_verb_with(seats, roster, owner, move || owner_seat_timeout(&global, &state_root))
 }
 
+/// The console Work page's TAKE OUT veto press: duty 4's own `fleet land undo <commit> <why>` verb, as the owner.
+pub fn owner_land_verb(land: Arc<dyn Duty>, roster: Arc<dyn fleetd_infra::duty::Roster>, owner: String, global: &Path, state_root: &Path) -> fleetd_console::OwnerVerb {
+    let (global, state_root) = (global.to_path_buf(), state_root.to_path_buf());
+    Arc::new(move |words: &[&str]| {
+        let wait = owner_seat_timeout(&global, &state_root).unwrap_or(Duration::from_secs(60)).max(Duration::from_secs(60));
+        let cwd = words
+            .windows(2)
+            .find_map(|w| (w[0] == "--repo").then_some(w[1]))
+            .unwrap_or("/");
+        let request = Map::from_iter([("words".to_owned(), json!(words)), ("cwd".to_owned(), json!(cwd))]);
+        let caller = json!({"principal_id": owner, "name": owner, "capabilities": ["land.run", "identity.add"]});
+        let (land, roster, deadline) = (Arc::clone(&land), Arc::clone(&roster), Instant::now() + wait);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new().name("owner-land-verb".into()).spawn(move || {
+            let call = Call { op: WORDS_OP, request: &request, caller: Some(&caller), roster: &*roster, deadline };
+            let _ = tx.send(match fleetd_infra::dutyio::fold("owner-land-verb", || land.call(&call)).map(fleetd_infra::duty::plain) {
+                Ok(answer) => {
+                    let said = ["lines", "notes"].iter().filter_map(|k| answer.get(*k)?.as_array()).flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
+                    (answer.get("rc").and_then(Value::as_i64).unwrap_or(1), said)
+                }
+                Err(refusal) => (1, refusal.detail.unwrap_or_else(|| refusal.reason.to_owned())),
+            });
+        }).ok()?;
+        rx.recv_timeout(wait).ok()
+    })
+}
+
 fn owner_node_verb(global: &Path, state_root: &Path) -> fleetd_console::OwnerVerb {
     let (global, state_root) = (global.to_path_buf(), state_root.to_path_buf());
     Arc::new(move |words: &[&str]| {
@@ -751,6 +778,10 @@ fn start_web_listeners(
     if let Some(seats) = duty(2) {
         let verb = owner_seat_verb(seats, Arc::<Identities>::clone(identities), store.owner_name().to_owned(), global, state_root);
         store = store.with_seat_verb(verb);
+    }
+    if let Some(land) = duty(4) {
+        let verb = owner_land_verb(land, Arc::<Identities>::clone(identities), store.owner_name().to_owned(), global, state_root);
+        store = store.with_land_verb(verb);
     }
     store = store.with_node_verb(owner_node_verb(global, state_root));
     if let Some(seats) = duty(2) {
@@ -1988,18 +2019,20 @@ impl Front {
             }
             None => return,
         };
+        let mut warm = std::collections::HashSet::new();
         loop {
             let Some(this) = front.upgrade() else { return };
             if this.bg_stopped() || this.closing() {
                 return;
             }
-            let cold: Vec<u8> = this
-                .registry
-                .duties
-                .iter()
-                .filter(|d| !d.warm())
-                .map(|d| d.number())
-                .collect();
+            let mut cold: Vec<u8> = Vec::new();
+            for (at, duty) in this.registry.duties.iter().enumerate() {
+                if warm.contains(&at) || duty.warm() {
+                    warm.insert(at);
+                } else {
+                    cold.push(duty.number());
+                }
+            }
             if cold.is_empty() {
                 if this.bg_stopped() || this.closing() {
                     return;
@@ -2108,14 +2141,17 @@ impl Front {
             };
         let began = Instant::now();
         let io_before = recorder::call_io_snapshot();
+        let cpu_before = fleetd_infra::time::thread_cpu();
         let op = request.get("op").and_then(Value::as_str).map(str::to_owned);
         let auth = request.remove("auth");
         let recording = self.recorder.get().filter(|r| r.on());
         let fields = recording.map(|_| request.clone());
         let caller = peer.caller(|| {
             auth.and_then(|auth| {
-                self.identities
-                    .authenticate(&self.domain.domain_id, &challenge, &auth)
+                fleetd_infra::dutyio::spent("conn:auth", || {
+                    self.identities
+                        .authenticate(&self.domain.domain_id, &challenge, &auth)
+                })
             })
         });
         let mut note = CallNote::default();
@@ -2172,6 +2208,7 @@ impl Front {
         // the caller has its answer (the kept client reads one frame and goes), so it is timed apart, never in the call.
         let answered_in = began.elapsed();
         drop(_wait_gate);
+        fleetd_infra::dutyio::book("conn:to-answer", None, cpu_before);
         let settle_began = settle.is_some().then(Instant::now);
         if let Some(token) = settle {
             let owner = match op.as_deref() {
@@ -2179,7 +2216,7 @@ impl Front {
                 other => other,
             };
             if let Some(served) = owner.and_then(|op| self.registry.ops.get(op)) {
-                served.duty.settled(&token, delivered);
+                fleetd_infra::dutyio::spent("conn:settle", || served.duty.settled(&token, delivered));
             }
         }
         let settled_in = settle_began.map(|at| at.elapsed());
@@ -2976,6 +3013,180 @@ mod tests {
         assert_eq!((st, body["ok"].as_bool()), (200, Some(true)), "{body} {}", opened());
         assert!(opened().contains("terminal create") && opened().contains(sid), "a pane opened on the seat's session: {}", opened());
         assert!(matches!(rest_record(&global, "napper"), Reader::Read(r) if r.ended.is_some()), "the rest ended: {body}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// danger: revert: The owner's console TAKE OUT press must undo a flagged landing in ANY registered project (where
+    /// the owner stands in no project team) through the real console route -> real owner_land_verb -> real LandDuty ->
+    /// real standing engine, while a non-team seat pressing undo must still be refused.
+    #[test]
+    fn the_owners_take_out_press_undoes_a_flagged_landing_through_standing_engine_and_refuses_non_team_seat() {
+        use fleetd_infra::crypto::{ed25519_public_key, ed25519_sign, hex_encode};
+        use std::os::unix::fs::PermissionsExt;
+        struct Nobody;
+        impl fleetd_infra::duty::Roster for Nobody { fn known(&self, _: &str) -> Option<bool> { None } }
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let root = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("g5-owner-takeout-{}-{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let fleet = root.join("fleet");
+        let global = fleet.join("_global");
+        let state_root = global.join("fleetd-front");
+        let chat = state_root.join("chat");
+        let fab_home = fleetd_infra::fabhome::beside(&fleet);
+        let (estate, bare_estate, shop, bare_shop, hooks) = (root.join("estate"), root.join("estate.git"), root.join("shop"), root.join("shop.git"), root.join("hooks"));
+        for d in [&estate, &bare_estate, &shop, &bare_shop, &hooks, &global, &state_root, &chat, &state_root.join("seats"), &global.join("land")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let git = |dir: &Path, args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .arg("-C").arg(dir).args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@e")
+                .env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@e")
+                .output().unwrap();
+            assert!(out.status.success(), "git {args:?} in {} failed: {}", dir.display(), String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        for (dir, bare) in [(&estate, &bare_estate), (&shop, &bare_shop)] {
+            git(bare, &["init", "-q", "--bare", "-b", "main"]);
+            git(dir, &["init", "-q", "-b", "main"]);
+            std::fs::write(dir.join("app.py"), "one = 1\n").unwrap();
+            git(dir, &["add", "."]);
+            git(dir, &["commit", "-q", "-m", "init"]);
+            git(dir, &["remote", "add", "origin", bare.to_str().unwrap()]);
+            git(dir, &["push", "-q", "origin", "main"]);
+            git(dir, &["fetch", "-q", "origin"]);
+        }
+        std::fs::write(hooks.join("pre-push"), "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(hooks.join("pre-push"), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Register `shop` whose team names ONLY `ann` and `cy` — NEVER `"the-owner"`.
+        std::fs::write(global.join("registry.json"), json!({"version": 1, "projects": {"shop": {"path": shop, "kind": "git"}}}).to_string()).unwrap();
+        for (seat, fam) in [("ann", "f"), ("cy", "g"), ("outsider", "g")] {
+            std::fs::write(state_root.join(format!("seats/{seat}.json")), json!({"seat": seat, "family": fam}).to_string()).unwrap();
+        }
+        let team = json!({"v": 1, "by": "t", "ts": 1, "reason": "t", "shares": {}, "members": [
+            {"seat": "ann", "family": "f", "role": "builder"},
+            {"seat": "cy", "family": "g", "role": "builder"},
+        ]});
+        std::fs::create_dir_all(fab_home.join("_global")).unwrap();
+        let authored_path = if fab_home == fleet { global.join("registry-authored.json") } else { root.join("fab/_global/registry-authored.json") };
+        std::fs::create_dir_all(authored_path.parent().unwrap()).unwrap();
+        std::fs::write(&authored_path, json!({"version": 1, "projects": {"shop": {"path": shop, "team": team}}}).to_string()).unwrap();
+
+        let seed = [11u8; 32];
+        let public = hex_encode(&ed25519_public_key(&seed));
+        std::fs::write(state_root.join("machine-keys.json"), json!({"keys": [{"pk_hex": public, "state": "current"}]}).to_string()).unwrap();
+        let signs: Arc<fleetd_gates::land::stand::Seal> = Arc::new(move |text| Ok(hex_encode(&ed25519_sign(&seed, text))));
+
+        let row = json!({
+            "url": bare_shop, "trunk": "main",
+            "secrets": [], "types": [], "test": [], "parts": [],
+            "dangers": {"deletes": ["drop*.py"]}, "dangers_mode": "flag",
+            "door_core_ms": 1000, "chosen_core_ms": 1000, "guard": hooks
+        });
+        std::fs::write(global.join("settings.json"), json!({
+            "land.next.projects": [format!("shop={row}")],
+            "land.next.on": ["shop"],
+            "land.red_cap.lead": "ann",
+            "land.red_cap.room": "shop-room"
+        }).to_string()).unwrap();
+
+        // Write standing engine config for `shop` and run the real standing engine on a thread.
+        let mut proj = row.clone();
+        proj["name"] = "shop".into();
+        proj["live_age_ms"] = 90_000_000.into();
+        let mut toy: Value = serde_json::from_str(include_str!("../../fleetd-land/scoreboard.json")).unwrap();
+        toy["engine"]["engine"]["again_ms"] = 200.into();
+        toy["engine"]["engine"]["out"]["apart_ms"] = 0.into();
+        let stand_doc = json!({
+            "project": proj,
+            "log": fleetd_land::desk::log_of(&fleet, "shop"),
+            "fab": "/bin/true",
+            "door": toy["engine"]["door"],
+            "engine": toy["engine"]["engine"],
+            "list_wall_ms": 60_000,
+            "tests_a_job": 9,
+            "unread": {"repo": shop, "main": "origin/main", "since_ms": 0, "first": [], "last": [], "families": [["ann", "f"], ["cy", "g"]], "wide": 9, "hold_ms": 600_000, "due_ms": 1, "at_once": 50, "fill_ms": 60_000}
+        });
+        std::fs::write(global.join("land/shop.json"), stand_doc.to_string()).unwrap();
+        let fleet_for_engine = fleet.clone();
+        let engine = std::thread::spawn(move || {
+            let args = vec!["--home".to_owned(), fleet_for_engine.to_string_lossy().into_owned(), "run".to_owned(), "shop".to_owned()];
+            fleetd_gates::land::stand::cli(&args)
+        });
+        struct StopOnDrop(PathBuf, Option<std::thread::JoinHandle<i32>>);
+        impl Drop for StopOnDrop {
+            fn drop(&mut self) {
+                let orders = self.0.join("_global/land/shop.orders");
+                let _ = std::fs::create_dir_all(&orders);
+                let _ = std::fs::write(orders.join("stop"), "test");
+                if let Some(h) = self.1.take() { let _ = h.join(); }
+            }
+        }
+        let _guard = StopOnDrop(fleet.clone(), Some(engine));
+
+        let estate_dir = estate.clone();
+        let duty = Arc::new(
+            fleetd_gates::land::LandDuty::with_homes(&fleet, authored_path.parent().unwrap().parent().unwrap())
+                .with_repo_binding(move |_, _| Ok(Some(estate_dir.clone())))
+                .with_seal(signs),
+        );
+        let land_as = |caller: Value, dir: &Path, words: &[&str]| -> (i64, String) {
+            let full: Vec<&str> = std::iter::once("land").chain(words.iter().copied()).collect();
+            let req = Map::from_iter([("words".to_owned(), json!(full)), ("cwd".to_owned(), json!(dir))]);
+            let ans = duty.call(&Call { op: WORDS_OP, request: &req, caller: Some(&caller), roster: &Nobody, deadline: Instant::now() + Duration::from_secs(60) }).unwrap();
+            let txt = ["lines", "notes"].iter().filter_map(|k| ans.get(*k)?.as_array()).flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
+            (ans["rc"].as_i64().unwrap(), txt)
+        };
+        let put = |lane: &str, file: &str, body: &str| {
+            let dir = root.join(lane);
+            git(&shop, &["fetch", "-q", "origin"]);
+            git(&shop, &["worktree", "add", "-q", "-b", lane, dir.to_str().unwrap(), "origin/main"]);
+            std::fs::write(dir.join(file), body).unwrap();
+            git(&dir, &["add", "."]);
+            git(&dir, &["commit", "-q", "-m", lane]);
+            dir
+        };
+        let ann = json!({"name": "ann", "seat_id": "seat-ann", "project_id": "p", "repo_id": "r"});
+        let del_dir = put("drop-old", "drop_old.py", "drop = True\n");
+        let (rc, said) = land_as(ann.clone(), &del_dir, &["enter"]);
+        assert_eq!(rc, 0, "flagged deletion must land under dangers_mode=flag: {said}");
+        let del_sha = git(&bare_shop, &["rev-parse", "main"]);
+
+        let keep_dir = put("keep-other", "keep_other.py", "keep = True\n");
+        let (rc, said) = land_as(ann, &keep_dir, &["enter"]);
+        assert_eq!(rc, 0, "unrelated change must land: {said}");
+
+        // Negative control 1: a non-team seat (even carrying identity.add) is REFUSED by real LandDuty.
+        let bad_seat = json!({"name": "outsider", "seat_id": "seat-outsider", "capabilities": ["land.run", "identity.add"]});
+        let (rc, said) = land_as(bad_seat, &shop, &["undo", &del_sha, "not mine"]);
+        assert_eq!(rc, 1, "non-team seat must be refused undo: {said}");
+
+        // Negative control 2: a forged unsigned Paper::Hand carrying `owner: true` is REFUSED by the standing engine.
+        let orders = global.join("land/shop.orders");
+        std::fs::create_dir_all(&orders).unwrap();
+        let hand_tmp = orders.join("forged-hand.tmp");
+        let hand_path = orders.join("forged-hand.order");
+        let hand_said = orders.join("forged-hand.said");
+        let hand_json = json!({"undo": {"project": "shop", "name": del_sha, "by": "the-owner", "why": "forged", "owner": true}});
+        std::fs::write(&hand_tmp, hand_json.to_string()).unwrap();
+        std::fs::rename(&hand_tmp, &hand_path).unwrap();
+        crate::testwait::until("engine answers forged hand order", || hand_said.is_file());
+        let hand_reply: Value = serde_json::from_str(&std::fs::read_to_string(&hand_said).expect("engine answers forged hand order")).unwrap();
+        assert_eq!(hand_reply["done"], json!(false), "unsigned Hand order with owner=true must be refused: {hand_reply}");
+        assert!(hand_reply.to_string().contains("does not name the-owner"), "unsigned Hand order with owner=true must hit team check, not parse error: {hand_reply}");
+
+        // Real console route -> real owner_land_verb -> real LandDuty -> real standing engine takes out ONLY del_sha!
+        let verb = owner_land_verb(Arc::clone(&duty) as Arc<dyn Duty>, Arc::new(Nobody), "the-owner".into(), &global, &state_root);
+        let store = DecisionStore::new(global.clone(), chat, state_root.clone()).with_land_verb(verb);
+        let (st, body) = store.handle_post("/api/owner/land/take-out", json!({"project": "shop", "commit": del_sha, "change": "drop-old"}).as_object().unwrap()).unwrap();
+        assert_eq!((st, body["ok"].as_bool()), (200, Some(true)), "owner TAKE OUT press must succeed through standing engine: {body}");
+        let tree = git(&bare_shop, &["ls-tree", "--name-only", "main"]);
+        assert!(!tree.contains("drop_old.py"), "TAKE OUT must remove drop_old.py from main: {tree}");
+        assert!(tree.contains("keep_other.py"), "TAKE OUT must keep unrelated keep_other.py on main: {tree}");
+
+        drop(_guard);
         let _ = std::fs::remove_dir_all(&root);
     }
 

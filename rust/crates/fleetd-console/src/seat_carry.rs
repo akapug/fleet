@@ -130,6 +130,13 @@ pub(crate) fn daily_check(state_root: &Path, max_bytes: usize) -> Value {
     }
 }
 
+fn badge_aged_status(color: &str, detail: impl Into<String>, status: impl Into<String>, age_s: Option<u64>) -> Value {
+    match age_s {
+        Some(a) => json!({"color": color, "detail": detail.into(), "status": status.into(), "age_s": a}),
+        None => json!({"color": color, "detail": detail.into(), "status": status.into()}),
+    }
+}
+
 fn badge_aged(color: &str, detail: impl Into<String>, age_s: Option<u64>) -> Value {
     match age_s {
         Some(a) => json!({"color": color, "detail": detail.into(), "age_s": a}),
@@ -181,7 +188,7 @@ pub(crate) fn eval_carry(
     }
     let optin_map = optin_state.unwrap_or(None);
 
-    let mut plugin_miss: Option<(String, Option<u64>)> = None;
+    let mut plugin_miss: Option<(String, Option<u64>, Option<f64>)> = None;
     let mut carry_file_age: Option<u64> = None;
     let mut consumed_age: Option<u64> = None;
     if let Some(sid) = sid {
@@ -193,7 +200,7 @@ pub(crate) fn eval_carry(
                 let age = at_s.map(|t| (snap.now - t).max(0.0) as u64);
                 let fresh = age.is_none_or(|a| (a as f64) <= CARRY_WINDOW_S);
                 if fresh && !miss.is_empty() {
-                    plugin_miss = Some((miss.chars().take(120).collect(), age));
+                    plugin_miss = Some((miss.chars().take(120).collect(), age, at_s));
                 }
             }
             Ok(None) => {}
@@ -251,30 +258,33 @@ pub(crate) fn eval_carry(
                 age,
             );
         }
-        if let Some((miss, _)) = plugin_miss {
-            return badge_aged(
-                "yellow",
-                format!(
-                    "one path only: hook delivered ({}/{} owner words), plugin missed ({miss})",
-                    sc.owner_kept, sc.owner_total,
-                ),
-                age,
-            );
+        if let Some((miss, _, miss_at)) = plugin_miss {
+            if miss_at.is_none_or(|t| t + 60.0 >= sc.scored_at) {
+                return badge_aged(
+                    "yellow",
+                    format!(
+                        "one path only: hook delivered ({}/{} owner words), plugin missed ({miss})",
+                        sc.owner_kept, sc.owner_total,
+                    ),
+                    age,
+                );
+            }
         }
         if !sc.counted {
             return badge_aged("unknown", "last compaction's score holds no count of the owner's messages", age);
         }
-        return badge_aged(
+        return badge_aged_status(
             "green",
             format!(
                 "last compaction delivered ({}, owner words {}/{})",
                 sc.status, sc.owner_kept, sc.owner_total,
             ),
+            format!("{} of {} kept", sc.owner_kept, sc.owner_total),
             age,
         );
     }
 
-    if let Some((miss, age)) = plugin_miss {
+    if let Some((miss, age, _)) = plugin_miss {
         return badge_aged("yellow", format!("carry plugin missed ({miss})"), age);
     }
 
@@ -288,10 +298,10 @@ pub(crate) fn eval_carry(
         }
         if fleetd_seats::carryoptin::power_compact(entry, harness.as_deref()) {
             if let Some(age) = carry_file_age {
-                return badge_aged("green", "opted in; carry file ready for this session", Some(age));
+                return badge_aged_status("green", "opted in; carry file ready for this session", "carry file ready", Some(age));
             }
             if let Some(age) = consumed_age {
-                return badge_aged("green", "opted in; session carry consumed", Some(age));
+                return badge_aged_status("green", "opted in; session carry consumed", "carry consumed", Some(age));
             }
             if state_is_down_intent(state) {
                 return badge("unknown", "opted in; no active session carry file");
@@ -302,10 +312,10 @@ pub(crate) fn eval_carry(
     }
 
     if let Some(age) = carry_file_age {
-        return badge_aged("green", "carry file ready for this session", Some(age));
+        return badge_aged_status("green", "carry file ready for this session", "carry file ready", Some(age));
     }
     if let Some(age) = consumed_age {
-        return badge_aged("green", "session carry consumed", Some(age));
+        return badge_aged_status("green", "session carry consumed", "carry consumed", Some(age));
     }
 
     match rec.get("carry") {

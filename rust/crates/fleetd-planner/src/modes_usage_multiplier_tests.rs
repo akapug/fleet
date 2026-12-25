@@ -338,3 +338,79 @@ fn a_reading_landing_right_on_the_multiplier_end_skips_the_jump_on_either_side_a
     assert!(got_unk["pct_per_h"].is_null(), "straddle-only window must be UNKNOWN: {got_unk}");
     assert!(got_unk["why"].as_str().unwrap_or_default().contains("usage multiplier end"), "{got_unk}");
 }
+
+// danger: stuck: masked Claude pools carry measured_key(email) with no member_logins, so missing that drop runs a member into the post-promo wall.
+#[test]
+fn a_masked_claude_pool_matches_member_email_word_in_multiplier_drop() {
+    let key = crate::publisher::measured_key("a@example.com");
+    let mut p = pool(80.0, RESET_H);
+    p.members = vec!["a\u{2026}@example.com".into()];
+    let fold = p.room.get_mut("fold").unwrap();
+    fold["accounts"][0]["key"] = json!(key);
+    fold["accounts"][0]["label"] = json!("a\u{2026}@example.com");
+    let boosted = paced(&with(&[]), &p).0;
+    let unboosted = paced(&with(&[]), &pool(30.0, RESET_H)).0;
+    let matched = paced(&with(&["anthropic:a@example.com:x2@2026-12-29T00:00:00Z"]), &p).0;
+    assert!((matched - unboosted).abs() < 1e-6, "email word must match measured_key on masked Claude pool: {matched} vs {unboosted}");
+    let other = paced(&with(&["anthropic:b@example.com:x2@2026-12-29T00:00:00Z"]), &p).0;
+    assert!((other - boosted).abs() < 1e-9, "other email must not debit masked Claude pool: {other} vs {boosted}");
+}
+
+// danger: stuck: email-scoped antigravity multiplier ends must skip the xN drop in joint_pace or autoswitch reads a false 24h burn spike.
+#[test]
+fn agy_joint_pace_skips_the_jump_for_an_email_scoped_multiplier_word() {
+    let t_end = NOW - 12.0 * HOUR;
+    let root = std::env::temp_dir().join(format!("g5-mult-joint-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join(".state")).unwrap();
+    let history: Value = json!(series_with_mid_jump(t_end).into_iter()
+        .map(|(ts, used)| json!([ts, (100.0 - used) / 100.0]))
+        .collect::<Vec<_>>());
+    let doc = json!({
+        "v": crate::agymeter::RECORD_V, "at": NOW, "bucket": "weekly", "source": "orca",
+        "accounts": [{"name": "acct1", "account_id": "id-1", "group": "g1", "remaining": 0.16,
+                      "resets_at": NOW + RESET_H * HOUR, "login_digest": crate::credhomes::login_digest("alice@example.com")}],
+        "history": {"acct1": history},
+    });
+    std::fs::write(root.join(".state/agy-usage.json"), doc.to_string()).unwrap();
+    let s_with = |words: &[&str]| Settings::from_doc([
+        ("capacity.usage_multipliers".to_owned(), json!(words)),
+        ("autoswitch.agy_usage_record".to_owned(), json!("agy-usage.json")),
+        ("autoswitch.agy_weekly_bucket".to_owned(), json!("weekly")),
+    ].into_iter().collect());
+    let ctrl = crate::agymeter::joint_pace(&root, &s_with(&[]), NOW).expect("control joint_pace");
+    assert!((ctrl - 0.78).abs() < 0.02, "control includes +30% jump (~0.78): {ctrl}");
+    let email_skip = crate::agymeter::joint_pace(&root, &s_with(&["antigravity:alice@example.com:x2@2026-12-27T12:00:00Z"]), NOW).expect("email-scoped joint_pace");
+    assert!((email_skip - 0.48).abs() < 0.02, "email-scoped multiplier must skip jump in joint_pace (~0.48): {email_skip}");
+    let other = crate::agymeter::joint_pace(&root, &s_with(&["antigravity:bob@example.com:x2@2026-12-27T12:00:00Z"]), NOW).expect("other-email joint_pace");
+    assert!((other - 0.78).abs() < 0.02, "other email must not skip jump: {other}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// danger: stuck: email-scoped antigravity multiplier ends must skip the xN drop in weekly_marginal_burn or lane-width fits corrupt.
+#[test]
+fn weekly_marginal_burn_skips_the_jump_for_an_email_scoped_multiplier_word() {
+    let (t_end, start, step_h) = (NOW - 5.0 * HOUR, NOW - 14.0 * HOUR, 0.25_f64);
+    let lanes_at = |h: f64| match (h / 2.0).floor() as i64 { 0 => 1.0, 1 => 2.0, 2 => 3.0, 3 => 4.0, 4 => 1.0, 5 => 3.0, _ => 4.0 };
+    let (mut rem, mut hist, mut lane_samples) = (0.95_f64, Vec::new(), Vec::new());
+    for i in 0..=56 {
+        let (h, ts) = (i as f64 * step_h, start + i as f64 * step_h * HOUR);
+        if i > 0 {
+            let prev_ts = start + (i - 1) as f64 * step_h * HOUR;
+            rem -= (0.5 + lanes_at((i - 1) as f64 * step_h)) * step_h / 100.0;
+            if prev_ts < t_end && t_end <= ts { rem -= 0.30; }
+        }
+        hist.push(json!([ts, rem.max(0.01)]));
+        lane_samples.push((ts, lanes_at(h)));
+    }
+    let mut p = Pool { name: "g1 pool acct1".into(), family: "antigravity".into(), provider: Some("antigravity".into()),
+                       quota_known: true, remaining_pct: Some(rem * 100.0), members: vec!["acct1".into()], ..Default::default() };
+    p.room.insert("account".into(), json!("acct1"));
+    p.room.insert("login_digests".into(), json!([crate::credhomes::login_digest("alice@example.com")]));
+    p.room.insert("weekly_meter".into(), json!({"history": hist}));
+    let ctrl = weekly_marginal_burn(&[&p], &lane_samples, &with(&[]), NOW);
+    assert!(ctrl.is_none_or(|m| (m.slope_pct_h - 1.0).abs() > 0.3), "control should be corrupted by -30% jump: {ctrl:?}");
+    let mb = weekly_marginal_burn(&[&p], &lane_samples, &with(&["antigravity:alice@example.com:x2@2026-12-27T19:00:00Z"]), NOW)
+        .expect("email-scoped multiplier end should skip straddling window in weekly_marginal_burn");
+    assert!((mb.slope_pct_h - 1.0).abs() < 0.15 && (mb.base_pct_h - 0.5).abs() < 0.25, "unexpected marginal burn: {mb:?}");
+}

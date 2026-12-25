@@ -74,7 +74,12 @@ async function fit(file) {
     return await new Promise(done => canvas.toBlob(made => done(made || file), "image/jpeg", .85));
   } catch { return file; }
 }
+let adding = 0;
 async function pictures(files) {
+  adding++;
+  try { await add(files); } finally { adding--; }
+}
+async function add(files) {
   for (const file of files) {
     say("Adding the picture…");
     let got;
@@ -94,9 +99,12 @@ async function pictures(files) {
 let picker;
 export function pick() {
   picker = Object.assign(document.createElement("input"), {type: "file", multiple: true, accept: "image/png,image/jpeg,image/webp"});
-  picker.onchange = () => pictures([...picker.files]);
+  picker.onchange = () => { pictures([...picker.files]); picker = null; };
+  picker.oncancel = () => { picker = null; };
   picker.click();
 }
+// A page of a newer release (console_renew.js) waits for the picture he is choosing or sending.
+document.addEventListener("fleet:renew", ev => { if (picker || adding) ev.preventDefault(); });
 
 document.onselectionchange = mark;
 document.addEventListener("paste", ev => {

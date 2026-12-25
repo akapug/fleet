@@ -17,6 +17,10 @@ pub(crate) fn is_unknown(family: &str) -> bool {
     family.trim().is_empty() || family.trim().eq_ignore_ascii_case(UNKNOWN)
 }
 
+/// Stands for the family where a person said yes to one exact commit ([crate::desk::Desk::yes]): that is enough by itself,
+/// whoever wrote it. No seat's record can say it.
+pub const PERSON: &str = "a person";
+
 /// Whether these are the names of two families. Beside an unknown one nobody is another: it can be the reader's own.
 pub(crate) fn is_other(family: &str, than: &str) -> bool {
     !is_unknown(family) && !is_unknown(than) && !fleetd_infra::seatfamily::same_eyes(family, than)
@@ -31,14 +35,14 @@ fn is_same(seat: &str, as_: &str) -> bool {
 
 /// Whether the word of this seat counts for or against a change of this author: his own does not, nor one of his family, nor
 /// one whose own family nobody knows.
-pub(crate) fn counts(by: &str, family: &str, author: &str, of: &str) -> bool {
-    !is_unknown(family) && (is_unknown(of) || is_other(family, of)) && !is_same(by, author)
+pub fn counts(by: &str, family: &str, author: &str, of: &str) -> bool {
+    family == PERSON || !is_unknown(family) && (is_unknown(of) || is_other(family, of)) && !is_same(by, author)
 }
 
 /// Whether these have read enough for a change of this author.
 pub(crate) fn enough(author: &str, of: &str, readers: &[Reader]) -> bool {
     let all: Vec<&Reader> = readers.iter().filter(|(by, family)| counts(by, family, author, of)).collect();
-    match is_unknown(of) {
+    match is_unknown(of) && !all.iter().any(|(_, family)| family == PERSON) {
         true => all.iter().any(|(a, f)| all.iter().any(|(b, g)| is_other(f, g) && !is_same(a, b))),
         false => !all.is_empty(),
     }
@@ -100,7 +104,7 @@ mod tests {
 
     #[test]
     fn two_names_of_one_family_are_not_another_familys_read() {
-        for (one, two) in [("claude", "anthropic"), ("gemini", "gemini-agy"), ("codex", "openai-api-astra"), ("claude", "anthropic-api-opus"), ("deepseek", "demojb")] {
+        for (one, two) in [("claude", "anthropic"), ("gemini", "gemini-agy"), ("codex", "openai-api-astra"), ("claude", "anthropic-api-opus"), ("deepseek", "demokb")] {
             for (family, of) in [(one, two), (two, one)] {
                 assert!(!counts("reader", family, "author", of), "{family} read for {of}");
             }

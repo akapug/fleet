@@ -21,7 +21,7 @@ const WIDE_KEY: &str = "seat.model_window_wide";
 const BASE_KEY: &str = "seat.model_window_base";
 const TTL_KEY: &str = "seat.model_probe_ttl_s";
 pub(super) const TIERS_KEY: &str = "seat.model_tiers";
-const TIER_MODELS_KEY: &str = "seat.model_tier_models";
+pub(super) const TIER_MODELS_KEY: &str = "seat.model_tier_models";
 const WINDOWS_KEY: &str = "seat.model_windows";
 const AUTO_WINDOW_KEY: &str = "seatconfig.auto_compact_window";
 const QUIET_KEY: &str = "seats.rest_quiet_s";
@@ -176,12 +176,17 @@ fn smaller(words: &[String], launch: &str, last: &str) -> bool {
 }
 
 fn canonical_model(k: &Knobs, model: &str) -> String {
-    let sfx = !k.suffix.is_empty() && model.ends_with(&k.suffix);
-    let bare = if sfx { &model[..model.len() - k.suffix.len()] } else { model };
-    for word in &k.tier_models {
+    tier_model_id(&k.tier_models, &k.suffix, model)
+}
+
+/// `model` with a bare tier word (`opus`, `sonnet`,...) replaced by the exact id its `<tier>=<id>` word in `tier_models` names, the window `suffix` kept; anything else is returned as written.
+pub(super) fn tier_model_id(tier_models: &[String], suffix: &str, model: &str) -> String {
+    let sfx = !suffix.is_empty() && model.ends_with(suffix);
+    let bare = if sfx { &model[..model.len() - suffix.len()] } else { model };
+    for word in tier_models {
         if let Some((tier, actual)) = word.split_once('=') {
-            if bare.to_lowercase() == tier.trim().to_lowercase() {
-                return format!("{}{}", actual.trim(), if sfx { k.suffix.as_str() } else { "" });
+            if bare.eq_ignore_ascii_case(tier.trim()) {
+                return format!("{}{}", actual.trim(), if sfx { suffix } else { "" });
             }
         }
     }
@@ -651,7 +656,7 @@ fn send(duty: &SeatsDuty, host: &dyn PaneHost, seat: &str, record: &Map<String, 
     }
     let hs = DutyHostSettings { global: &duty.global_dir, state_root: &duty.state_root };
     let register = duty.register();
-    let holds = DutyHolds { duty, register: &register, waking: None, asking: None };
+    let holds = DutyHolds { duty, register: &register, now: None, asking: None };
     let gated = Gated::new(host, Some(&holds), hs.number("seats.presence_settle_s").unwrap_or(2.0))
         .with_harness(text(record, "harness"));
     let typed = pane_form(k, model);

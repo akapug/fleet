@@ -72,7 +72,7 @@ pub fn seed(root: &Path) -> Result<Option<[u8; 32]>> {
 }
 
 /// Parse an unencrypted OpenSSH ed25519 private key file into its 32-byte seed; `None` if absent.
-pub(crate) fn seed_from_path(path: &Path) -> Result<Option<[u8; 32]>> {
+pub fn seed_from_path(path: &Path) -> Result<Option<[u8; 32]>> {
     let label = path.file_name().and_then(|n| n.to_str()).unwrap_or(KEY_FILE);
     let text = match read_regular(path) {
         Ok(bytes) => String::from_utf8(bytes).map_err(|_| bad(format!("{label} is not an OpenSSH private key")))?,

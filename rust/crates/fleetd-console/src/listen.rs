@@ -205,6 +205,13 @@ pub fn tls_host(host_header: &str, port: u16) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// True when `host_header` spells `name` as a browser does after opening `https://NAME` on `outside`, the port this
+/// machine redirects to the TLS listener (`console.tls_outside_port`; 0: none): no port on 443, that port on any other.
+pub fn host_is_outside(host_header: &str, name: &str, outside: u16) -> bool {
+    !name.is_empty() && outside != 0
+        && https_base(name, outside).strip_prefix("https://").is_some_and(|spelled| spelled.eq_ignore_ascii_case(host_header.trim()))
+}
+
 /// True when `name` (a Host's lowercase name) is a loopback spelling or the console's own `host_name`.
 pub fn is_local_name(name: &str, host_name: &str) -> bool {
     is_loopback_name(name) || (!host_name.is_empty() && name == host_name)

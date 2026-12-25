@@ -11,8 +11,7 @@ use crate::{orcaread, stated, vendorread};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
 use fleetd_infra::json::truthy;
 
 pub const MEMO_PREFIX: &str = "stopguard-slots-";
@@ -58,10 +57,15 @@ pub struct Room {
     pub agy_ambient_account: Option<String>,
     /// Seats with a fresh stated wall, before the family fold. True if every wall names a reset.
     pub stated_seat_walls: BTreeMap<String, bool>,
+    /// Seats with an open walldoor hold at `now` (`seat -> refusal reason`), loaded once per round from `wall-door.json`.
+    pub wall_door_refusals: BTreeMap<String, String>,
     /// Recent `(at, running_child_lanes)` samples per `(base_family, project)` from `.state/lane-capacity.jsonl`,
     /// used for both window-average lane counts and marginal `Δburn / Δlanes` without re-reading the ledger.
     pub(crate) lane_samples: Arc<FamilyLaneSamples>,
     pub(crate) seat_helpers: Arc<SeatHelperSamples>,
+    /// The state root this room read, so a reader that needs a directory the room does not carry (a seat's rest record)
+    /// reads it where the room did.
+    pub root: PathBuf,
 }
 
 impl Room {
@@ -82,7 +86,7 @@ impl Room {
             Err(why) => {
                 let why = format!("settings unread ({why})");
                 return Room { pools: Err(why.clone()), memos: Err(("UNKNOWN", why.clone())), prev: Err(why.clone()), gone: BTreeSet::new(), unread: vec![why],
-                              offboarded: Vec::new(), unused_accounts: Vec::new(), agy_ambient_account: None, stated_seat_walls: BTreeMap::new(), lane_samples: Arc::default(), seat_helpers: Arc::default() };
+                              offboarded: Vec::new(), unused_accounts: Vec::new(), agy_ambient_account: None, stated_seat_walls: BTreeMap::new(), wall_door_refusals: BTreeMap::new(), lane_samples: Arc::default(), seat_helpers: Arc::default(), root: PathBuf::new() };
             }
         };
         let bound = |k: &str| s.number(k).unwrap_or_default() as u64;
@@ -192,7 +196,26 @@ impl Room {
                 Default::default()
             }
         };
-        Room { pools, memos: memos(&s.path(root, "planner.slots_dir"), s), prev, gone: BTreeSet::new(), unread, offboarded, unused_accounts, agy_ambient_account, stated_seat_walls, lane_samples, seat_helpers }
+        let wall_door_refusals = fleetd_seats::walldoor::Door::new(root)
+            .held()
+            .map(|held| {
+                held.iter()
+                    .filter_map(|(seat, val)| {
+                        let entry = val.as_object()?;
+                        if entry.get("resumed").is_some_and(|v| !v.is_null()) || entry.get("released").is_some_and(|v| !v.is_null()) {
+                            return None;
+                        }
+                        let end = entry.get("resume_at").and_then(Value::as_f64)
+                            .or_else(|| entry.get("until").and_then(Value::as_f64))
+                            .filter(|u| u.is_finite() && *u > now)?;
+                        let id = fleetd_seats::walldoor::Door::episode_id_of(seat, entry);
+                        let hold = entry.get("hold").and_then(Value::as_str).unwrap_or("watch");
+                        Some((seat.clone(), format!("seat wall door {id} ({hold}) holds it until {}; unpark releases only this machine hold", fleetd_seats::wake::rest::epoch_ts(end))))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Room { pools, memos: memos(&s.path(root, "planner.slots_dir"), s), prev, gone: BTreeSet::new(), unread, offboarded, unused_accounts, agy_ambient_account, stated_seat_walls, wall_door_refusals, lane_samples, seat_helpers, root: root.to_path_buf() }
     }
 
     /// The memos that are fresh at `now` (`stopguard.slots_memo_s`), sorted by seat, or the state and why none is.
@@ -665,10 +688,10 @@ pub fn look_modes(inputs: &Inputs, room: &Room, now: f64) -> Option<BTreeMap<Str
     let s = inputs.settings.as_ref().ok()?;
     let fresh = room.fresh(s, now);
     let roster = fresh.is_ok().then(|| spend_roster(inputs, room, s)).flatten();
-    let refused: Vec<Option<String>> = fresh.as_ref().map_or_else(|_| vec![], |m| m.iter().map(|m| refused_of(inputs, &m.name)).collect());
+    let refused: Vec<Option<String>> = fresh.as_ref().map_or_else(|_| vec![], |m| m.iter().map(|m| refused_of(room, &m.name)).collect());
     let spenders = fresh.as_ref().map_or_else(|_| vec![], |m| spenders(m, &refused, s));
     let pools: &[Pool] = room.pools.as_deref().unwrap_or_default();
-    Some(modes::modes_with_lanes(pools, &spenders, roster.as_deref(), room.prev.as_ref().map_err(String::as_str), &inputs.budgets, Some(room.lane_samples.as_ref()), s, now))
+    Some(modes::modes_with_lanes(&room.root, pools, &spenders, roster.as_deref(), room.prev.as_ref().map_err(String::as_str), &inputs.budgets, Some(room.lane_samples.as_ref()), s, now))
 }
 
 type ModeMap = BTreeMap<String, modes::Mode>;
@@ -810,15 +833,15 @@ pub(crate) fn judge(inputs: &Inputs, room: &Room, prev: Result<&BTreeMap<String,
                     s: &Settings, now: f64) -> BTreeMap<String, modes::Mode> {
     let fresh = room.fresh(s, now);
     let roster = fresh.is_ok().then(|| spend_roster(inputs, room, s)).flatten();
-    let refused: Vec<Option<String>> = fresh.as_ref().map_or_else(|_| vec![], |m| m.iter().map(|m| refused_of(inputs, &m.name)).collect());
+    let refused: Vec<Option<String>> = fresh.as_ref().map_or_else(|_| vec![], |m| m.iter().map(|m| refused_of(room, &m.name)).collect());
     let spenders = fresh.as_ref().map_or_else(|_| vec![], |m| spenders(m, &refused, s));
     let pools: &[Pool] = room.pools.as_deref().unwrap_or_default();
-    modes::judge_with_lanes(pools, &spenders, roster.as_deref(), prev, &inputs.budgets, Some(room.lane_samples.as_ref()), s, now, Some(unread))
+    modes::judge_with_lanes(&room.root, pools, &spenders, roster.as_deref(), prev, &inputs.budgets, Some(room.lane_samples.as_ref()), s, now, Some(unread))
 }
 
-pub fn refused_of(inputs: &Inputs, seat: &str) -> Option<String> {
-    let record = inputs.register.as_ref().ok()?.get(seat)?.record.as_ref()?;
-    fleetd_seats::lifecycle::admission_reason(record).ok().flatten()
+/// Why `seat` is refused now: an open `walldoor` hold loaded into `room`.
+pub fn refused_of(room: &Room, seat: &str) -> Option<String> {
+    room.wall_door_refusals.get(seat).cloned()
 }
 
 /// The fresh memos as the modes count them, each with its refusal (`refused`, by memo).
@@ -836,11 +859,10 @@ pub fn spenders<'a>(memos: &[&'a Memo], refused: &'a [Option<String>], s: &Setti
     }).collect()
 }
 
-fn spend_evidence(record: Option<&Value>, family: Option<&str>, agy_ambient: Option<&str>, s: &Settings) -> (bool, bool, Option<String>, Option<String>) {
+fn spend_evidence(record: Option<&Value>, family: Option<&str>, agy_ambient: Option<&str>, parked: bool, s: &Settings) -> (bool, bool, Option<String>, Option<String>) {
     let Some(rec) = record.filter(|r| r.is_object() && !r.get("error").is_some_and(truthy)) else {
-        return (false, false, None, None);
+        return (parked, false, None, None);
     };
-    let parked = fleetd_seats::lifecycle::admission_reason(rec).ok().flatten().is_some();
     let down = rec.get("desired_down").is_some_and(|v| !v.is_null());
     let (agy, group) = if let Some(g) = rec.get("antigravity_group") {
         (true, g.as_str().filter(|x| !x.is_empty()).map(str::to_lowercase))
@@ -910,7 +932,7 @@ pub(crate) fn spend_roster(inputs: &Inputs, room: &Room, s: &Settings) -> Option
         let known = record.and_then(Value::as_object).filter(|o| !o.get("error").is_some_and(truthy));
         let family = known.and_then(|o| text(o.get("family"))).or_else(|| memo.and_then(|m| m.family.clone()));
         let project = known.and_then(|o| text(o.get("project"))).or_else(|| memo.and_then(|m| m.project.clone()));
-        let (parked, down, antigravity_group, account) = spend_evidence(record, family.as_deref(), room.agy_ambient_account.as_deref(), s);
+        let (parked, down, antigravity_group, account) = spend_evidence(record, family.as_deref(), room.agy_ambient_account.as_deref(), room.wall_door_refusals.contains_key(name), s);
         let model = known.and_then(|o| text(o.get("model")).or_else(|| text(o.get("upstream_model"))));
         out.push(RosterSeat { name: name.to_owned(), family, project, parked, down, gone: room.gone.contains(name),
                               antigravity_group, account, model });
@@ -948,7 +970,7 @@ fn own_pools(inputs: &Inputs, room: &Room, seat: &str, s: &Settings) -> Value {
     let seat_project = rec.and_then(|r| r["project"].as_str()).filter(|p| !p.is_empty());
     let agy_seat = (want == "antigravity").then(|| {
         let (parked, down, antigravity_group, account) =
-            spend_evidence(rec, Some(&family), room.agy_ambient_account.as_deref(), s);
+            spend_evidence(rec, Some(&family), room.agy_ambient_account.as_deref(), room.wall_door_refusals.contains_key(seat), s);
         RosterSeat {
             name: seat.to_owned(),
             family: Some(family.clone()),
@@ -1096,7 +1118,7 @@ pub fn resolve_token_pool<'a>(
 
     if want == "antigravity" {
         let (parked, down, antigravity_group, account) =
-            spend_evidence(record, family_hint, agy_ambient_account, s);
+            spend_evidence(record, family_hint, agy_ambient_account, false, s);
         let rs = RosterSeat {
             name: seat.to_owned(),
             family: family_hint.map(str::to_owned),
@@ -1351,30 +1373,6 @@ pub(crate) fn line_with_wall(reading: &Value, wall: Option<&str>) -> String {
     format!("{head}{wall}{mode}. {SPAWN_POINTER}")
 }
 
-
-pub const NATIVE_SHARED_FILE: &str = "native-capacity-shared.json";
-const NATIVE_CAPACITY_MAX: u64 = 4 << 20;
-const SHARED_KEYS: [&str; 3] = ["pools", "seats_room", "hub"];
-const SEAT_KEYS: [&str; 9] = ["seat", "running", "limit", "limit_why", "limit_bound", "own", "family_lanes", "meter", "mode"];
-
-pub fn native_shared_path(out_dir: &Path) -> PathBuf { out_dir.join(NATIVE_SHARED_FILE) }
-
-/// Snapshot path for one seat's native capacity file; refuses empty or unbounded (>1024 bytes) identities before I/O.
-pub fn native_snapshot_path(seat: &str, out_dir: &Path) -> Result<PathBuf, String> {
-    if seat.is_empty() || seat.len() > 1024 { return Err(format!("invalid native capacity seat identity (len {})", seat.len())); }
-    Ok(out_dir.join(format!("native-capacity-{}.json", &fleetd_infra::crypto::sha256_hex(seat.as_bytes())[..24])))
-}
-
-pub fn spawn_seats(inputs: &Inputs, chat_dir: Option<&Path>) -> Vec<String> {
-    let mut names = BTreeSet::new();
-    if let Ok(reg) = &inputs.register { names.extend(reg.keys().cloned()); }
-    if let Some(dir) = chat_dir {
-        let max = inputs.settings.as_ref().map_or(ROSTER_MAX_UNSET, roster_max);
-        names.extend(roster_rows(dir, max).unwrap_or_default().keys().cloned());
-    }
-    names.into_iter().collect()
-}
-
 pub(crate) fn chat_dir(bound: Option<&Path>, state_root: &Path) -> PathBuf {
     bound.map_or_else(|| state_root.join("chat"), Path::to_path_buf)
 }
@@ -1383,9 +1381,6 @@ pub(crate) fn chat_dir(bound: Option<&Path>, state_root: &Path) -> PathBuf {
 pub(crate) fn roster_max(s: &Settings) -> u64 {
     s.number("planner.roster_max_bytes").unwrap_or_default() as u64
 }
-
-/// The roster bound when no settings read (the shipped `planner.roster_max_bytes`' order, 1 MiB).
-const ROSTER_MAX_UNSET: u64 = 1 << 20;
 
 pub fn roster_rows(chat_dir: &Path, max_bytes: u64) -> Result<Map<String, Value>, String> {
     let path = chat_dir.join(".roster.json");
@@ -1451,280 +1446,6 @@ fn shared_half(fresh: &Result<Vec<&Memo>, (&'static str, String)>, inputs: &Inpu
         Err(why) => json!({"rooms": null, "why": why}),
     };
     json!({"pools": pools, "seats_room": seats_room, "hub": {}})
-}
-
-/// What this process last wrote (or last read back unchanged) at each native capacity path: the file's identity then (device, inode, size, mtime, ctime), its `at` and `seq`, and a digest of the rest.
-struct Written { id: FileId, at: f64, seq: i64, digest: String }
-type FileId = (u64, u64, u64, i64, i64, i64, i64);
-static WRITTEN: Mutex<BTreeMap<PathBuf, Written>> = Mutex::new(BTreeMap::new());
-
-fn file_id(path: &Path) -> Option<FileId> {
-    use std::os::unix::fs::MetadataExt;
-    let m = std::fs::symlink_metadata(path).ok()?;
-    m.file_type().is_file().then(|| (m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()))
-}
-
-fn written() -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, Written>> {
-    WRITTEN.lock().unwrap_or_else(|p| p.into_inner())
-}
-
-/// Normalize pure clock-drifting fields before computing `publish_doc`'s unchanged digest:
-/// - removes stamp keys (`at`, `seq`, `modes_evaluations`),
-/// - converts relative `reset_h` / `pace_reset_h` countdowns inside `pools.rooms` and `reading.own.rooms`
-///   to their absolute reset epoch minute (`round((at + h * 3600) / 60)`) so an unchanged reset deadline
-///   does not force atomic rewrites every round while an actual reset-time shift writes immediately,
-/// - normalizes `tokens.age_s` and the ticking `measured <N>s ago` clause in `tokens.why` when `tokens.at`
-///   is already present in the digest.
-fn normalize_publish_digest(doc: &mut Map<String, Value>, at: f64) {
-    doc.remove("at");
-    doc.remove("seq");
-    doc.remove("modes_evaluations");
-    let norm_rooms = |rooms: &mut Value| {
-        let Some(arr) = rooms.as_array_mut() else { return };
-        for room in arr {
-            let Some(obj) = room.as_object_mut() else { continue };
-            for key in ["reset_h", "pace_reset_h"] {
-                if let Some(h) = obj.get(key).and_then(Value::as_f64).filter(|h| h.is_finite()) {
-                    let abs_min = ((at + h * 3600.0) / 60.0).round() as i64;
-                    obj.insert(key.into(), json!(abs_min));
-                }
-            }
-        }
-    };
-    if let Some(rooms) = doc.get_mut("pools").and_then(|p| p.get_mut("rooms")) {
-        norm_rooms(rooms);
-    }
-    if let Some(rooms) = doc
-        .get_mut("reading")
-        .and_then(|r| r.get_mut("own"))
-        .and_then(|o| o.get_mut("rooms"))
-    {
-        norm_rooms(rooms);
-    }
-    if let Some(tokens) = doc.get_mut("tokens").and_then(Value::as_object_mut) {
-        if tokens.get("at").and_then(Value::as_f64).is_some_and(f64::is_finite) {
-            tokens.remove("age_s");
-            if let Some(why) = tokens.get("why").and_then(Value::as_str).map(str::to_owned) {
-                if let Some(head_end) = why.find("measured ") {
-                    let after = &why[head_end + "measured ".len()..];
-                    let digits = after.bytes().take_while(u8::is_ascii_digit).count();
-                    if digits > 0 && after[digits..].starts_with("s ago") {
-                        let normalized = format!("{}measured <age>{}", &why[..head_end], &after[digits..]);
-                        tokens.insert("why".into(), Value::String(normalized));
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn publish_doc(path: &Path, doc: &Map<String, Value>, now: f64, seq: i64, max_age_s: f64) -> Result<bool, String> {
-    let mut same = doc.clone();
-    normalize_publish_digest(&mut same, now);
-    let digest = fleetd_infra::crypto::sha256_hex(&fleetd_infra::json::encode(&Value::Object(same.clone())).map_err(|e| e.to_string())?);
-    let id = file_id(path);
-    let held = written().get(path).filter(|w| id == Some(w.id)).map(|w| (Some(w.at), Some(w.seq), w.digest == digest));
-    let existing = match held {
-        Some(h) => Some(h),
-        None => match fleetd_infra::fs::read_no_follow(path, NATIVE_CAPACITY_MAX, false) {
-            Ok((bytes, _)) => match fleetd_infra::json::decode::<Value>(&bytes) {
-                Ok(Value::Object(mut existing)) => {
-                    let (at, eseq) = (existing.get("at").and_then(Value::as_f64), existing.get("seq").and_then(Value::as_i64));
-                    normalize_publish_digest(&mut existing, at.unwrap_or(now));
-                    let unchanged = existing == same;
-                    if let (Some(id), Some(at), Some(eseq), true) = (id, at, eseq, unchanged) {
-                        written().insert(path.to_path_buf(), Written { id, at, seq: eseq, digest: digest.clone() });
-                    }
-                    Some((at, eseq, unchanged))
-                }
-                _ => None,
-            },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(format!("{}: {e}", path.display())),
-        },
-    };
-    if let Some((at, eseq, unchanged)) = existing {
-        if eseq.is_some_and(|s| s > seq) { return Ok(false); }
-        let fresh = at.is_some_and(|at| now >= at && now - at < max_age_s / 2.0);
-        if unchanged && fresh { return Ok(false); }
-    }
-    let mut out = doc.clone();
-    out.insert("at".into(), json!(now));
-    out.insert("seq".into(), json!(seq));
-    let bytes = fleetd_infra::json::encode(&Value::Object(out)).map_err(|e| e.to_string())?;
-    fleetd_infra::fs::replace_atomic(path, &bytes, fleetd_infra::fs::ReplaceOptions { mode: 0o600 }).map_err(|e| format!("{}: {e}", path.display()))?;
-    match file_id(path) {
-        Some(id) => { written().insert(path.to_path_buf(), Written { id, at: now, seq, digest }); }
-        None => { written().remove(path); }
-    }
-    Ok(true)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn publish_native_all(inputs: &Inputs, room: &Room, root: &Path, seats: &[String], now: f64, out_dir: &Path,
-                          max_age_s: f64, seq: Option<i64>) -> Result<BTreeMap<String, PathBuf>, String> {
-    let seats: Vec<&String> = seats.iter().filter(|s| !s.is_empty()).collect();
-    let mut paths = BTreeMap::new();
-    for seat in &seats { paths.insert((*seat).clone(), native_snapshot_path(seat, out_dir)?); }
-    if seats.is_empty() { return Ok(paths); }
-    let seq = seq.unwrap_or((now * 1_000_000.0) as i64);
-    let look = inputs.settings.as_ref().ok().map(|s| Look::new(inputs, room, root, s, now, None));
-    let shared = match &look {
-        Some(look) => look.shared(),
-        None => shared_read(inputs, room, now),
-    };
-    let mut sdoc = Map::from_iter([("v".into(), json!(1)), ("max_age_s".into(), json!(max_age_s))]);
-    for k in SHARED_KEYS { sdoc.insert(k.into(), shared[k].clone()); }
-    sdoc.insert("modes_evaluations".into(), json!(modes::evaluations()));
-    let shared_path = native_shared_path(out_dir);
-    publish_doc(&shared_path, &sdoc, now, seq, max_age_s)?;
-    let census = json!({"live": null, "why": "no hook call to count from", "parts": {}});
-    for seat in &seats {
-        let half = match &look {
-            Some(look) => Value::Object(look.seat(seat, &census, now)),
-            None => read(inputs, room, root, seat, &census, now),
-        };
-        let sr: Map<String, Value> = SEAT_KEYS.iter().map(|k| ((*k).into(), half[*k].clone())).collect();
-        let doc = Map::from_iter([("v".into(), json!(1)), ("max_age_s".into(), json!(max_age_s)), ("seat".into(), json!(seat)),
-            ("reading".into(), Value::Object(sr)), ("wall".into(), wall(&half).map_or(Value::Null, Value::String)),
-            ("record".into(), half["seat_record"].clone())]);
-        publish_doc(&paths[*seat], &doc, now, seq, max_age_s)?;
-    }
-    // What is held stays this look's: a seat gone from the look leaves the memo with its file.
-    let kept: BTreeSet<&PathBuf> = paths.values().chain([&shared_path]).collect();
-    written().retain(|p, _| p.parent() != Some(out_dir) || kept.contains(p));
-    Ok(paths)
-}
-
-fn read_fresh_native_doc(path: &Path, now: f64) -> Result<Map<String, Value>, String> {
-    let bytes = fleetd_infra::filecache::read_bounded(path, NATIVE_CAPACITY_MAX).map_err(|e| format!("{}: {e}", path.display()))?;
-    let Value::Object(doc) = fleetd_infra::json::decode::<Value>(&bytes).map_err(|e| format!("{}: {e}", path.display()))? else {
-        return Err(format!("{}: not a JSON object", path.display()));
-    };
-    if doc.get("v").and_then(Value::as_i64) != Some(1) { return Err(format!("{}: unsupported snapshot version", path.display())); }
-    let at = doc.get("at").and_then(Value::as_f64).ok_or_else(|| format!("{}: missing at", path.display()))?;
-    let max_age = doc.get("max_age_s").and_then(Value::as_f64).filter(|m| m.is_finite() && *m > 0.0)
-        .ok_or_else(|| format!("{}: missing max_age_s", path.display()))?;
-    if now < at || now - at > max_age { return Err(format!("{}: stale ({:.1}s > {:.1}s)", path.display(), now - at, max_age)); }
-    Ok(doc)
-}
-
-pub fn read_native_capacity(out_dir: &Path, seat: &str, now: f64) -> Result<Value, String> {
-    let published = read_fresh_native_doc(&native_snapshot_path(seat, out_dir)?, now)?;
-    let shared = read_fresh_native_doc(&native_shared_path(out_dir), now)?;
-    let mut reading = published.get("reading").and_then(Value::as_object).cloned().ok_or_else(|| "capacity publication lacks reading".to_owned())?;
-    for key in SHARED_KEYS {
-        reading.insert(key.into(), shared.get(key).cloned().ok_or_else(|| format!("the shared capacity publication lacks {key}"))?);
-    }
-    if let Some(at) = published.get("at").cloned() { reading.insert("at".into(), at); }
-    Ok(Value::Object(reading))
-}
-
-type NativeJob = Box<dyn FnOnce() + Send>;
-struct WriterState {
-    job: Option<NativeJob>,
-    busy: bool,
-    running: bool,
-    #[cfg(test)]
-    fail_next_spawn: bool,
-}
-
-struct WriterRunningGuard(Arc<(Mutex<WriterState>, Condvar)>);
-
-impl Drop for WriterRunningGuard {
-    fn drop(&mut self) {
-        let (lock, cv) = &*self.0;
-        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-        st.busy = false;
-        st.running = false;
-        cv.notify_all();
-    }
-}
-
-#[derive(Clone)]
-pub struct NativeWriter { inner: Arc<(Mutex<WriterState>, Condvar)> }
-
-impl Default for NativeWriter { fn default() -> Self { Self::new() } }
-
-impl NativeWriter {
-    pub fn new() -> Self {
-        Self {
-            inner: Arc::new((
-                Mutex::new(WriterState {
-                    job: None,
-                    busy: false,
-                    running: false,
-                    #[cfg(test)]
-                    fail_next_spawn: false,
-                }),
-                Condvar::new(),
-            )),
-        }
-    }
-
-    #[cfg(test)]
-    fn fail_next_spawn(&self) {
-        let mut st = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
-        st.fail_next_spawn = true;
-    }
-
-    /// Queue `job` for the writer thread, spawning it when idle.
-    pub fn submit(&self, job: NativeJob) -> Result<(), std::io::Error> {
-        let (lock, cv) = &*self.inner;
-        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-        st.job = Some(job);
-        if !st.running {
-            st.running = true;
-            #[cfg(test)]
-            let fail_next = std::mem::take(&mut st.fail_next_spawn);
-            #[cfg(not(test))]
-            let fail_next = false;
-            let inner = Arc::clone(&self.inner);
-            match spawn_writer(inner, fail_next) {
-                Ok(_) => {}
-                Err(e) => {
-                    st.running = false;
-                    st.job = None;
-                    cv.notify_all();
-                    return Err(e);
-                }
-            }
-        }
-        cv.notify_all();
-        Ok(())
-    }
-
-    pub fn idle(&self, timeout: Duration) -> bool {
-        let (lock, cv) = &*self.inner;
-        let st = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let (st, _) = cv.wait_timeout_while(st, timeout, |s| s.job.is_some() || s.busy || s.running).unwrap_or_else(|e| e.into_inner());
-        st.job.is_none() && !st.busy && !st.running
-    }
-}
-
-/// Spawn the writer thread; under `cfg(test)` the per-writer `fail_next_spawn` seam fails it once so the
-/// spawn-error path is exercised without resource exhaustion or global cross-test interference.
-fn spawn_writer(inner: Arc<(Mutex<WriterState>, Condvar)>, fail_next: bool) -> Result<std::thread::JoinHandle<()>, std::io::Error> {
-    if fail_next {
-        return Err(std::io::Error::other("injected native-capacity writer spawn failure"));
-    }
-    std::thread::Builder::new().name("native-capacity-writer".into()).spawn(move || {
-        let _guard = WriterRunningGuard(Arc::clone(&inner));
-        loop {
-            let next = {
-                let (lock, cv) = &*inner;
-                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                match st.job.take() {
-                    Some(j) => { st.busy = true; j }
-                    None => { st.running = false; cv.notify_all(); return; }
-                }
-            };
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || fleetd_infra::dutyio::fold("native-capacity-writer", next)));
-            let (lock, cv) = &*inner;
-            lock.lock().unwrap_or_else(|e| e.into_inner()).busy = false;
-            cv.notify_all();
-        }
-    })
 }
 
 pub use fleetd_tasks::resident::idleseat::SeatHeadroom;
@@ -1976,44 +1697,6 @@ mod v1_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
-    fn native_writer_reports_a_spawn_failure_instead_of_dropping_the_job() {
-        let writer = NativeWriter::new();
-        let sibling = NativeWriter::new();
-        writer.fail_next_spawn();
-        // A sibling writer must not steal or observe this writer's injected spawn failure.
-        let sib_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let sib_ran_c = Arc::clone(&sib_ran);
-        sibling.submit(Box::new(move || sib_ran_c.store(true, std::sync::atomic::Ordering::SeqCst)))
-            .expect("a sibling writer must not steal another writer's injected spawn failure");
-        assert!(sibling.idle(Duration::from_secs(2)));
-        assert!(sib_ran.load(std::sync::atomic::Ordering::SeqCst));
-
-        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let ran_c = Arc::clone(&ran);
-        let failed = writer.submit(Box::new(move || ran_c.store(true, std::sync::atomic::Ordering::SeqCst)));
-        assert!(failed.is_err(), "a writer spawn failure must reach the caller, not drop the job silently");
-        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst), "a job whose writer never started must not run");
-        assert!(writer.idle(Duration::from_millis(200)), "a failed spawn must not leave the writer marked running");
-        let ran2 = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let ran2_c = Arc::clone(&ran2);
-        writer.submit(Box::new(move || ran2_c.store(true, std::sync::atomic::Ordering::SeqCst))).unwrap();
-        assert!(writer.idle(Duration::from_secs(2)), "the writer did not recover for the next submit");
-        assert!(ran2.load(std::sync::atomic::Ordering::SeqCst), "the follow-up job never ran after the spawn failure");
-    }
-
-    #[test]
-    fn native_writer_recovers_after_panicking_job() {
-        let writer = NativeWriter::new();
-        writer.submit(Box::new(|| panic!("injected capacity writer panic"))).unwrap();
-        assert!(writer.idle(Duration::from_secs(2)), "NativeWriter stayed wedged after a panicking job");
-        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let ran_c = Arc::clone(&ran);
-        writer.submit(Box::new(move || { ran_c.store(true, std::sync::atomic::Ordering::SeqCst); })).unwrap();
-        assert!(writer.idle(Duration::from_secs(2)), "NativeWriter did not finish follow-up job after panic");
-        assert!(ran.load(std::sync::atomic::Ordering::SeqCst), "follow-up job never executed after panic recovery");
-    }
-
-    #[test]
     fn wall_ignores_spent_detail_sibling_when_primary_pool_has_headroom() {
         // Exact live native-capacity-*.json shape for demo-gemini (acct2 active at 98%, stale detail acct1 at 0%).
         let live_neon = json!({
@@ -2201,7 +1884,7 @@ mod v1_tests {
             ("demo-gemini-unbound", json!({"seat": "demo-gemini-unbound", "family": "gemini-agy", "project": "proj-main"})),
             ("demo-codex", json!({"seat": "demo-codex", "family": "codex", "project": "proj-main"})),
             ("proj-a-claude", json!({"seat": "proj-a-claude", "family": "anthropic", "project": "proj-a"})),
-            ("fleet-demopb-claude", json!({"seat": "fleet-demopb-claude", "family": "anthropic", "project": "proj-main"})),
+            ("fleet-demoqb-claude", json!({"seat": "fleet-demoqb-claude", "family": "anthropic", "project": "proj-main"})),
         ] {
             std::fs::write(seats_dir.join(format!("{seat}.json")), rec.to_string()).unwrap();
         }
@@ -2247,7 +1930,7 @@ mod v1_tests {
         assert!(pa_wall.contains("team-a-claude spent"), "{pa_wall}");
 
         // 5. Non-homed Claude seat: gets claude max pool only, NOT team-a-claude!
-        let r_cl = read(&inputs, &room, &dir, "fleet-demopb-claude", &census, now);
+        let r_cl = read(&inputs, &room, &dir, "fleet-demoqb-claude", &census, now);
         assert_eq!(wall(&r_cl), None, "non-homed claude seat must not be walled by foreign homed pool: {r_cl}");
         let cl_names: Vec<&str> = r_cl["own"]["rooms"].as_array().unwrap()
             .iter().filter_map(|r| r["name"].as_str()).collect();
@@ -2414,8 +2097,10 @@ mod v1_tests {
                 unused_accounts: Vec::new(),
                 agy_ambient_account: None,
                 stated_seat_walls: BTreeMap::new(),
+                wall_door_refusals: BTreeMap::new(),
                 lane_samples: Arc::new(samples),
                 seat_helpers: Arc::default(),
+                root: PathBuf::new(),
             }
         };
         let make_inputs = |waiting_holds_lane: bool| {
@@ -2495,94 +2180,4 @@ mod v1_tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
-
-    /// danger: stuck: ticking reset_h/pace_reset_h/tokens.age_s defeats publish_doc unchanged check and rewrites all native-capacity files every round
-    #[test]
-    fn publish_native_all_skips_rewrite_when_only_clock_drifts() {
-        let dir = std::env::temp_dir().join(format!("g5-pub-clock-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let state = dir.join(".state");
-        let seats_dir = dir.join("fleetd-front").join("seats");
-        std::fs::create_dir_all(&state).unwrap();
-        std::fs::create_dir_all(&seats_dir).unwrap();
-        std::fs::write(
-            seats_dir.join("alpha.json"),
-            json!({"seat": "alpha", "family": "anthropic", "harness": "claude-native"}).to_string(),
-        )
-        .unwrap();
-        std::fs::write(
-            state.join("tokencost-usage.json"),
-            json!({"v": 1, "at": 1_000_000_000.0, "accounts": []}).to_string(),
-        )
-        .unwrap();
-        let reset_at_1 = 1_750_000_000.0 + 36_000.0;
-        let write_pace = |reset_at: f64| {
-            std::fs::write(
-                state.join("even-pace.json"),
-                json!({
-                    "v": 5,
-                    "ts": 1_750_000_000.0,
-                    "fresh_until": 1_750_010_000.0,
-                    "families": {},
-                    "pools": [{
-                        "name": "anthropic pool",
-                        "family": "anthropic",
-                        "scope": "shared",
-                        "state": "AHEAD",
-                        "quota_known": true,
-                        "remaining_pct": 75.0,
-                        "capacity_pct": 100.0,
-                        "next_reset_at": reset_at,
-                        "ts": 1_750_000_000.0
-                    }]
-                })
-                .to_string(),
-            )
-            .unwrap();
-        };
-        write_pace(reset_at_1);
-        let out_dir = dir.join("out");
-        std::fs::create_dir_all(&out_dir).unwrap();
-        let seats = vec!["alpha".to_owned()];
-
-        let t1 = 1_750_000_010.0;
-        let (inputs1, shared1) = Inputs::load_with_shared(&dir, t1);
-        let room1 = Room::load_with_shared(&dir, &inputs1.settings, t1, shared1);
-        let paths = publish_native_all(&inputs1, &room1, &dir, &seats, t1, &out_dir, 120.0, Some(1)).unwrap();
-        let shared_path = native_shared_path(&out_dir);
-        let seat_path = &paths["alpha"];
-        let read_json = |p: &Path| -> Value { serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap() };
-        let s1 = read_json(&shared_path);
-        assert!(s1["pools"]["rooms"][0]["reset_h"].as_f64().is_some(), "fixture must produce a real reset_h: {s1}");
-        assert_eq!(s1["at"].as_f64(), Some(t1));
-        assert_eq!(read_json(seat_path)["at"].as_f64(), Some(t1));
-
-        // 10s later (< max_age_s / 2 = 60s), same next_reset_at: only clock-drifting reset_h/pace_reset_h/tokens.age_s moved.
-        let t2 = t1 + 10.0;
-        let (inputs2, shared2) = Inputs::load_with_shared(&dir, t2);
-        let room2 = Room::load_with_shared(&dir, &inputs2.settings, t2, shared2);
-        publish_native_all(&inputs2, &room2, &dir, &seats, t2, &out_dir, 120.0, Some(2)).unwrap();
-        assert_eq!(read_json(&shared_path)["at"].as_f64(), Some(t1), "shared file must not rewrite when only clock-drifting fields ticked");
-        assert_eq!(read_json(seat_path)["at"].as_f64(), Some(t1), "seat file must not rewrite when only clock-drifting reset_h ticked");
-
-        // Actual next_reset_at change (+2h) at t3 (< 60s): MUST rewrite immediately.
-        write_pace(reset_at_1 + 7200.0);
-        let t3 = t1 + 20.0;
-        let (inputs3, shared3) = Inputs::load_with_shared(&dir, t3);
-        let room3 = Room::load_with_shared(&dir, &inputs3.settings, t3, shared3);
-        publish_native_all(&inputs3, &room3, &dir, &seats, t3, &out_dir, 120.0, Some(3)).unwrap();
-        assert_eq!(read_json(&shared_path)["at"].as_f64(), Some(t3), "shared file must rewrite when reset_at actually changed");
-        assert_eq!(read_json(seat_path)["at"].as_f64(), Some(t3), "seat file must rewrite when reset_at actually changed");
-
-        // Past max_age_s / 2 (t3 + 61s): MUST refresh even with unchanged inputs.
-        let t4 = t3 + 61.0;
-        let (inputs4, shared4) = Inputs::load_with_shared(&dir, t4);
-        let room4 = Room::load_with_shared(&dir, &inputs4.settings, t4, shared4);
-        publish_native_all(&inputs4, &room4, &dir, &seats, t4, &out_dir, 120.0, Some(4)).unwrap();
-        assert_eq!(read_json(&shared_path)["at"].as_f64(), Some(t4), "shared file must refresh past max_age_s / 2");
-        assert_eq!(read_json(seat_path)["at"].as_f64(), Some(t4), "seat file must refresh past max_age_s / 2");
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
 }

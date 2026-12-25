@@ -49,6 +49,7 @@ pub mod install_kind;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod isolation;
 pub mod intent;
+pub mod launchflags;
 pub mod json;
 #[cfg(unix)]
 pub mod ledger;
@@ -81,6 +82,7 @@ pub mod notary_receipt;
 pub mod owner_wait;
 pub mod ownerwords;
 pub mod panetyped;
+pub mod parts;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod proc;
 pub mod programtext;
@@ -108,6 +110,7 @@ pub mod text;
 pub mod signals;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod sockdiag;
+pub mod statusline;
 #[cfg(unix)]
 pub mod tail;
 pub mod taskid;

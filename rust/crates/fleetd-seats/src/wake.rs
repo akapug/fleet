@@ -2421,17 +2421,24 @@ pub mod relaunch {
         parse_args(args).is_ok_and(|(words, _, flags)| words.first() == Some(&seat) && words.len() <= if flags.contains("--now") { 2 } else { 1 })
     }
 
-    pub fn process_gone(seat: &str, record: &Map<String, Value>, census: &Census, proc_root: &Path) -> ProcessGone {
-        if !census.complete() { return ProcessGone::Unknown; }
+    /// [`process_gone`] as far as the census alone settles it. None: it names no process of the seat, and only
+    /// [`session_holders`] can tell. That walk reads the open files of every process on the box, once for each seat
+    /// asked, so a caller that goes over all seats asks here: 100 seats that do not run cost 15 s a look.
+    pub fn process_named(seat: &str, record: &Map<String, Value>, census: &Census, proc_root: &Path) -> Option<ProcessGone> {
+        if !census.complete() { return Some(ProcessGone::Unknown); }
         if census.rows.iter().any(|r| !r.child && !r.headless && r.seat.as_deref() == Some(seat)) || census.by_seat.get(seat).is_some_and(|p| !p.is_empty()) {
-            return ProcessGone::Live;
+            return Some(ProcessGone::Live);
         }
-        if census.unproven(seat).is_some() { return ProcessGone::Unknown; }
+        if census.unproven(seat).is_some() { return Some(ProcessGone::Unknown); }
         match boot::vendor_program(seat, record, census, proc_root).0 {
-            crate::Fact::Word(w) if w == crate::state::RUNNING => return ProcessGone::Live,
-            crate::Fact::Unknown => return ProcessGone::Unknown,
-            _ => {}
+            crate::Fact::Word(w) if w == crate::state::RUNNING => Some(ProcessGone::Live),
+            crate::Fact::Unknown => Some(ProcessGone::Unknown),
+            _ => None,
         }
+    }
+
+    pub fn process_gone(seat: &str, record: &Map<String, Value>, census: &Census, proc_root: &Path) -> ProcessGone {
+        if let Some(named) = process_named(seat, record, census, proc_root) { return named; }
         match session_holders(record, proc_root) {
             None => ProcessGone::Unknown,
             Some(held) if held.iter().any(|&pid| current_session_holder(pid, record, census, proc_root)) => ProcessGone::Live,

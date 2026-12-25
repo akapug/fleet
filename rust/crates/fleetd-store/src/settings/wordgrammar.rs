@@ -6,8 +6,8 @@ use super::val::{self, Value};
 pub const INT_STR_DIGITS: usize = 4300;
 
 /// Grammar names a catalog entry's `word_grammar` may carry.
-pub(crate) const GRAMMARS: [&str; 13] = [
-    "capword", "family_lanes", "plan_lanes", "outward_allowed", "job_kind", "fraction", "waiting_ceiling_x", "profile", "profile_of", "rules_of", "engine_of", "role_traits", "launch_env",
+pub(crate) const GRAMMARS: [&str; 15] = [
+    "capword", "family_lanes", "plan_lanes", "outward_allowed", "job_kind", "fraction", "waiting_ceiling_x", "profile", "profile_of", "rules_of", "engine_of", "role_traits", "launch_env", "launch_flags", "lend_projects",
 ];
 
 const WORD_UNTIL: [&str; 2] = ["valid_until", "until"];
@@ -95,13 +95,15 @@ fn form(grammar: &str) -> &'static str {
         "outward_allowed" => "<owner>/<repo> | push:<owner>/<repo>[@<RFC3339>] | release:<owner>/<repo>#<tag>:commit=<40-hex>:sums=<64-hex>@<RFC3339> | public:<owner>/<repo>@<RFC3339>",
         "job_kind" => "<kind>={\"<column>\":<value>,...} (e.g. timed-test={\"own_cores\":1})",
         "fraction" => "<seat, @seat, family or *>=<a number above 0 and below 1> (e.g. qwen4=0.25)",
-        "waiting_ceiling_x" => "<seat, @seat, family, tier or *>=<a number from 1 to 16> (e.g. *=2, fleet-democc-qwen-2=1)",
+        "waiting_ceiling_x" => "<seat, @seat, family, tier or *>=<a number from 1 to 16> (e.g. *=2, fleet-demofc-qwen-2=1)",
         "profile" => "<profile>:<key>=<value> (e.g. short:compaction.carry_max_pct=27)",
         "launch_env" => "<family>:<NAME>=<VALUE> or @<seat>:<NAME>=<VALUE>",
+        "launch_flags" => "<seat>=<flag> (e.g. flexy=--debug-file={seat_dir}/d-{start}.log)",
         "profile_of" => "<seat, @seat, family, tier or *>=<profile> (e.g. always-on=short)",
         "rules_of" => "<seat, @seat, family, tier or *>=<record id>[#<sentence>][,...] (e.g. qwen4=1b2c3d4e,5f6a7b8c#2)",
         "engine_of" => "<seat, @seat, family, tier or *>=<model>@http://<host:port>[/v1] (e.g. qwen4=qwen4-35b@http://box:8000)",
         "role_traits" => "<role>|seat:<seat>|*=<trait>:<value>[,<trait>:<value>] (e.g. guest=goal_loop:off,reviews:off)",
+        "lend_projects" => "<project>=<family>:<N> (e.g. beta=gemini:2)",
         _ => "<family>=<N>[:basis=<slug>]",
     }
 }
@@ -111,6 +113,23 @@ fn capword_why(word: &str) -> Option<String> {
         Some((name, value)) if !name.is_empty() => read_capword_why(value),
         _ => Some("the word names no seat or family (`<name>=<N>`)".to_string()),
     }
+}
+
+fn lend_projects_why(word: &str) -> Option<String> {
+    let Some((project, value)) = word.split_once('=').filter(|(p, _)| name_ok(p)) else {
+        return Some("the word names no project (`<project>=<family>:<N>`)".to_string());
+    };
+    let _ = project;
+    let Some((family, count)) = value.split_once(':') else {
+        return Some(format!("{} is not `<family>:<N>`", r(value)));
+    };
+    if !name_ok(family) {
+        return Some(format!("the family {} is invalid", r(family)));
+    }
+    if !digits(count) {
+        return Some(format!("the helper limit {} is no plain N of 0 or more", r(count)));
+    }
+    None
 }
 
 fn family_lanes_why(word: &str) -> Option<String> {
@@ -356,6 +375,8 @@ pub fn word_error(grammar: &str, word: &str) -> Option<String> {
              compaction.profiles (<profile>:compaction.seat_windows=<tokens>) with <family>=<profile> in compaction.profile_of".to_string()
         }),
         "role_traits" => fleetd_infra::role_traits::row_error(word),
+        "launch_flags" => fleetd_infra::launchflags::word_error(word),
+        "lend_projects" => lend_projects_why(word),
         _ => plan_lanes_why(word),
     }
 }
@@ -482,5 +503,15 @@ mod launch_env {
         assert_eq!(refusal(&[old, "zai:CLAUDE_CODE_RETRY_WATCHDOG=1"]), None);
         let said = refusal(&["@seat-a:CLAUDE_CODE_AUTO_COMPACT_WINDOW=300000"]).unwrap();
         assert!(said.contains("fleet seat window") && said.contains("compaction.profile_of"), "{said}");
+    }
+
+    #[test]
+    fn lend_projects_grammar_accepts_project_family_n_and_refuses_malformed() {
+        for ok in ["beta=gemini:2", "beta=gemini-agy:1", "arc=claude:0"] {
+            assert_eq!(super::refused_word("lend_projects", ok), None, "should accept {ok}");
+        }
+        for bad in ["beta", "beta=gemini", "beta=gemini:two", "beta=gemini:-1", "=gemini:1", "beta=:1"] {
+            assert!(super::refused_word("lend_projects", bad).is_some(), "should refuse {bad}");
+        }
     }
 }

@@ -31,63 +31,37 @@ fn grouped(n: u64) -> String {
     out
 }
 
-/// One rung's refusals across every seat: `rungs.<guard>.<seat>.<rung>` summed. `None` only when the
-/// census carried no `rungs` fold at all — inside a read fold an absent guard or rung is a measured 0,
-/// since the fold lists only what fired.
+/// One rung's refusals across every seat, from the sums the reader made (`fires.<guard>.<rung>`, estate_readers
+/// `compact_census`). `None` only when the census carried no fold at all: inside a read fold an absent guard or rung is a
+/// measured 0, since the fold lists only what fired.
 fn rung_fires(doc: &Value, guard: &str, rung: &str) -> Option<u64> {
-    let rungs = doc.get("rungs")?.as_object()?;
-    let mut total = 0u64;
-    if let Some(seats) = rungs.get(guard).and_then(Value::as_object) {
-        for seat in seats.values() {
-            total += seat.get(rung).and_then(Value::as_u64).unwrap_or(0);
-        }
-    }
-    Some(total)
+    Some(doc.get("fires")?.as_object()?.get(guard).and_then(|g| g.get(rung)).and_then(Value::as_u64).unwrap_or(0))
 }
 
-/// Several rungs of one guard summed; `None` when the census carried no `rungs` fold at all.
+/// Several rungs of one guard summed; `None` when the census carried no fold at all.
 fn rungs_fires(doc: &Value, guard: &str, rungs: &[&str]) -> Option<u64> {
     rungs.iter().try_fold(0u64, |acc, rung| Some(acc + rung_fires(doc, guard, rung)?))
 }
 
-/// Every rung under one guard summed — "(unlabeled)" included: the guard's whole weekly firing.
+/// Every rung under one guard summed, "(unlabeled)" included: the guard's whole weekly firing.
 fn guard_fires(doc: &Value, guard: &str) -> Option<u64> {
-    let rungs = doc.get("rungs")?.as_object()?;
-    let mut total = 0u64;
-    if let Some(seats) = rungs.get(guard).and_then(Value::as_object) {
-        for seat in seats.values() {
-            if let Some(checks) = seat.as_object() {
-                for n in checks.values() {
-                    total += n.as_u64().unwrap_or(0);
-                }
-            }
-        }
-    }
-    Some(total)
+    Some(doc.get("fires")?.as_object()?.get(guard).and_then(Value::as_object).into_iter().flat_map(|g| g.values()).filter_map(Value::as_u64).sum())
 }
 
-/// The count cell: the grouped number, or the ONE WORD why the read did not happen — never 0 for a read
-/// that did not happen, and never `unknown` with nothing beside it.
+/// The count cell: the grouped number, or why there is none: "not read", or the line's own word. Never 0 for a read that
+/// did not happen.
 fn count(n: Option<u64>, why: Option<&'static str>) -> String {
-    match n {
-        Some(n) => format!("<b>{}</b>", grouped(n)),
-        None => match why {
-            Some(why) => format!("<em>{why}</em>"),
-            None => "<em>unknown</em>".to_owned(),
-        },
-    }
+    n.map_or_else(|| format!("<em>{}</em>", why.unwrap_or("not read")), |n| format!("<b>{}</b>", grouped(n)))
 }
 
 /// One line of the compact: the rule, what keeps it, its weekly count, and an optional honest note
 /// under the guard for the part of the rule the census cannot count.
 struct Line {
     rule: &'static str,
-    acronyms: &'static str,
     guard: &'static str,
     fires: Option<u64>,
-    /// The ONE WORD why a line's count did not read, for the lines the census names no row for: `off` when
-    /// no reader runs on this fleet, `unread` otherwise. `None` for the census's own lines, which keep
-    /// the census's own unknown.
+    /// Why a line's count did not read, for the lines the census names no row for: `off` when no reader runs
+    /// on this fleet, `not read` otherwise. `None` for the census's own lines.
     why: Option<&'static str>,
     note: String,
 }
@@ -103,14 +77,13 @@ fn fact_count(fact: &Value) -> Option<u64> {
         .find_map(|key| fact.get(*key).and_then(Value::as_u64))
 }
 
-/// Why a line's count did not read, in ONE WORD: `None` when the read happened, so the cell shows its
-/// number; `off` when no reader runs on this fleet (the second-time reader's own answer, nothing repeats
-/// to count); `unread` otherwise. The word is what a line without a true source says, never "unknown".
+/// Why a line's count did not read: `None` when the read happened, so the cell shows its number; `off` when no
+/// reader runs on this fleet (the second-time reader's own answer, nothing repeats to count); `not read` otherwise.
 fn why(fact: &Value) -> Option<&'static str> {
     if fact.get("state").and_then(Value::as_str) == Some("ok") { return None; }
     Some(match fact.get("state").and_then(Value::as_str) {
         Some("off") => "off",
-        _ => "unread",
+        _ => "not read",
     })
 }
 
@@ -130,46 +103,42 @@ fn lines(doc: &Value, extra: &[(&str, &Value)]) -> Vec<Line> {
     vec![
         Line {
             rule: "Don't build it twice.",
-            acronyms: "NNUTS · WWS",
-            guard: "class-brief (argv-guard): a helper's brief without prior art is refused",
+            guard: "a helper whose brief does not name the earlier work is refused",
             fires: brief,
             why: None,
-            note: "prior-art, prior-art-history and angles are the checks inside those refusals".to_owned(),
+            note: String::new(),
         },
         Line {
             rule: "Don't guess.",
-            acronyms: "KWYTA · JP",
-            guard: "hub-load-guard (argv-guard + stop-guard): a load claim without figures is refused",
+            guard: "a claim that a machine is busy, without its figures, is refused",
             fires: guess,
             why: None,
-            note: "vacuity and the other claim checks are words only; stop-reply keeps the reply rules".to_owned(),
+            note: String::new(),
         },
         Line {
             rule: "Don't repeat a mistake, and don't swing.",
-            acronyms: "TYPIF",
-            guard: "checks/failopen · wallclock · decisionliterals at every commit; the refusal loop sleeps; swings only words",
+            guard: "every commit is checked for known mistakes",
             fires: fact_count(repeat),
             why: why(repeat),
             note: edit_checks.map_or_else(
-                || "the edit-checks rung did not read".to_owned(),
-                |n| format!("edit-checks refused {n} times together; the census does not name which check"),
+                || "the refusals of edits did not read".to_owned(),
+                |n| format!("edits were refused {n} times"),
             ),
         },
         Line {
             rule: "Don't make work wait.",
-            acronyms: "ABU · BNW · DMV · 0NSST",
-            guard: "idleseat · chat.reach_s · land.admit.backlog_minutes",
+            guard: "idle agents and unanswered messages are chased",
             fires: fact_count(wait),
             why: why(wait),
-            note: "the census carries no wait row: what is counted is fab's queue now".to_owned(),
+            note: "counted: the jobs waiting now".to_owned(),
         },
         Line {
             rule: "Don't ship it dead.",
-            acronyms: "",
-            guard: "checks/unwired · defaultoff at every land; 'seen running' only words",
+            guard: "every landing is checked for code that is never run or left switched off",
             fires: fact_count(dead),
             why: why(dead),
-            note: "the land gate writes no per-check friction rows: what is counted is the default-off census's overdue switches".to_owned(),
+            note: "counted: switches still off past their date".to_owned()
+                + &dead.get("said").and_then(Value::as_str).map_or_else(String::new, |said| format!("; {said}")),
         },
     ]
 }
@@ -177,9 +146,6 @@ fn lines(doc: &Value, extra: &[(&str, &Value)]) -> Vec<Line> {
 /// The page body: heading, the census's own freshness line, the five lines as a phone-safe table,
 /// and the Always footer.
 pub(crate) fn draw(data: &PageData, _settings: &crate::settings::ConsoleSettings) -> String {
-    if data.state == "unknown" {
-        return format!("<h1>The Rainbow Compact</h1><p class=\"notice warn\">UNKNOWN: {}</p>", esc(&unread_why(data)));
-    }
     let doc = data.facts.get("document").cloned().unwrap_or(Value::Null);
     let days = doc.get("days").and_then(Value::as_i64).unwrap_or(7);
     let total = doc.get("total").and_then(Value::as_u64);
@@ -188,6 +154,10 @@ pub(crate) fn draw(data: &PageData, _settings: &crate::settings::ConsoleSettings
         None => format!("the {days}-day census"),
     };
     let mut unread = String::new();
+    // The counts beside the census have sources of their own, so the lines stand without it.
+    if data.state == "unknown" {
+        let _ = write!(unread, "<p class=\"notice warn\">The refusals of this week were not read: {}.</p>", esc(&unread_why(data)));
+    }
     // `unreadable` is null on a clean census and the failure's own words otherwise.
     if let Some(why) = doc.get("unreadable").and_then(Value::as_str) {
         let _ = write!(unread, "<p class=\"notice warn\">Census unreadable: {}</p>", esc(why));
@@ -199,26 +169,22 @@ pub(crate) fn draw(data: &PageData, _settings: &crate::settings::ConsoleSettings
         .collect();
     let mut rows = String::new();
     for line in lines(&doc, &extra) {
-        let acr = if line.acronyms.is_empty() { String::new() } else { format!(" <small>{}</small>", esc(line.acronyms)) };
         let note = if line.note.is_empty() { String::new() } else { format!("<br><small>{}</small>", esc(&line.note)) };
         let _ = write!(
             rows,
-            "<tr><td data-l=\"The line\"><b>{}</b>{}</td><td data-l=\"Kept by\">{}{}</td><td data-l=\"This week\">{}</td></tr>",
-            esc(line.rule), acr, esc(line.guard), note, count(line.fires, line.why)
+            "<tr><td data-l=\"The line\"><b>{}</b></td><td data-l=\"Kept by\">{}{}</td><td data-l=\"This week\">{}</td></tr>",
+            esc(line.rule), esc(line.guard), note, count(line.fires, line.why)
         );
     }
     let always = rungs_fires(&doc, "argv-guard", &["owner-door", "public-push", "force-push"]);
-    let always_cell = match always {
-        Some(n) => format!("<b>{}</b> together", grouped(n)),
-        None => "<em>unknown</em>".to_owned(),
-    };
+    let always_cell = format!("{}{}", count(always, None), if always.is_some() { " together" } else { "" });
     let _ = write!(
         rows,
-        "<tr><td data-l=\"The line\"><b>Always.</b> <small>the door and the push rules</small></td><td data-l=\"Kept by\">owner-door · public-push · force-push (argv-guard)</td><td data-l=\"This week\">{always_cell}</td></tr>"
+        "<tr><td data-l=\"The line\"><b>Always.</b> <small>the door and the push rules</small></td><td data-l=\"Kept by\">refusals at the owner's own acts, public pushes and forced pushes</td><td data-l=\"This week\">{always_cell}</td></tr>"
     );
     format!(
         "<h1>The Rainbow Compact <small>page one of the constitution — what we owe the work</small></h1>\
-         <p class=\"sub\">Each line, the guard that keeps it, and how often it fired this week — {census}, read through <code>fleet friction --days 7 --json</code>. A count that did not read says unknown, never 0.</p>\
+         <p class=\"sub\">Each line, the guard that keeps it, and how often it fired this week — {census}. A count that did not read says not read, never 0.</p>\
          {unread}\
          <div class=\"scroll\"><table class=\"cols\"><thead><tr><th>The line</th><th>Kept by</th><th>This week</th></tr></thead><tbody>{rows}</tbody></table></div>"
     )

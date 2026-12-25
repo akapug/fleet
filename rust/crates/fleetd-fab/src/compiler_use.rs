@@ -166,7 +166,7 @@ fn shell_script<'a>(argv: &'a [&'a str], cfg: &CompilerUseCatalog) -> Option<(&'
     None
 }
 
-fn tokenize_shell(script: &str) -> Option<Vec<(String, bool)>> {
+pub(crate) fn tokenize_shell(script: &str) -> Option<Vec<(String, bool)>> {
     let (mut tokens, mut cur, mut in_word, mut chars) = (Vec::new(), String::new(), false, script.chars().peekable());
     let flush = |t: &mut Vec<(String, bool)>, c: &mut String, w: &mut bool| { if *w { t.push((std::mem::take(c), false)); *w = false; } };
     while let Some(ch) = chars.next() {
@@ -436,9 +436,13 @@ impl SlotTerms {
     /// at its exits (another kind's run in it, a trim: neon read-after addendum #4); never more than `cold` (room plus a
     /// whole slot), never under `ask`.
     pub fn need(&self, ask: u64, cold: u64, lease: u64, held: u64) -> u64 {
+        self.room.saturating_add(self.slot_bytes(lease, held)).max(ask).min(cold)
+    }
+
+    /// The slot's own part of `need`.
+    pub fn slot_bytes(&self, lease: u64, held: u64) -> u64 {
         let held = held.min(lease);
-        let refill = lease - held;
-        self.room.saturating_add(self.growth.saturating_add(refill).max(self.full.saturating_sub(held))).max(ask).min(cold)
+        self.growth.saturating_add(lease - held).max(self.full.saturating_sub(held))
     }
 }
 

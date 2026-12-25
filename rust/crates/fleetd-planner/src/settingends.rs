@@ -70,13 +70,26 @@ pub(crate) fn ends(home: &'static str, doc: &Map<String, Value>, clock: &Clock) 
 }
 
 /// The first 240 characters, and a mark when that cut it.
-fn brief(s: &str) -> String {
+pub(crate) fn brief(s: &str) -> String {
     let cut: String = s.chars().take(240).collect();
     if cut.len() < s.len() { format!("{cut}…") } else { cut }
 }
 
 fn shown(v: &Value) -> String {
     brief(&v.as_str().map_or_else(|| v.to_string(), str::to_owned))
+}
+
+/// What a ledger row's change did, for a reader: a list's words that came and went, any other value before and after.
+pub(crate) fn change(before: &Value, after: &Value) -> String {
+    let (old, new) = (strings(before), strings(after));
+    let but = |a: &[String], b: &[String]| brief(&a.iter().filter(|w| !b.contains(w)).cloned().collect::<Vec<_>>().join(", "));
+    let whole = |v: &Value| if v.is_null() { "its shipped default".to_owned() } else { shown(v) };
+    match (before.is_array() || before.is_null(), after.is_array(), but(&new, &old), but(&old, &new)) {
+        (true, true, added, dropped) if !added.is_empty() || !dropped.is_empty() => {
+            [("added", added), ("took out", dropped)].iter().filter(|(_, w)| !w.is_empty()).map(|(said, w)| format!("{said} {w}")).collect::<Vec<_>>().join("; ")
+        }
+        _ => format!("{} -> {}", whole(before), whole(after)),
+    }
 }
 
 impl Ends {

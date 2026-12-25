@@ -186,14 +186,23 @@ fn pull_id_ok(rid: &str) -> bool {
 }
 
 pub(crate) fn strip_tail(mut s: &str) -> &str {
-    const TAILS: [&str; 3] = [" waiting \u{2014} ", " broadcast row held back \u{2014} ", " broadcast rows held back \u{2014} "];
+    const TAILS: [&str; 4] = [
+        " waiting \u{2014} ",
+        " waiting; scan incomplete \u{2014} ",
+        " broadcast row held back \u{2014} ",
+        " broadcast rows held back \u{2014} ",
+    ];
     loop {
         let trimmed = s.trim_end();
-        let Some(open) = trimmed.strip_suffix(')').and_then(|_| trimmed.rfind("(+")) else { return s };
-        let inner = &trimmed[open + 2..trimmed.len() - 1];
-        let digits_end = inner.bytes().take_while(|b| b.is_ascii_digit()).count();
-        let rest = &inner[digits_end..];
-        if digits_end == 0 || !rest.contains("fleet chat read") || !TAILS.iter().any(|p| rest.starts_with(p)) { return s; }
+        if !trimmed.ends_with(')') { return s; }
+        let matched = ["(+", "(at least "].into_iter().filter_map(|prefix| {
+            let open = trimmed.rfind(prefix)?;
+            let inner = &trimmed[open + prefix.len()..trimmed.len() - 1];
+            let digits_end = inner.bytes().take_while(|b| b.is_ascii_digit()).count();
+            let rest = &inner[digits_end..];
+            (digits_end > 0 && rest.contains("fleet chat read") && TAILS.iter().any(|p| rest.starts_with(p))).then_some(open)
+        }).max();
+        let Some(open) = matched else { return s };
         s = trimmed[..open].trim_end();
     }
 }
@@ -242,12 +251,26 @@ pub fn headline(settings: &Settings, line: &str, rows: &[Row]) -> (String, bool)
         let his = line[head_len..].find(OWNER_HEADER).map_or("", |at| owner_header(&line[head_len + at..]));
         if !his.is_empty() {
             let cap = crate::wake::owner_row_bytes(settings);
-            let rendered = scrub_cut(text, cap).0;
-            let rendered_cut = crate::names::row_text(text, rid, cap);
-            for cand in [rendered.as_str(), rendered_cut.as_str()] {
-                if let Some(rel) = line[head_len..].find(&format!(": {his}{cand}")) {
-                    let (body, whole) = body_cut(settings, text, rid, Some(cap));
-                    return (format!("{}{body}", &line[..head_len + rel + 2 + his.len()]), whole);
+            let marker = format!(": {his}");
+            if let Some(rel) = line[head_len..].find(&marker) {
+                let after = &line[head_len + rel + marker.len()..];
+                let mut sources = vec![std::borrow::Cow::Borrowed(text)];
+                if let Some((lead, _)) = after.split_once(", named past the cut: ") {
+                    if lead.starts_with('@') && !lead.chars().any(char::is_whitespace) {
+                        sources.push(std::borrow::Cow::Owned(format!("{lead}, named past the cut: {text}")));
+                    }
+                }
+                for source in &sources {
+                    let joined = join_body(source);
+                    let matches_rendered = |s: &str| {
+                        let rendered = scrub_cut(s, cap).0;
+                        let rendered_cut = crate::names::row_text(s, rid, cap);
+                        after.starts_with(rendered.as_str()) || after.starts_with(rendered_cut.as_str())
+                    };
+                    if matches_rendered(&joined) || matches_rendered(source) {
+                        let (body, whole) = body_cut(settings, source, rid, Some(cap));
+                        return (format!("{}{body}", &line[..head_len + rel + marker.len()]), whole);
+                    }
                 }
             }
         }
@@ -307,6 +330,10 @@ pub fn record(settings: &Settings, st: &mut DoorbellState, ev: &WakeEvent, seat:
 /// Does this held entry still ring a RESTING seat?
 pub fn rest_passes(e: &Map<String, Value>) -> bool { truthy(e.get("owner")) || truthy(e.get("rest_pass")) }
 
+pub fn order_passes(e: &Map<String, Value>, allow_rest_pass: bool) -> bool {
+    truthy(e.get("owner")) || truthy(e.get("order_pass")) || (allow_rest_pass && truthy(e.get("rest_pass")))
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Aside {
     pub owed: Vec<Map<String, Value>>,
@@ -318,11 +345,27 @@ impl Aside {
     pub fn keys(&self) -> BTreeSet<String> {
         self.owed.iter().chain(self.unrung.iter()).filter_map(|e| mstr(e, "key").map(str::to_string)).collect()
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.owed.is_empty() && self.unrung.is_empty()
+    }
+
+    pub fn extend(&mut self, other: Aside) {
+        self.owed.extend(other.owed);
+        self.unrung.extend(other.unrung);
+    }
 }
 
 pub fn rest_aside(st: &mut DoorbellState) -> Aside {
     let (owed, held_owed): (Vec<_>, Vec<_>) = st.owed.drain(..).partition(rest_passes);
     let (unrung, held_unrung): (Vec<_>, Vec<_>) = st.unrung.drain(..).partition(rest_passes);
+    (st.owed, st.unrung) = (owed, unrung);
+    Aside { owed: held_owed, unrung: held_unrung }
+}
+
+pub fn restart_aside(st: &mut DoorbellState, allow_rest_pass: bool) -> Aside {
+    let (owed, held_owed): (Vec<_>, Vec<_>) = st.owed.drain(..).partition(|e| order_passes(e, allow_rest_pass));
+    let (unrung, held_unrung): (Vec<_>, Vec<_>) = st.unrung.drain(..).partition(|e| order_passes(e, allow_rest_pass));
     (st.owed, st.unrung) = (owed, unrung);
     Aside { owed: held_owed, unrung: held_unrung }
 }

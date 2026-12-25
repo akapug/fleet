@@ -470,11 +470,19 @@ fn add(layers: &Layers, global: &Path, args: &[String], cwd: Option<&str>, calle
         },
         None => declare_trunk_line(Path::new(&rec_path), apply),
     };
+    let project_name = field("name");
     let mut lines = vec![
-        format!("fleet projects: {} add {} ({rec_path})", if apply { "applied" } else { "dry-run" }, field("name")),
+        format!("fleet projects: {} add {project_name} ({rec_path})", if apply { "applied" } else { "dry-run" }),
         trunk_line,
     ];
-    lines.extend(join_team(global, &field("name"), caller, apply, wait));
+    lines.extend(join_team(global, &project_name, caller, apply, wait));
+    let engine_log = global.join("land").join(format!("{project_name}.jsonl"));
+    let engine_running = engine_log.is_file() && !fleetd_land::log::Rows::lock_free(&engine_log);
+    if let Some(line) = fleetd_release::units::user_unit_dir_for(Some(global))
+        .and_then(|dir| fleetd_release::units::land_engine_start_hint(&dir, &project_name, engine_running))
+    {
+        lines.push(format!("  {line}"));
+    }
     if !apply {
         lines.push("  repeat with --apply to register it".into());
     }

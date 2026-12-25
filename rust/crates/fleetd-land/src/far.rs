@@ -9,7 +9,7 @@ use crate::enter_merge::{Merger, Said};
 use crate::kinds::{Answer, Check, Fault, Oid, Place, Proof};
 use crate::log::{Event, Log, Rows};
 use crate::project;
-use crate::seams::{Ask, For, Run, Time};
+use crate::seams::{Ask, For, Room, Run, Time};
 use fleetd_infra::proc;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -43,6 +43,10 @@ pub struct Conf {
     /// How many rooms of a box are asked at once. None: every room that calls.
     #[serde(default)]
     pub follow: Option<Follow>,
+    /// So long with no check in a room and none that waits for one, and the job is ended: what it held of its boxes is free.
+    /// The next check that waits starts it again, and what the rooms built is still there. None: the job stays.
+    #[serde(default)]
+    pub idle_ms: Option<u64>,
 }
 
 /// So many rooms of one box are asked at once: `lowest` at first, one more (to `highest`) each time that a room there says it
@@ -123,6 +127,40 @@ struct Mode {
     track_now: bool,
     early: bool,
     stop: Option<Arc<AtomicBool>>,
+    /// The room that was waited for before there was a question.
+    kept: Option<Kept>,
+}
+
+/// A room that somebody waited for before there was a question, or word that none was free in time. Unasked it goes back.
+struct Kept {
+    far: Arc<Far>,
+    line: Option<Line>,
+    free_ms: u64,
+}
+
+impl Kept {
+    fn line(mut self) -> Said<Line> {
+        self.line.take().ok_or_else(|| none_free(self.free_ms))
+    }
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        if let Some(line) = self.line.take() {
+            self.far.back(line);
+        }
+    }
+}
+
+impl Room for Kept {
+    fn run(self: Box<Self>, asks: &[Ask]) -> Vec<Proof> {
+        let far = self.far.clone();
+        far.asks(asks, &BTreeSet::new(), Some(*self))
+    }
+}
+
+fn none_free(ms: u64) -> String {
+    format!("no room was free in {ms} ms")
 }
 
 #[derive(Default)]
@@ -142,6 +180,10 @@ struct Rooms {
     came: u64,
     /// The boxes a room ever called from.
     boxes: BTreeMap<String, Site>,
+    /// When the job was started, a check last waited here or a room last came back.
+    wanted_ms: u64,
+    /// The job is being ended for want of work: who calls now is no room.
+    shut: bool,
 }
 
 /// One box.
@@ -167,6 +209,12 @@ impl Rooms {
         self.boxes.get(on).map_or(0, |site| site.lines().saturating_sub(free))
     }
 
+    /// Nobody waits, no room is at work, and so long nothing was wanted.
+    fn idle(&self, conf: &Conf, time: &dyn Time) -> bool {
+        let at_work = || self.boxes.values().map(Site::lines).sum::<usize>() > self.lines.len();
+        conf.idle_ms.is_some_and(|ms| self.wait.is_empty() && !at_work() && time.now_ms().saturating_sub(self.wanted_ms) >= ms)
+    }
+
     /// Which free room this one takes now: the longest free one of those that will do and that nobody before it takes.
     fn of(&self, me: &(u8, u64)) -> Option<usize> {
         let mut left: Vec<usize> = (0..self.lines.len()).collect();
@@ -189,8 +237,8 @@ impl Rooms {
 
 /// Whose check goes first: what mends main, whether main builds, a change or the head that a red change waits for, and then what
 /// else is asked of main's own heads.
-fn turn(ask: &Ask) -> u8 {
-    match ask.why {
+fn turn(why: For) -> u8 {
+    match why {
         For::Out => 0,
         For::Main => 1,
         For::Door | For::Guarded => 2,
@@ -299,12 +347,18 @@ fn held<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// How often the watch over the job looks.
 const LOOK: Duration = Duration::from_millis(200);
+/// How long a job gets after SIGTERM before SIGKILL ends its process group.
+const KILL_AFTER: Duration = Duration::from_millis(10_000);
 /// The longest word a caller may say.
 const WORD: u64 = 256;
 
 impl Far {
     /// Starts the rooms and does not wait for them.
     pub fn open(conf: Conf, project: project::Now, git: Arc<Merger>, others: Others) -> Result<Arc<Self>, Fault> {
+        Self::open_with(conf, project, git, others, KILL_AFTER)
+    }
+
+    fn open_with(conf: Conf, project: project::Now, git: Arc<Merger>, others: Others, kill_after: Duration) -> Result<Arc<Self>, Fault> {
         let Others { run: jobs, time, over, log, tell, stands } = others;
         if let Some(f) = conf.follow.filter(|f| f.lowest == 0 || f.lowest > f.highest || f.cores.is_nan() || f.cores <= 0.0) {
             return Err(Fault(format!("rooms.follow needs 1 <= lowest <= highest and cores above 0: {f:?}")));
@@ -320,8 +374,11 @@ impl Far {
         let word: String = word.iter().map(|b| format!("{b:02x}")).collect();
         let shared = Arc::new(Shared { over, ..Shared::default() });
         let has = Arc::new(Mutex::new(git.head().map_err(Fault)?));
+        if conf.idle_ms.is_some() {
+            held(&shared.free).wanted_ms = time.now_ms(); // the job starts with the engine, asked or not
+        }
         {
-            let (shared, word, has) = (shared.clone(), word.clone(), has.clone());
+            let (shared, word, has, time, idle) = (shared.clone(), word.clone(), has.clone(), time.clone(), conf.idle_ms.is_some());
             std::thread::spawn(move || {
                 for call in door.incoming().map_while(Result::ok) {
                     if shared.over.load(Ordering::SeqCst) {
@@ -331,22 +388,42 @@ impl Far {
                     let site = |on: &str| held(&shared.free).boxes.entry(on.to_owned()).or_insert_with(|| Site { lines: Arc::default(), open: first, read_ms: 0 }).lines.clone();
                     if let Some(line) = greet(call, &word, &has, site) {
                         let mut free = held(&shared.free);
-                        free.lines.push_back(line);
-                        shared.back.notify_all();
+                        if !free.shut {
+                            if idle {
+                                free.wanted_ms = time.now_ms();
+                            }
+                            free.lines.push_back(line);
+                            shared.back.notify_all();
+                        }
                     }
                 }
             });
         }
         {
-            let (shared, conf, git) = (shared.clone(), conf.clone(), git.clone());
+            let (shared, conf, git, time) = (shared.clone(), conf.clone(), git.clone(), time.clone());
             std::thread::spawn(move || {
                 while !shared.over.load(Ordering::SeqCst) {
+                    {
+                        let mut free = held(&shared.free);
+                        if free.idle(&conf, &*time) {
+                            drop(free);
+                            std::thread::sleep(LOOK);
+                            continue;
+                        }
+                        if conf.idle_ms.is_some() {
+                            free.wanted_ms = time.now_ms();
+                        }
+                        free.shut = false;
+                    }
                     // A head that can not be asked now leaves the one before: the rooms get what they lack with each question.
                     let head = git.head().unwrap_or_else(|_| held(&has).clone());
                     *held(&has) = head.clone();
                     let fill = |a: &String| a.replace("{port}", &port.to_string()).replace("{word}", &word).replace("{commit}", head.as_str());
-                    if let Err(e) = keep(&conf, conf.start.iter().map(fill), &shared) {
-                        eprintln!("the rooms' job did not start: {e}");
+                    match keep(&conf, conf.start.iter().map(fill), &shared, &*time, kill_after) {
+                        // Ended for want of work: who asks next does not wait out `again_ms`.
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(e) => eprintln!("the rooms' job did not start: {e}"),
                     }
                     let until = Instant::now() + Duration::from_millis(conf.again_ms);
                     while Instant::now() < until && !shared.over.load(Ordering::SeqCst) {
@@ -383,9 +460,13 @@ impl Far {
             let Some(until_ms) = until_ms else {
                 break None;
             };
-            let left = until_ms.saturating_sub(self.time.now_ms());
+            let now = self.time.now_ms();
+            let left = until_ms.saturating_sub(now);
             if left == 0 {
                 break None;
+            }
+            if self.conf.idle_ms.is_some() {
+                free.wanted_ms = now;
             }
             free = self.shared.back.wait_timeout(free, Duration::from_millis(left).min(LOOK)).unwrap_or_else(PoisonError::into_inner).0;
         };
@@ -397,19 +478,21 @@ impl Far {
 
     /// Asks one room, once; what it says comes by `tell`. The other end of its line, to end the wait for it, since when it is
     /// asked, and its box.
-    fn ask(&self, place: &Place, checks: Vec<Vec<String>>, asks: &[&Ask], not_on: &BTreeSet<String>, mode: &Mode, tell: Sender<Heard>) -> Said<(TcpStream, u64, String)> {
+    fn ask(&self, place: &Place, checks: Vec<Vec<String>>, asks: &[&Ask], not_on: &BTreeSet<String>, mode: &mut Mode, tell: Sender<Heard>) -> Said<(TcpStream, u64, String)> {
+        let kept = mode.kept.take();
         let stop = mode.stop.as_deref();
         let from_ms = self.time.now_ms();
         let wall_ms = asks.iter().map(|ask| ask.wall_ms).max().unwrap_or(0);
         let free_ms = self.conf.free_ms.min(wall_ms);
-        let turn = if is_second(asks, not_on) { 0 } else { asks.iter().map(|ask| turn(ask)).min().unwrap_or(0) };
+        let turn = if is_second(asks, not_on) { 0 } else { asks.iter().map(|ask| turn(ask.why)).min().unwrap_or(0) };
         if mode.track_now && mode.wait_room {
             held(&self.now).insert(place.commit.clone(), "waits for a box".into());
         }
         let until_ms = mode.wait_room.then(|| from_ms.saturating_add(free_ms));
-        let mut line = self.line(until_ms, turn, not_on, stop).ok_or_else(|| {
-            if mode.wait_room { format!("no room was free in {free_ms} ms") } else { "no room was free at once".into() }
-        })?;
+        let mut line = match kept {
+            Some(kept) => kept.line()?,
+            None => self.line(until_ms, turn, not_on, stop).ok_or_else(|| if mode.wait_room { none_free(free_ms) } else { "no room was free at once".into() })?,
+        };
         if self.stopped(stop) {
             self.back(line);
             return Err("the rooms are ending".into());
@@ -446,7 +529,7 @@ impl Far {
         let not_on = BTreeSet::from([on.to_owned()]);
         let stop = Arc::new(AtomicBool::new(false));
         let (far, asked, boxes, checks, off) = (Arc::clone(self), ask.clone(), not_on.clone(), checks.to_vec(), Arc::clone(&stop));
-        let mode = Mode { wait_room: false, track_now: false, early: false, stop: Some(off) };
+        let mode = Mode { wait_room: false, track_now: false, early: false, stop: Some(off), kept: None };
         let said = std::thread::spawn(move || far.either(&asked.place, &[&asked], checks, &boxes, mode));
         if let Some(old) = held(&self.second).replace(Second { ask: ask.clone(), not_on, stop: Arc::clone(&stop), said }) {
             old.stop.store(true, Ordering::SeqCst);
@@ -500,7 +583,12 @@ impl Far {
     }
 
     fn back(&self, line: Line) {
-        held(&self.shared.free).lines.push_back(line);
+        let mut free = held(&self.shared.free);
+        if self.conf.idle_ms.is_some() {
+            free.wanted_ms = self.time.now_ms();
+        }
+        free.lines.push_back(line);
+        drop(free);
         self.shared.back.notify_all();
     }
 
@@ -594,10 +682,10 @@ impl Far {
     }
 
     /// A room's answer, or that of the ordinary jobs.
-    fn either(self: &Arc<Self>, place: &Place, asks: &[&Ask], checks: Vec<Vec<String>>, boxes: &BTreeSet<String>, mode: Mode) -> Vec<Proof> {
+    fn either(self: &Arc<Self>, place: &Place, asks: &[&Ask], checks: Vec<Vec<String>>, boxes: &BTreeSet<String>, mut mode: Mode) -> Vec<Proof> {
         let boxes = boxes.clone();
         let (tell, hear) = channel();
-        let (line, asked_ms, on) = match self.ask(place, checks.clone(), asks, &boxes, &mode, tell.clone()) {
+        let (line, asked_ms, on) = match self.ask(place, checks.clone(), asks, &boxes, &mut mode, tell.clone()) {
             Ok(asked) => asked,
             Err(_) if self.stopped(mode.stop.as_deref()) => return self.no_answer(place, asks, "the rooms are ending"),
             Err(why) => return self.run_jobs(place, asks, &why, &boxes, mode.track_now, mode.stop.as_ref()),
@@ -676,7 +764,7 @@ impl Far {
     }
 
     /// All checks of one place, side by side in one room.
-    fn together(self: &Arc<Self>, place: &Place, asks: &[(usize, &Ask)], not_on: &BTreeSet<String>, wait_room: bool) -> Vec<(usize, Proof)> {
+    fn together(self: &Arc<Self>, place: &Place, asks: &[(usize, &Ask)], not_on: &BTreeSet<String>, wait_room: bool, kept: Option<Kept>) -> Vec<(usize, Proof)> {
         let (mut all, mut known, mut checks) = (Vec::new(), Vec::new(), Vec::new());
         let project = (self.project)();
         for (n, ask) in asks {
@@ -691,11 +779,36 @@ impl Far {
         if !known.is_empty() {
             let (at, asks): (Vec<usize>, Vec<&Ask>) = known.into_iter().unzip();
             let boxes = self.boxes(not_on);
-            let mode = Mode { wait_room: wait_room && !is_second(&asks, &boxes), track_now: true, early: is_main(&asks) && not_on.is_empty(), stop: None };
+            let mode = Mode { wait_room: wait_room && !is_second(&asks, &boxes), track_now: true, early: is_main(&asks) && not_on.is_empty(), stop: None, kept };
             all.extend(at.into_iter().zip(self.seconded(&asks, &boxes).unwrap_or_else(|| self.either(place, &asks, checks, &boxes, mode))));
             held(&self.now).remove(&place.commit);
         }
         all
+    }
+
+    /// `kept` is for the type check, and what is asked beside it of the same place.
+    fn asks(self: &Arc<Self>, asks: &[Ask], not_on: &BTreeSet<String>, mut kept: Option<Kept>) -> Vec<Proof> {
+        // A lone secret scan (no type check beside it, e.g. a second look after main moved) takes a room only when one is free
+        // at once, else it goes to an ordinary job at once instead of waiting behind type checks. Scans asked beside a group's
+        // type check stay in the room, or one group would start an urgent job per change.
+        let wait_room = !matches!(asks, [ask] if ask.check == Check::Secrets);
+        let mut places: Vec<(&Place, Vec<(usize, &Ask)>)> = Vec::new();
+        for (n, ask) in asks.iter().enumerate() {
+            match places.iter_mut().find(|(p, _)| **p == ask.place) {
+                Some((_, all)) => all.push((n, ask)),
+                None => places.push((&ask.place, vec![(n, ask)])),
+            }
+        }
+        let types = places.iter().position(|(_, asks)| asks.iter().any(|(_, ask)| matches!(ask.check, Check::Types(_)))).unwrap_or(0);
+        let all: BTreeMap<usize, Proof> = std::thread::scope(|s| {
+            let mut jobs = Vec::new();
+            for (n, (place, asks)) in places.iter().enumerate() {
+                let kept = if n == types { kept.take() } else { None };
+                jobs.push(s.spawn(move || self.together(place, asks, not_on, wait_room, kept)));
+            }
+            jobs.into_iter().filter_map(|j| j.join().ok()).flatten().collect()
+        });
+        all.into_values().collect()
     }
 
     fn keep(&self, place: &Place, check: &Check, said: &str) -> (String, bool) {
@@ -719,6 +832,12 @@ impl Run for Arc<Far> {
         self.age(&mut rooms);
         Some(rooms.boxes.values().map(|site| site.lines().min(site.open)).sum()).filter(|n| *n > 0)
     }
+    fn room(&self, why: For, wall_ms: u64) -> Option<Box<dyn Room>> {
+        Run::at_once(self)?;
+        let free_ms = self.conf.free_ms.min(wall_ms);
+        let line = self.line(Some(self.time.now_ms().saturating_add(free_ms)), turn(why), &BTreeSet::new(), None);
+        Some(Box::new(Kept { far: self.clone(), line, free_ms }))
+    }
     /// Never while no room is there: the ordinary jobs hold up nobody.
     fn full(&self) -> bool {
         let there = self.at_once().is_some();
@@ -731,22 +850,7 @@ impl Run for Arc<Far> {
     }
     /// Neither in a room on such a box nor in a job there.
     fn run_but(&self, asks: &[Ask], not_on: &BTreeSet<String>) -> Vec<Proof> {
-        // A lone secret scan (no type check beside it, e.g. a second look after main moved) takes a room only when one is free
-        // at once, else it goes to an ordinary job at once instead of waiting behind type checks. Scans asked beside a group's
-        // type check stay in the room, or one group would start an urgent job per change.
-        let wait_room = !matches!(asks, [ask] if ask.check == Check::Secrets);
-        let mut places: Vec<(&Place, Vec<(usize, &Ask)>)> = Vec::new();
-        for (n, ask) in asks.iter().enumerate() {
-            match places.iter_mut().find(|(p, _)| **p == ask.place) {
-                Some((_, all)) => all.push((n, ask)),
-                None => places.push((&ask.place, vec![(n, ask)])),
-            }
-        }
-        let all: BTreeMap<usize, Proof> = std::thread::scope(|s| {
-            let jobs: Vec<_> = places.iter().map(|(place, asks)| s.spawn(move || self.together(place, asks, not_on, wait_room))).collect();
-            jobs.into_iter().filter_map(|j| j.join().ok()).flatten().collect()
-        });
-        all.into_values().collect()
+        self.asks(asks, not_on, None)
     }
 }
 
@@ -792,8 +896,8 @@ fn greet(call: TcpStream, word: &str, has: &Oid, open: impl FnOnce(&str) -> Arc<
     (ok && said.next().is_none()).then(|| Line { on: on.to_owned(), say: call, hear, has: has.clone(), _open: open(on) })
 }
 
-/// Runs the job until it ends by itself or the rooms are not wanted any more.
-fn keep(conf: &Conf, mut argv: impl Iterator<Item = String>, shared: &Shared) -> std::io::Result<()> {
+/// Runs the job until it ends by itself or the rooms are not wanted any more. True: it was ended for want of work.
+fn keep(conf: &Conf, mut argv: impl Iterator<Item = String>, shared: &Shared, time: &dyn Time, kill_after: Duration) -> std::io::Result<bool> {
     let log = std::fs::OpenOptions::new().create(true).append(true).open(conf.dir.join("rooms.log"))?; // fail-open-allow: the error goes out
     let program = argv.next().unwrap_or_default();
     let mut job = Command::new(program);
@@ -801,13 +905,26 @@ fn keep(conf: &Conf, mut argv: impl Iterator<Item = String>, shared: &Shared) ->
     // Without us it would go on asking for a place.
     proc::configure_pdeathsig_term(&mut job);
     let mut child = job.spawn()?;
+    let mut idle = false;
+    let mut signaled: Option<Instant> = None;
     while child.try_wait()?.is_none() {
-        if shared.over.load(Ordering::SeqCst) {
-            proc::signal_group(i32::try_from(child.id()).unwrap_or(0), proc::SIGTERM);
+        if !idle {
+            let mut free = held(&shared.free);
+            if free.idle(conf, time) {
+                // Closed under the lock: nobody is given a line whose room is going.
+                idle = true;
+                free.shut = true;
+                free.lines.clear();
+            }
+        }
+        if idle || shared.over.load(Ordering::SeqCst) {
+            let first = *signaled.get_or_insert_with(Instant::now);
+            let sig = if first.elapsed() >= kill_after { proc::SIGKILL } else { proc::SIGTERM };
+            proc::signal_group(i32::try_from(child.id()).unwrap_or(0), sig);
         }
         std::thread::sleep(LOOK);
     }
-    Ok(())
+    Ok(idle)
 }
 
 #[cfg(test)]
@@ -889,7 +1006,7 @@ mod tests {
         let told: Arc<Mutex<Vec<String>>> = Arc::default();
         let tell = told.clone();
         let far = Arc::new(Far {
-            conf: Conf { start: Vec::new(), dir: dir.clone(), runner: "rooms".into(), again_ms: 1, free_ms: FREE_MS, silent_ms: 2 * FREE_MS, follow: None },
+            conf: Conf { start: Vec::new(), dir: dir.clone(), runner: "rooms".into(), again_ms: 1, free_ms: FREE_MS, silent_ms: 2 * FREE_MS, follow: None, idle_ms: None },
             project: project::fixed(project),
             git: Arc::new(Merger::new(repo)),
             time: clock,
@@ -1233,6 +1350,153 @@ mod tests {
         });
         assert!(held(&toy.jobs.1).is_empty() && held(&toy.told).is_empty());
         assert_eq!(held(&toy.far.shared.free).lines.len(), 1);
+    }
+
+    /// Far::open_with with a custom shell command and the toy's clock.
+    fn with_job_script(toy: &Toy, idle_ms: Option<u64>, start: &str, kill_after: Duration) -> Arc<Far> {
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../scripts/land-room");
+        let mut conf = serde_json::json!({"start": ["sh", "-c", start, "rooms", "{port}", "{word}", toy.dir, script], "dir": toy.dir, "runner": "rooms", "again_ms": 100, "free_ms": FREE_MS, "silent_ms": FREE_MS});
+        if let Some(ms) = idle_ms {
+            conf["idle_ms"] = ms.into();
+        }
+        let project = crate::kinds::Project { secrets: vec!["true".into()], types: vec!["true".into()], ..(*(toy.far.project)()).clone() };
+        let others = Others { run: toy.jobs.clone(), time: toy.jobs.0.clone(), over: Arc::default(), log: Arc::new(Rows::open(&toy.dir.join("log")).unwrap()), tell: Box::new(|_| {}), stands: Box::new(|| false) };
+        let far = Far::open_with(serde_json::from_value(conf).unwrap(), project::fixed(project), toy.far.git.clone(), others, kill_after).unwrap();
+        crate::testwait::until("the room has called", || far.at_once() == Some(1));
+        far
+    }
+
+    /// Far::open with scripts/land-room as its job and the toy's clock; a line in `starts` each time it is started.
+    fn with_job(toy: &Toy, idle_ms: Option<u64>) -> Arc<Far> {
+        let start = r#"cd "$3" && echo up >>starts && FAB_CACHE_HOME="$3/cache" exec python3 -I "$4" "$1" "$2" 1 1 one"#;
+        with_job_script(toy, idle_ms, start, KILL_AFTER)
+    }
+
+    /// Reaps any test child process groups left behind if a test fails before shutdown.
+    struct KillPids(PathBuf);
+    impl Drop for KillPids {
+        fn drop(&mut self) {
+            if let Ok(text) = std::fs::read_to_string(&self.0) {
+                for line in text.lines() {
+                    if let Ok(pid) = line.trim().parse::<i32>() {
+                        proc::signal_group(pid, proc::SIGKILL);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The checks were answered by a room, and so often the job was started.
+    fn by_a_room(toy: &Toy, far: &Arc<Far>, starts: usize) {
+        let said = far.run(&toy.asks());
+        assert!(said.len() == 2 && said.iter().all(|p| p.runner == "rooms:one" && p.answer == Answer::Passed), "{said:?}");
+        assert_eq!(std::fs::read_to_string(toy.dir.join("starts")).unwrap().lines().count(), starts);
+        far.shared.over.store(true, Ordering::SeqCst);
+    }
+
+    /// danger: stuck: a closed room that does not open again keeps every later check waiting and then on a cold job
+    #[test]
+    fn an_idle_job_of_rooms_ends_and_the_next_check_that_waits_starts_it_again() {
+        let toy = toy("idle", 0);
+        let far = with_job(&toy, Some(FREE_MS));
+        toy.jobs.0 .0.fetch_add(FREE_MS, Ordering::SeqCst);
+        crate::testwait::until("the idle job's room is gone", || far.at_once().is_none());
+        by_a_room(&toy, &far, 2);
+    }
+
+    #[test]
+    fn with_no_idle_ms_the_job_of_rooms_stays() {
+        let toy = toy("stays", 0);
+        let far = with_job(&toy, None);
+        toy.jobs.0 .0.fetch_add(1000 * FREE_MS, Ordering::SeqCst);
+        by_a_room(&toy, &far, 1);
+    }
+
+    /// danger: stuck: a slow reopen after idle gets immediately re-killed before a room connects so later checks fall back to cold jobs
+    #[test]
+    fn reopened_job_gets_fresh_idle_window_after_slow_reopen() {
+        let toy = toy("slow_reopen", 0);
+        let _kill = KillPids(toy.dir.join("pids"));
+        let start = r#"cd "$3"
+echo $$ >> pids
+echo up >> starts
+n=$(wc -l < starts)
+if [ "$n" -eq 1 ]; then
+    FAB_CACHE_HOME="$3/cache" python3 -I "$4" "$1" "$2" 1 1 one &
+    p=$!
+    trap 'trap "" TERM' TERM
+    wait "$p"
+    while [ ! -f allow_exit1 ]; do sleep 0.02; done
+    wait "$p"
+    exit 0
+fi
+: > reopened
+while [ ! -f allow_connect ]; do sleep 0.02; done
+FAB_CACHE_HOME="$3/cache" exec python3 -I "$4" "$1" "$2" 1 1 one"#;
+        let far = with_job_script(&toy, Some(FREE_MS), start, KILL_AFTER);
+        toy.jobs.0 .0.fetch_add(FREE_MS, Ordering::SeqCst);
+        crate::testwait::until("the idle job's room is gone", || far.at_once().is_none());
+        let wanted0 = held(&far.shared.free).wanted_ms;
+        // Box-excluded, stopped, and zero-time checks must not wake the idle job.
+        let excluded = far.run_but(&toy.asks(), &BTreeSet::from(["one".into()]));
+        assert!(excluded.iter().all(|p| p.runner == "a job"), "{excluded:?}");
+        assert!(far.line(Some(2 * FREE_MS), 0, &BTreeSet::new(), Some(&AtomicBool::new(true))).is_none());
+        assert!(far.line(Some(FREE_MS), 0, &BTreeSet::new(), None).is_none());
+        assert_eq!(held(&far.shared.free).wanted_ms, wanted0, "non-waiting checks must not refresh wanted_ms");
+        let asks = toy.asks();
+        let said1 = std::thread::scope(|s| {
+            let first = s.spawn(|| far.run(&asks));
+            crate::testwait::until("waiting check enters line", || held(&far.shared.free).wait.len() == 1);
+            // Half the idle window elapses while the old job finishes exiting, then the reopened job starts.
+            toy.jobs.0 .0.fetch_add(FREE_MS / 2, Ordering::SeqCst);
+            std::fs::write(toy.dir.join("allow_exit1"), b"").unwrap();
+            crate::testwait::until("reopened job started", || toy.dir.join("reopened").exists());
+            // The waiting check hits free_ms and falls back to ordinary jobs before the reopened room connects.
+            toy.jobs.0 .0.fetch_add(FREE_MS / 2, Ordering::SeqCst);
+            first.join().unwrap()
+        });
+        assert!(said1.iter().all(|p| p.runner == "a job"), "{said1:?}");
+        let (shut, idle_now) = {
+            let free = held(&far.shared.free);
+            (free.shut, free.idle(&far.conf, &*far.time))
+        };
+        assert!(!shut && !idle_now, "reopened job was re-killed before its room connected");
+        std::fs::write(toy.dir.join("allow_connect"), b"").unwrap();
+        crate::testwait::until("reopened room connected", || far.at_once() == Some(1));
+        // Another half idle window elapses after connect (a full idle_ms since spawn): greet() refresh keeps it alive.
+        toy.jobs.0 .0.fetch_add(FREE_MS / 2, Ordering::SeqCst);
+        assert!(!held(&far.shared.free).idle(&far.conf, &*far.time), "reopened room lost its fresh idle window after connect");
+        by_a_room(&toy, &far, 2);
+    }
+
+    /// danger: stuck: a room job that ignores SIGTERM during idle shutdown must be escalated to SIGKILL so rooms can reopen
+    #[test]
+    fn idle_job_ignoring_sigterm_is_killed_and_reopens() {
+        let toy = toy("sigterm_ignored", 0);
+        let _kill = KillPids(toy.dir.join("pids"));
+        let start = r#"trap '' TERM
+cd "$3" && echo $$ >> pids && echo up >> starts && FAB_CACHE_HOME="$3/cache" exec python3 -I "$4" "$1" "$2" 1 1 one"#;
+        let far = with_job_script(&toy, Some(FREE_MS), start, Duration::from_millis(400));
+        toy.jobs.0 .0.fetch_add(FREE_MS, Ordering::SeqCst);
+        crate::testwait::until("the idle job's room is gone", || far.at_once().is_none());
+        let got = std::thread::scope(|s| {
+            let (tx, rx) = channel();
+            let asks = toy.asks();
+            let far_ref = &far;
+            s.spawn(move || {
+                let _ = tx.send(far_ref.run(&asks));
+            });
+            let got = rx.recv_timeout(PATIENCE);
+            if got.is_err() {
+                far.shared.over.store(true, Ordering::SeqCst);
+                far.shared.back.notify_all();
+            }
+            got
+        });
+        let said = got.expect("keep() stayed stuck on SIGTERM-ignoring job and never reopened");
+        far.shared.over.store(true, Ordering::SeqCst);
+        assert!(said.len() == 2 && said.iter().all(|p| p.runner == "rooms:one" && p.answer == Answer::Passed), "{said:?}");
+        assert_eq!(std::fs::read_to_string(toy.dir.join("starts")).unwrap().lines().count(), 2);
     }
 
     #[test]

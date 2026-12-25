@@ -5,10 +5,25 @@ use std::collections::BTreeMap;
 /// The permission flag and the setting that gives its value (`PERMISSION_FLAG`, `PERMISSION_KEY`).
 pub const PERMISSION_FLAG: &str = "--permission-mode";
 pub const PERMISSION_KEY: &str = "seat.launch_permission_mode";
+/// The effort launch flag (`claude --effort <level>`): sets the session's initial effort level without writing
+/// `settings.json` and without blocking interactive `/effort` (unlike `CLAUDE_CODE_EFFORT_LEVEL`).
+pub const EFFORT_FLAG: &str = "--effort";
 pub const OPTOUT_KEY: &str = "seat.model_optouts";
 pub const NAME_FLAGS: [&str; 2] = ["--name", "-n"];
 /// The adopted words a resume contradicts (`CONTINUE_WORDS`).
 pub const CONTINUE_WORDS: [&str; 2] = ["--continue", "-c"];
+
+/// The effort level `words` carry (`--effort LEVEL` or `--effort=LEVEL`), or None.
+pub fn effort_word(words: &[String]) -> Option<&str> {
+    let eq = format!("{EFFORT_FLAG}=");
+    words.iter().enumerate().find_map(|(at, word)| {
+        if word == EFFORT_FLAG {
+            words.get(at + 1).map(String::as_str).filter(|v| !v.is_empty() && !v.starts_with('-'))
+        } else {
+            word.strip_prefix(eq.as_str()).filter(|v| !v.is_empty())
+        }
+    })
+}
 
 /// The name `words` give their session (empty when the flag carries none), or None.
 pub fn named(words: &[String]) -> Option<&str> {
@@ -27,6 +42,11 @@ pub struct Args {
     pub permission: String,
     /// The model chosen by the caller / start_model / record / family chain (None when none applies).
     pub chosen: Option<String>,
+    /// The `--effort` level to pass (caller `--effort`, record `effort`, or `seats.role_traits` `effort` trait).
+    pub effort: Option<String>,
+    /// True when the caller explicitly passed `--effort`: replaces an adopted `--effort` in `launch_args`.
+    /// False keeps any `--effort` already carried by `adopted` or `extra`.
+    pub replace_effort: bool,
     /// The name the session shows: the title the seat's pane carries. A line or a caller that names one keeps its own.
     pub name: String,
     /// The session to resume.
@@ -36,7 +56,7 @@ pub struct Args {
 }
 
 pub fn claude_args(args: Args) -> Vec<String> {
-    let Args { exe, adopted, permission, chosen, name, resume, extra } = args;
+    let Args { exe, adopted, permission, chosen, effort, replace_effort, name, resume, extra } = args;
     let mut adopted = adopted;
     let mut extra = extra;
     let mut literal: Vec<String> = Vec::new();
@@ -47,7 +67,7 @@ pub fn claude_args(args: Args) -> Vec<String> {
     if resume.is_some() {
         adopted.retain(|w| !CONTINUE_WORDS.contains(&w.as_str()));
     }
-    if adopted.last().is_some_and(|w| w == "--model") {
+    if adopted.last().is_some_and(|w| w == "--model" || w == EFFORT_FLAG) {
         adopted.pop();
     }
     let mut chosen = chosen;
@@ -61,6 +81,20 @@ pub fn claude_args(args: Args) -> Vec<String> {
             chosen = None;
         }
     }
+    let mut effort = effort;
+    if replace_effort {
+        if let Some(level) = &effort {
+            let eq = format!("{EFFORT_FLAG}=");
+            if adopted.len() > 1 && adopted[..adopted.len() - 1].contains(&EFFORT_FLAG.to_owned()) {
+                let at = adopted.iter().position(|w| w == EFFORT_FLAG).unwrap_or(0);
+                adopted[at + 1] = level.clone();
+                effort = None;
+            } else if let Some(at) = adopted.iter().position(|w| w.starts_with(eq.as_str())) {
+                adopted[at] = format!("{EFFORT_FLAG}={level}");
+                effort = None;
+            }
+        }
+    }
     let mut words: Vec<String> = std::iter::once(exe).chain(adopted.iter().cloned()).collect();
     let mut said: Vec<String> = adopted.iter().cloned().chain(extra.iter().cloned()).collect();
     if !said.iter().any(|w| w == PERMISSION_FLAG || w == "--dangerously-skip-permissions") {
@@ -69,6 +103,12 @@ pub fn claude_args(args: Args) -> Vec<String> {
     if let Some(model) = chosen {
         if !said.contains(&"--model".to_owned()) {
             words.extend(["--model".to_owned(), model]);
+        }
+    }
+    if let Some(level) = effort {
+        let eq = format!("{EFFORT_FLAG}=");
+        if !said.iter().any(|w| w == EFFORT_FLAG || w.starts_with(eq.as_str())) {
+            words.extend([EFFORT_FLAG.to_owned(), level]);
         }
     }
     if named(&said).is_none() {
@@ -150,7 +190,15 @@ pub fn start_model(
     }
     let start = settings.setting("seat.start_model").text()?;
     let start = start.trim();
-    (!start.is_empty()).then(|| same_tier_variant(settings, text("model"), start))
+    if start.is_empty() {
+        return None;
+    }
+    // The setting may name a tier (`opus`): the one list `seat.model_tier_models` gives its current exact id, so a
+    // shipped word follows the tier mapping instead of freezing one model id.
+    let tier_models = crate::recipe::words_from(settings, super::model::TIER_MODELS_KEY, false).unwrap_or_default();
+    let suffix = settings.setting(crate::recipe::MODEL_WINDOW_SUFFIX_KEY).text().unwrap_or_default();
+    let start = super::model::tier_model_id(&tier_models, &suffix, start);
+    Some(same_tier_variant(settings, text("model"), &start))
 }
 
 /// `start` with the recorded model's window suffix when both are one tier: the suffix is a 1M window against the

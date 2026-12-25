@@ -4,7 +4,7 @@
 //! `Time`, the log and the repository under `Enter` are other ones there.
 
 use crate::clocks::Mark;
-use crate::kinds::{Answer, Because, Change, ChangeId, Check, Entered, Fault, Landed, Oid, Place, Proof, TestId, Touched};
+use crate::kinds::{Answer, Because, Change, ChangeId, Check, Danger, Entered, Fault, Landed, Oid, Place, Proof, Request, TestId, Touched};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::AtomicBool;
 
@@ -42,6 +42,12 @@ pub struct Ask {
     pub wall_ms: u64,
 }
 
+/// A place for one question, kept for whoever asks it. When it is dropped unasked, the next that waits has it.
+pub trait Room: Send {
+    /// As [Run::run]; the type check among these is asked here.
+    fn run(self: Box<Self>, asks: &[Ask]) -> Vec<Proof>;
+}
+
 /// Runs checks side by side and answers one proof per ask, in the order asked. The only door to fab. Owner: C.
 pub trait Run: Send + Sync {
     fn run(&self, asks: &[Ask]) -> Vec<Proof>;
@@ -77,6 +83,12 @@ pub trait Run: Send + Sync {
     fn at_once(&self) -> Option<usize> {
         None
     }
+    /// Waits for a warm place, before it is settled what is asked there, as long and in the same order as a question for `why`
+    /// would. When none came in time the question goes on from here as that one would. None, and at once: nobody waits for a
+    /// place here, and `run` is asked as ever.
+    fn room(&self, _why: For, _wall_ms: u64) -> Option<Box<dyn Room>> {
+        None
+    }
     /// Every warm place is taken, or somebody waits for one: one more question holds up another.
     fn full(&self) -> bool {
         false
@@ -95,6 +107,12 @@ pub trait Enter: Send + Sync {
     /// project wants them. A fault names the next step. An `Enter` around another one passes this on.
     fn worded(&self, change: &Change) -> Result<Change, Fault> {
         Ok(change.clone())
+    }
+    /// When this change already stands refused only for want of a reader, judges it anew against main and the log as they
+    /// stand now. `Some(dangers)`: still refused for those very dangers, so no second refusal need be written. `None`: it may
+    /// proceed (or fails for another reason) and goes through `enter` as usual. An `Enter` around another one passes this on.
+    fn still_unread(&self, _change: &Change) -> Result<Option<BTreeSet<Danger>>, Fault> {
+        Ok(None)
     }
     /// Takes one landed change out of main as a new commit. A conflict with later changes is a `Refusal::Conflict` naming them.
     fn undo(&self, change: &ChangeId, because: &Because) -> Result<Entered, Fault>;
@@ -120,6 +138,61 @@ pub trait Enter: Send + Sync {
     fn waiting(&self) -> usize {
         0
     }
+}
+
+/// Where a pull request stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stands {
+    Open,
+    Closed,
+    /// As this commit.
+    Merged(Oid),
+}
+
+/// A pull request as its forge has it now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pull {
+    pub number: u64,
+    pub stands: Stands,
+    pub draft: bool,
+    /// Its commits are in another repository.
+    pub fork: bool,
+    pub base: String,
+    pub branch: String,
+    pub head: Oid,
+    pub title: String,
+    pub body: String,
+    /// The login that opened it, as the forge names it in a commit.
+    pub author: String,
+}
+
+impl Pull {
+    /// Why it does not land, whoever asks. One that is merged is no such case.
+    pub fn unfit(&self, trunk: &str) -> Option<String> {
+        let why = if self.fork {
+            "comes from another repository, and the checks here would run its code on our machines. Next: somebody of the project pushes it as a branch of this one and opens a request from there".into()
+        } else if self.base != trunk {
+            format!("goes to {} and not to {trunk}, and only what goes to {trunk} lands here. Next: change its base, or merge it there by hand", self.base)
+        } else if self.stands == Stands::Closed {
+            "is closed. Next: open it again".into()
+        } else if self.draft {
+            "is a draft. Next: mark it ready".into()
+        } else {
+            return None;
+        };
+        Some(format!("{}{} {why}", crate::words::REQUEST, self.number))
+    }
+}
+
+/// The forge that a project's pull requests are on.
+pub trait Forge: Send + Sync {
+    fn pull(&self, number: u64) -> Result<Pull, Fault>;
+    /// The commit of the request's base that it is held against — the asker's `base`. `pull` does not carry it: gh 2.46's
+    /// `pr view --json` has no `baseRefOid`, so a forge that cannot say it in the same answer reads it only where it is asked.
+    fn onto(&self, number: u64) -> Result<Oid, Fault>;
+    /// Its own squash merge of exactly this head, with these words, and what it says to that. Neither an answer nor a fault says whether
+    /// it was merged: only [Self::pull] does.
+    fn merge(&self, request: &Request, head: &Oid, title: &str, body: &str) -> Result<String, Fault>;
 }
 
 /// A change that lost its pass to main's moving too often: nobody else goes in until it is in or out, or its time is over.
@@ -300,6 +373,13 @@ pub trait Shop: Run {
     fn each(&self, asks: &[Ask], said: &(dyn Fn(Vec<Proof>) -> bool + Sync)) {
         said(self.run(asks));
     }
+    /// Lists and runs every test of a new head in parts side by side when the project sets `tests_parts`.
+    /// None: the project has no parts list (caller uses `list`, then `each`).
+    /// Some(Ok(listed)): every part printed its whole-listing line; `listed` is their union and `said` heard answers as they came.
+    /// Some(Err(why)): a part ended before its whole-listing line; no listing stands and the caller goes the old way (`list`, then `each`).
+    fn round_parts(&self, _place: &Place, _wall_ms: u64, _said: &(dyn Fn(Vec<Proof>) -> bool + Sync)) -> Option<Result<Vec<Listed>, Fault>> {
+        None
+    }
 }
 
 /// One test of a head.
@@ -356,6 +436,9 @@ impl<T: Run + ?Sized> Run for &T {
     fn at_once(&self) -> Option<usize> {
         (**self).at_once()
     }
+    fn room(&self, why: For, wall_ms: u64) -> Option<Box<dyn Room>> {
+        (**self).room(why, wall_ms)
+    }
     fn full(&self) -> bool {
         (**self).full()
     }
@@ -379,6 +462,9 @@ impl<T: Shop + ?Sized> Shop for &T {
     }
     fn each(&self, asks: &[Ask], said: &(dyn Fn(Vec<Proof>) -> bool + Sync)) {
         (**self).each(asks, said);
+    }
+    fn round_parts(&self, place: &Place, wall_ms: u64, said: &(dyn Fn(Vec<Proof>) -> bool + Sync)) -> Option<Result<Vec<Listed>, Fault>> {
+        (**self).round_parts(place, wall_ms, said)
     }
 }
 

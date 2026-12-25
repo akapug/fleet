@@ -264,15 +264,7 @@ pub(crate) fn read(
         .unwrap_or_default();
     let ships = ship_modes(&settings_map, now);
 
-    // The live leases on lane rooms, from the custody book `fab work list` and `fleet chat claims` read.
-    let claims = fleetd_infra::claimsbook::path(&global).ok().and_then(|book| read_json_document(&book, limit).ok()).and_then(|(v, _)| v.as_object().cloned());
-    let live_grants: Vec<String> = claims.as_ref().map(|m| {
-        m.iter()
-            .filter(|(k, _)| k.as_str() != "_fence")
-            .filter(|(_, v)| fleetd_infra::claimsbook::live(v, now))
-            .map(|(k, _)| k.clone())
-            .collect()
-    }).unwrap_or_default();
+    let claims = crate::estate_readers::active_lane_claims(store, now);
 
     let Some(doc) = base.facts.get_mut("document").and_then(Value::as_object_mut) else { return base };
     let rows_key = if doc.get("rows").is_some_and(Value::is_array) { "rows" }
@@ -299,14 +291,11 @@ pub(crate) fn read(
                 row.insert("work".into(), Value::Object(c.iter().map(|(k, n)| (k.clone(), json!(n))).collect()));
             }
         }
-        if !row.contains_key("lanes") && path.starts_with('/') {
-            let wt = global_lanes_dir(&path);
-            if let Ok(dir) = fs::read_dir(&wt) {
-                let total = dir.flatten().filter(|e| e.path().join(".git").exists()).count() as u64;
-                let token = Path::new(&path).file_name().and_then(|n| n.to_str()).unwrap_or("");
-                let prefix = format!("worktree:{token}:");
-                let held = live_grants.iter().filter(|k| k.starts_with(&prefix)).count() as u64;
-                row.insert("lanes".into(), json!({"total": total, "held": held}));
+        if !row.contains_key("lanes") {
+            // The rooms the Lanes page lists, so both say one number.
+            if let (Some(rooms), _) = crate::estate_readers::read_project_lanes(&path, None, None, &claims) {
+                let held = rooms.iter().filter(|room| room["held"] == true).count();
+                row.insert("lanes".into(), json!({"total": rooms.len(), "held": held}));
             }
         }
         if !row.contains_key("land") && !row.contains_key("land_problem") {
@@ -351,9 +340,4 @@ pub(crate) fn read(
         root.insert("read_at".into(), json!(now));
     }
     base
-}
-
-/// The lane rooms directory `fab work list` walks: `<checkout>-wt`.
-fn global_lanes_dir(path: &str) -> String {
-    format!("{}-wt", path.trim_end_matches('/'))
 }

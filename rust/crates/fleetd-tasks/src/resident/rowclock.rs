@@ -477,8 +477,15 @@ pub enum Began {
 pub fn started(root: &Path, bound: Option<&Path>, row: &Map<String, Value>, cutoff: Option<f64>) -> Result<Began, String> {
     let id = s(row, "id");
     if !id.is_empty() {
-        let standing = crate::custody::standing_lanes_at(root, crate::clock::now())?;
-        if let Some(live) = standing.get(id) {
+        let rows = crate::custody::read_grants_raw(root)?;
+        let now = crate::clock::now();
+        let mut cache = super::lanefill::StandingLaneCache::default();
+        let mut live = super::lanefill::blocking_lanes_for_row(root, &rows, now, id, None, &mut cache);
+        let owner = s(row, "owner");
+        if live.is_empty() && !owner.is_empty() {
+            live = super::lanefill::blocking_lanes_for_row(root, &rows, now, id, Some(owner), &mut cache);
+        }
+        if !live.is_empty() {
             let noun = if live.len() == 1 { "lane" } else { "lanes" };
             let named: Vec<String> = live.iter().map(|(lane, holder)| {
                 if holder.is_empty() { lane.clone() } else { format!("{lane} ({holder})") }
@@ -492,7 +499,10 @@ pub fn started(root: &Path, bound: Option<&Path>, row: &Map<String, Value>, cuto
         }
     }
     let settings = values(root);
-    let project = [s(row, "project"), s(row, "about")].into_iter().find(|p| !p.is_empty()).ok_or("the row names no project")?;
+    let owners = fleetd_seats::record::record_read(root, s(row, "owner")).ok().flatten()
+        .and_then(|r| r.get("project").and_then(Value::as_str).map(str::to_owned));
+    let project = [s(row, "project"), s(row, "about"), owners.as_deref().unwrap_or("")].into_iter().find(|p| !p.is_empty())
+        .ok_or("the row names no project")?;
     let fab_home = settings.get("tasks.fab_home").and_then(Value::as_str).unwrap_or("");
     let key = crate::custodyserve::project_key(root, Some(project)).unwrap_or_else(|| project.to_owned());
     let mut repos: Vec<PathBuf> = crate::commitproof::project_checkouts(root, &key, fab_home).into_iter().filter(|r| crate::vcs::common_of(r).is_some()).collect();

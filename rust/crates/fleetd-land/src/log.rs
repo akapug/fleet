@@ -668,6 +668,8 @@ struct WireLanded {
     waited: Vec<Waited>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     undoes: Option<ChangeId>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unread: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1072,6 +1074,7 @@ pub(crate) fn whole(line: &[u8], catalog: &Catalog, strange: &mut dyn FnMut(&str
                 asked_at_ms: w.asked_at_ms,
                 waited: w.waited,
                 undoes: w.undoes,
+                unread: w.unread,
             }))
         } else if let Some(w) = decoded.event.listed {
             let reads = w.reads.into_iter().map(|(r, d)| Ok((catalog.decode_ref(r)?, d))).collect::<Result<Vec<_>, String>>()?;
@@ -1478,6 +1481,7 @@ fn lines(n: usize, rows: &[Entry], catalog: &mut Catalog, compact_write: bool) -
                     asked_at_ms: l.asked_at_ms,
                     waited: l.waited.clone(),
                     undoes: l.undoes.clone(),
+                    unread: l.unread,
                 });
                 serde_json::to_writer(&mut lines, &Row { seq, at_ms: e.at_ms, event: wire }).map_err(|e| Fault(e.to_string()))?;
             }
@@ -1787,7 +1791,7 @@ mod tests {
         };
         for n in 1..=8 {
             let at_ms = n * 3 * HOUR;
-            let landed = Landed { change: ChangeId(format!("c{n}")), author: "a".into(), place: place(n), touched: Touched::default(), chosen: vec![], asked_at_ms: at_ms, waited: vec![], undoes: None };
+            let landed = Landed { change: ChangeId(format!("c{n}")), author: "a".into(), place: place(n), touched: Touched::default(), chosen: vec![], asked_at_ms: at_ms, waited: vec![], undoes: None, unread: false };
             let reads = |t: u64| Some(format!("{:064x}", if t.is_multiple_of(2) { n } else { 1 }));
             both(at_ms, vec![Event::Landed(landed), Event::Listed { place: place(n), reads: (0..TESTS).filter(|t| n == 1 || t.is_multiple_of(2)).map(|t| (test(t), reads(t))).collect(), guards: vec![], gone: vec![] }]);
             // Two are red: one from the second head to the third, one since the seventh. A tenth is asked at the first head only.
@@ -1935,9 +1939,9 @@ mod tests {
             .append_all(
                 100,
                 vec![
-                    Event::Landed(Landed { change: ChangeId("c1".into()), author: "alice".into(), place: p1.clone(), touched: Touched::default(), chosen: vec![], asked_at_ms: 100, waited: vec![], undoes: None }),
+                    Event::Landed(Landed { change: ChangeId("c1".into()), author: "alice".into(), place: p1.clone(), touched: Touched::default(), chosen: vec![], asked_at_ms: 100, waited: vec![], undoes: None, unread: false }),
                     Event::Listed { place: p1.clone(), reads: vec![(t1.clone(), Some("d1".into())), (t2.clone(), Some("d2".into())), (t3.clone(), Some("d3".into()))], guards: vec![], gone: vec![] },
-                    Event::Landed(Landed { change: ChangeId("c2".into()), author: "bob".into(), place: p2.clone(), touched: touched_other.clone(), chosen: vec![t2.clone(), t1.clone()], asked_at_ms: 100, waited: vec![], undoes: None }),
+                    Event::Landed(Landed { change: ChangeId("c2".into()), author: "bob".into(), place: p2.clone(), touched: touched_other.clone(), chosen: vec![t2.clone(), t1.clone()], asked_at_ms: 100, waited: vec![], undoes: None, unread: false }),
                     Event::Line(Line::Listed { commit: p2.commit.clone(), reads: vec![(t1.clone(), Some("d1".into()))], guards: vec![], gone: vec![] }),
                     test_proof(&t1, &p2, Answer::Passed, "d1", "box-a", "j1", 100),
                     test_proof(&t2, &p2, Answer::Passed, "d2", "box-a", "j1", 100),
@@ -1980,7 +1984,7 @@ mod tests {
             .append_all(
                 200,
                 vec![
-                    Event::Landed(Landed { change: ChangeId("c3".into()), author: "carol".into(), place: p3.clone(), touched: Touched::default(), chosen: vec![t3.clone(), t1.clone()], asked_at_ms: 200, waited: vec![], undoes: None }),
+                    Event::Landed(Landed { change: ChangeId("c3".into()), author: "carol".into(), place: p3.clone(), touched: Touched::default(), chosen: vec![t3.clone(), t1.clone()], asked_at_ms: 200, waited: vec![], undoes: None, unread: false }),
                     test_proof(&t1, &p3, Answer::Passed, "d1", "box-b", "j2", 200),
                     test_proof(&t2, &p3, Answer::Passed, "d2", "box-b", "j2", 200),
                     test_proof(&t3, &p3, Answer::Passed, "d3", "box-b", "j2", 200),
@@ -2067,6 +2071,7 @@ mod tests {
             asked_at_ms: 100,
             waited: vec![],
             undoes: None,
+            unread: false,
         };
         let catalog_reads: Vec<(TestId, Option<String>)> = (0..1000).map(|t| (test(t), Some(digest(t, 1)))).collect();
         let listed1 = Event::Listed { place: h1.clone(), reads: catalog_reads.clone(), guards: vec![], gone: vec![] };
@@ -2106,7 +2111,7 @@ mod tests {
         let chosen: Vec<TestId> = (0..733).map(|i| test((i * 17 + 3) % 998)).collect();
         let land2 = Landed {
             change: ChangeId("lane/rung3d-bench-1223".into()),
-            author: "fleet-demozb".into(),
+            author: "fleet-demobc".into(),
             place: h2.clone(),
             touched: Touched {
                 paths: ["rust/crates/fleetd-land/src/log.rs".into()].into(),
@@ -2118,6 +2123,7 @@ mod tests {
             asked_at_ms: 200,
             waited: vec![],
             undoes: None,
+            unread: false,
         };
 
         let h2_events = vec![
@@ -2327,6 +2333,7 @@ mod tests {
                 asked_at_ms: 40,
                 waited: vec![],
                 undoes: None,
+                unread: false,
             }),
             Event::Answered(Proof {
                 check: Check::Test(t1.clone()),
@@ -2396,9 +2403,9 @@ mod tests {
         let compact_path = dir.join("compact.jsonl");
 
         let phase_a = vec![
-            Event::Landed(Landed { change: ChangeId("c1".into()), author: "alice".into(), place: p1.clone(), touched: Touched::default(), chosen: vec![], asked_at_ms: 100, waited: vec![], undoes: None }),
+            Event::Landed(Landed { change: ChangeId("c1".into()), author: "alice".into(), place: p1.clone(), touched: Touched::default(), chosen: vec![], asked_at_ms: 100, waited: vec![], undoes: None, unread: false }),
             Event::Listed { place: p1.clone(), reads: vec![(t1.clone(), Some("d1".into())), (t2.clone(), Some("d2".into())), (t3.clone(), Some("d3".into()))], guards: vec![], gone: vec![] },
-            Event::Landed(Landed { change: ChangeId("c2".into()), author: "bob".into(), place: p2.clone(), touched: Touched::default(), chosen: vec![t2.clone(), t1.clone()], asked_at_ms: 100, waited: vec![], undoes: None }),
+            Event::Landed(Landed { change: ChangeId("c2".into()), author: "bob".into(), place: p2.clone(), touched: Touched::default(), chosen: vec![t2.clone(), t1.clone()], asked_at_ms: 100, waited: vec![], undoes: None, unread: false }),
             Event::Line(Line::Listed { commit: p2.commit.clone(), reads: vec![(t1.clone(), Some("d1".into()))], guards: vec![], gone: vec![] }),
             test_proof(&t1, &p2, Answer::Passed, "d1", "box-a", "j1", 100),
             test_proof(&t2, &p2, Answer::Passed, "d2", "box-a", "j1", 100),
@@ -2420,7 +2427,7 @@ mod tests {
 
         // Append Phase B delta (uses catalog indices from Phase A + PassedBatch that clears t3's RED).
         let phase_b = vec![
-            Event::Landed(Landed { change: ChangeId("c3".into()), author: "carol".into(), place: p3.clone(), touched: Touched::default(), chosen: vec![t3.clone(), t1.clone()], asked_at_ms: 200, waited: vec![], undoes: None }),
+            Event::Landed(Landed { change: ChangeId("c3".into()), author: "carol".into(), place: p3.clone(), touched: Touched::default(), chosen: vec![t3.clone(), t1.clone()], asked_at_ms: 200, waited: vec![], undoes: None, unread: false }),
             test_proof(&t1, &p3, Answer::Passed, "d1", "box-a", "j2", 200),
             test_proof(&t2, &p3, Answer::Passed, "d2", "box-a", "j2", 200),
             test_proof(&t3, &p3, Answer::Passed, "d3", "box-a", "j2", 200),
@@ -2584,6 +2591,7 @@ mod tests {
                 asked_at_ms: head * 10_000,
                 waited: vec![],
                 undoes: None,
+                unread: false,
             });
             compact.append(head * 10_000, land.clone()).unwrap();
             legacy.append(head * 10_000, land).unwrap();
@@ -2664,6 +2672,7 @@ mod tests {
         let legacy_events: Vec<Event> = std::iter::once(Event::Landed(Landed {
             change: ChangeId("c1".into()), author: "a".into(), place: p1.clone(), touched: Touched::default(),
             chosen: vec![], asked_at_ms: HOUR, waited: vec![], undoes: None,
+        unread: false,
         }))
         .chain(std::iter::once(Event::Listed {
             place: p1.clone(),
@@ -2683,7 +2692,7 @@ mod tests {
         }
         let h2_events: Vec<Event> = std::iter::once(Event::Landed(Landed {
             change: ChangeId("c2".into()), author: "b".into(), place: p2.clone(), touched: Touched::default(),
-            chosen: tests[..20].to_vec(), asked_at_ms: 4 * HOUR, waited: vec![], undoes: None,
+            chosen: tests[..20].to_vec(), asked_at_ms: 4 * HOUR, waited: vec![], undoes: None, unread: false,
         }))
         .chain((0..120).map(|i| test_proof(&tests[i], &p2, if i == 5 { Answer::Failed } else { Answer::Passed }, &digests[i], "box", "j2", 4 * HOUR)))
         .collect();
@@ -2692,7 +2701,7 @@ mod tests {
 
         let h3_events: Vec<Event> = std::iter::once(Event::Landed(Landed {
             change: ChangeId("c3".into()), author: "c".into(), place: p3.clone(), touched: Touched::default(),
-            chosen: tests[..20].to_vec(), asked_at_ms: 8 * HOUR, waited: vec![], undoes: None,
+            chosen: tests[..20].to_vec(), asked_at_ms: 8 * HOUR, waited: vec![], undoes: None, unread: false,
         }))
         .chain((0..120).map(|i| test_proof(&tests[i], &p3, Answer::Passed, &digests[i], "box", "j3", 8 * HOUR)))
         .collect();

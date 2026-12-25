@@ -60,6 +60,17 @@ pub fn window_of(m: &Value, hours: f64) -> Option<&Value> {
     m["windows"].as_array()?.iter().find(|w| label_hours(&w["kind"]) == Some(hours))
 }
 
+/// The window an account's own pool is judged on when no member has the family's: the one the vendor names first (a free
+/// plan's 30 days), when every member names the same. A shared pool sums one window only.
+pub fn named_window(scope: &str, members: &[Value], family_h: f64) -> Option<f64> {
+    if scope == SHARED || members.iter().any(|m| window_of(m, family_h).is_some()) {
+        return None;
+    }
+    let mut named = members.iter().map(|m| label_hours(&m["windows"][0]["kind"]));
+    let first = named.next()??;
+    named.all(|h| h == Some(first)).then_some(first)
+}
+
 fn state(m: &Value) -> &str {
     m["effective_plan"]["state"].as_str().unwrap_or_default()
 }
@@ -812,6 +823,13 @@ pub fn pool_pace(cfg: &Cfg, a: PoolArgs, members: &[Value], now: f64) -> Value {
             continue;
         };
         let mut w = w0;
+        if hours != cfg.window_h(a.family) && n(&w["used_pct"]).is_none() && m.get("pace_hours").is_none() {
+            let why = w["why"].as_str().filter(|s| !s.is_empty()).unwrap_or("the vendor's window carries no value");
+            unread.push(json!({"label": m["label"], "why": format!("not read: {why}")}));
+            rows.push((m.clone(), w));
+            resolved.push(m);
+            continue;
+        }
         if w["aged"] == true {
             let carried = seen_map.get(&key(&m)).cloned().unwrap_or(Value::Null);
             match assumed_member(cfg, &m, &w, now, &carried) {

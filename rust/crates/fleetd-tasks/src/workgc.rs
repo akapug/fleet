@@ -11,6 +11,8 @@
 mod cache;
 #[path = "workgc_names.rs"]
 mod names;
+#[path = "workgc_pins.rs"]
+mod pins;
 #[path = "workgc_units.rs"]
 mod units;
 
@@ -273,7 +275,12 @@ pub fn pass_in_step(state_root: &Path, repo: &Path, settings: &Settings, apply: 
             .map_err(|e| format!("systemd reference census UNKNOWN: {e}"))).as_ref().map_err(Clone::clone)?;
         for room in rooms.iter_mut().filter(|r| r.verdict.eligible() && holds.names(&r.path)) {
             room.verdict = Verdict::Keep;
-            room.why = "a systemd user unit or its launcher names this checkout".into();
+            let named = holds.named(&room.path);
+            room.why = if named.is_empty() {
+                "a systemd user unit or its launcher names this checkout".into()
+            } else {
+                format!("a systemd user unit ({}) names this checkout", named.join(", "))
+            };
         }
     }
     let eligible: Vec<&Room> = rooms.iter().filter(|r| r.verdict.eligible()).collect();
@@ -363,7 +370,7 @@ pub fn pass_in_step(state_root: &Path, repo: &Path, settings: &Settings, apply: 
             }
         }
     }
-    let (mut retired, mut sent, mut landed) = (json!(0), json!([]), json!({"rows": [], "unread": 0}));
+    let (mut pins_retired, mut retired, mut sent, mut landed) = (0, json!(0), json!([]), json!({"rows": [], "unread": 0}));
     // The names of landed lanes and the pushes are the whole repository's: a pass over one named room leaves them.
     if only.is_none() {
         let named = names::retire(state_root, repo, common.as_deref(), trunk.as_deref(), settings, &gc, &ended, now_s, apply);
@@ -372,6 +379,10 @@ pub fn pass_in_step(state_root: &Path, repo: &Path, settings: &Settings, apply: 
         let pushed = names::push_unpushed(repo, common.as_deref(), trunk.as_deref(), settings, &gc, now_s, &rooms, panes, apply);
         lines.extend(pushed.lines);
         refusals.extend(pushed.failed.into_iter().map(|why| json!({"path": format!("{} names", repo.display()), "reason": why})));
+        let kept_twice = pins::retire(state_root, repo, common.as_deref(), trunk.as_deref(), settings, &gc, apply);
+        lines.extend(kept_twice.lines);
+        refusals.extend(kept_twice.failed.into_iter().map(|why| json!({"path": format!("{} pins", repo.display()), "reason": why})));
+        pins_retired = kept_twice.retired;
         landed = standing_landed(repo, common.as_deref(), trunk.as_deref(), settings, &gc, now_s, &rooms, &stays, &collected);
         (retired, sent) = (json!(named.retired), json!(pushed.rows));
     }
@@ -404,7 +415,7 @@ pub fn pass_in_step(state_root: &Path, repo: &Path, settings: &Settings, apply: 
     let wall_s = (started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
     let mut got = json!({"lines": lines, "would": would, "collected": collected, "deferred": deferred, "pruned": 0,
         "rooms": rooms.len(), "reported": reported, "failed": failed, "refusals": refusals, "kept": kept, "judged_rooms": judged,
-        "names_retired": retired, "pushed": sent, "landed": landed,
+        "names_retired": retired, "pins_retired": pins_retired, "pushed": sent, "landed": landed,
         "git_calls": gc.calls.get(), "wall_s": wall_s});
     if let Some(m) = max_deferred {
         got["status_deferred_max_passes"] = json!(m);
@@ -430,7 +441,7 @@ pub fn pass_in_step(state_root: &Path, repo: &Path, settings: &Settings, apply: 
 fn occupants_keep(path: &Path) -> Result<(), String> {
     match crate::retire::occupants(path) {
         Ok(pids) if pids.is_empty() => Ok(()),
-        Ok(pids) => Err(format!("fresh safety check says KEEP: occupied: cwd of pid {}", pids.join(","))),
+        Ok(pids) => Err(format!("fresh safety check says KEEP: occupied: in use by pid {}", pids.join(","))),
         Err(_) => Err("fresh safety check says KEEP: occupancy UNKNOWN (the process census did not read)".to_owned()),
     }
 }
@@ -617,6 +628,27 @@ fn land_doc(settings: &Settings) -> std::sync::Arc<LandDoc> {
     land_doc_with(reader, settings)
 }
 
+pub(crate) fn land_doc_for(global: &Path) -> std::sync::Arc<LandDoc> {
+    let reader = LAND_READER.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let folder = match crate::resident::values_arc(global).get("work.gc_land_record").and_then(Value::as_str) {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return std::sync::Arc::default();
+            }
+            PathBuf::from(shellexpand_home(trimmed))
+        }
+        None => global.join("land"),
+    };
+    match reader {
+        Some(read) => read(&folder),
+        None => match fs::symlink_metadata(&folder) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => std::sync::Arc::default(),
+            _ => std::sync::Arc::new(LandDoc::unreadable()),
+        },
+    }
+}
+
 fn land_doc_with(reader: Option<LandReader>, settings: &Settings) -> std::sync::Arc<LandDoc> {
     let raw = settings.gc_land_record.trim();
     if raw.is_empty() {
@@ -743,7 +775,7 @@ fn remove_landed(room: &Room, root: &Path, state_root: &Path, settings: &Setting
     let custody = || -> Result<(), Keep> {
         let pids = retire::occupants(path)?;
         if !pids.is_empty() {
-            return Err(Keep::Refused("live-work", format!("occupied: cwd of pid {}", pids.join(","))));
+            return Err(Keep::Refused("live-work", format!("occupied: in use by pid {}", pids.join(","))));
         }
         match panes().map_err(|why| Keep::Unknown(format!("pane binding UNKNOWN ({why})")))?.at(path) {
             bound if bound.is_empty() => Ok(()),
@@ -1359,6 +1391,30 @@ impl<'a> GcGit<'a> {
             env: &[("GIT_GRAFT_FILE", "/dev/null"), ("GIT_NO_LAZY_FETCH", "1")],
         })
     }
+}
+
+/// The trunk's own ignore rules now (`retire::trunk_ignores`), nothing where they do not read.
+fn trunk_ignores(gc: &GcGit, root: &Path) -> (String, Vec<String>) {
+    let ran = gc.call(root, &["cat-file", "--batch"], Some(crate::retire::TRUNK_IGNORES_ASK.as_bytes()));
+    ran.ok().then(|| crate::retire::trunk_ignores(&ran.out)).flatten().unwrap_or_default()
+}
+
+/// Whether a room's `git status --porcelain` tells of work: any change to a file git holds, or a file neither the room's own
+/// ignore rules nor the trunk's of today name. What an ignore rule names is the trash release's to judge.
+fn uncommitted(gc: &GcGit, room: &Path, status: &str, trunk: impl FnOnce() -> Vec<String>) -> bool {
+    if status.trim().is_empty() {
+        return false;
+    }
+    if !status.lines().all(|l| l.starts_with("?? ")) {
+        return true;
+    }
+    let trunk = trunk();
+    if trunk.is_empty() {
+        return true;
+    }
+    let args: Vec<&str> = ["ls-files", "--others", "--exclude-standard"].into_iter().chain(trunk.iter().map(String::as_str)).collect();
+    let ran = gc.call(room, &args, None);
+    !ran.ok() || !ran.err.is_empty() || !ran.out.is_empty()
 }
 
 /// The trunk this repository judges laidness against, or None when it cannot be read.
@@ -2393,8 +2449,15 @@ fn plan(
     // Destructive collection (`verdict_for_live`) never trusts the clean cache and always re-checks live.
     if !status_candidates.is_empty() {
         let mut live_check: Vec<StatusCandidate> = Vec::new();
+        // Asked of git once a pass, when a room holds an untracked file and the trunk is another commit than it was judged under.
+        let ignores = std::cell::LazyCell::new(|| trunk_ignores(gc, root));
+        let at = trunk.and_then(|t| fleetd_infra::revlist_cache::resolve_ref_sha_no_spawn(root, t));
+        let judged_under = |was: &str| match &at {
+            Some(at) if was.split(':').next() == Some(at.as_str()) => was.to_owned(),
+            at => format!("{}:{}", at.as_deref().unwrap_or_default(), ignores.0),
+        };
         for c in status_candidates {
-            if cache::is_dirty_cached(&c.path, &c.admin_dir, &c.room_common, kept_bytes) {
+            if cache::is_dirty_cached(&c.path, &c.admin_dir, &c.room_common, &judged_under, kept_bytes) {
                 rooms.push(keep(c.path, "it holds uncommitted work".to_owned(), c.scope));
             } else {
                 live_check.push(c);
@@ -2412,15 +2475,14 @@ fn plan(
             } else {
                 let paths: Vec<String> = live_check.iter().map(|c| c.path.to_string_lossy().into_owned()).collect();
                 let keys: Vec<&str> = paths.iter().map(String::as_str).collect();
-                let (found, complete) = crate::board::occupants(&keys);
+                let census = crate::board::occupants(&keys);
                 for c in live_check {
-                    let pids = found.get(c.path.to_string_lossy().as_ref()).filter(|p| !p.is_empty());
-                    if !complete {
+                    if !census.read {
                         rooms.push(keep(c.path, "occupancy UNKNOWN (the process census is incomplete)".to_owned(), c.scope));
                         continue;
                     }
-                    if let Some(pids) = pids {
-                        rooms.push(keep(c.path, format!("occupied: cwd of pid {}", pids.join(",")), c.scope));
+                    if let Some(why) = held_by(&census, &c.path) {
+                        rooms.push(keep(c.path, why, c.scope));
                         continue;
                     }
                     if crate::retire::runs_from(&c.path) {
@@ -2434,8 +2496,8 @@ fn plan(
                             rooms.push(keep(c.path, "its status did not read, and an unread answer is not proof of safety".to_owned(), c.scope));
                             continue;
                         }
-                        if !status.out.trim().is_empty() {
-                            cache::record_dirty(&c.path, &c.admin_dir, &c.room_common, &status.out, now_s, kept_bytes);
+                        if uncommitted(gc, &c.path, &status.out, || ignores.1.clone()) {
+                            cache::record_dirty(&c.path, &c.admin_dir, &c.room_common, &judged_under, &status.out, now_s, kept_bytes);
                             rooms.push(keep(c.path, "it holds uncommitted work".to_owned(), c.scope));
                             continue;
                         }
@@ -2519,6 +2581,13 @@ fn seat_home(branch: &str, settings: &Settings) -> Option<String> {
     branch.starts_with(prefix).then(|| format!("a seat's home ({branch})"))
 }
 
+fn held_by(census: &crate::board::Census, room: &Path) -> Option<String> {
+    let path = room.to_string_lossy();
+    let why = census.why(&path)?;
+    let units = crate::board::units_of(&census.pids(&path), Path::new("/proc"));
+    Some(if units.is_empty() { why } else { format!("{why} (unit {})", units.into_iter().collect::<Vec<_>>().join(", ")) })
+}
+
 fn hold_occupied(rooms: &mut [Room], panes: crate::retire::Panes) {
     let moving = |r: &Room| matches!(r.verdict, Verdict::Collect | Verdict::Report);
     let paths: Vec<String> = rooms.iter().filter(|r| moving(r)).map(|r| r.path.to_string_lossy().into_owned()).collect();
@@ -2526,13 +2595,12 @@ fn hold_occupied(rooms: &mut [Room], panes: crate::retire::Panes) {
         return;
     }
     let keys: Vec<&str> = paths.iter().map(String::as_str).collect();
-    let (found, complete) = crate::board::occupants(&keys);
+    let census = crate::board::occupants(&keys);
     for r in rooms.iter_mut().filter(|r| moving(r)) {
-        let pids = found.get(r.path.to_string_lossy().as_ref()).filter(|p| !p.is_empty());
-        let why = if !complete {
+        let why = if !census.read {
             Some("occupancy UNKNOWN (the process census is incomplete)".to_owned())
-        } else if let Some(pids) = pids {
-            Some(format!("occupied: cwd of pid {}", pids.join(",")))
+        } else if let Some(why) = held_by(&census, &r.path) {
+            Some(why)
         } else if crate::retire::runs_from(&r.path) {
             Some("this running fleet is loaded from it".to_owned())
         } else {
@@ -2739,7 +2807,7 @@ fn verdict_for_live(room: &Path, root: &Path, gc: &GcGit, now_s: i64, trunk: Opt
         cache::evict_clean(room);
         return keep("its status did not read, and an unread answer is not proof of safety".to_owned());
     }
-    if !status.out.trim().is_empty() {
+    if uncommitted(gc, room, &status.out, || trunk_ignores(gc, root).1) {
         cache::evict_clean(room);
         return keep("it holds uncommitted work".to_owned());
     }

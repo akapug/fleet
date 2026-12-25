@@ -56,6 +56,10 @@ pub type WaitingFn = Arc<dyn Fn() -> Option<BTreeMap<String, crate::host::Waitin
 /// The owner's phone `(title, body)`, or why it did not go (fleetd-front binds duty 14's push).
 pub type PhoneFn = Arc<dyn Fn(&str, &str) -> Result<String, String> + Send + Sync>;
 
+/// Read-only proxywall clause (`proxy dead:` / `provider hold:`) over the shared `ApiState` fold for a firing `api`
+/// reading (`fleetd_planner::proxywall::wall_clause_at`, bound by the front); `None` when disabled or no verdict holds.
+pub type ApiWallFn = Arc<dyn Fn(&crate::health::ApiState, Option<&str>, &str, f64) -> Option<String> + Send + Sync>;
+
 /// The wall clock seat-health reads, in epoch seconds: the Tick's and the page subscription's `now`, the projection's, the
 /// pane tail's and the continue remedy's fresh read. Unbound, each reads the time it always did (the bones clock's
 /// `ctx.now`, else the system time). A test binds one frozen clock, so a wall its fixture states (a turn that ended 1 s
@@ -82,6 +86,10 @@ pub struct Bindings {
     pub waker: Option<WakeFn>,
     /// The owner's phone; unbound, nothing is sent there.
     pub phone: Option<PhoneFn>,
+    /// Shared `ApiFold` over `proxy-usage.jsonl` (shared with `fleetd_planner::proxywall::WallPass`); unbound, `mount` creates one.
+    pub api_fold: Option<Arc<Mutex<ApiFold>>>,
+    /// Proxywall `proxy dead` / `provider hold` clause for firing `api` readings on `fleet q seat-health`; unbound, none.
+    pub api_wall: Option<ApiWallFn>,
     /// The wall clock every seat-health read takes its `now` from; unbound, the clock it always read ([`WallFn`]).
     pub wall: Option<WallFn>,
 }
@@ -142,7 +150,12 @@ impl Settings {
         let cli = record.get("cli").and_then(Value::as_str).filter(|s| !s.is_empty())
             .or_else(|| crate::recipe::program_row(record).map(|f| f.cli.unwrap_or(f.name)));
         let account = self.pane.account.clone().filter(|_| own_login(record));
-        PaneSettings { idle: crate::cliprompt::markers_for(&self.idle_words, cli), account, ..self.pane.clone() }
+        PaneSettings {
+            idle: crate::cliprompt::markers_for(&self.idle_words, cli),
+            account,
+            agy_signin: crate::health::is_agy_record(record),
+            ..self.pane.clone()
+        }
     }
 
     fn read(bones: &Bones, duty: &SeatsDuty) -> Settings {
@@ -191,6 +204,7 @@ impl Settings {
                 idle: Vec::new(),
                 min_cols: num(crate::health::MIN_COLS_KEY, crate::health::MIN_COLS_DEFAULT as f64).max(0.0) as usize,
                 account: Some(account_pages(duty)),
+                agy_signin: false,
             },
             // The empty-prompt table the turn reader reads (crate::cliprompt), read as the chrome is: a pane at its CLI's
             // empty prompt is between turns before any row under it is weighed.
@@ -719,6 +733,7 @@ pub(crate) struct Held {
     state: Arc<Mutex<SeatHealthState>>,
     crash: Arc<Mutex<CrashWatch>>,
     asked: Arc<Mutex<Option<Looked>>>,
+    fold: Option<Arc<Mutex<ApiFold>>>,
     wall: Option<WallFn>,
     /// The questions he chose an option of from the console, by [`PaneQuestion::id`], and when: one is answered once.
     chosen: Mutex<BTreeMap<String, f64>>,
@@ -791,7 +806,11 @@ impl Held {
     #[cfg(test)]
     pub(crate) fn asking(question: PaneQuestion) -> Held {
         let looked = Looked { at: wall_at(None, SystemTime::now()), fresh_s: 3600.0, read: PaneQuestions { waiting: vec![question], unread: Vec::new() } };
-        Held { state: Arc::default(), crash: Arc::default(), asked: Arc::new(Mutex::new(Some(looked))), wall: None, chosen: Mutex::default(), choosing: Mutex::default() }
+        Held { state: Arc::default(), crash: Arc::default(), asked: Arc::new(Mutex::new(Some(looked))), fold: None, wall: None, chosen: Mutex::default(), choosing: Mutex::default() }
+    }
+
+    pub(crate) fn api_fold(&self) -> Option<Arc<Mutex<ApiFold>>> {
+        self.fold.clone()
     }
 
     /// Why `seat` does not answer: it crashed, or a sensor of it fires. Empty: it is well, or held on purpose. None: unread.
@@ -813,6 +832,8 @@ struct Tick {
     pane: PaneWatch,
     hang: HangWatch,
     write: WriteWatch,
+    /// {seat: the first look that read it in two windows}.
+    doubled: BTreeMap<String, f64>,
     rested_look: BTreeMap<String, (f64, Option<bool>)>,
     /// Stat-keyed bounded cache of per-seat records, rest/archive/counters/fold files.
     read_cache: HealthReadCache,
@@ -892,7 +913,7 @@ impl Tick {
     }
 
     fn api(&mut self, seat: &str, record: &Map<String, Value>, now: f64, archive_absent: bool) -> Option<Map<String, Value>> {
-        let (r, _) = read_seat_api(
+        let (mut r, _) = read_seat_api(
             &self.duty,
             &self.fold,
             &self.settings,
@@ -908,6 +929,17 @@ impl Tick {
             Reading::Unwell(_) => true,
             Reading::Healthy => false,
         };
+        if firing {
+            if let Some(wall) = self.bind.api_wall.as_ref() {
+                let clause = {
+                    let guard = hold(&self.fold);
+                    wall(guard.state(), guard.why.as_deref(), seat, now)
+                };
+                if let Some(clause) = clause.filter(|s| !s.is_empty()) {
+                    r.text = format!("{}; {}", r.text, clause);
+                }
+            }
+        }
         let mut m = event(seat, "api", firing, Some(&r.text), None, r.since, self.settings.fresh_s());
         for (k, v) in [("cause", json!(r.cause)), ("last_ok", json!(r.last_ok)), ("last_ok_size", json!(r.last_ok_size)),
             ("source_session", json!(r.source_session)), ("held", json!(r.held)), ("count", json!(r.count)),
@@ -1097,6 +1129,25 @@ impl Tick {
         Some(m)
     }
 
+    fn windows(&mut self, seat: &str, record: &Map<String, Value>, now: f64, pass: &mut Pass) -> Option<Map<String, Value>> {
+        if remote_node_map(record).is_some() { return None; }
+        let census = Self::walk_pass_census(&self.duty, self.bind.census.as_ref(), pass);
+        // A census that did not read whole judges nothing.
+        if !census.complete() { return None; }
+        let mains = census.rows.iter().filter(|r| !r.child && !r.headless && r.seat.as_deref() == Some(seat) && !census.stranger(r.pid));
+        let windows: BTreeMap<&str, i32> = mains.filter_map(|r| Some((r.pane.as_deref()?, r.pid))).collect();
+        let fresh_s = self.settings.fresh_s();
+        if windows.len() < 2 {
+            self.doubled.remove(seat);
+            return Some(event(seat, "windows", false, None, None, None, fresh_s));
+        }
+        let since = *self.doubled.entry(seat.to_owned()).or_insert(now);
+        let named = windows.iter().map(|(pane, pid)| format!("pid {pid} in pane {pane}")).collect::<Vec<_>>().join(", ");
+        let recorded = record.get("handle").and_then(Value::as_str).filter(|h| !h.is_empty()).unwrap_or("no pane");
+        let reading = format!("it runs in {} windows at once: {named}; its record names {recorded}", windows.len());
+        Some(event(seat, "windows", now > since, Some(&reading), None, Some(since), fresh_s))
+    }
+
     fn rested(&mut self, seat: &str, why: &str, record: &Map<String, Value>, now: f64, pass: &Pass) -> Vec<Map<String, Value>> {
         self.pane.stuck.remove(seat);
         self.pane.look.remove(seat);
@@ -1128,7 +1179,7 @@ impl Tick {
             }
         };
         let quiet = format!("held on purpose (expected): {why}");
-        SENSORS.iter().map(|sensor| {
+        SENSORS.iter().filter(|sensor| **sensor != "windows").map(|sensor| {
             let pane = *sensor == "pane";
             let words = if pane && live == Some(true) { format!("held on purpose ({why}), yet its pane shows a live CLI: the hold may be stale") } else { quiet.clone() };
             let mut m = event(seat, sensor, false, Some(&words), None, None, self.settings.fresh_s());
@@ -1140,6 +1191,29 @@ impl Tick {
             }
             m
         }).collect()
+    }
+
+    /// Whether the seat's MAIN conversation has already made a hook event strictly after Orca's `waiting` start `since`.
+    /// Helper/subagent calls (`helper-call-at`) do not count, and an agent with no hook record returns `false`.
+    fn orca_wait_answered(
+        &self,
+        seat: &str,
+        record: &Map<String, Value>,
+        census: Option<&crate::census::Census>,
+        since: f64,
+        now: f64,
+    ) -> bool {
+        let session = record
+            .get("session")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                census
+                    .and_then(|c| own_row(record, c, seat))
+                    .and_then(|r| r.session.as_deref())
+                    .filter(|s| !s.trim().is_empty())
+            });
+        crate::gather::main_hook_at(self.duty.global(), session, now).is_some_and(|at| at > since)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1154,7 +1228,10 @@ impl Tick {
         fact_pass: &mut crate::duty::FactPass<'_>,
     ) -> Vec<Map<String, Value>> {
         if let Some(why) = hold_why {
-            return self.rested(seat, why, record, now, pass);
+            let mut held = self.rested(seat, why, record, now, pass);
+            // A hold explains a seat that is down, never one that runs twice.
+            held.extend(self.windows(seat, record, now, pass));
+            return held;
         }
         self.rested_look.remove(seat);
         let census = Self::walk_pass_census(&self.duty, self.bind.census.as_ref(), pass);
@@ -1166,15 +1243,58 @@ impl Tick {
                 pass.crashed.insert(seat.to_owned(), why);
             }
         }
-        let api = self.api(seat, record, now, archive_absent);
+        let mut api = self.api(seat, record, now, archive_absent);
         let mut pane = self.pane(seat, record, now, pass);
+        if crate::health::is_agy_record(record) {
+            let pane_signin = pane.as_ref().and_then(|p| {
+                let firing = p.get("firing").and_then(Value::as_bool).unwrap_or(false);
+                let reading = p.get("reading").and_then(Value::as_str)?;
+                let why = reading.strip_prefix(&format!("{}: ", crate::health::NEEDS_SIGNIN))?;
+                firing.then(|| (p.get("since").and_then(Value::as_f64).unwrap_or(now), why.to_owned()))
+            });
+            if let Some((since, why)) = pane_signin {
+                let _ = crate::health::record_agy_signin_refusal(self.duty.global(), seat, since, "pane", &why);
+            } else if let Some(refusal) = crate::health::active_agy_signin_refusal(
+                self.duty.state_root(),
+                self.duty.global(),
+                seat,
+                record,
+                crate::agy_signin::DEFAULT_MAX_BYTES,
+            ) {
+                let _ = crate::health::record_agy_signin_refusal(
+                    self.duty.global(),
+                    seat,
+                    refusal.at,
+                    &refusal.source,
+                    &refusal.why,
+                );
+                let api_already_firing = api
+                    .as_ref()
+                    .and_then(|m| m.get("firing").and_then(Value::as_bool))
+                    .unwrap_or(false);
+                if !api_already_firing {
+                    let reading = format!("{}: {}", crate::health::NEEDS_SIGNIN, refusal.why);
+                    let mut m = event(seat, "api", true, Some(&reading), None, Some(refusal.at), self.settings.fresh_s());
+                    m.insert("cause".into(), json!("agy sign-in refused"));
+                    m.insert("remedy".into(), Value::Null);
+                    m.insert("remedies".into(), json!([]));
+                    api = Some(m);
+                }
+            } else {
+                let _ = crate::health::clear_agy_signin_refusal(self.duty.global(), seat);
+            }
+        }
         // A pane whose program is gone asks nothing. The census here does not see another machine's programs.
         if live || (remote_node_map(record).is_some() && !pass.crashed.contains_key(seat)) {
             match self.pane.asked.get(seat) {
                 Some(Ok(Some(q))) if !q.answered || now - q.since >= self.settings.pane.prompt_stall_s =>
                     pass.asked.waiting.push(PaneQuestion { seat: seat.to_owned(), words: q.words.clone(), since: q.since, choices: q.choices.clone() }),
-                // Orca's word counts only over a page the reader does not know: an input box or a turn on screen wins.
-                Some(Ok(_)) => if let Some(w) = orca_handle(record).and_then(|h| pass.waiting.get(h)).filter(|_| self.pane.unknown.contains(seat)) {
+                // Orca's word counts only over a page the reader does not know: an input box or a turn on screen wins,
+                // and Orca's "waiting since T" stands only while the seat's main conversation has no hook event after T.
+                Some(Ok(_)) => if let Some(w) = orca_handle(record)
+                    .and_then(|h| pass.waiting.get(h))
+                    .filter(|w| self.pane.unknown.contains(seat) && !self.orca_wait_answered(seat, record, pass.census.as_ref(), w.since, now))
+                {
                     pass.asked.waiting.push(PaneQuestion { seat: seat.to_owned(), words: w.words.clone(), since: w.since, choices: Vec::new() });
                     if let Some(sensor) = pane.as_mut() {
                         sensor.insert("reading".into(), json!(UNKNOWN_TO_READER));
@@ -1186,7 +1306,8 @@ impl Tick {
         let fold = self.fold(seat, record, now, pass);
         let hang = self.hang(seat, record, now, pass);
         let write = self.write(seat, record, now, pass);
-        [api, pane, fold, hang, write].into_iter().flatten().collect()
+        let windows = self.windows(seat, record, now, pass);
+        [api, pane, fold, hang, write, windows].into_iter().flatten().collect()
     }
 }
 
@@ -1304,7 +1425,7 @@ impl Body for Tick {
                     }
                     let index = pass.owed.get_or_insert_with(|| owed_index(&self.bind, now));
                     if let Ok(idx) = index {
-                        if own_login(record) || idx.owes(seat) || !self.settings.pane.prompts.is_empty() {
+                        if own_login(record) || crate::health::is_agy_record(record) || idx.owes(seat) || !self.settings.pane.prompts.is_empty() {
                             needed.push((host.to_owned(), handle.to_owned(), false));
                         }
                     }
@@ -1325,6 +1446,7 @@ impl Body for Tick {
 
         self.read_cache.prune(&active_seats, &active_counters, &active_folds);
         self.rested_look.retain(|seat, _| active_seats.contains(seat));
+        self.doubled.retain(|seat, _| active_seats.contains(seat));
         self.pane.asked.retain(|seat, _| active_seats.contains(seat));
         self.pane.unknown.retain(|seat| active_seats.contains(seat));
         *hold(&self.asked) = Some(Looked { at: now, fresh_s: self.settings.fresh_s(), read: std::mem::take(&mut pass.asked) });
@@ -1703,14 +1825,32 @@ impl Pager {
         };
         let press = if sensor == "pane" { self.account_question_press(seat, &reading) } else { None };
         let Some((press, id)) = press else {
-            let session = || self.duty.register().get_map(seat).ok().flatten().and_then(|r| r.get("session").and_then(Value::as_str).map(str::to_owned));
-            let hs = crate::duty::DutyHostSettings { global: self.duty.global(), state_root: self.duty.state_root() };
-            let own_prompt = reading.strip_prefix("blocked at a CLI prompt: ")
-                .is_some_and(|p| accountpage::Pages::from_settings(&hs).0.is_own_prompt(p.split(" (its pane was read ").next().unwrap_or(p)));
-            if sensor == "pane" && (reading.starts_with("its pane shows no prompt:") || own_prompt) && accountpage::unknown_told(&self.pass_state(), seat, session().as_deref()) {
-                return Answer::Done(format!("not paged: the autoswitch pass told of the page fleet does not know that {seat} stands at"));
+            let record = self.duty.register().get_map(seat).ok().flatten().unwrap_or_default();
+            let session = record.get("session").and_then(Value::as_str);
+            let (_, pages) = account_pages(&self.duty);
+            let own_prompt = pages.is_own_prompt_reading(&reading);
+            let unknown_pane = sensor == "pane" && (reading.starts_with("its pane shows no prompt:") || own_prompt);
+            let unknown_id = accountpage::question_id(&record, None);
+            if unknown_pane {
+                if let Some(by) = accountpage::told_by(self.duty.global(), seat, &unknown_id) {
+                    return Answer::Done(format!("not paged: {by} told of the page fleet does not know that {seat} stands at"));
+                }
+                if accountpage::unknown_told(&self.pass_state(), seat, session) {
+                    return Answer::Done(format!("not paged: {} told of the page fleet does not know that {seat} stands at", accountpage::AUTOSWITCH_TELLER));
+                }
             }
-            return Answer::Done(self.deliver(b, seat, |which| seathealth_page_text(seat, sensor, &reading, since, which, &undo, held.screen.as_deref(), helpers) + &skipped));
+            let lead = self.deliver(b, seat, |which| seathealth_page_text(seat, sensor, &reading, since, which, &undo, held.screen.as_deref(), helpers) + &skipped);
+            if unknown_pane && lead.starts_with("paged @") && !lead.starts_with(&format!("paged @{seat} ")) {
+                let is_unknown = self.bind.pane.as_ref()
+                    .and_then(|p| p(seat, &record, false).0)
+                    .is_some_and(|tail| accountpage::unknown(&tail, 1, &pages, &self.settings.pane.prompts).is_some());
+                if is_unknown {
+                    let noted = accountpage::note_told(self.duty.global(), seat, accountpage::SENSOR, &unknown_id, crate::record::now_epoch())
+                        .map_or_else(|e| format!("; its telling was not kept ({e})"), |()| String::new());
+                    return Answer::Done(format!("{lead}{noted}"));
+                }
+            }
+            return Answer::Done(lead);
         };
         // The autoswitch pass tells of the same question, and a redraw of the page opens a new episode here: told once, by whichever
         // met it first.
@@ -1768,13 +1908,10 @@ impl Pager {
     /// The owner's phone page for `seat`, whose lead and front are itself or nobody, when `autoswitch.push_alarm_classes` names
     /// `account_question`: the autoswitch pass's own words and settings.
     fn phone_owner(&self, seat: &str) -> Result<(), String> {
-        use crate::host::Settings as _;
         let hs = crate::duty::DutyHostSettings { global: self.duty.global(), state_root: self.duty.state_root() };
-        if !hs.get("autoswitch.push_alarm_classes")?.as_array().is_some_and(|a| a.iter().any(|c| c == "account_question")) {
-            return Err("autoswitch.push_alarm_classes does not name account_question".into());
-        }
+        let (title, body) = accountpage::phone_alarm_target(&hs, seat, false)?;
         let phone = self.bind.phone.as_ref().ok_or("no phone door is bound here")?;
-        phone(&hs.text("autoswitch.push_title").unwrap_or_default(), &accountpage::phone_words(seat)).map(|_| ())
+        phone(&title, &body).map(|_| ())
     }
 
     /// What a pane at Claude Code's account question needs pressed, when `reading` or the pane's own rows say it stands at one
@@ -1784,16 +1921,19 @@ impl Pager {
         let (last_rows, pages) = account_pages(&self.duty);
         let record = self.duty.register().get_map(seat).ok().flatten().unwrap_or_default();
         let shown = self.bind.pane.as_ref().and_then(|p| p(seat, &record, false).0).and_then(|tail| accountpage::read(&tail, last_rows, &pages));
-        let go_on = &pages.confirm.options.get(pages.confirm.pick)?;
+        let (copy, go_on) = pages.pick_texts(shown.as_ref().map(|q| q.email.as_str()))?;
         let choice = match &shown {
             Some(q) if q.page == accountpage::Page::Confirm => format!("\"{go_on}\" (it copies the session to {})", q.email),
-            Some(q) => format!("\"{}\", then \"{go_on}\"", pages.choose.options.get(pages.choose.pick)?.replace(accountpage::EMAIL, &q.email)),
-            None if reading.contains(&pages.choose.question) => format!("\"{}\", then \"{go_on}\"", pages.choose.options.get(pages.choose.pick)?),
-            None => return None,
+            Some(_) => format!("\"{copy}\", then \"{go_on}\""),
+            None => match pages.reading_page(reading)? {
+                accountpage::Page::Confirm => format!("\"{go_on}\""),
+                accountpage::Page::Choose => format!("\"{copy}\", then \"{go_on}\""),
+            },
         };
+        let (first_at, _) = pages.cursor_starts();
         let id = accountpage::question_id(&record, shown.as_ref().map(|q| q.email.as_str()));
-        Some((format!("A person decides; the exact choice its pane needs to go on: {choice}. Move the cursor there before Enter: the first page starts on \"{}\". \
-Choose it only if this conversation may be shared with that account; this sensor did not check that (.state/autoswitch.log says why fleet did not press it).", pages.choose.options.first()?), id))
+        Some((format!("A person decides; the exact choice its pane needs to go on: {choice}. Move the cursor there before Enter: the first page starts on \"{first_at}\". \
+Choose it only if this conversation may be shared with that account; this sensor did not check that (.state/autoswitch.log says why fleet did not press it)."), id))
     }
 
     /// The same row to the seat that fronts the owner (`console.voice_front_lead`), beside the rescuer or lead: a lead
@@ -1801,14 +1941,15 @@ Choose it only if this conversation may be shared with that account; this sensor
     /// told.
     fn deliver_front(&self, b: &Breach, seat: &str, text: impl FnOnce(&str) -> String) -> String {
         let hs = crate::duty::DutyHostSettings { global: self.duty.global(), state_root: self.duty.state_root() };
-        let front = crate::host::Settings::text(&hs, accountpage::FRONT_KEY).unwrap_or_default().trim().to_owned();
-        if front.is_empty() || front == seat || self.route(seat).0.first().is_some_and(|(who, _)| *who == front) {
+        let front = crate::host::Settings::text(&hs, accountpage::FRONT_KEY).unwrap_or_default();
+        let route = self.route(seat);
+        let Some(front) = accountpage::front_target(&front, seat, route.0.first().map(|(who, _)| who.as_str())) else {
             return String::new();
-        }
-        if let Some(why) = self.bind.blocked.as_ref().and_then(|blocked| blocked(&front)) {
+        };
+        if let Some(why) = self.bind.blocked.as_ref().and_then(|blocked| blocked(front)) {
             return format!("; {} @{front} {why}", accountpage::FRONT_KEY);
         }
-        match self.bind.tell.as_ref().map_or(Err("no chat door is bound here".to_owned()), |t| t(&front, &text(accountpage::FRONT_KEY), &format!("bones/{}/front", b.id))) {
+        match self.bind.tell.as_ref().map_or(Err("no chat door is bound here".to_owned()), |t| t(front, &text(accountpage::FRONT_KEY), &format!("bones/{}/front", b.id))) {
             Ok(()) => format!("; paged @{front} ({})", accountpage::FRONT_KEY),
             Err(err) => format!("; page undelivered to @{front} ({}): {err}", accountpage::FRONT_KEY),
         }
@@ -1823,7 +1964,9 @@ pub fn mount(bones: &Bones, duty: Arc<SeatsDuty>, mut bind: Bindings) -> Result<
     let pane_cache = bind.pane.is_none().then(|| HealthPaneCache::new(Arc::clone(&duty), settings.pane_tail_lines));
     let crash = Arc::new(Mutex::new(CrashWatch::default()));
     let asked = Arc::new(Mutex::new(None));
-    let fold = Arc::new(Mutex::new(ApiFold::new(duty.global(), settings.window_s, settings.checkpoint_every_s)));
+    let fold = bind.api_fold.clone().unwrap_or_else(|| {
+        Arc::new(Mutex::new(ApiFold::new(duty.global(), settings.window_s, settings.checkpoint_every_s)))
+    });
     let (hosts, lines, wall) = (Arc::clone(&duty), settings.pane_tail_lines, bind.wall.clone());
     bind.pane.get_or_insert_with(|| Arc::new(move |_seat: &str, record: &Map<String, Value>, fresh: bool| {
         hosts.pane_tail(record, lines, wall_at(wall.as_ref(), SystemTime::now()), fresh)
@@ -1843,7 +1986,7 @@ pub fn mount(bones: &Bones, duty: Arc<SeatsDuty>, mut bind: Bindings) -> Result<
         doc: DOC.to_owned(),
         body: Box::new(Projection { state: Arc::clone(&state), crash: Arc::clone(&crash), wall: bind.wall.clone() }),
     })?;
-    duty.hold_health(Held { state: Arc::clone(&state), crash: Arc::clone(&crash), asked: Arc::clone(&asked), wall: bind.wall.clone(), chosen: Mutex::default(), choosing: Mutex::default() });
+    duty.hold_health(Held { state: Arc::clone(&state), crash: Arc::clone(&crash), asked: Arc::clone(&asked), fold: Some(Arc::clone(&fold)), wall: bind.wall.clone(), chosen: Mutex::default(), choosing: Mutex::default() });
     let pager = Mutex::new(Pager {
         state: Arc::clone(&state),
         fold: Arc::clone(&fold),
@@ -1876,6 +2019,7 @@ pub fn mount(bones: &Bones, duty: Arc<SeatsDuty>, mut bind: Bindings) -> Result<
             pane: PaneWatch::default(),
             hang: HangWatch::default(),
             write: WriteWatch::default(),
+            doubled: BTreeMap::new(),
             rested_look: BTreeMap::new(),
             read_cache: HealthReadCache::default(),
             pane_cache,
@@ -1994,6 +2138,54 @@ mod crash_watch_tests {
         assert_eq!(spread.observe(&set(&["a", "b"]), &BTreeSet::new(), true, 400.0, 3, 300.0), None);
         assert_eq!(spread.observe(&set(&["a", "b", "c"]), &BTreeSet::new(), true, 800.0, 3, 300.0), None, "three crashes 400 s apart are not one crash");
         assert_eq!(CrashWatch::default().observe(&set(&["a", "b", "c"]), &BTreeSet::new(), true, 0.0, 0, 300.0), None, "0 turns the read off");
+    }
+}
+
+#[cfg(test)]
+mod two_windows_tests {
+    use super::*;
+
+    // danger: reached-people: a seat running twice and nobody told until a person sees it.
+    #[test]
+    fn a_seat_in_two_windows_is_told_to_its_lead_once() {
+        let root = std::env::temp_dir().join(format!("g5-healthtick-two-windows-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("seats")).unwrap();
+        std::fs::write(root.join("settings.json"), r#"{"bones.seathealth.look_s": 1}"#).unwrap();
+        let reg = crate::record::Register::new(root.join("seats"), root.join("seats")).with_global_dir(root.clone());
+        let Value::Object(mut record) = json!({"seat": "two-seat", "harness": "vendor-cli", "cli": "devin", "handle": "pane-b"}) else { unreachable!() };
+        crate::record::put_map(&reg, "two-seat", &mut record).unwrap();
+        let window = |pid: i32, pane: &str| crate::census::Row {
+            pid, ppid: 1, starttime: 50, comm: "devin".into(), kind: crate::census::Kind::Vendor, cli: "vendor",
+            seat: Some("two-seat".into()), home: None, session: None, session_via: None, attribution: "env", family_env: None,
+            session_shared: false, harness_pid: None, cwd: None, pane: Some(pane.into()), leader: Some(pid), parent_pid: None,
+            headless: false, child: false,
+        };
+        let mut census = crate::census::Census::default();
+        census.rows.extend([window(888, "pane-a"), window(889, "pane-b")]);
+        census.by_seat.insert("two-seat".into(), vec![888, 889]);
+        let (tx, rx) = std::sync::mpsc::channel::<(String, String)>();
+        let tx = Mutex::new(tx);
+        let bones = Bones::start(&root).unwrap();
+        mount(&bones, Arc::new(SeatsDuty::new(&root, &root, None)), Bindings {
+            pane: Some(Arc::new(|_seat, _r, _fresh| (None, Some("no screen here".to_owned())))),
+            census: Some(Arc::new(move || census.clone())),
+            blocked: Some(Arc::new(|_| None)),
+            leads: Some(Arc::new(|_, _| vec![("the-lead".to_owned(), "its lead".to_owned())])),
+            tell: Some(Arc::new(move |to: &str, text: &str, _key: &str| { let _ = hold(&tx).send((to.to_owned(), text.to_owned())); Ok(()) })),
+            ..Bindings::default()
+        }).unwrap();
+        let told = rx.recv_timeout(Duration::from_secs(20));
+        // Looks go on each second while both windows stand, and add no second row.
+        let again = rx.recv_timeout(Duration::from_secs(4));
+        bones.stop();
+        let _ = std::fs::remove_dir_all(&root);
+        let (to, text) = told.expect("two live windows of one seat were told to nobody");
+        assert_eq!(to, "the-lead");
+        for says in ["@two-seat", "pid 888 in pane pane-a", "pid 889 in pane pane-b", "its record names pane-b", "Fleet closed nothing"] {
+            assert!(text.contains(says), "{says}: {text}");
+        }
+        assert!(again.is_err(), "told twice: {again:?}");
     }
 }
 
@@ -2205,10 +2397,12 @@ mod working_pane_tests {
             tasks: Some(Arc::new(move || Ok(Arc::clone(&rows)))),
             ..Bindings::default()
         };
-        let fold = Arc::new(Mutex::new(ApiFold::new(duty.global(), settings.window_s, settings.checkpoint_every_s)));
+        let fold = bind.api_fold.clone().unwrap_or_else(|| {
+        Arc::new(Mutex::new(ApiFold::new(duty.global(), settings.window_s, settings.checkpoint_every_s)))
+    });
         let tick = Tick {
             duty, fold, state: Arc::new(Mutex::new(SeatHealthState::default())), settings, bind,
-            pane: PaneWatch::default(), hang: HangWatch::default(), write: WriteWatch::default(), rested_look: BTreeMap::new(),
+            pane: PaneWatch::default(), hang: HangWatch::default(), write: WriteWatch::default(), doubled: BTreeMap::new(), rested_look: BTreeMap::new(),
             read_cache: HealthReadCache::default(), pane_cache: None, crash: Arc::new(Mutex::new(CrashWatch::default())),
             asked: Arc::default(),
         };
@@ -2422,5 +2616,69 @@ mod working_pane_tests {
         }
         let (firing, said) = stood("error", "API Error: 400 invalid_request_error\n", &ended, true, None);
         assert!(firing && said.contains("api error"), "an error screen is seen, not inferred: {said}");
+    }
+
+    // danger: login: without seat-health recording and firing on agy sign-in refusals, a signed-out agy seat sits silent with no page.
+    #[test]
+    fn agy_refused_sign_in_is_recorded_and_fires_needs_a_sign_in_within_one_tick() {
+        const PANE_OAUTH: &str = "Authentication required. Please visit the URL to log in:\n  https://accounts.google.com/o/oauth2/auth?state=secret\n\nWaiting for authentication (timeout 60s)...\nOr, paste the authorization code here and press Enter:\n";
+        let root = std::env::temp_dir().join(format!("g5-healthtick-agy-signin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("seats")).unwrap();
+        std::fs::create_dir_all(root.join(".state")).unwrap();
+
+        // Path A: pane refusal with ZERO rows owed fires immediately on the first tick and writes agy-sign-in.json.
+        let (bones, mut tick) = tick_over(&root, PANE_OAUTH);
+        tick.bind.tasks = Some(Arc::new(|| Ok(Arc::new(BTreeMap::new()))));
+        let Value::Object(mut rec) = json!({
+            "seat": "seat-agy",
+            "harness": "vendor-cli",
+            "family": "gemini-agy",
+            "agent_cmd": "env HOME=/h/agy-homes/acct2 /opt/bin/agy --dangerously-skip-permissions",
+            "session": "sess-agy-1",
+            "started_at": 1000.0
+        }) else { unreachable!() };
+        crate::record::put_map(&tick.duty.register(), "seat-agy", &mut rec).unwrap();
+        let duty = Arc::clone(&tick.duty);
+        let mut fact_pass = duty.fact_pass();
+        let evs = tick.read_seat("seat-agy", &rec, None, true, 1200.0, &mut Pass::default(), &mut fact_pass);
+        let pane_ev = evs.iter().find(|e| e["sensor"] == "pane").expect("pane event");
+        assert_eq!(pane_ev["firing"], json!(true), "pane refusal must fire on first tick: {pane_ev:?}");
+        let reading = pane_ev["reading"].as_str().unwrap_or("");
+        assert!(reading.starts_with("needs a sign-in: "), "must read needs a sign-in: {reading}");
+        assert!(!reading.contains("state=secret"), "OAuth URL must be stripped: {reading}");
+        assert!(crate::health::agy_signin_path(&root).is_file(), "must record refusal in agy-sign-in.json");
+        bones.stop();
+
+        // Path B: agy-usage.json refusal (from `agy usage --json` failing) fires api sensor with "needs a sign-in"
+        // even when the pane is idle/clean, and records it to agy-sign-in.json.
+        let _ = std::fs::remove_file(crate::health::agy_signin_path(&root));
+        std::fs::write(root.join(".state/agy-usage.json"), json!({
+            "v": 1, "at": 1300.0, "bucket": "gemini-weekly", "source": "orca", "active_account_id": "id-1",
+            "accounts": [
+                {"name": "acct1", "account_id": "id-1", "ambient": true, "remaining": 0.4, "read_at": 1300.0, "why": null},
+                {"name": "acct2", "account_id": "id-2", "ambient": false, "read_at": 1200.0, "why": "Orca last read it 2.0h ago; its registered home acct2 did not read (agy usage --json exited 1: Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.)"}
+            ]
+        }).to_string()).unwrap();
+        let (bones2, mut tick2) = tick_over(&root, "────────────────────────────────\n> \n────────────────────────────────\n? for shortcuts\n");
+        tick2.bind.tasks = Some(Arc::new(|| Ok(Arc::new(BTreeMap::new()))));
+        let duty2 = Arc::clone(&tick2.duty);
+        let mut fact_pass2 = duty2.fact_pass();
+        let evs2 = tick2.read_seat("seat-agy", &rec, None, true, 1360.0, &mut Pass::default(), &mut fact_pass2);
+        let api_ev = evs2.iter().find(|e| e["sensor"] == "api").expect("api event");
+        assert_eq!(api_ev["firing"], json!(true), "agy-usage refusal must fire api sensor: {api_ev:?}");
+        assert!(api_ev["reading"].as_str().unwrap_or("").contains("needs a sign-in: Error: Please sign in to view account usage"), "{api_ev:?}");
+        assert!(crate::health::agy_signin_path(&root).is_file(), "agy-usage refusal must be recorded in agy-sign-in.json");
+
+        // Recovery: a finished turn newer than the refusal clears both the sensor and agy-sign-in.json.
+        let counters = crate::gather::counters_path(&root, "sess-agy-1");
+        std::fs::create_dir_all(counters.parent().unwrap()).unwrap();
+        std::fs::write(&counters, json!({"turn-ended-at": 1400.0}).to_string()).unwrap();
+        let evs3 = tick2.read_seat("seat-agy", &rec, None, true, 1420.0, &mut Pass::default(), &mut fact_pass2);
+        let api_ev3 = evs3.iter().find(|e| e["sensor"] == "api").expect("api event after recovery");
+        assert_eq!(api_ev3["firing"], json!(false), "recovery turn must clear firing: {api_ev3:?}");
+        assert!(crate::health::active_agy_signin_refusal(&root, &root, "seat-agy", &rec, 1 << 20).is_none());
+        bones2.stop();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

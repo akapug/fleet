@@ -9,7 +9,7 @@ use fleetd_infra::duty::Roster;
 use serde_json::{json, Map, Value};
 use std::path::Path;
 
-pub(crate) const OPTS: [Opt; 9] = [
+pub(crate) const OPTS: [Opt; 13] = [
     Opt("--priority", "priority", true, false),
     Opt("--project", "project", true, false),
     Opt("--due", "due", true, false),
@@ -17,6 +17,10 @@ pub(crate) const OPTS: [Opt; 9] = [
     Opt("--add-label", "add_label", true, false),
     Opt("--remove-label", "remove_label", true, false),
     Opt("--because", "because", true, false),
+    Opt("--do", "do", true, false),
+    Opt("--where", "where", true, false),
+    Opt("--takes", "takes", true, false),
+    Opt("--if-not", "if_not", true, false),
     Opt("--ref", "ref", true, false),
     Opt("--intent", "intent", true, false),
 ];
@@ -485,13 +489,26 @@ pub(crate) fn update(
             (row, note, format!("moved {id} to project {target}"))
         } else if labels_asked(got) {
             let (add, remove) = label_args(got);
-            let Some((row, note)) = label_fields(&current, &add, &remove, by, now, &why) else {
-                return Ok(Done::Unchanged(said("fab task update", &format!("unchanged {id}"))));
+            let joined = fleetd_infra::owner_wait::card_answers_on(&current, &got.opts);
+            let whole = serde_json::Value::from(joined.clone());
+            let written = label_fields(&joined, &add, &remove, by, now, &why);
+            // A card enters his page only with what to do, where, how long, and what happens if not. Taking the label
+            // off, closing, and changing any other field of an old card are never judged.
+            let on_page = fleetd_infra::owner_wait::asked_for_answers(&current, written.as_ref().map_or(&joined, |(row, _)| row), &got.opts);
+            let judged = if on_page { fleetd_infra::owner_wait::judge_card(&whole) } else { Default::default() };
+            if on_page && !judged.enters() {
+                return Err(fleetd_infra::owner_wait::card_refusal("fab task update", &whole, &judged));
+            }
+            let told = on_page.then(|| fleetd_infra::owner_wait::card_note("fab task update", &judged))
+                .flatten().map(|n| format!("\n{n}")).unwrap_or_default();
+            // Already on his page: correcting its four answers is still a write, with its own witness.
+            let (row, note) = match &written {
+                Some((row, note)) => (row.clone(), note.clone()),
+                None => (joined.clone(), "card answers".to_owned()),
             };
-            // A row that joins his page is headed there by its title: its writer is told now when he cannot act on it.
-            let joins = add.iter().any(|l| fleetd_infra::owner_wait::is_wait_marker(l) || l == "owner-ask");
-            let told = joins.then(|| fleetd_infra::owner_wait::card_line_note(s(&current, "title"))).flatten()
-                .map(|n| format!("\n{n}\nChange it with: fab goal revise {id} --title TEXT")).unwrap_or_default();
+            if written.is_none() && joined == current {
+                return Ok(Done::Unchanged(said("fab task update", &format!("unchanged {id}"))));
+            }
             (row, note, format!("updated {id}{told}"))
         } else {
             let rank = flag(&got.opts, "priority").unwrap_or_default();
@@ -575,6 +592,17 @@ fn criterion_names(row: &Row, name: &str) -> bool {
         })
 }
 
+fn named_day(row: &Row, written: f64) -> Option<i64> {
+    let mut texts: Vec<&str> = ["criteria", "next", "note", "check", "act"]
+        .iter()
+        .filter_map(|k| row.get(*k).and_then(Value::as_str))
+        .collect();
+    texts.extend(row.get("criteria").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str));
+    texts.iter()
+        .flat_map(|t| crate::resident::offer::days_named(t, written))
+        .min_by_key(|day| (day - (written / 86_400.0).floor() as i64).abs())
+}
+
 fn clock_wait_refusal(row: &Row, because: &str, roster: &dyn Roster) -> Option<String> {
     for raw in wait_names(because) {
         let name = wait_person_name(&raw);
@@ -635,6 +663,7 @@ fn clock_fields(
     let (before, after) = (pick(row), pick(&new));
     let limit = r.settings.due_move_max_h * 3600.0;
     let mut rebased = false;
+    let mut named_date: Option<String> = None;
     for key in ["due", "recheck_s"] {
         if key == "recheck_s" && !fields.contains_key("recheck") {
             continue;
@@ -654,12 +683,23 @@ fn clock_fields(
             None => now,
         };
         if new_at - base > limit {
-            return Err(Stop::No(format!("clock move exceeds task.due_move_max_h ({} hours)", limit / 3600.0)));
+            let noon = 12.0 * 3600.0;
+            let named = named_day(row, now).filter(|day| (*day as f64) * 86_400.0 + noon >= new_at);
+            match named {
+                Some(day) => {
+                    let (y, m, d) = fleetd_infra::time::civil_from_days(day);
+                    named_date = Some(format!("{y:04}-{m:02}-{d:02}"));
+                }
+                None => return Err(Stop::No(format!("clock move exceeds task.due_move_max_h ({} hours)", limit / 3600.0))),
+            }
         }
     }
     let mut moved = json!({"from": before, "to": after, "by": by, "at": now, "because": why});
     if rebased {
         moved["from_expired"] = Value::Bool(true);
+    }
+    if let Some(day) = named_date {
+        moved["named_date"] = Value::from(day);
     }
     new.insert("clock_move".into(), moved);
     Ok(new)
@@ -763,6 +803,35 @@ pub(crate) fn label_fields(
         format!("labels {}: {why}", summary.join(" "))
     };
     Some((new, note))
+}
+
+#[cfg(test)]
+mod named_date_tests {
+    use super::named_day;
+    use crate::record::Row;
+    use serde_json::json;
+
+    /// danger: refusal: without this test a late row runs away by a week on any date a mover writes into his reason.
+    #[test]
+    fn a_date_named_in_the_rows_own_words_is_read_and_one_named_nowhere_is_not() {
+        let written = 1798153206.0;
+        let row = Row::from_iter([(
+            "criteria".to_owned(),
+            json!(["a sort by hand as on 12-24 (24 of 143 rows were done and still open) finds under 5 a week later"]),
+        )]);
+        let day = named_day(&row, written).unwrap();
+        let (y, m, d) = fleetd_infra::time::civil_from_days(day);
+        assert_eq!((y, m, d), (2026, 12, 24));
+        // The note the lead wrote on 14625 names the day its clock moved to.
+        let row = Row::from_iter([("note".to_owned(), json!("a week later means 12-31. Due moves there; quote the count that day"))]);
+        let (y, m, d) = fleetd_infra::time::civil_from_days(named_day(&row, written).unwrap());
+        assert_eq!((y, m, d), (2026, 12, 31));
+        // THE TOOTH: a row that names no date names none, and its clock stays under the hold.
+        let row = Row::from_iter([("criteria".to_owned(), json!(["the ceiling live; one week without a net rise"]))]);
+        assert!(named_day(&row, written).is_none());
+        let row = Row::from_iter([("next".to_owned(), json!("after 12-30 minutes, quote the count"))]);
+        assert!(named_day(&row, written).is_none());
+    }
 }
 
 #[cfg(test)]

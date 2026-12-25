@@ -1,33 +1,14 @@
 //! What the landing system holds of each lane's tip, for the finished lanes nobody handed in
 //! (fleetd-tasks work/unhanded.rs): the log is read on from where the last look stopped.
 
-use fleetd_infra::heap::Reading;
 use fleetd_land::kinds::Refusal;
-use fleetd_land::log::{Event, Lifecycle};
+use fleetd_land::log::Event;
 use fleetd_tasks::work::unhanded::Door;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 pub(crate) struct Doors {
     folder: PathBuf,
-}
-
-type Logs = Mutex<HashMap<PathBuf, Lifecycle>>;
-
-/// One follower a landing log, for the process: a second look reads only what was appended.
-fn logs() -> &'static Logs {
-    static LOGS: OnceLock<Arc<Logs>> = OnceLock::new();
-    LOGS.get_or_init(|| {
-        let logs = Arc::new(Logs::default());
-        let kept = Arc::downgrade(&logs);
-        fleetd_infra::heap::register(move || {
-            let logs = kept.upgrade()?;
-            Some(vec![Reading::new("front.landdoor.logs", "landdoor.rs:LOGS", "the landing logs of the checkouts a lease names")
-                .read(&logs, |r, l| r.entries(l.len()))])
-        });
-        logs
-    })
 }
 
 impl Doors {
@@ -39,9 +20,7 @@ impl Doors {
     pub(crate) fn of(&self, repo: &Path) -> Option<BTreeMap<(String, String), Door>> {
         let url = fleetd_infra::routeread::project_identity(repo);
         let path = fleetd_land::lands::log_of(&self.folder, &url)?;
-        let mut logs = logs().lock().unwrap_or_else(PoisonError::into_inner);
-        let rows = logs.entry(path.clone()).or_default().read(&path, false).map_err(|e| eprintln!("unhanded lanes: {}", e.0)).ok()?;
-        Some(held_of(rows))
+        fleetd_land::heads::with_lifecycle(&path, false, held_of).map_err(|e| eprintln!("unhanded lanes: {}", e.0)).ok()
     }
 }
 
@@ -70,6 +49,7 @@ fn word(why: &Refusal) -> &'static str {
         Refusal::Conflict { .. } => "a conflict then",
         Refusal::Red(_) => "a red check",
         Refusal::ReadFirst(_) => "read first owed",
+        Refusal::NotAllowed(said) if said.starts_with(fleetd_land::words::REQUEST) => "its pull request",
         Refusal::NotAllowed(_) => "seat not allowed",
         Refusal::Hook(_) => "the push hook",
     }

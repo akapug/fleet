@@ -3,6 +3,7 @@
 //! `pinned`) and the lifecycle verbs (`confirm`, `revise`, `evidence`, `supersede`, `retire`,
 //! `retract`) live in `store_cmd_read`/`store_cmd_write`, which is where the served commands run.
 
+use crate::settings::products::Product;
 use crate::store_act;
 use crate::store_jit;
 use crate::store_model::{
@@ -75,7 +76,7 @@ pub const DEFAULT_DOCTOR_DEADLINE_MS: u64 = 10_000;
 /// How long one `store doctor` may scan before it answers with what it found: `store.doctor_deadline_ms`, else
 /// [`DEFAULT_DOCTOR_DEADLINE_MS`]. Read per call.
 pub fn doctor_deadline_ms(state_root: &Path) -> u64 {
-    crate::settings_ops::raw_setting_value(state_root, "store.doctor_deadline_ms")
+    crate::settings::products::host_setting(state_root, "store.doctor_deadline_ms")
         .and_then(|v| v.as_u64())
         .filter(|&ms| ms > 0)
         .unwrap_or(DEFAULT_DOCTOR_DEADLINE_MS)
@@ -140,7 +141,7 @@ fn bad_act(why: &str) -> VerbError {
 fn capture_case<'a>(
     raw: &'a str,
     own: &BTreeSet<String>,
-    settings: &mut Option<crate::settings_ops::SettingsEngine>,
+    settings: &mut Option<Product>,
     state_root: &Path,
     now: f64,
 ) -> Result<CaptureCase<'a>, VerbError> {

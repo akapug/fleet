@@ -659,7 +659,7 @@ fn bind_target(verbs: &dyn Verbs, seat: &str, recovery: bool, destination: Optio
     let Some(record) = local_record(verbs, seat) else {
         return Err(Error::refused("the seat's local record is unknown"));
     };
-    match lifecycle::admission_reason(&Value::Object(record.clone())) {
+    match crate::walldoor::Door::new(&verbs.global_dir()).admission_reason(seat, crate::record::now_epoch()) {
         Ok(None) => {}
         Ok(Some(parked)) | Err(parked) => return Err(Error::refused(parked)),
     }
@@ -727,7 +727,7 @@ pub fn observed_resume(verbs: &dyn Verbs, seat: &str, target: &Target, session: 
             Err(_) => return false,
         },
     };
-    let admitted = matches!(lifecycle::admission_reason(&Value::Object(record.clone())), Ok(None));
+    let admitted = matches!(crate::walldoor::Door::new(&verbs.global_dir()).admission_reason(seat, crate::record::now_epoch()), Ok(None));
     let home_binds = text(&record, "config_home").is_some_and(|home| !home.is_empty() && realpath(home) == target.home);
     if !admitted || !home_binds || host_name != target.host {
         return false;

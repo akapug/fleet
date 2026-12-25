@@ -482,8 +482,10 @@ fn install_session_hook(command: &mut Command, child: UnixStream, parent: RawFd)
     }
 }
 
+/// In a child between fork and exec: SIGTERM, SIGINT and SIGHUP act on it as on any program. The server blocks them on
+/// its threads ([`crate::signals::ControlSignals`]), and a mask survives exec.
 #[allow(unsafe_code)]
-fn restore_control_signals() -> io::Result<()> {
+pub(crate) fn restore_control_signals() -> io::Result<()> {
     // SAFETY: valid signals and initialized, writable signal structures. Only
     // the post-fork child runs this; unrelated inherited mask bits stay set.
     unsafe {

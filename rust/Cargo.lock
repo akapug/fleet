@@ -220,7 +220,7 @@ checksum = "5baebc0774151f905a1a2cc41989300b1e6fbb29aff0ceffa1064fdd3088d582"
 
 [[package]]
 name = "fleetd-actuators"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "base64ct",
  "fleetd-bones",
@@ -235,7 +235,7 @@ dependencies = [
 
 [[package]]
 name = "fleetd-bones"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "fleetd-infra",
  "serde",
@@ -244,7 +244,7 @@ dependencies = [
 
 [[package]]
 name = "fleetd-chat"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "fleetd-infra",
  "fleetd-seats",
@@ -256,7 +256,7 @@ dependencies = [
 
 [[package]]
 name = "fleetd-console"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "fleetd-bones",
  "fleetd-chat",
@@ -273,7 +273,7 @@ dependencies = [
 
 [[package]]
 name = "fleetd-fab"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "fleetd-infra",
  "fleetd-judge",
@@ -286,7 +286,7 @@ dependencies = [
 
 [[package]]
 name = "fleetd-front"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "fleetd-actuators",
  "fleetd-bones",
@@ -302,6 +302,7 @@ dependencies = [
  "fleetd-planner",
  "fleetd-release",
  "fleetd-seats",
+ "fleetd-source-checks",
  "fleetd-store",
  "fleetd-tasks",
  "regex-lite",
@@ -314,7 +315,7 @@ dependencies = [
 
 [[package]]
 name = "fleetd-gates"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "fleetd-bones",
  "fleetd-infra",
@@ -329,12 +330,13 @@ dependencies = [
 
 [[package]]
 name = "fleetd-hooks"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "fleetd-bones",
  "fleetd-chat",
  "fleetd-infra",
  "fleetd-land",
+ "fleetd-planner",
  "fleetd-seats",
  "fleetd-store",
  "fleetd-tasks",
@@ -346,7 +348,7 @@ dependencies = [
 
 [[package]]
 name = "fleetd-housekeeping"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "fleetd-bones",
  "fleetd-chat",
@@ -354,6 +356,7 @@ dependencies = [
  "fleetd-seats",
  "fleetd-store",
  "fleetd-tasks",
+ "rusqlite",
  "serde",
  "serde_json",
  "toml",
@@ -361,7 +364,7 @@ dependencies = [
 
 [[package]]
 name = "fleetd-infra"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "base64ct",
  "blake3",
@@ -381,7 +384,7 @@ dependencies = [
 
 [[package]]
 name = "fleetd-judge"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "fleetd-infra",
  "serde_json",
@@ -389,7 +392,7 @@ dependencies = [
 
 [[package]]
 name = "fleetd-land"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "fleetd-infra",
  "fleetd-store",
@@ -401,7 +404,7 @@ dependencies = [
 
 [[package]]
 name = "fleetd-planner"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "fleetd-bones",
  "fleetd-chat",
@@ -416,7 +419,7 @@ dependencies = [
 
 [[package]]
 name = "fleetd-release"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "fleetd-bones",
  "fleetd-chat",
@@ -431,7 +434,7 @@ dependencies = [
 
 [[package]]
 name = "fleetd-seats"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "fleetd-bones",
  "fleetd-infra",
@@ -445,8 +448,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "fleetd-source-checks"
+version = "0.1.7"
+dependencies = [
+ "regex-lite",
+ "serde",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
 name = "fleetd-store"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "base64ct",
  "fleetd-infra",
@@ -458,7 +471,7 @@ dependencies = [
 
 [[package]]
 name = "fleetd-tasks"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "fleetd-bones",
  "fleetd-chat",

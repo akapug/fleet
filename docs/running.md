@@ -1,0 +1,89 @@
+# Keep Fleet running
+
+Upgrade it, go back, start it at login, and the settings you may need once.
+
+## Upgrade or go back
+
+Fleet doesn't look for new releases by itself. `fleet --version` says which one you have and [the release page](https://github.com/akapug/fleet/releases) lists them all.
+
+1. Run `fleet-upgrade` for the newest release. You can leave `fleetd` and Fab running. If the shell can't find it, paste the three `export` lines of the installer first. A Fleet built from source has no `fleet-upgrade`: in your clone, run `git pull` and `sh scripts/install` instead, then go on with step 2.
+2. Restart the server. Press Ctrl-C in its terminal and start it again with the same command as before. If you use the login service, run `systemctl --user restart fleet-fleetd-current.service`.
+3. Restart Fab once its jobs have ended. Stop its process as [Stop or remove Fleet](remove.md) shows, then run `fab init-local` in your project.
+4. Run `fleet-upgrade` once more. It changes nothing now, and it names the server or Fab if one still runs the old release.
+
+Your chat, tasks, settings, seats and projects stay. The installer of 0.1.3 and later prints the process numbers for steps 2 and 3. If a setting of yours no longer exists in the new version, `fleetd` says so when it starts and `fleet settings diff` names it.
+
+**If the update stops,** for example without a network or with a full disk, you keep the release you had, unless it stopped at the very end: `fleet --version` tells. Then run `fleet-upgrade` again. A download needs about 100 MB in `/tmp` (`TMPDIR=FOLDER fleet-upgrade` uses another folder) and an installed release about 260 MB in `~/.fleet`, plus the download while it unpacks.
+
+**To go back,** run `fleet-upgrade TAG`, for example `fleet-upgrade v0.1.2`, then restart as in steps 2 and 3. We tested going back from 0.1.4 to 0.1.3 on Linux and forward again: chat, settings and projects stayed. On a Mac, skip 0.1.3: its installer stops with a syntax error and changes nothing. If you go back to a version without `fleet-upgrade`, download the later release's `install` and run `sh install` in its folder to return.
+
+Old releases stay in `~/.fleet/_global/artifacts/fleet/runtime/releases`, so going back to one downloads only its small files. To free the space, delete a folder there that `live` does not point to and that nothing runs from.
+
+`fleet-upgrade` checks the signature with the keys in your installed release before running anything from the next one. A signature says who made a release, not that it is good. If your release names no key yet, `fleet-upgrade` warns that it cannot verify the publisher. The first install has no trusted key.
+
+## Start at login
+
+This works on Linux only. `sh install --service` writes two systemd user units. It doesn't start them. To start them, press Ctrl-C where `fleetd` runs, then run the `systemctl` command it printed. To run `fleetd` in a terminal again, first stop the service with `systemctl --user stop` and the unit name the installer printed.
+
+With one registered project the service needs no edit. After `fleet projects add`, `fleet land enter` works there at once, without a restart.
+
+With more than one registered project, name the one whose repository-scoped tools bind to it; `fleet land enter` needs no such line: it works in every project whose team names you, and `fleet projects add` puts you, not your agents, on the team of the project you add ([add an agent](landing.md#set-it-up-once)). Run `systemctl --user edit fleet-fleetd-current.service`, add the lines below with that checkout's full path, then run `systemctl --user restart fleet-fleetd-current.service`.
+
+```ini
+[Service]
+ExecStart=
+ExecStart=%h/.fleet/_global/artifacts/fleet/runtime/live/bin/fleetd --registry-binding-home /full/path/to/checkout
+```
+
+Keep the empty `ExecStart=` line: without it systemd refuses the service.
+
+## In every new terminal
+
+The installer prints three `export` lines: `FLEET_ARTIFACT_ROOT`, `PATH` and `FLEETD_KEY_FILE`. The server and the commands you run need the same three. Save them in your shell profile for future terminals, as the installer says: `~/.zshrc` or `~/.zprofile` in zsh, `~/.bash_profile` or `~/.bashrc` on a Mac with bash, `~/.bashrc` or `~/.profile` with bash on Linux, and with `$SHELL` unset `~/.zshrc` or `~/.zprofile` on a Mac and `~/.profile` or `~/.bashrc` on Linux; any other shell gets `~/.profile`.
+
+In your own terminal the commands find your key by themselves. Elsewhere, for example in a timer, export `FLEETD_KEY_FILE` first or pass `--key-file PATH`. Otherwise `fleet projects add` stops with `no seat key (pass --key-file or set FLEETD_KEY_FILE)`, or with `authentication_required: this call needs a seat key` where the key does not prove itself.
+
+## Another port
+
+If port 7433 is busy, the first line says `fleetd: console not served`, and the server runs without its web page. Choose a free port, for example `fleet settings set console.port 7434 --because "7433 is busy"`, and restart `fleetd`. To choose the port before the very first start, when `fleet settings` can't answer yet, write it into the settings file yourself: `mkdir -p ~/.fleet/_global && [ ! -e ~/.fleet/_global/settings.json ] && echo '{"console.port": 7434}' > ~/.fleet/_global/settings.json`.
+
+Every other line of the server goes to its log, `~/.fleet/_global/fleetd-front/fleetd.log`. The log of the run before is kept beside it.
+
+## Old sessions: more about cv
+
+[cv](install.md#recommended-cv-the-session-search) answers from its index, so run `cv index` again every 15 to 30 minutes (a systemd user timer or cron entry). `cv search --batch`, which Fleet asks first when a review needs to know what was asked before because it answers in well under a second, arrives with cv 0.20; until a 0.20 release is out, build it from a clone of the repository with `cargo build --release && make install`. An older cv is asked the slower way. On a machine many agents share, Fleet runs each search from the index alone.
+
+### When an index pass ends red
+
+`Error: index incomplete: N publication(s) failed: discovery incomplete (N source errors)` means cv found a source it could not read. Run `cv doctor --store --json` and read `skipped_sources`: it names the harness, the path and the `why`. A source is missing from the listing, so nothing indexed from it is lost, but the pass is red and it stays red until the source is read.
+
+Two causes look alike and are not alike. A source that a harness wrote and then abandoned, and that nothing else refers to, is quarantined: move it out of the directory cv scans (a folder of your own, with the undo command written beside it) and run the pass again. A source that holds sessions you need stays where it is; the reader of that harness has to give it back. Do not delete either one.
+
+The hub's own Antigravity store can hold such an abandoned file: `~/.gemini/antigravity-cli/conversations/<uuid>.db` is a one-page SQLite file with no tables at all when the Antigravity CLI opened a conversation and wrote nothing to it. `cv doctor` calls it `unsupported Antigravity native steps schema`, and one such file turns every index pass red.
+
+## A Fab server of your own
+
+`fab init-local` starts and sets up Fab for you. To do it by hand, give Fab a data folder of its own and leave its server running:
+
+```sh
+fabd --state-root "$HOME/.local/share/fabd" init --if-absent
+fabd --state-root "$HOME/.local/share/fabd" serve
+```
+
+In another terminal, inside the registered `demo` checkout, use the socket and administrator token only for setup. `me` is the identity (principal) for your client key. `*` grants it all capabilities on this repository. Unset both variables before testing with that key.
+
+```sh
+export FABD_SOCKET="$HOME/.local/share/fabd/run/fabd.sock"
+export FABD_TOKEN_FILE="$HOME/.local/share/fabd/credentials/domain-admin.token"
+fabd admin project.add '{"name":"demo"}'
+fabd admin repo.add '{"project":"demo","name":"demo"}'
+fabd admin principal.add '{"name":"me"}'
+fabd admin grant.add '{"principal":"me","project":"demo","repo":"demo","capability":"*"}'
+PUB=$(fabd client-init "$HOME/.fab/demo/fabd-client" --socket "$FABD_SOCKET" --project demo --repo demo)
+fabd admin key.add "{\"principal\":\"me\",\"public_key\":\"$PUB\"}"
+unset FABD_SOCKET FABD_TOKEN_FILE
+
+fab test -- sh -c 'echo hello from fab; ls'
+```
+
+The last line ends with `hello from fab`, your files and `exit=0`. The path after `LOG:` names no file you can open: read the log with `fab logs JOB`. Agents in this project can now use `fab test` too.

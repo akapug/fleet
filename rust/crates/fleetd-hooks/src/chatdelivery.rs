@@ -120,8 +120,9 @@ pub fn answer(seam: &ChatSeam, call: &Boundary<'_>, answer: &mut RuleAnswer) {
     if let RuleVerdict::CannotDecide { why, fault: Fault::Rule } = &answer.verdict {
         if let (Some(_), Some(seat)) = (why.strip_prefix(PREFIX).filter(|r| NATIVE_REASONS.contains(r)), call.seat.filter(|s| !s.is_empty())) {
             let resting = call.held || call.rest.is_err();
-            // Capture room-log heads BEFORE discharge and pass so any concurrent write invalidates the next boundary.
-            let before = (!resting && !call.sidechain).then(|| heads_snapshot(seam.0.chat_dir())).flatten();
+            // Capture room-log heads BEFORE discharge and pass so any concurrent write invalidates the next boundary,
+            // including under a whole rest so `chat_delivery.ts` `restingQuiet` can take the quiet fast path.
+            let before = (!call.sidechain).then(|| heads_snapshot(seam.0.chat_dir())).flatten();
             let discharged = if !resting && !call.sidechain {
                 match (call.session.filter(|s| !s.is_empty()), call.payload) {
                     (Some(session), Some(payload)) => discharge(seam, call.global_dir, payload, seat, session, call.cwd),
@@ -138,7 +139,11 @@ pub fn answer(seam: &ChatSeam, call: &Boundary<'_>, answer: &mut RuleAnswer) {
                 resting,
                 stamps: before.as_ref().map(|(_, s)| s.as_ref()),
             });
-            let mut effects = vec![Effect { op: "touch_seen".into(), args: json!({ "path": pass.seen.to_string_lossy() }) }];
+            // A resting seat's boundary touches no seen file (`chat_delivery.ts` `restingQuiet`).
+            let mut effects = Vec::new();
+            if !resting {
+                effects.push(Effect { op: "touch_seen".into(), args: json!({ "path": pass.seen.to_string_lossy() }) });
+            }
             if !pass.moves.is_empty() {
                 effects.push(Effect { op: "chat_delivery_spend".into(), args: json!({ "moves": pass.moves }) });
             }
@@ -152,7 +157,7 @@ pub fn answer(seam: &ChatSeam, call: &Boundary<'_>, answer: &mut RuleAnswer) {
                     answer.verdict = RuleVerdict::Abstain;
                     answer.effects = effects;
                     resolved = true;
-                    if !resting && !call.sidechain && !discharged && pass.moves.is_empty() {
+                    if !call.sidechain && !discharged && pass.moves.is_empty() {
                         if let (Some((h, _)), Some(u)) = (before, pass.quiet_until) {
                             quiet = Some((h, u));
                         }
@@ -666,9 +671,14 @@ pub(crate) fn runs_a_seat_read(command: &str, cwd: Option<&str>) -> bool {
     runs_chat(command, cwd, |verb| SEAT_EVIDENCE_VERBS.contains(&verb))
 }
 
-/// Does `command` run `fleet chat` with a verb `evidence` names? Where the text does not settle it, the answer is yes.
+/// Does `command` run `fleet chat` with a verb `evidence` names (or `fleet dm` when `include_dm_alias` is set)?
+/// Where the text does not settle it, the answer is yes.
 fn runs_chat(command: &str, cwd: Option<&str>, evidence: impl Fn(&str) -> bool) -> bool {
-    if !command.contains("chat") {
+    runs_chat_inner(command, cwd, false, evidence)
+}
+
+fn runs_chat_inner(command: &str, cwd: Option<&str>, include_dm_alias: bool, evidence: impl Fn(&str) -> bool) -> bool {
+    if !command.contains("chat") && !(include_dm_alias && command.contains("dm")) {
         return false;
     }
     let text = command.replace("\\\n", "");
@@ -682,7 +692,7 @@ fn runs_chat(command: &str, cwd: Option<&str>, evidence: impl Fn(&str) -> bool) 
     read.commands.iter().filter(|c| c.origin != "remote").any(|c| {
         let args = c.args();
         if c.words.first().is_none_or(|w| w.dynamic) {
-            return args.iter().any(|w| w.text == "chat");
+            return args.iter().any(|w| w.text == "chat" || (include_dm_alias && w.text == "dm"));
         }
         if !FLEET_PROGRAMS.contains(&c.program()) || args.iter().any(|w| matches!(w.text.as_str(), "-h" | "--help")) {
             return false;
@@ -690,6 +700,7 @@ fn runs_chat(command: &str, cwd: Option<&str>, evidence: impl Fn(&str) -> bool) 
         match args.first() {
             None => false,
             Some(w) if w.dynamic => true,
+            Some(w) if include_dm_alias && w.text == "dm" => evidence("dm"),
             Some(w) if w.text != "chat" => false,
             Some(_) => {
                 let mut rest: Vec<&crate::shellread::Word> = args[1..].iter().collect();
@@ -728,6 +739,22 @@ pub fn own_call(chat_dir: &Path, global_dir: &Path, payload: &Map<String, Value>
     Some(delivery::own_call_prefix(session))
 }
 
+pub fn helper_call(payload: &Map<String, Value>, approved: bool) -> Option<String> {
+    if !(approved || payload.get("permission_mode").and_then(Value::as_str) == Some("bypassPermissions")) {
+        return None;
+    }
+    let agent = payload
+        .get("agent_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| delivery::valid_helper_id(s))?;
+    let command = payload_command(payload)?;
+    if !runs_chat_inner(command, payload.get("cwd").and_then(Value::as_str), true, |v| matches!(v, "dm" | "post" | "reply")) {
+        return None;
+    }
+    Some(delivery::helper_call_prefix(agent))
+}
+
 /// A delegate's chat call that writes [`delivery::OWN_CALL`] itself would settle its seat's rows unseen: why it is refused.
 pub fn claims_the_seats_run(payload: &Map<String, Value>) -> Option<String> {
     let command = payload_command(payload).filter(|c| by_a_delegate(payload) && c.contains(delivery::OWN_CALL))?;
@@ -735,6 +762,22 @@ pub fn claims_the_seats_run(payload: &Map<String, Value>) -> Option<String> {
         format!(
             "[fleet chat] BLOCKED: {} says a chat call is the seat's own run, and a helper made this one, so its rows would be settled unseen by the seat. Run the same `fleet chat` command without it.",
             delivery::OWN_CALL
+        )
+    })
+}
+
+pub fn claims_a_helpers_run(payload: &Map<String, Value>) -> Option<String> {
+    if by_a_delegate(payload) {
+        return None;
+    }
+    let command = payload_command(payload).filter(|c| {
+        c.contains(delivery::HELPER_CALL) || c.contains(delivery::HELPER_AGENT_ENV)
+    })?;
+    runs_chat_inner(command, payload.get("cwd").and_then(Value::as_str), true, |_| true).then(|| {
+        format!(
+            "[fleet chat] BLOCKED: {}/{} marks a helper's call, and this is the seat's own run. Run the same `fleet chat` command without it.",
+            delivery::HELPER_CALL,
+            delivery::HELPER_AGENT_ENV
         )
     })
 }
@@ -1993,5 +2036,95 @@ mod d6_chat_delivery_quiet {
 
         forget_watch(&chat);
         let _ = fs::remove_dir_all(&chat);
+    }
+
+    // danger: reached-people: rows sent to a pace-rested seat while it works are lost and every tool call logs cant-tell
+    #[test]
+    fn a_pace_rested_seat_receives_rows_and_emits_no_cant_tell_friction() {
+        let e = estate("pace-rest", json!({"chat.wake_coalesce_s": 0}));
+        for r in ["main", "ops", &dm_room(SEAT)] { init_empty_room_at_eof(&e.store, r); }
+        let (duty, pass_calls) = open_duty(&e);
+
+        let warm = hook_post(&duty, &e, "PostToolUse", "toolu_pace_0").unwrap();
+        settle(&duty, &warm);
+        let mut stale = read_entry(&e.root);
+        stale["seat_until"] = json!(1.0);
+        fs::write(entry_path(&e.root, SESSION), serde_json::to_vec(&stale).unwrap()).unwrap();
+
+        let now = fleetd_infra::time::UtcTimestamp::now().unwrap().as_unix_f64();
+        let rest_file = fleetd_seats::lifecycle::rest_path(&e.root, SEAT);
+        fs::create_dir_all(rest_file.parent().unwrap()).unwrap();
+        fs::write(&rest_file, json!({"v": 1, "seat": SEAT, "by": "fleet-autoswitch", "role": "derived", "because": "codex pace", "answers_only": true, "at": now - 60.0, "until": now + 3600.0, "ended": null}).to_string()).unwrap();
+
+        let ans1 = hook_post(&duty, &e, "PostToolUse", "toolu_pace_1").unwrap();
+        assert_eq!(additional_context(&ans1), None, "pace-rested quiet call must emit no deferral note: {ans1}");
+        settle(&duty, &ans1);
+        let entry = read_entry(&e.root);
+        assert_eq!(entry["held"], json!(false), "answers_only pace rest is not a whole delivery hold: {entry}");
+        assert!(entry["quiet"].is_object(), "pace-rested quiet call must publish a quiet proof: {entry}");
+
+        let calls = pass_calls.load(Ordering::SeqCst);
+        let ans2 = hook_post(&duty, &e, "PostToolUse", "toolu_pace_2").unwrap();
+        assert_eq!(additional_context(&ans2), None);
+        settle(&duty, &ans2);
+        assert_eq!(pass_calls.load(Ordering::SeqCst), calls, "quiet pace-rested call must take fast path");
+
+        append_row(&e.store, &dm_room(SEAT), "bob", "check commit deadbeef1 before landing", "ee1478700001", Some(SEAT));
+        let ans3 = hook_post(&duty, &e, "PostToolUse", "toolu_pace_3").unwrap();
+        let ctx = additional_context(&ans3).expect("row sent while pace-rested seat works must deliver");
+        assert!(ctx.contains("check commit deadbeef1 before landing"), "{ctx}");
+        settle(&duty, &ans3);
+
+        let friction = fs::read_to_string(e.root.join(".state/friction.jsonl")).unwrap_or_default();
+        assert!(!friction.contains("cant-tell.chat-delivery"), "must record zero cant-tell friction: {friction}");
+    }
+
+    // danger: reached-people: a lead's STOP never reaches a resting seat and every tool call logs cant-tell friction
+    #[test]
+    fn a_whole_rested_seat_holds_peer_rows_delivers_lead_control_and_emits_no_cant_tell() {
+        let e = estate("whole-rest", json!({"chat.wake_coalesce_s": 0, "seats.integrator_seat": "lead"}));
+        for r in ["main", "ops", &dm_room(SEAT)] { init_empty_room_at_eof(&e.store, r); }
+        let (duty, pass_calls) = open_duty(&e);
+
+        let now = fleetd_infra::time::UtcTimestamp::now().unwrap().as_unix_f64();
+        let rest_file = fleetd_seats::lifecycle::rest_path(&e.root, SEAT);
+        fs::create_dir_all(rest_file.parent().unwrap()).unwrap();
+        let write_rest = |ended: Value| {
+            fs::write(&rest_file, json!({"v": 1, "seat": SEAT, "by": "lead", "role": "integrator", "because": "whole rest", "at": now - 60.0, "until": now + 3600.0, "ended": ended}).to_string()).unwrap();
+        };
+        write_rest(Value::Null);
+
+        append_row(&e.store, "ops", "bob", "@alice [ACT] ordinary work held by rest", "ee1478700010", None);
+        let ans1 = hook_post(&duty, &e, "PostToolUse", "toolu_rest_1").unwrap();
+        assert_eq!(additional_context(&ans1), None, "whole rest must hold peer row with no deferral note: {ans1}");
+        settle(&duty, &ans1);
+        let entry = read_entry(&e.root);
+        assert_eq!(entry["held"], json!(true), "whole rest publishes held=true: {entry}");
+        assert!(entry["quiet"].is_object(), "whole rest must publish resting quiet proof: {entry}");
+
+        let calls = pass_calls.load(Ordering::SeqCst);
+        let ans2 = hook_post(&duty, &e, "PostToolUse", "toolu_rest_2").unwrap();
+        assert_eq!(additional_context(&ans2), None);
+        settle(&duty, &ans2);
+        assert_eq!(pass_calls.load(Ordering::SeqCst), calls, "whole-rested quiet call must take restingQuiet fast path");
+
+        append_row(&e.store, "ops", "lead", "@alice STOP hold your push", "ee1478700011", None);
+        let ans3 = hook_post(&duty, &e, "PostToolUse", "toolu_rest_3").unwrap();
+        let ctx3 = additional_context(&ans3).expect("lead STOP must deliver through a whole rest");
+        assert!(ctx3.contains("STOP hold your push") && !ctx3.contains("ordinary work held by rest"), "{ctx3}");
+        settle(&duty, &ans3);
+
+        let ans4 = hook_post(&duty, &e, "PostToolUse", "toolu_rest_4").unwrap();
+        assert_eq!(additional_context(&ans4), None, "STOP must not repeat and held peer row must stay held: {ans4}");
+        settle(&duty, &ans4);
+
+        write_rest(json!({"at": now, "by": "lead", "role": "integrator", "because": "resumed"}));
+        let ans5 = hook_post(&duty, &e, "PostToolUse", "toolu_rest_5").unwrap();
+        let ctx5 = additional_context(&ans5).expect("held peer row must deliver once rest ends");
+        assert!(ctx5.contains("ordinary work held by rest") && !ctx5.contains("STOP hold your push"), "{ctx5}");
+        settle(&duty, &ans5);
+
+        let friction = fs::read_to_string(e.root.join(".state/friction.jsonl")).unwrap_or_default();
+        assert!(!friction.contains("cant-tell.chat-delivery"), "must record zero cant-tell friction: {friction}");
     }
 }

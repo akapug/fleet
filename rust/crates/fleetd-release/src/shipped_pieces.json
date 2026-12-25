@@ -138,7 +138,7 @@
     },
     "fab-release": {
       "kind": "plug-in",
-      "doc": "the daily pass that prepares the next public release, the release follow's timer pass, the export follow's timer pass that re-exports the live release, and the console follow's post-flip walk",
+      "doc": "the daily pass that prepares the next public release, the release follow's timer pass, the pass that starts the proofs a live release is owed, and the console follow's post-flip walk",
       "needs": [
         "work",
         "fabd"
@@ -146,7 +146,7 @@
       "settings": [
         "releasedaily",
         "releasefollow",
-        "exportfollow",
+        "releaseproofs",
         "consolefollow"
       ],
       "routes": [
@@ -245,6 +245,7 @@
         "paceloop",
         "poolfold",
         "moneyread",
+        "usage.meters",
         "usageread",
         "orcaread",
         "vendorread",
@@ -528,9 +529,11 @@
         "chat"
       ],
       "settings": [
+        "upgrades",
         "upstream_watch"
       ],
       "routes": [
+        "fleet upgrades",
         "fleet upstream-watch"
       ]
     },
@@ -1002,7 +1005,6 @@
         "push.red_answer_s",
         "push.answer_",
         "push.refusal_widen",
-        "push.preflight_smoke",
         "push.owner_ask_lint",
         "push.preflight_modules",
         "push.preflight_wall_s",
@@ -1013,8 +1015,6 @@
         "shared_history.catch_up_timeout_s",
         "pushhook.freeze_hooks_dir",
         "keeper_lag",
-        "land.fast.trunk_move_retries",
-        "land.fast.conflict_delivery",
         "land.run.",
         "land.git.",
         "land.station.",

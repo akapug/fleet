@@ -40,7 +40,6 @@ pub mod lane_ledger;
 pub mod laneboard;
 pub mod lane_spawn;
 pub mod lanes;
-pub mod landstamp;
 pub use fleetd_infra::ledger;
 pub mod legacy;
 pub mod notes;
@@ -629,7 +628,12 @@ impl Tasks {
 
     /// Every open row ([`record::closed`] reads either record's word).
     pub fn open_rows(&self) -> Result<Vec<Value>, String> {
-        self.rows_where(|row| !record::closed(row))
+        let mut rows = self.rows_where(|row| !record::closed(row))?;
+        self.with_record(|r| {
+            rows.iter_mut().filter_map(Value::as_object_mut).for_each(|row| r.time_words(row));
+            Ok(())
+        })?;
+        Ok(rows)
     }
 
     /// Every open row `seat` owns, oldest first, over the native record and the routed union laid together
@@ -951,7 +955,7 @@ impl fleetd_store::map_index::MapTasks for Tasks {
         for (rid, row) in rows.rows.iter() {
             out.push(fleetd_store::map_index::MapTaskRow {
                 rid: rid.clone(),
-                whole: Value::Object((**row).clone()),
+                whole: Arc::clone(row),
             });
         }
         Ok(Some(Arc::new(fleetd_store::map_index::TaskUnion::new(out))))

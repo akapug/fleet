@@ -20,8 +20,6 @@
 
 use crate::wake::rest::{over, RestRecord};
 use crate::{Fact, SeatRecord};
-use fleetd_infra::crypto::sha256_hex;
-use serde::Serialize;
 use serde_json::Value;
 use std::io;
 use std::collections::BTreeSet;
@@ -33,25 +31,9 @@ pub const NOT_RUNNING: &str = "gone";
 pub const PROC_PREFIX: &str = "proc:";
 
 pub const FREEZE_RECORD_DIR: &str = "freeze";
-pub const EXIT_WAIT_S: u64 = 30;
 pub const REST_UNITS: [(&str, u64); 4] = [("s", 1), ("m", 60), ("h", 3600), ("d", 86400)];
-pub const PARK_PHASES: [&str; 7] = ["parking", "parked", "wake_due", "waking", "unknown", "woken", "cancelled"];
-pub const PARK_TERMINAL: [&str; 2] = ["woken", "cancelled"];
-pub const PARK_HOLDS: [&str; 3] = ["freeze", "stop", "watch"];
-pub const PARK_IDENTITY: [&str; 7] = ["seat", "session", "config_home", "worktree", "harness", "pane_host", "handle"];
-pub const PARK_VENDOR_IDENTITY: [&str; 13] = [
-    "seat", "worktree", "harness", "pane_host", "handle", "agent_cmd", "cli",
-    "process", "model", "repo", "require_cmd", "driver_state", "node",
-];
-pub const PARK_VENDOR_REQUIRED: [&str; 4] = ["seat", "harness", "pane_host", "handle"];
-pub const PARK_VENDOR_COMMAND: [&str; 3] = ["agent_cmd", "cli", "process"];
-pub const PARK_FIELD: &str = "wall_park";
 pub const HARNESS_VENDOR_CLI: &str = "vendor-cli";
-pub const PARK_UNKNOWN: &str = "wall park custody UNKNOWN";
-pub const PARK_EPISODE_UNKNOWN: &str = "wall park episode identity UNKNOWN";
-/// How many characters of an episode id fleet prints when it names one in a line (the agy pass's wall park line, the
-/// autoswitch's `WOULD lift episode`). One spelling for the printed id and for the `--episode` word a reader copies back:
-/// the verb takes what fleet showed it ([`crate::wallpark::names`]).
+/// How many characters of an episode id fleet prints when it names one in a line.
 pub const SHORT_ID: usize = 12;
 
 /// An episode id as fleet prints it: its first [`SHORT_ID`] characters.
@@ -60,7 +42,6 @@ pub fn short_id(id: &str) -> String {
 }
 
 fn obj_str<'a>(m: &'a serde_json::Map<String, Value>, k: &str) -> Option<&'a str> { m.get(k).and_then(Value::as_str) }
-fn val_str<'a>(v: &'a Value, k: &str) -> Option<&'a str> { v.get(k).and_then(Value::as_str) }
 
 pub use crate::sessions::is_valid_session_id as is_session_uuid;
 
@@ -425,215 +406,6 @@ pub fn read_freeze(
 }
 
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct Episode {
-    /// `phase`.
-    pub phase: String,
-    /// `id`.
-    pub id: String,
-    /// `hold` — one of [`PARK_HOLDS`].
-    pub hold: String,
-}
-
-pub fn park_binding(record: &Value) -> serde_json::Map<String, Value> {
-    if val_str(record, "harness") == Some(HARNESS_VENDOR_CLI) {
-        PARK_VENDOR_IDENTITY.iter().filter_map(|&k| {
-            record.get(k).filter(|v| v.as_str().is_some_and(|t| !t.is_empty())).map(|v| (k.to_owned(), v.clone()))
-        }).collect()
-    } else {
-        PARK_IDENTITY.iter().map(|&k| (k.to_owned(), record.get(k).cloned().unwrap_or(Value::Null))).collect()
-    }
-}
-
-pub fn episode_id(binding: &Value, process: &Value, reset_at: &Value) -> Option<String> {
-    let document = Value::Array(vec![binding.clone(), process.clone(), reset_at.clone()]);
-    let bytes = python_json_bytes(&document)?;
-    Some(sha256_hex(&bytes))
-}
-
-/// Serialize `value` to Python `json.dumps(..., sort_keys=True)` bytes, or `None` when a value cannot be
-/// spelled byte-for-byte by [`PythonFormatter`].
-fn python_json_bytes(value: &Value) -> Option<Vec<u8>> {
-    ensure_python_spellable(value)?;
-    let mut out = Vec::new();
-    let mut serializer = serde_json::Serializer::with_formatter(&mut out, PythonFormatter);
-    value.serialize(&mut serializer).ok()?;
-    Some(out)
-}
-
-/// Walk `value` and refuse anything [`PythonFormatter`] cannot reproduce as Python's `json.dumps` would:
-/// a string with a non-ASCII character (Python escapes it, serde_json does not), or a float outside the
-/// plain band or not finite. Integers, bools, null and nested arrays/objects are all fine.
-fn ensure_python_spellable(value: &Value) -> Option<()> {
-    match value {
-        Value::String(text) => {
-            if !text.is_ascii() {
-                return None;
-            }
-        }
-        Value::Number(number) => {
-            if number.is_f64() {
-                py_float(number.as_f64()?)?;
-            }
-        }
-        Value::Array(items) => items.iter().try_for_each(ensure_python_spellable)?,
-        Value::Object(map) => map.values().try_for_each(ensure_python_spellable)?,
-        Value::Null | Value::Bool(_) => {}
-    }
-    Some(())
-}
-
-/// A `serde_json` formatter that writes Python's `json.dumps` default separators (`", "` between items,
-/// `": "` after a key) and Python's `repr` for a finite float in its plain band. Everything else — string
-/// escaping, the object/array grammar, integers — is `serde_json`'s own, so no JSON is hand-rolled.
-struct PythonFormatter;
-
-impl serde_json::ser::Formatter for PythonFormatter {
-    fn begin_array_value<W>(&mut self, writer: &mut W, first: bool) -> std::io::Result<()>
-    where
-        W: ?Sized + std::io::Write,
-    {
-        if !first {
-            writer.write_all(b", ")?;
-        }
-        Ok(())
-    }
-
-    fn begin_object_key<W>(&mut self, writer: &mut W, first: bool) -> std::io::Result<()>
-    where
-        W: ?Sized + std::io::Write,
-    {
-        self.begin_array_value(writer, first)
-    }
-
-    fn begin_object_value<W>(&mut self, writer: &mut W) -> std::io::Result<()>
-    where
-        W: ?Sized + std::io::Write,
-    {
-        writer.write_all(b": ")
-    }
-
-    fn write_f64<W>(&mut self, writer: &mut W, value: f64) -> std::io::Result<()>
-    where
-        W: ?Sized + std::io::Write,
-    {
-        match py_float(value) {
-            Some(text) => writer.write_all(text.as_bytes()),
-            None => Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "float outside Python json's plain band",
-            )),
-        }
-    }
-}
-
-/// Python's `repr` for a finite float, for the plain-decimal band Python prints without an exponent.
-/// Outside that band (or for a non-finite value) this refuses, so an id is never hashed over
-/// different bytes.
-fn py_float(value: f64) -> Option<String> {
-    if !value.is_finite() { return None; }
-    if value == 0.0 { return Some(if value.is_sign_negative() { "-0.0" } else { "0.0" }.to_owned()); }
-    if value.abs() >= 1e16 || value.abs() < 1e-4 { return None; }
-    let rendered = format!("{value}");
-    if rendered.contains(['e', 'E']) { return None; }
-    Some(if rendered.contains('.') { rendered } else { format!("{rendered}.0") })
-}
-
-fn binding_ok(bound: &serde_json::Map<String, Value>, keys: &[&str]) -> bool {
-    bound.len() == keys.len() && keys.iter().all(|k| obj_str(bound, k).is_some_and(|t| !t.is_empty()))
-}
-
-pub fn vendor_binding_ok(bound: &serde_json::Map<String, Value>) -> bool {
-    let has = |key: &str| bound.get(key).is_some_and(Value::is_string);
-    PARK_VENDOR_REQUIRED.iter().all(|k| has(k))
-        && PARK_VENDOR_COMMAND.iter().any(|k| has(k))
-        && bound.values().all(|v| v.as_str().is_some_and(|t| !t.is_empty()))
-}
-
-pub fn episode(record: &Value) -> Result<Option<Episode>, String> {
-    let Some(held) = record.get(PARK_FIELD) else { return Ok(None); };
-    let object = held.as_object().ok_or_else(|| PARK_UNKNOWN.to_owned())?;
-    let vendor = val_str(record, "harness") == Some(HARNESS_VENDOR_CLI);
-    let phase = obj_str(object, "phase");
-    let id = obj_str(object, "id").filter(|id| !id.is_empty());
-    let bound = object.get("binding").and_then(Value::as_object);
-    let schema: &[&str] = if vendor { &PARK_VENDOR_IDENTITY } else { &PARK_IDENTITY };
-    let bound_ok = bound.is_some_and(|b| {
-        b.keys().all(|k| schema.contains(&k.as_str())) && if vendor { vendor_binding_ok(b) } else { binding_ok(b, &PARK_IDENTITY) }
-    });
-    let process_ok = object.get("process").and_then(Value::as_object).is_some_and(|p| {
-        p.get("pid").and_then(Value::as_i64).is_some_and(|pid| pid > 0)
-            && p.get("starttime").and_then(Value::as_i64).is_some_and(|start| start >= 0)
-    });
-    let reset_ok = object.get("reset_at").and_then(Value::as_f64).is_some_and(|r| r > 0.0 && r.is_finite());
-    let hold = obj_str(object, "hold");
-    let hold_ok = hold.is_some_and(|h| PARK_HOLDS.contains(&h));
-    let seat_ok = bound.is_some_and(|b| obj_str(b, "seat") == val_str(record, "seat"));
-    if phase.is_none_or(|p| !PARK_PHASES.contains(&p)) || id.is_none() || !bound_ok || !seat_ok || !process_ok || !reset_ok || !hold_ok {
-        return Err(PARK_UNKNOWN.to_owned());
-    }
-    let computed = episode_id(
-        object.get("binding").unwrap_or(&Value::Null),
-        object.get("process").unwrap_or(&Value::Null),
-        object.get("reset_at").unwrap_or(&Value::Null),
-    );
-    if computed.as_deref() != id { return Err(PARK_EPISODE_UNKNOWN.to_owned()); }
-    Ok(Some(Episode {
-        phase: phase.unwrap_or_default().to_owned(),
-        id: id.unwrap_or_default().to_owned(),
-        hold: hold.unwrap_or_default().to_owned(),
-    }))
-}
-
-/// The record's wall episode with one binding word re-spelled, its id re-hashed over the moved binding, so the episode still reads as this seat's after the record moves: `fleet seat set --cwd` moves `worktree`, `fleet seat rename` moves `seat` (which [`episode`] holds to the record's own `seat`; a rename that left it on the old name read as custody UNKNOWN).
-pub fn rebind_episode(
-    record: &serde_json::Map<String, Value>,
-    key: &str,
-    to: &str,
-) -> Result<Option<serde_json::Map<String, Value>>, String> {
-    let Some(held) = episode(&Value::Object(record.clone()))? else { return Ok(None) };
-    if !PARK_TERMINAL.contains(&held.phase.as_str()) && !matches!(held.phase.as_str(), "parked" | "wake_due") {
-        return Err(format!("its wall episode is {}, an in-flight effect that needs reconciliation before its seat moves", held.phase));
-    }
-    let mut park = record.get(PARK_FIELD).and_then(Value::as_object).cloned().unwrap_or_default();
-    let mut bound = park.get("binding").and_then(Value::as_object).cloned().unwrap_or_default();
-    bound.insert(key.to_owned(), Value::String(to.to_owned()));
-    let bound = Value::Object(bound);
-    let id = episode_id(&bound, park.get("process").unwrap_or(&Value::Null), park.get("reset_at").unwrap_or(&Value::Null))
-        .ok_or_else(|| "wall park episode identity cannot be spelled".to_owned())?;
-    park.insert("binding".into(), bound);
-    park.insert("id".into(), Value::String(id));
-    Ok(Some(park))
-}
-
-/// A wall episode a rename left behind, re-bound: an ENDED episode (`woken`/`cancelled`) whose `binding.seat` is a name
-/// `is_former` owns as THIS seat's former name, re-bound to the record's own `seat` through [`rebind_episode`] (judged as
-/// the episode validated under that name, so a binding that drifted in any other key stays a fault). Renames before
-/// the rename re-bound the episode left exactly this shape, and [`episode`] reads it UNKNOWN. -> (the former name, the
-/// healed episode); None for a record that validates, has no episode, holds a live or in-flight one, or names a seat
-/// `is_former` does not own, all of which stay as they are. `is_former` is asked only for the one name, and only after
-/// every cheaper test passed.
-pub fn heal_renamed_episode(
-    record: &serde_json::Map<String, Value>,
-    is_former: &mut dyn FnMut(&str) -> bool,
-) -> Option<(String, serde_json::Map<String, Value>)> {
-    let park = record.get(PARK_FIELD)?.as_object()?;
-    if !obj_str(park, "phase").is_some_and(|p| PARK_TERMINAL.contains(&p)) { return None; }
-    let current = obj_str(record, "seat")?;
-    let bound = park.get("binding").and_then(Value::as_object).and_then(|b| obj_str(b, "seat"))?;
-    if bound.eq_ignore_ascii_case(current) || episode(&Value::Object(record.clone())).is_ok() || !is_former(bound) { return None; }
-    let mut then = record.clone();
-    then.insert("seat".into(), Value::String(bound.to_owned()));
-    rebind_episode(&then, "seat", current).ok().flatten().map(|held| (bound.to_owned(), held))
-}
-
-pub fn admission_reason(record: &Value) -> Result<Option<String>, String> {
-    let Some(held) = episode(record)? else { return Ok(None); };
-    if PARK_TERMINAL.contains(&held.phase.as_str()) { return Ok(None); }
-    Ok(Some(format!("seat wall park {} is {}; unpark releases only this machine hold", held.id, held.phase)))
-}
-
-
 /// The answer `session_of` gives: the session id this argv resumes, and the words other than the
 /// resume pair.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -902,28 +674,6 @@ pub fn program(inputs: &ProgramInputs<'_>) -> Liveness {
         return Liveness::Unknown { why };
     }
     Liveness::NotRunning { why: "a complete process census and its pane host find no process under this seat".to_owned() }
-}
-
-
-/// What a stop ends: the pids it proved are the seat's, and whether it had anything at all.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StopPlan {
-    /// The pids the kernel is waited on for.
-    pub pids: Vec<i64>,
-    /// Whether the seat had a pane or a process at all.
-    pub had: bool,
-}
-
-pub fn stop_plan(record: &SeatRecord, processes: &ProcessView, pane_live: bool) -> Result<StopPlan, String> {
-    if !processes.complete {
-        return Err(format!(
-            "the process set of {} is UNKNOWN: {}",
-            record.seat.as_deref().unwrap_or_default(),
-            processes.unreadable.as_deref().unwrap_or("the process census did not read whole")
-        ));
-    }
-    let mine = own_window(record, &processes.rows)?;
-    Ok(StopPlan { had: pane_live || !mine.is_empty(), pids: mine })
 }
 
 #[cfg(test)]

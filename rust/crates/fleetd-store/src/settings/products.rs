@@ -1,9 +1,12 @@
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+
+use serde::{Deserialize, Serialize};
 
 use fleetd_infra::role_traits;
 use fleetd_infra::time::UtcTimestamp;
@@ -79,10 +82,6 @@ fn resolve_culture_part_with_doc(
     Some(dir.join(rel))
 }
 
-pub(crate) fn read_culture_settings_in(global: &Path, name: &str, release_root: Option<&Path>) -> Option<Arc<Value>> {
-    read_file_shared(&resolve_culture_part_with_doc(global, name, "settings", release_root, None)?).0
-}
-
 fn read_culture_settings_with_doc(
     global: &Path,
     name: &str,
@@ -94,6 +93,68 @@ fn read_culture_settings_with_doc(
 
 pub const FLEET_USAGE: &str = "settings get [KEY] | explain [KEY [--seat S]] | search WORDS... | diff | history [KEY] [--last N] | stale [--days N] | set KEY VALUE --because TEXT [--empty] [--replace] [--until TIME] [--pin] | set KEY [--add WORD]... [--drop WORD]... --because TEXT [--until TIME] [--pin] (a words key: only these words change, and the list keeps its end; a VALUE that takes out words another writer put there needs --replace; subagent_cap.by_family --drop NAME takes out NAME's word) | revert KEY --because TEXT; a write leaving a key's duty adds --held-by HOLDER or --accept-loss WHY";
 pub const FAB_USAGE: &str = "settings get [KEY] [--project P] | explain [KEY] | search WORDS... | diff | history [KEY] [--last N] | stale [--days N] | set KEY VALUE --because TEXT [--empty] [--replace] [--until TIME] [--pin] [--project P] | set KEY [--add WORD]... [--drop WORD]... --because TEXT [--until TIME] [--pin] [--project P] (a words key: only these words change, and the list keeps its end; a VALUE that takes out words another writer put there needs --replace) | revert KEY --because TEXT [--project P]; a write leaving a key's duty adds --held-by HOLDER or --accept-loss WHY";
+
+/// Which layer of the 4-layer lookup (`default -> culture -> override -> project`) supplied a resolved value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Layer {
+    Default,
+    Culture,
+    Host,
+    Project,
+}
+
+/// One resolved key: its value, the layer that supplied it, and the instant an `--until` override ends at.
+///
+/// A value-only read cannot tell an override from the catalog's own default: a reader that sizes something from
+/// a supplied value (the rulehost pool) keeps the `Default` rows out and reads these.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Resolved {
+    pub key: String,
+    pub value: serde_json::Value,
+    pub layer: Layer,
+    /// The engine's own sentence naming where the value came from (`"default"`, `"culture arc"`, `"override"`, ...).
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
+}
+
+/// Why a key resolved to nothing: it is no key of this product, or the project named escapes its root.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResolveError {
+    UnknownKey(String),
+    Invalid(String),
+}
+
+impl std::fmt::Display for ResolveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownKey(k) => write!(f, "unknown setting key: {k}"),
+            Self::Invalid(m) => write!(f, "invalid: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for ResolveError {}
+
+impl Resolved {
+    /// From the lookup's own `(value, source)`: the layer the source names, and the instant it ends at when the
+    /// source carries one that is not a lapsed dose's expired note.
+    fn of(key: &str, value: Value, source: String) -> Self {
+        let ended = source.ends_with(" expired)");
+        let (base, until) = match source.split_once(" until ") {
+            Some((base, rest)) if !ended => (base.to_owned(), Some(rest.to_owned())),
+            _ => (source.trim_end_matches(" expired)").to_owned(), None),
+        };
+        Self {
+            key: key.to_owned(),
+            value: val::to_serde(&value),
+            layer: Product::layer_of(&base),
+            source,
+            until,
+        }
+    }
+}
 
 /// One product (`fleet` or `fab`) with its catalog, override path, sibling path, and state root.
 #[derive(Clone, Debug)]
@@ -113,6 +174,10 @@ impl Product {
     pub fn fleet(global_dir: &Path, fab_home: Option<&Path>, cat: impl Into<Arc<Catalog>>) -> Self {
         let own_path = global_dir.join(CONFIG);
         let other_path = fab_home.map(|h| h.join("_global").join(CONFIG));
+        // The project layer lives beside the global dir: `<global>/../<project>/settings.json`, the way the old
+        // engine read it (state_root.parent()/<project>). A caller that routes project writes elsewhere (the owner
+        // web) overwrites this after construction.
+        let projects_root = global_dir.parent().map(|p| p.to_path_buf()).or_else(|| Some(global_dir.to_path_buf()));
         Self {
             name: "fleet",
             usage: FLEET_USAGE,
@@ -120,7 +185,7 @@ impl Product {
             own_path,
             other_path,
             state_root: global_dir.to_path_buf(),
-            projects_root: None,
+            projects_root,
             other_name: Some("fab"),
             release_root: None,
         }
@@ -148,17 +213,20 @@ impl Product {
     /// Why `key` is no key of this product: read in another place or retired here, or the sibling product's own key
     /// with the command that sets it there, or none. A key in the wrong product's file has no reader.
     pub fn not_a_key(&self, key: &str) -> String {
+        self.known_elsewhere(key).unwrap_or_else(|| format!("{} settings explain lists them", self.name))
+    }
+
+    /// [`Self::not_a_key`] where the catalogs know the key, else None.
+    pub(super) fn known_elsewhere(&self, key: &str) -> Option<String> {
         if let Some(why) = self.cat.absent_why(key) {
-            return why;
+            return Some(why);
         }
         let sibling = match self.name {
             "fleet" => ("fab", Catalog::cached_fab()),
             _ => ("fleet", Catalog::cached_fleet()),
         };
-        match sibling.1.resolve_key(key) {
-            Some(canon) => format!("it is {0}'s: nothing reads it from {1}'s file; `{0} settings set {canon} VALUE --because TEXT`", sibling.0, self.name),
-            None => format!("{} settings explain lists them", self.name),
-        }
+        let canon = sibling.1.resolve_key(key)?;
+        Some(format!("it is {0}'s: nothing reads it from {1}'s file; `{0} settings set {canon} VALUE --because TEXT`", sibling.0, self.name))
     }
 
     pub fn project_override_path(&self, project: &str) -> Option<PathBuf> {
@@ -227,7 +295,7 @@ impl Product {
     }
 
     pub fn culture_name(&self, own_doc: Option<&Value>) -> String {
-        let raw = own_doc.and_then(|d| d.get("fleet.culture"));
+        let raw = own_doc.and_then(|d| d.get("fleet.culture")).or_else(|| self.cat.default_of("fleet.culture"));
         catalog::selected_culture(raw)
     }
 
@@ -460,13 +528,37 @@ impl Product {
 
     pub(super) fn preload_layers<'a>(&self, project: Option<&'a str>) -> PreloadedLayers<'a> {
         let project = project.map(|p| (p, self.project_override_path(p).and_then(|pp| read_file_shared(&pp).0)));
-        let own = read_file_shared(&self.own_path).0;
+        let (own, why) = read_file_shared(&self.own_path);
+        // No file reads as no settings. A link that leads nowhere, or a journal with no file beside it, is a file lost.
+        let lost = || own.is_none() && (fs::symlink_metadata(&self.own_path).is_ok() || self.changes_path().exists());
+        let own_unread = why.or_else(|| lost().then(|| "is gone, and this box had one".to_owned()));
         let other = (!self.cat.cross_read.is_empty()).then(|| self.other_path.as_deref().and_then(|p| read_file_shared(p).0)).flatten();
         let culture = (self.name == "fleet").then(|| {
             let name = self.culture_name(own.as_deref());
             (name.clone(), read_culture_settings_with_doc(&self.state_root, &name, self.release_root.as_deref(), own.as_deref()))
         });
-        PreloadedLayers { project, own, other, culture }
+        PreloadedLayers { project, own, own_unread, other, culture }
+    }
+
+    /// What a text setting reads, or why that is not known. `lookup` answers the default for a settings file that did
+    /// not read and for a value the key does not take: right for a display, wrong for an alarm the default silences.
+    pub(super) fn text_or_why(&self, key: &str, layers: &PreloadedLayers<'_>, now: f64) -> Result<String, String> {
+        if let Some(why) = &layers.own_unread {
+            return Err(format!("{CONFIG} {why}"));
+        }
+        let canon = self.cat.resolve_key(key).ok_or_else(|| format!("{key} is no setting"))?;
+        let entry = self.cat.entry(canon).ok_or_else(|| format!("{key} is no setting"))?;
+        if let Some(doc) = layers.own.as_deref() {
+            let was = entry.get("was").and_then(val::as_list).unwrap_or_default();
+            for name in std::iter::once(canon).chain(was.iter().filter_map(Value::as_str)) {
+                let seen = timed::view(doc, name, now);
+                if seen.malformed || seen.value.is_some_and(|v| catalog::value_error(canon, &v, entry, Some(self.state_root.as_path())).is_some()) {
+                    return Err(format!("{name} holds a value it does not take"));
+                }
+            }
+        }
+        let read = self.lookup_with_layers(canon, None, Some(layers), now);
+        read.and_then(|(v, _)| v.as_str().map(|s| s.trim().to_owned())).ok_or_else(|| format!("{canon} did not read"))
     }
 
     /// `src` as a person is shown it: a live end (`... until T`) says what the key reads after it, the value the dose
@@ -488,6 +580,80 @@ impl Product {
     pub fn entries(&self, project: Option<&str>) -> Vec<(String, Value, String)> {
         let (now, layers) = (Self::now_secs(), self.preload_layers(project));
         self.cat.keys.keys().filter_map(|k| self.lookup_with_layers(k, project, Some(&layers), now).map(|(v, s)| (k.clone(), v, s))).collect()
+    }
+
+    /// The layer a lookup's own source names, read back from the sentence the engine says. A lapsed timed write's
+    /// " (until <instant> expired)" suffix names the layer beneath it, not a layer of its own.
+    pub fn layer_of(source: &str) -> Layer {
+        let head = source.split(" (until ").next().unwrap_or(source);
+        if head.starts_with("project ") {
+            Layer::Project
+        } else if head.starts_with("culture ") {
+            Layer::Culture
+        } else if head == "default" {
+            Layer::Default
+        } else {
+            Layer::Host
+        }
+    }
+
+    /// One key across the 4-layer lookup, with the layer that supplied it. An unknown key is refused, never read
+    /// as absent: a caller that asked for a key this product does not declare is asking the wrong question.
+    pub fn resolve(&self, key: &str, project: Option<&str>, now: f64) -> Result<Resolved, ResolveError> {
+        let project = Self::checked_project(project)?;
+        let canon = self.cat.resolve_key(key).ok_or_else(|| ResolveError::UnknownKey(key.to_string()))?;
+        let (value, source) = self
+            .lookup_at(canon, project, now)
+            .ok_or_else(|| ResolveError::UnknownKey(canon.to_owned()))?;
+        Ok(Resolved::of(canon, value, source))
+    }
+
+    /// Many keys in one call: the override layers are read once for all of them.
+    pub fn resolve_many(&self, keys: &[&str], project: Option<&str>, now: f64) -> Result<BTreeMap<String, Resolved>, ResolveError> {
+        let project = Self::checked_project(project)?;
+        let layers = self.preload_layers(project);
+        let mut out = BTreeMap::new();
+        for key in keys {
+            let canon = self.cat.resolve_key(key).ok_or_else(|| ResolveError::UnknownKey(key.to_string()))?;
+            let (value, source) = self
+                .lookup_with_layers(canon, project, Some(&layers), now)
+                .ok_or_else(|| ResolveError::UnknownKey(canon.to_owned()))?;
+            out.insert(canon.to_owned(), Resolved::of(canon, value, source));
+        }
+        Ok(out)
+    }
+
+    /// Every catalog key resolved, in one read of the override layers.
+    pub fn resolved_all(&self, project: Option<&str>, now: f64) -> BTreeMap<String, Resolved> {
+        let layers = self.preload_layers(project);
+        self.cat
+            .keys
+            .keys()
+            .filter_map(|k| {
+                self.lookup_with_layers(k, project, Some(&layers), now)
+                    .map(|(v, s)| (k.clone(), Resolved::of(k, v, s)))
+            })
+            .collect()
+    }
+
+    /// The value `<state_root>/settings.json` supplies for `key`, and nothing else: no catalog default, no culture
+    /// and no project layer. The direct read the injector, the event writer and the store's own knobs take, through
+    /// the one engine's read-once cache. `None` when the key is unset, its dose has ended, or the file does not read.
+    pub fn host_override(&self, key: &str) -> Option<serde_json::Value> {
+        let (doc, failed) = read_file_shared(&self.own_path);
+        if failed.is_some() {
+            return None;
+        }
+        let owned = val::to_serde(doc.as_deref()?);
+        owned.as_object().and_then(|map| resolve_in_map(map, key, Self::now_secs()))
+    }
+
+    /// A project name that escapes its root is refused, never read as none.
+    fn checked_project(project: Option<&str>) -> Result<Option<&str>, ResolveError> {
+        let Some(p) = project.filter(|p| !p.trim().is_empty()) else {
+            return Ok(None);
+        };
+        check_project_name(p).map_or_else(|| Ok(Some(p)), |why| Err(ResolveError::Invalid(why)))
     }
 
     /// The value `canon` has in the sibling product's file, where nothing reads it: a key moved between the catalogs, or a
@@ -565,6 +731,22 @@ impl Product {
         pairs.iter().map(|(k, _)| k.clone()).filter(|k| *k != timed::RECORDS && self.cat.resolve_key(k).is_none()).collect()
     }
 
+    /// Whether `key` sits in the override `project` names (the host's own when None) while this catalog cannot resolve
+    /// it: a dead override — set in the file, read by nothing. `revert` ends it, and a refusal of it names that verb.
+    /// `_`-prefixed rows are the file's own machinery, never a dead key.
+    pub fn holds_dead_key(&self, key: &str, project: Option<&str>) -> bool {
+        if key.starts_with('_') || self.cat.resolve_key(key).is_some() {
+            return false;
+        }
+        let target = project
+            .and_then(|p| self.project_override_path(p))
+            .unwrap_or_else(|| self.own_path.clone());
+        let (doc, _) = read_file_shared(&target);
+        doc.as_deref()
+            .and_then(val::as_map)
+            .is_some_and(|pairs| pairs.iter().any(|(k, _)| k.as_str() == key))
+    }
+
     /// `settings diff`: list keys in own override that differ from default, plus retired/unknown/refused.
     pub fn diff_lines(&self) -> Vec<String> {
         let (doc, why) = read_file(&self.own_path);
@@ -622,7 +804,19 @@ impl Product {
             } else if let Some(why) = self.cat.retired_why(k) {
                 lines.push(format!("{k}: IGNORED (retired: {why})"));
             } else {
-                lines.push(format!("{k}: REFUSED ({k} is not a settings key ({})); the default stands", self.not_a_key(k)));
+                // The file holds a key this catalog cannot resolve, so nothing reads the override and no shipped default stands
+                // under it. DEAD when no catalog of either product knows the key; REFUSED when the sibling's does — its value is
+                // stranded in the wrong file, not gone. Either way the line names the verb that ends it here.
+                let sibling = match self.name {
+                    "fleet" => Catalog::cached_fab(),
+                    _ => Catalog::cached_fleet(),
+                };
+                let tag = if sibling.resolve_key(k).is_some() { "REFUSED" } else { "DEAD" };
+                lines.push(format!(
+                    "{k}: {tag} ({}); `{} settings revert {k} --because TEXT` ends it",
+                    self.not_a_key(k),
+                    self.name
+                ));
             }
         }
         if lines.is_empty() {
@@ -787,6 +981,49 @@ impl Product {
     }
 }
 
+/// The one key the store's commands read that the shipped catalog does not declare.
+const STORE_KEYS: &str = r#"{"keys":{"store.resolve_prompt_cap": {"type":"int", "default":4, "min":1, "max":64}}}"#;
+
+/// The store's catalog: the shipped fleet catalog's one cached parse, plus the store's own declared key.
+pub fn store_catalog() -> Arc<Catalog> {
+    static CATALOG: OnceLock<Arc<Catalog>> = OnceLock::new();
+    CATALOG
+        .get_or_init(|| {
+            // One clone per process, not one per lookup: the store's own key rides on the shipped catalog, so
+            // the derived catalog is built once here and shared by the OnceLock from then on.
+            let mut cat = Catalog::shipped_fleet_arc().as_ref().clone();
+            let extra = Catalog::from_json_str(STORE_KEYS).expect("the store's declared key loads");
+            cat.merge_from(&extra);
+            Arc::new(cat)
+        })
+        .clone()
+}
+
+/// The engine the store's own commands read through: every key `fleet store` may read, over the store's catalog.
+pub fn store_product(state_root: &Path) -> Product {
+    Product::fleet(state_root, None, store_catalog())
+}
+
+/// One product's settings document at `state_root`, over the cached shipped fleet catalog: the engine the
+/// store's direct readers take. The catalog is the one cached parse ([`Catalog::shipped_fleet_arc`]).
+pub fn fleet_at(state_root: &Path) -> Product {
+    Product::fleet(state_root, None, Catalog::shipped_fleet_arc())
+}
+
+/// The value `<state_root>/settings.json` supplies for `key`, through the read-once cache: the direct read
+/// `inject`, the event writer and the store's own knobs take. See [`Product::host_override`].
+pub fn host_setting(state_root: &Path, key: &str) -> Option<serde_json::Value> {
+    fleet_at(state_root).host_override(key)
+}
+
+pub fn host_setting_bool(state_root: &Path, key: &str) -> Option<bool> {
+    host_setting(state_root, key).and_then(|v| v.as_bool())
+}
+
+pub fn host_setting_usize(state_root: &Path, key: &str) -> Option<usize> {
+    host_setting(state_root, key).and_then(|v| v.as_u64()).and_then(|n| usize::try_from(n).ok())
+}
+
 /// Stat-checked read of a JSON object file (`settings.json`).
 pub fn read_file(path: &Path) -> (Option<Value>, Option<String>) {
     let (doc, why) = read_file_shared(path);
@@ -813,10 +1050,130 @@ type Kept = (StatSig, bool, (Option<Arc<Value>>, Option<String>));
 struct MemoCache {
     clock: u64,
     entries: HashMap<PathBuf, (u64, Kept)>,
+    /// `(bodies read, bytes read, last used)` per settings directory, the ops read of what the cache saves.
+    per_dir: HashMap<PathBuf, (u64, u64, u64)>,
 }
 
-/// Each settings file read, parsed, until its stat moves; bounded LRU capped at [`SETTINGS_MEMO_MAX`].
+/// Each settings file read, parsed, until its stat moves; bounded LRU capped at [`SETTINGS_MEMO_MAX`], and by the
+/// document's own [`READ_ONCE_BUDGET_KEY`] in bytes: a body over its budget is read again, never kept.
 static MEMO: OnceLock<Mutex<MemoCache>> = OnceLock::new();
+
+/// The settings key bounding one cached settings document's bytes, read from the document itself; `0` caches nothing.
+pub const READ_ONCE_BUDGET_KEY: &str = "settings.read_once_budget_bytes";
+/// The budget an undeclared `settings.read_once_budget_bytes` reads as.
+pub const READ_ONCE_BUDGET_DEFAULT: usize = 1024 * 1024;
+
+static DOC_READS: AtomicU64 = AtomicU64::new(0);
+static DOC_READ_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Process-wide `(file bodies read, bytes read)` through the settings read-once cache.
+pub fn settings_doc_read_stats() -> (u64, u64) {
+    (DOC_READS.load(Ordering::Relaxed), DOC_READ_BYTES.load(Ordering::Relaxed))
+}
+
+/// Per-directory `(file bodies read, bytes read)` for the settings documents under `dir`.
+pub fn settings_doc_read_stats_for(dir: &Path) -> (u64, u64) {
+    MEMO
+        .get()
+        .and_then(|memo| {
+            memo.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .per_dir
+                .get(dir)
+                .map(|&(bodies, bytes, _)| (bodies, bytes))
+        })
+        .unwrap_or((0, 0))
+}
+
+/// Process-wide caps on the per-directory read counters.
+const PER_DIR_MAX: usize = 512;
+
+/// Count one body read against its directory, evicting the least recently used directories past [`PER_DIR_MAX`].
+fn record_dir_read(memo: &mut MemoCache, dir: &Path, len: u64) {
+    let tick = memo.clock.wrapping_add(1);
+    memo.clock = tick;
+    if memo.per_dir.len() >= PER_DIR_MAX && !memo.per_dir.contains_key(dir) {
+        let drop_n = (PER_DIR_MAX / 4).max(1);
+        let mut by_age: Vec<(u64, PathBuf)> = memo
+            .per_dir
+            .iter()
+            .map(|(k, &(_, _, u))| (u, k.clone()))
+            .collect();
+        by_age.sort_unstable_by_key(|(u, _)| *u);
+        for (_, old_dir) in by_age.into_iter().take(drop_n) {
+            memo.per_dir.remove(&old_dir);
+        }
+    }
+    let entry = memo.per_dir.entry(dir.to_path_buf()).or_insert((0, 0, tick));
+    entry.0 = entry.0.wrapping_add(1);
+    entry.1 = entry.1.wrapping_add(len);
+    entry.2 = tick;
+}
+
+/// One fresh read+parse of a settings JSON object file, with the body's length. Every body read counts in
+/// [`settings_doc_read_stats`].
+fn read_measured(path: &Path) -> (Option<Value>, Option<String>, u64) {
+    let bytes = match fleetd_infra::fs::read_regular(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (None, None, 0),
+        Err(e) => return (None, Some(format!("did not read: {e}")), 0),
+    };
+    let len = bytes.len() as u64;
+    DOC_READS.fetch_add(1, Ordering::Relaxed);
+    DOC_READ_BYTES.fetch_add(len, Ordering::Relaxed);
+    if let (Some(dir), Some(memo)) = (path.parent(), MEMO.get()) {
+        record_dir_read(&mut memo.lock().unwrap_or_else(|e| e.into_inner()), dir, len);
+    }
+    let text = match String::from_utf8(bytes) {
+        Ok(t) => t,
+        Err(_) => return (None, Some("did not read: invalid UTF-8".to_string()), len),
+    };
+    match val::loads_strict(&text) {
+        Ok(doc @ Value::Object(_)) => (Some(doc), None, len),
+        Ok(_) => (None, Some("is not a JSON object".to_string()), len),
+        Err(_) => (None, Some("did not read: invalid JSON".to_string()), len),
+    }
+}
+
+/// Resolve `key` in a `settings.json` map: through the `_settings_until` sidecar when the document records one for
+/// it, else the plain value, else a legacy inline `{"value": V, "until"|"until_epoch": T}` wrapper that retires with
+/// its deadline. `None` when the key is absent or its dose has ended.
+pub(crate) fn resolve_in_map(
+    map: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    now: f64,
+) -> Option<serde_json::Value> {
+    let recorded = map
+        .get(timed::RECORDS)
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|rows| rows.contains_key(key));
+    if recorded {
+        return fleetd_infra::settings_until::view_key_with_until(map, key, now).0;
+    }
+    let raw = map.get(key)?;
+    let Some(wrapper) = raw
+        .as_object()
+        .filter(|o| o.contains_key("value") && (o.contains_key("until") || o.contains_key("until_epoch")))
+    else {
+        return Some(raw.clone());
+    };
+    let until = ["until_epoch", "until"]
+        .into_iter()
+        .find_map(|k| wrapper.get(k).and_then(fleetd_infra::settings_until::parse_until_value));
+    (!until.is_some_and(|end| now >= end))
+        .then(|| wrapper.get("value").cloned().unwrap_or(serde_json::Value::Null))
+}
+
+/// The byte budget one settings document's cache holds, from its own [`READ_ONCE_BUDGET_KEY`], resolved the way
+/// every other key resolves: a lapsed `--until` dose is gone, so the shipped budget applies again.
+fn doc_budget(doc: &Value) -> u64 {
+    let owned = val::to_serde(doc);
+    owned
+        .as_object()
+        .and_then(|map| resolve_in_map(map, READ_ONCE_BUDGET_KEY, Product::now_secs()))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(READ_ONCE_BUDGET_DEFAULT as u64)
+}
 
 /// The parsed settings files and deduped refusal keys held.
 pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
@@ -849,7 +1206,7 @@ pub fn read_file_shared(path: &Path) -> (Option<Arc<Value>>, Option<String>) {
         Ok(sig) => sig,
         Err(_) => {
             memo.lock().unwrap_or_else(|e| e.into_inner()).entries.remove(path);
-            let (doc, why) = read_file_fresh(path);
+            let (doc, why, _) = read_measured(path);
             return (doc.map(Arc::new), why);
         }
     };
@@ -869,9 +1226,11 @@ pub fn read_file_shared(path: &Path) -> (Option<Arc<Value>>, Option<String>) {
     if let Some(got) = kept {
         return got;
     }
-    let (doc, why) = read_file_fresh(path);
+    let (doc, why, len) = read_measured(path);
     let got = (doc.map(Arc::new), why);
-    let keep = got.0.is_some() && got.1.is_none() && stat_sig(path).ok() == Some(sig);
+    // A body over its own declared byte budget is read again, never kept: the cache holds what a resident can afford.
+    let keep =
+        got.0.is_some() && got.1.is_none() && stat_sig(path).ok() == Some(sig) && got.0.as_ref().is_none_or(|d| len <= doc_budget(d));
     let mut guard = memo.lock().unwrap_or_else(|e| e.into_inner());
     if keep {
         let tick = guard.clock.wrapping_add(1);
@@ -895,20 +1254,8 @@ pub fn read_file_shared(path: &Path) -> (Option<Arc<Value>>, Option<String>) {
 }
 
 pub fn read_file_fresh(path: &Path) -> (Option<Value>, Option<String>) {
-    let bytes = match fleetd_infra::fs::read_regular(path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (None, None),
-        Err(e) => return (None, Some(format!("did not read: {e}"))),
-    };
-    let text = match String::from_utf8(bytes) {
-        Ok(t) => t,
-        Err(_) => return (None, Some("did not read: invalid UTF-8".to_string())),
-    };
-    match val::loads_strict(&text) {
-        Ok(doc @ Value::Object(_)) => (Some(doc), None),
-        Ok(_) => (None, Some("is not a JSON object".to_string())),
-        Err(_) => (None, Some("did not read: invalid JSON".to_string())),
-    }
+    let (doc, why, _) = read_measured(path);
+    (doc, why)
 }
 
 pub fn stat_sig(path: &Path) -> Result<StatSig, std::io::Error> {
@@ -941,6 +1288,7 @@ pub fn is_racy(sig: &StatSig) -> bool {
 pub(super) struct PreloadedLayers<'a> {
     project: Option<(&'a str, Option<Arc<Value>>)>,
     own: Option<Arc<Value>>,
+    own_unread: Option<String>,
     other: Option<Arc<Value>>,
     culture: Option<(String, Option<Arc<Value>>)>,
 }

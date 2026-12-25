@@ -1,4 +1,4 @@
-// The orca-send note ([STANDING] [ACT], fleet-demohc-expert): when a fleet seat runs `orca-ide orchestration send
+// The orca-send note ([STANDING] [ACT], fleet-demonc-expert): when a fleet seat runs `orca-ide orchestration send
 // --to HANDLE` (also `orca orchestration send`), and HANDLE is the pane of a registered fleet seat, the hook adds
 // ONE NOTE — never a refusal: "this seat reads fleet chat; send it as: fleet chat dm SEAT ...".
 //

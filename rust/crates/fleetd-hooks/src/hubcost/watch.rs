@@ -102,6 +102,8 @@ struct CachedPending {
     keys: Vec<Value>,
     /// The rule read the whole call as commands `hub_cost.hub_only` names: their bound is `hub_cost.hub_only_cpu_s`.
     hub_only: bool,
+    /// The rule let a tree walk run whose size it could not prove: the call is stopped at `hub_cost.walk_cpu_s`, however long it runs.
+    walk: bool,
 }
 
 fn parse_pending_row(row: &Value) -> CachedPending {
@@ -117,7 +119,8 @@ fn parse_pending_row(row: &Value) -> CachedPending {
         .cloned()
         .unwrap_or_default();
     let hub_only = row.get("hub_only").and_then(Value::as_bool).unwrap_or(false);
-    CachedPending { command, recorded_at, keys, hub_only }
+    let walk = row.get("walk").and_then(Value::as_bool).unwrap_or(false);
+    CachedPending { command, recorded_at, keys, hub_only, walk }
 }
 
 #[derive(Clone, Debug)]
@@ -442,6 +445,14 @@ fn stop_note(cpu: f64, key: &str, bound: f64) -> String {
     )
 }
 
+/// The stop of a call let run for a tree walk of unproven size: what was stopped, why, and the forms that need no stop.
+fn walk_stop_note(cpu: f64, bound: f64) -> String {
+    format!(
+        "{} It walks a tree whose size could not be proven small, and ran under that stop instead of being refused. Name a smaller folder, add -maxdepth, or inside a repo use `git grep -n PATTERN -- PATH`, which reads the index; a heavy read runs on a node: `fab test --repo <path> -- <cmd>`.\n",
+        stop_note(cpu, "hub_cost.walk_cpu_s", bound).trim_end()
+    )
+}
+
 fn rate_stop_note(rate: f64, rate_window_s: f64, rate_cores: f64) -> String {
     format!(
         "[fleet] stopped: this call averaged {rate:.2} CPU cores over an observed window of at least {rate_window_s:.0} s, over hub_cost.rate_cores ({rate_cores:.2}).\n"
@@ -730,6 +741,7 @@ pub fn pass_with_state(
     let cap = flag(settings, "hub_cost.cap", true);
     let heavy_cpu_s = num(settings, "hub_cost.heavy_cpu_s", 180.0);
     let hub_only_cpu_s = num(settings, "hub_cost.hub_only_cpu_s", 120.0);
+    let walk_cpu_s = num(settings, "hub_cost.walk_cpu_s", 20.0);
     let background_wall_s = num(settings, "hub_cost.background_wall_s", 30.0);
     let rate_cores = num(settings, "hub_cost.rate_cores", 1.0).clamp(0.01, 1024.0);
     let rate_window_s = num(settings, "hub_cost.rate_window_s", 300.0).clamp(1.0, 86400.0);
@@ -836,7 +848,9 @@ pub fn pass_with_state(
         let (bound_key, bound) = if parsed_pend.hub_only { ("hub_cost.hub_only_cpu_s", hub_only_cpu_s) } else { ("hub_cost.heavy_cpu_s", heavy_cpu_s) };
         let mut over = if short { cpu >= bound } else { rate.is_some_and(|r| r >= rate_cores) };
         let last_rate = if short { None } else { rate };
-        let transport = is_fab_transport(command, settings);
+        let walked = parsed_pend.walk && cpu >= walk_cpu_s;
+        over |= walked;
+        let transport = !walked && is_fab_transport(command, settings);
         let mut stuck_info: Option<(f64, f64)> = None;
         if !over && !transport {
             if let Some((cores, span)) = check_stuck(open, used, &pids, now, proc_root, runaway_cores, runaway_quiet_s) {
@@ -871,7 +885,9 @@ pub fn pass_with_state(
             }
             continue;
         }
-        let note = if let Some((cores, span)) = stuck_info {
+        let note = if walked {
+            walk_stop_note(cpu, walk_cpu_s)
+        } else if let Some((cores, span)) = stuck_info {
             let head = call_head(command, &pids);
             stuck_stop_note(cores, span, &head, cpu, runaway_cores, runaway_quiet_s)
         } else if let Some(r) = last_rate {
@@ -881,6 +897,9 @@ pub fn pass_with_state(
         };
         if write_no_follow(&stop_path, &note).is_err() {
             continue;
+        }
+        if walked {
+            eprintln!("hub-cost: walk stopped: {id} spent {cpu:.0} s of CPU, over hub_cost.walk_cpu_s ({walk_cpu_s:.0})");
         }
         if !parsed_pend.keys.is_empty() {
             let _ = super::book::append_native_row(

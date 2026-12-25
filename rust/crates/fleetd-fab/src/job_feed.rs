@@ -194,7 +194,7 @@ impl FabStore for FedStore {
     /// The trait default here would keep every receipt for the process: the bounds live in the store the rows are written to.
     fn receipt_window(&self) -> (u64, u64) { self.inner.receipt_window() }
     fn rewrite_specs(&mut self, rows: &[crate::spec_text::Rewrite]) -> Result<u64, FabError> { self.inner.rewrite_specs(rows) }
-    fn retire_results(&mut self, jobs: &[(String, String)], before: i64) -> Result<u64, FabError> { self.inner.retire_results(jobs, before) }
+    fn retire_results(&mut self, jobs: &[(String, String)], before: i64, free: crate::store::Free<'_>) -> Result<u64, FabError> { self.inner.retire_results(jobs, before, free) }
     fn retire_outbox(&mut self, before: i64, through: i64, limit: usize) -> Result<u64, FabError> { self.inner.retire_outbox(before, through, limit) }
     fn append_audit(&mut self, actor: &str, op: &str, payload_hash: &str) -> Result<AuditEntry, FabError> { self.inner.append_audit(actor, op, payload_hash) }
     fn verify_audit_chain(&self) -> Result<u64, FabError> { self.inner.verify_audit_chain() }

@@ -120,6 +120,21 @@ pub(super) fn ask(
     Ok(notes)
 }
 
+/// What a pull request is asked where its commits are not here: that its branch is of no closed row, and of none that never
+/// ships. Whom its commits name is the project's own look's ([fleetd_land::kinds::Requests::look]), its hooks are asked before
+/// the forge is.
+pub(super) fn ask_request(global: &Path, entry: &Entry, branch: &str, because: Option<&str>, tasks: Option<&dyn super::ports::TaskDoor>) -> Result<Vec<String>, Fault> {
+    let mut notes = closed_task_rows(global, branch, because, tasks)?;
+    for row in lanetask::lane_task(&entry.lane, branch).rows() {
+        let read = never_ship::row_in_with(global, &row, tasks).map_err(|e| Fault(format!("never-ship: {}", never_ship::one_line(&e))))?;
+        notes.extend(read.absent);
+        if read.intent.as_deref().and_then(fleetd_infra::intent::read) == Some("probe") {
+            return Err(Fault(format!("never-ship: {row} is a probe, and what of it may ship is seen in its folder alone. Next: fleet land enter there, without --request")));
+        }
+    }
+    Ok(notes)
+}
+
 /// Refuses a lane whose name holds `task-N` when that row is closed or abandoned, unless the caller supplies a
 /// reason in words (`--because TEXT`). An unreadable or absent row lets the lane through and says so aloud.
 fn closed_task_rows(

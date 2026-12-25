@@ -9,14 +9,14 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use fleetd_infra::json::truthy as py_truthy;
 use crate::fire::{FireHome, ScopePolicy};
 use crate::fire_cure::Fab;
 use fleetd_land::kinds::{Answer, Because, Change, ChangeId, Check, Landed, Oid, Proof, Refusal, TestId};
-use fleetd_land::heads::{OpenRed, Reds};
-use fleetd_land::log::{Ending, Entry, Event, Tail};
+use fleetd_land::heads::{told, OpenRed};
+use fleetd_land::log::{Ending, Entry, Event};
 
 /// A setting read as the catalog resolves it: the value, or Null when nothing names the key (the body's own default).
 pub type Setting = Arc<dyn Fn(&str) -> Value + Send + Sync>;
@@ -921,6 +921,8 @@ fn reds_in(open: Vec<OpenRed>, log: &[Entry], seat_of: &mut dyn FnMut(&str, &str
     let mut asked: HashMap<&ChangeId, &Change> = HashMap::new();
     let mut landed: HashMap<&ChangeId, &Landed> = HashMap::new();
     let mut failed: HashMap<(&TestId, &Oid), &str> = HashMap::new();
+    // A change can go out for a red seen on a later head alone.
+    let mut seen_last: HashMap<&TestId, &str> = HashMap::new();
     for e in log {
         let at = (e.at_ms / 1000) as i64;
         match &e.event {
@@ -930,7 +932,10 @@ fn reds_in(open: Vec<OpenRed>, log: &[Entry], seat_of: &mut dyn FnMut(&str, &str
                 // It is in, or in again: its author waits for no cure any more.
                 reds.retain(|r| r.lane.strip_prefix(OUT).unwrap_or(&r.lane) != l.change.0);
             }
-            Event::Answered(Proof { check: Check::Test(t), answer: Answer::Failed, place, job, .. }) => drop(failed.insert((t, &place.commit), job)),
+            Event::Answered(Proof { check: Check::Test(t), answer: Answer::Failed, place, job, .. }) => {
+                failed.insert((t, &place.commit), job);
+                seen_last.insert(t, job);
+            }
             Event::Refused { change, author, why: Refusal::Red(proof) } => {
                 let (Check::Types(parts), Some(c)) = (&proof.check, asked.get(change)) else { continue };
                 reds.push(LandRed {
@@ -940,9 +945,10 @@ fn reds_in(open: Vec<OpenRed>, log: &[Entry], seat_of: &mut dyn FnMut(&str, &str
             }
             Event::TakenOut { change, because: Because::Test(test), .. } => {
                 let Some(l) = landed.get(change) else { continue };
-                let job = failed.get(&(test, &l.place.commit)).map(|j| (*j).to_owned());
+                let own = failed.get(&(test, &l.place.commit));
+                let job = own.or_else(|| seen_last.get(test)).map_or_else(String::new, |j| (*j).to_owned());
                 reds.push(LandRed {
-                    lane: format!("{OUT}{}", change.0), tip: l.place.commit.as_str().to_owned(), there: job.is_some(), job: job.unwrap_or_default(),
+                    lane: format!("{OUT}{}", change.0), tip: l.place.commit.as_str().to_owned(), there: own.is_some(), job,
                     seat: seat_of(l.place.commit.as_str(), &name(&l.author)), guilty: l.place.commit.as_str().to_owned(),
                     base: l.place.parent.as_str().to_owned(), ids: vec![id_of(test)], at, judged: String::new(),
                 });
@@ -953,74 +959,18 @@ fn reds_in(open: Vec<OpenRed>, log: &[Entry], seat_of: &mut dyn FnMut(&str, &str
     reds
 }
 
-/// One landing log as this follows it: a look reads only what was written since the last. Of the rows it keeps those a red is
-/// told from; the many green answers and the lists of tests are not among them.
-#[derive(Default)]
-struct RedLog {
-    tail: Tail,
-    reds: Reds,
-    rows: Vec<Entry>,
-    /// Monotonic revision bumped on every `look` that saw new rows or a reset, so multiple readers sharing
-    /// one [`RedLog`] (`LandRedSubBody` and `red_over`) never miss updates pulled by another reader.
-    rev: u64,
-    /// Who is behind a commit, by the commit and the name it entered under: each is asked of git once.
-    seats: HashMap<(String, String), String>,
-}
-
-impl RedLog {
-    /// Whether anything new was there.
-    fn look(&mut self, path: &Path) -> Result<bool, String> {
-        let (anew, rows) = self.tail.rows(path).map_err(|e| e.0)?;
-        if anew {
-            (self.reds, self.rows) = Default::default();
+/// Who is behind a commit, by the commit and the name it entered under: each is asked of git once.
+fn asked_once(repo: &Path) -> impl FnMut(&str, &str) -> String + '_ {
+    static SEATS: Mutex<BTreeMap<(PathBuf, String, String), String>> = Mutex::new(BTreeMap::new());
+    move |sha, author| {
+        let of = (repo.to_owned(), sha.to_owned(), author.to_owned());
+        if let Some(seat) = hold(&SEATS).get(&of) {
+            return seat.clone();
         }
-        self.reds.read(&rows);
-        let news = anew || !rows.is_empty();
-        if news {
-            self.rev = self.rev.wrapping_add(1);
-        }
-        self.rows.extend(rows.into_iter().filter(|e| matches!(&e.event,
-            Event::Asked(_) | Event::Landed(_) | Event::Refused { .. } | Event::TakenOut { .. } | Event::Answered(Proof { answer: Answer::Failed, .. }))));
-        Ok(news)
+        let seat = crate::fire_cure::seat_of(repo, sha, author);
+        hold(&SEATS).insert(of, seat.clone());
+        seat
     }
-
-    fn owed(&mut self, repo: &Path) -> Vec<LandRed> {
-        let seats = &mut self.seats;
-        let mut seat_of = |sha: &str, author: &str| seats.entry((sha.to_owned(), author.to_owned())).or_insert_with(|| crate::fire_cure::seat_of(repo, sha, author)).clone();
-        reds_in(self.reds.open(), &self.rows, &mut seat_of)
-    }
-}
-
-/// Bounded shared incremental `RedLog` cache across `LandRedSubBody` (`fire-cure-red-land`) and
-/// `red_over` (`fire-cure-red`) so checking whether a red is over reads only newly appended bytes
-/// instead of re-reading the entire multi-hundred-MB landing log from byte 0 on every check.
-const SHARED_RED_LOGS_MAX: usize = 32;
-
-#[derive(Default)]
-struct RedLogCache {
-    seq: u64,
-    entries: HashMap<PathBuf, (u64, Arc<Mutex<RedLog>>)>,
-}
-
-static SHARED_RED_LOGS: OnceLock<Mutex<RedLogCache>> = OnceLock::new();
-
-fn shared_red_log(path: &Path) -> Arc<Mutex<RedLog>> {
-    let cache = SHARED_RED_LOGS.get_or_init(Default::default);
-    let mut guard = hold(cache);
-    guard.seq = guard.seq.wrapping_add(1);
-    let seq = guard.seq;
-    if let Some((last_seq, log)) = guard.entries.get_mut(path) {
-        *last_seq = seq;
-        return Arc::clone(log);
-    }
-    if guard.entries.len() >= SHARED_RED_LOGS_MAX {
-        if let Some(oldest) = guard.entries.iter().min_by_key(|(_, (s, _))| *s).map(|(p, _)| p.clone()) {
-            guard.entries.remove(&oldest);
-        }
-    }
-    let log = Arc::new(Mutex::new(RedLog::default()));
-    guard.entries.insert(path.to_path_buf(), (seq, Arc::clone(&log)));
-    log
 }
 
 /// How a red row names a test.
@@ -1038,12 +988,8 @@ fn red_over(red: &LandRed, home: &FireHome, setting: &Setting) -> bool {
     let logs = engine_logs(fleet_home, setting, &repo);
     let (mut open, mut out, mut inside) = (Vec::new(), false, false);
     for path in &logs {
-        let cell = shared_red_log(path);
-        let mut log = hold(&cell);
-        if log.look(path).is_err() {
-            return false;
-        }
-        open.extend(log.reds.open().iter().map(|r| id_of(&r.test)));
+        let Ok(Some(log)) = told(path, None) else { return false };
+        open.extend(log.open.iter().map(|r| id_of(&r.test)));
         inside |= log.rows.iter().any(|e| (e.at_ms / 1000) as i64 >= red.at && matches!(&e.event, Event::Landed(l) if l.change.0 == red.lane));
         out |= reds_in(Vec::new(), &log.rows, &mut |_, _| String::new()).iter().any(|r| r.lane == red.lane);
     }
@@ -1377,9 +1323,9 @@ struct LandRedSubBody {
     tell: Tell,
     /// The reds whose cure runs now: a pass starts none of these again.
     inflight: Arc<Mutex<HashSet<String>>>,
-    /// The engine's reds as last read, the last seen `RedLog::rev` per log path, and when those were looked at.
+    /// The engine's reds as last read, by log with the entry that comes next there, and when those were looked at.
     reds: Vec<LandRed>,
-    seen_revs: BTreeMap<PathBuf, u64>,
+    read: BTreeMap<PathBuf, (u64, Vec<LandRed>)>,
     looked: Option<std::time::Instant>,
     /// The logs held rows of a newer engine then.
     strange: bool,
@@ -1393,35 +1339,25 @@ impl LandRedSubBody {
         }
         self.looked = Some(std::time::Instant::now());
         let paths = engine_logs(&self.fleet_home, &self.setting, &repo);
-        let had = self.seen_revs.len();
-        self.seen_revs.retain(|path, _| paths.contains(path));
-        let mut news = self.seen_revs.len() < had;
-        let (mut strange, mut unread) = (false, None);
+        self.read.retain(|path, _| paths.contains(path));
+        let (mut strange, mut unread) = (self.strange, None);
         for path in &paths {
-            let cell = shared_red_log(path);
-            let mut log = hold(&cell);
-            match log.look(path) {
-                Ok(new) => {
-                    let prev_rev = self.seen_revs.insert(path.clone(), log.rev);
-                    news |= new || prev_rev != Some(log.rev);
+            let log = match told(path, self.read.get(path).map(|r| r.0)) {
+                Ok(Some(log)) => log,
+                Ok(None) => continue,
+                Err(why) => {
+                    unread = Some(why.0);
+                    continue;
                 }
-                Err(why) => unread = Some(why),
-            }
+            };
             // Said when the first one comes, not again with every row after it.
-            if let Some(passed) = log.tail.strange().filter(|_| !std::mem::replace(&mut strange, true) && !self.strange) {
+            if let Some(passed) = log.strange.filter(|_| !std::mem::replace(&mut strange, true)) {
                 eprintln!("{}: {passed}", path.display());
             }
+            self.read.insert(path.clone(), (log.next_seq, reds_in(log.open, &log.rows, &mut asked_once(&repo))));
         }
         self.strange = strange;
-        if news {
-            let mut owed = Vec::new();
-            for path in &paths {
-                let cell = shared_red_log(path);
-                let mut log = hold(&cell);
-                owed.extend(log.owed(&repo));
-            }
-            self.reds = owed;
-        }
+        self.reds = paths.iter().filter_map(|p| self.read.get(p)).flat_map(|r| r.1.iter().cloned()).collect();
         unread.map_or(Ok(()), Err)
     }
 }
@@ -2034,7 +1970,7 @@ pub fn mount(bones: &fleetd_bones::Bones, r: &Resident) -> Result<(), String> {
             tell: Arc::clone(&r.tell),
             inflight: Arc::new(Mutex::new(HashSet::new())),
             reds: Vec::new(),
-            seen_revs: BTreeMap::new(),
+            read: BTreeMap::new(),
             looked: None,
             strange: false,
         }),
@@ -2102,7 +2038,7 @@ mod red_over_cache_tests {
             lane: "lane/example-fix".into(),
             tip: "a".repeat(40),
             job: "job_1".into(),
-            seat: "fleet-demozb".into(),
+            seat: "fleet-demobc".into(),
             guilty: String::new(),
             base: "b".repeat(40),
             ids: vec!["lib:src/lib.rs::t".into()],
@@ -2138,7 +2074,7 @@ mod red_over_cache_tests {
                 1_700_000_060_000,
                 Event::Landed(Landed {
                     change: ChangeId("lane/example-fix".into()),
-                    author: "fleet-demozb".into(),
+                    author: "fleet-demobc".into(),
                     place: fleetd_land::kinds::Place {
                         commit: Oid::try_from("a".repeat(40)).unwrap(),
                         tree: Oid::try_from("b".repeat(40)).unwrap(),
@@ -2154,6 +2090,7 @@ mod red_over_cache_tests {
                     asked_at_ms: 1_700_000_055_000,
                     waited: Vec::new(),
                     undoes: None,
+                    unread: false,
                 }),
             );
             let mut f = std::fs::OpenOptions::new().append(true).open(&log_path).unwrap();

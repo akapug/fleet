@@ -21,6 +21,7 @@ const GIT_OUTPUT_CAP: usize = 512 << 10;
 pub(crate) static READERS: &[(&str, LiveReader)] = &[
     ("git.calls", read_git_calls), ("git.push_words", |c, _| read_git_push_words(c)),
     ("public.known", read_public_known), ("shared.top", read_shared_top), ("shared.opted_in", read_shared_opted_in),
+    ("shared.followed", read_shared_followed),
     ("claims.state", |c, _| read_claims_state(c)), ("fab.node", read_fab_node),
     ("git.head", |_, a| read_git_head(a)), ("git.worktree", |_, a| read_git_worktree(a)),
     ("git.stash_top", |_, a| read_git_stash_top(a)), ("git.common_dir", |_, a| read_git_common_dir(a)),
@@ -224,6 +225,73 @@ fn finish_git_cmd<'a>(cmd: &'a ShellCommand, verb: &'a str, verb_idx: usize) -> 
     ParsedGit { at, verb, rest, help }
 }
 
+/// `path` from `base`, links followed where it exists; a folder not there yet is read by its spelling, so its parents
+/// still say whose checkout it would be in.
+fn place(base: Option<&str>, path: &str) -> Option<String> {
+    let joined = if path.starts_with('/') { path.to_string() } else { format!("{}/{path}", base?) };
+    Some(git_cmd_realpath(&joined).unwrap_or_else(|_| fleetd_infra::shell::normpath(&joined)))
+}
+
+/// Every folder whose tracked files, index or HEAD the command at `verb_idx` may write; None: one that cannot be said.
+/// `cmd` is read with `dirs_on_disk`: a cd that names a folder that is there is taken to have moved the shell, one that
+/// names a folder that is not may leave the command where it stood. `-C` moves each; `--work-tree`, `--git-dir` and the command's
+/// own GIT_WORK_TREE, GIT_DIR name the folder themselves.
+fn places(cmd: &ShellCommand, verb_idx: usize) -> Vec<Option<String>> {
+    let bases: Vec<Option<String>> = match &cmd.cwds {
+        Some(cwds) if !cwds.is_empty() => cwds.clone(),
+        Some(_) => vec![None],
+        None => vec![cmd.cwd.clone()],
+    };
+    let args = &cmd.args()[..verb_idx];
+    let mut out: Vec<Option<String>> = Vec::new();
+    for base in bases {
+        let mut at = base.and_then(|d| place(None, &d));
+        let settled = |w: &ShellWord| (!w.dynamic).then(|| w.text.clone());
+        let (mut tree, mut dir) = (
+            cmd.assigns.iter().find(|(n, _)| n == "GIT_WORK_TREE").map(|(_, w)| settled(w)),
+            cmd.assigns.iter().find(|(n, _)| n == "GIT_DIR").map(|(_, w)| settled(w)),
+        );
+        let (mut unread, mut i) = (false, 0);
+        while i < args.len() {
+            let (w, t) = (&args[i], args[i].text.as_str());
+            if w.dynamic {
+                unread = true;
+            } else if matches!(t, "-C" | "--work-tree" | "--git-dir") {
+                let value = args.get(i + 1).and_then(settled);
+                match t {
+                    "-C" => at = value.and_then(|v| place(at.as_deref(), &v)),
+                    "--work-tree" => tree = Some(value),
+                    _ => dir = Some(value),
+                }
+                i += 1;
+            } else if let Some(v) = t.strip_prefix("--work-tree=") {
+                tree = Some(Some(v.to_string()));
+            } else if let Some(v) = t.strip_prefix("--git-dir=") {
+                dir = Some(Some(v.to_string()));
+            } else if let Some(v) = t.strip_prefix("-C") {
+                at = place(at.as_deref(), v);
+            } else if matches!(t, "-c" | "--namespace" | "--super-prefix" | "--config-env" | "--attr-source") {
+                i += 1;
+            }
+            i += 1;
+        }
+        let named = [&tree, &dir].map(|n| n.as_ref().map(|v| v.as_deref().and_then(|v| place(at.as_deref(), v))));
+        let mut found: Vec<Option<String>> = named.into_iter().flatten().collect();
+        if tree.is_none() || dir.is_none() {
+            found.push(at);
+        }
+        if unread {
+            found = vec![None];
+        }
+        for one in found {
+            if !out.contains(&one) {
+                out.push(one);
+            }
+        }
+    }
+    out
+}
+
 fn is_valued_push_opt(t: &str) -> bool {
     if t.contains('=') {
         return false;
@@ -319,10 +387,17 @@ fn read_git_calls(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> 
             .ok_or("git.calls wants {verbs}")?.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
         _ => return Err("git.calls wants {verbs}".into()),
     };
+    let writes = ctx.settings.get("shared_checkout.write_verbs").and_then(Value::as_array);
+    let mut on_disk: Option<Result<crate::shellread::Read, String>> = None;
     let mut out = Vec::new();
-    for cmd in &ctx.shell_read()?.commands {
+    for (at, cmd) in ctx.shell_read()?.commands.iter().enumerate() {
         let Some((verb, idx)) = find_git_verb(cmd) else { continue };
         if !verbs.iter().any(|v| v == verb) { continue; }
+        // Only a verb that may write a checkout pays for the second reading and the folders it asks for.
+        let found = writes.is_some_and(|w| w.iter().any(|v| v == verb)).then(|| {
+            let read = on_disk.get_or_insert_with(|| ctx.read_shell(true));
+            read.as_ref().ok().and_then(|r| r.commands.get(at)).map_or_else(|| vec![None], |c| places(c, idx))
+        });
         let p = finish_git_cmd(cmd, verb, idx);
         let words = match p.verb {
             "push" => Some(parse_push_words(p.rest)),
@@ -335,7 +410,8 @@ fn read_git_calls(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> 
         let env: Map<String, Value> = cmd.assigns.iter()
             .map(|(name, w)| (name.clone(), if w.dynamic { Value::Null } else { Value::String(w.text.clone()) })).collect();
         out.push(json!({
-            "at": p.at, "verb": p.verb, "help": p.help, "push": push, "env": env,
+            "at": p.at, "places": found, "start": ctx.scalars.cwd,
+            "verb": p.verb, "help": p.help, "push": push, "env": env,
             "rest": p.rest.iter().map(|w| word_json(w, false)).collect::<Vec<_>>(),
         }));
     }
@@ -2399,6 +2475,13 @@ impl Config {
             .and_then(|(_, opts)| opts.get(&option))
             .map(|value| value.trim_end())
     }
+}
+
+/// The shared checkout `fleet shared-ff` moves: `shared_ff.checkout`, else the `home_repo` of the running release.
+fn read_shared_followed(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
+    let named = ctx.settings.get("shared_ff.checkout").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    let path = named.or_else(|| fleetd_seats::oldcopy::home_repo(super::state_claim::running_release_root().as_deref()));
+    Ok(path.map_or(Value::Null, |p| Value::String(realpath(&p).unwrap_or(p))))
 }
 
 fn read_shared_opted_in(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {

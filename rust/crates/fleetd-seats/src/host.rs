@@ -252,6 +252,9 @@ pub enum DraftState {
     /// The host named the field, but not as a string.
     NonString,
     Unknown,
+    /// The rendered screen shows the agent at work and no input box ([`agy_at_work`]): a normal state, and still no
+    /// proof of an empty box. Nothing is typed; the line waits for the box.
+    Busy,
 }
 
 impl DraftState {
@@ -416,6 +419,14 @@ pub trait PaneHost {
     /// [`PaneHost::start`] for a line whose program takes `said` as its first turn on its argv: words fleet puts into the
     /// session with no key typed, so [`Typing`] writes them to the typed record as it writes a send.
     fn start_saying(&self, start: &Start, said: Option<&str>) -> Result<String, HostError> {
+        let mut prompts = Vec::new();
+        if let Some(s) = said { prompts.push(s); }
+        self.start_saying_all(start, &prompts)
+    }
+
+    /// [`PaneHost::start_saying`] when one launch hands the program more than one prompt on argv (e.g. `order_second`'s
+    /// `BEFORE_ORDER` followed by the helper order).
+    fn start_saying_all(&self, start: &Start, said: &[&str]) -> Result<String, HostError> {
         let _ = said;
         self.start(start)
     }
@@ -892,9 +903,10 @@ impl PaneHost for Typing {
     }
     fn start(&self, start: &Start) -> Result<String, HostError> { self.inner.start(start) }
     /// The harness stamps a first turn on its argv as typed by a person.
-    fn start_saying(&self, start: &Start, said: Option<&str>) -> Result<String, HostError> {
-        if let Some(said) = said {
-            fleetd_infra::panetyped::record_quietly(&self.global, &format!("{}/start", self.inner.name()), None, said, self.ledger);
+    fn start_saying_all(&self, start: &Start, said: &[&str]) -> Result<String, HostError> {
+        let via = format!("{}/start", self.inner.name());
+        for text in said {
+            fleetd_infra::panetyped::record_quietly(&self.global, &via, None, text, self.ledger);
         }
         self.inner.start(start)
     }
@@ -1286,6 +1298,9 @@ pub fn holds_text(draft: &str) -> bool {
     !collapse_blanks(draft).is_empty() && collapse_blanks(draft).to_lowercase() != "press up to edit queued messages"
 }
 
+/// The words of a refusal at a box nothing proves: the reach alarm waits `chat.reach_no_box_s` on it.
+pub const BOX_UNKNOWN: &str = "the pane's input box is unknown";
+
 /// The one decision every fleet send makes before it types: may this send be blind?
 ///
 /// `draft` is the box read; `agent` the CLI the host names in the pane; `person` why a person is
@@ -1307,8 +1322,11 @@ pub fn gate_send(draft: &Draft, agent: Option<&str>, person: Option<String>) -> 
                 }
             }
         }
+        Ok((_, DraftState::Busy)) => Gate::Refuse {
+            why: "the agent is at work and its pane draws no input box".to_owned(),
+        },
         Ok((_, state)) => Gate::Refuse {
-            why: format!("the pane's input box is unknown (draft {state:?})"),
+            why: format!("{BOX_UNKNOWN} (draft {state:?})"),
         },
         Err(err) => Gate::Refuse {
             why: format!("the pane's input box could not be read ({err})"),
@@ -1799,6 +1817,8 @@ impl<'a> Gated<'a> {
         }
         match gate_send(&draft, agent.as_deref(), person) {
             Gate::Pass => {}
+            // An agent at work is waited for, as a held seat is: the caller tries again and nobody is told.
+            Gate::Refuse { why } if matches!(draft, Ok((_, DraftState::Busy))) => return Typed::Held { episode: episode_of(&why), why },
             Gate::Refuse { why } => return Typed::Refused(why),
             Gate::Person { why } => return Typed::Present(why),
         }
@@ -2408,6 +2428,17 @@ pub mod orca {
             Some(answer)
         }
 
+        /// Ask the running Orca to read the usage of the Claude accounts no pane uses. In 1.4.316 `refreshStaleUsage` did
+        /// that too; 1.4.322 does it only when the provider is named (both know the name). Its list
+        /// lives in the window's memory: unasked, it is empty after every Orca restart, and an account switch at a wall
+        /// would pick blind. A refusal here costs nothing else: the list read after it still answers.
+        fn ask_resting_claude(&self, timeout: Option<f64>) {
+            if let Some(runtime) = self.runtime() {
+                let params = serde_json::json!({"refreshUsage": false, "refreshProvider": "claude"});
+                let _ = runtime_call(&runtime, "accounts.list", Some(params), self.cap(timeout).max(0.1));
+            }
+        }
+
         /// What `orca account list --json` prints, over the runtime socket only. That command joins two answers: the
         /// `accounts.list` snapshot, which carries every usage reading, and `accounts.antigravityList`, the Antigravity
         /// accounts of their own native vault, as `antigravity`. Either one refused is an `Err` (the CLI then says why),
@@ -2482,11 +2513,30 @@ pub mod orca {
                 return Err(HostError::coded(format!("orca account select refused before the switch: remote Orca env ({names})"), "running_sessions_unproven"));
             }
             let (ready, why) = self.switch_ready();
+            if !ready && switch_guard != "warn" {
+                return Err(HostError::coded(format!("orca account select refused before the switch: {why}"), "running_sessions_not_kept"));
+            }
+            let mut target_id = account_id.to_owned();
+            let resolved_address = super::ratelimits::clean_email(&serde_json::Value::String(account_id.to_owned()));
+            if let Some(ref address) = resolved_address {
+                let reply = self.account_list(None, true)?;
+                let accounts = super::ratelimits::claude_accounts(&reply);
+                let chosen = super::ratelimits::pick_claude_account_for_address(&accounts, address)
+                    .map_err(|why| HostError::coded(format!("orca account select refused before the switch: {why}"), "account_not_readable"))?;
+                target_id = chosen.id;
+            }
             if !ready {
-                if switch_guard != "warn" { return Err(HostError::coded(format!("orca account select refused before the switch: {why}"), "running_sessions_not_kept")); }
                 if let Some(cb) = on_exposure { cb(&why); }
             }
-            runtime_call(&self.metadata_path(), "accounts.selectClaude", Some(select_claude_params(account_id)), self.host_timeout_s)
+            let mut res = runtime_call(&self.metadata_path(), "accounts.selectClaude", Some(select_claude_params(&target_id)), self.host_timeout_s)?;
+            if resolved_address.is_some() {
+                if let Some(obj) = res.as_object_mut() {
+                    if obj.get("selectedAccountId").and_then(serde_json::Value::as_str).is_none_or(str::is_empty) {
+                        obj.insert("selectedAccountId".to_owned(), serde_json::Value::String(target_id));
+                    }
+                }
+            }
+            Ok(res)
         }
         /// [`Orca::list`] projects a display row, and its boolean `parked` is fit for status, never for
         /// relaxing a safety read. This fresh raw `terminal list --include-visual-layouts` instead proves,
@@ -2580,6 +2630,18 @@ pub mod orca {
         let take = tail.len().saturating_sub(lines);
         let kept: Vec<String> = tail[take..].iter().map(|line| line.as_str().map(str::to_owned).unwrap_or_else(|| line.to_string())).collect();
         kept.join("\n")
+    }
+
+    /// [`screen_tail`] as the pane's screen now. With no program under a pane, Orca 1.4.322 answers `screen-unavailable`
+    /// with the text it saved before (`status` `unknown`, as after a restart of the box): that is no screen. A `running`
+    /// pane whose rendered screen has no lines answers `screen-unavailable` too, with its stream's text, and an `exited`
+    /// one with the last words of the program it watched end: both stand.
+    fn tail_now(shown: &serde_json::Value, lines: usize) -> Result<String, HostError> {
+        let said = |key: &str| shown.get("terminal").and_then(|t| t.get(key)).and_then(|v| v.as_str());
+        if said("source") == Some("screen-unavailable") && said("status") == Some("unknown") {
+            return Err(HostError::unreadable("its program is gone; what Orca shows is saved text"));
+        }
+        Ok(screen_tail(shown, lines))
     }
 
     pub fn runtime_request(args: &[&str]) -> Option<(&'static str, serde_json::Value)> {
@@ -2986,6 +3048,9 @@ pub mod orca {
         }
 
         fn rate_limits(&self, timeout: Option<f64>, refresh: bool) -> Option<Result<serde_json::Value, HostError>> {
+            if refresh {
+                self.ask_resting_claude(timeout);
+            }
             Some(self.account_list(timeout, refresh).map(super::ratelimits::with_logins))
         }
 
@@ -3049,11 +3114,11 @@ pub mod orca {
         }
 
         fn tail(&self, handle: &str, lines: usize) -> Result<String, HostError> {
-            Ok(screen_tail(&self.screen(handle, 0.0)?, lines))
+            tail_now(&self.screen(handle, 0.0)?, lines)
         }
 
         fn tail_held(&self, handle: &str, lines: usize) -> Result<String, HostError> {
-            Ok(screen_tail(&self.screen(handle, self.pane_tail_ttl_s)?, lines))
+            tail_now(&self.screen(handle, self.pane_tail_ttl_s)?, lines)
         }
 
         /// One `terminal read --screen`. Orca may answer it from the output stream when it has no rendered screen: that names no
@@ -3808,6 +3873,9 @@ pub mod orca {
             }
             Some(v) => Some(v),
         };
+        if value.is_none() && source_is_screen && agy_at_work(shown) {
+            return (String::new(), DraftState::Busy);
+        }
         let state = match value {
             // No draft named and no rendered screen: the answer came from the output stream, which names none whatever the box holds.
             None if !source_is_screen => DraftState::Unknown,
@@ -4101,6 +4169,19 @@ pub mod orca {
         } else {
             text.to_owned()
         }
+    }
+
+    /// Whether a rendered screen whose box [`screen_draft`] did not find shows agy at work: its last row is agy's
+    /// status bar (the hint, a run of blanks, ` · ` words) and either the hint is `esc to cancel`, or it is
+    /// `? for shortcuts` with helpers running and no box rule near the bar. Claude Code's footer under its ruled box
+    /// and a page's own `esc to cancel` are neither.
+    fn agy_at_work(shown: &serde_json::Value) -> bool {
+        let Some(tail) = shown.get("terminal").and_then(|t| t.get("tail")).and_then(|v| v.as_array()) else { return false };
+        let rows: Vec<String> = tail.iter().filter_map(|l| l.as_str()).map(|l| crate::health::strip_ansi(l).trim().to_owned()).filter(|l| !l.is_empty()).collect();
+        let Some((bar, above)) = rows.split_last() else { return false };
+        let words = |hint: &str| bar.strip_prefix(hint).filter(|rest| rest.starts_with("   ") && rest.contains(" \u{b7} "));
+        words("esc to cancel").is_some()
+            || words("? for shortcuts").is_some_and(|rest| rest.contains("subagent") && !above.iter().rev().take(6).any(|row| ruled(row)))
     }
 
     fn agy_ended(shown: &serde_json::Value) -> bool {
@@ -4414,6 +4495,8 @@ pub mod tmux {
         node: Option<String>,
         node_ssh: String,
         node_timeout_s: f64,
+        /// How long a new session is watched before its start is answered (`seats.tmux_start_settle_s`; 0 watches none).
+        settle_s: f64,
         exit_wait_s: f64,
         node_bytes_max: i64,
         /// The clock a pane's quiet time is read against (the real one unless injected).
@@ -4432,6 +4515,7 @@ pub mod tmux {
                 height: settings.count("seats.tmux_height")?,
                 host_timeout_s: settings.number("seats.host_timeout_s")?,
                 node: node.map(str::to_owned),
+                settle_s: settings.number("seats.tmux_start_settle_s").unwrap_or(0.0),
                 node_ssh: settings
                     .text("seats.node_census_ssh")
                     .unwrap_or_else(|_| "ssh".to_owned()),
@@ -4594,6 +4678,11 @@ pub mod tmux {
             cmd.stdin(std::process::Stdio::null());
             cmd.stdout(std::process::Stdio::piped());
             cmd.stderr(std::process::Stdio::piped());
+            // The first new session starts the server, and every window of it keeps the signal mask this call starts with:
+            // the one this process blocks for itself would hide a stop from all of them.
+            if words[0] == "new-session" {
+                fleetd_infra::proc::open_control_signals(&mut cmd);
+            }
             let output = match run_capped(&mut cmd, self.cap(timeout)) {
                 Ok(output) => output,
                 Err(why) => return Err(HostError::unreadable(format!("{label}: {why}"))),
@@ -4726,9 +4815,14 @@ pub mod tmux {
             let seat = Self::seat_of(start)?;
             check_cwd(&start.cwd, "new-session")?;
             let name = self.session_name(&seat);
-            let command = self.new_session_words(&name, start);
+            let mut command = self.new_session_words(&name, start);
+            if self.settle_s > 0.0 {
+                // On the same queue as the new session, so a program that ends at once cannot close its window first.
+                command.extend([";", "set-option", "-p", "-t", &format!("={name}:"), "remain-on-exit", "on"].map(str::to_owned));
+            }
             let refs: Vec<&str> = command.iter().map(String::as_str).collect();
             self.call_under(self.own_scope(), &refs, None, false)?;
+            if self.settle_s > 0.0 { self.still_open(&name)?; }
             Ok(name)
         }
 
@@ -4782,15 +4876,15 @@ pub mod tmux {
         }
 
         /// A start makes a session of the seat's name. Another pane beside the seat's keeps that session after the seat's own
-        /// is closed, and the start would then fail with the seat down: refused here, before anything is stopped.
+        /// is closed, and so does one that ended and is kept (`remain-on-exit`): the start would then fail with the seat
+        /// down. Refused here, before anything is stopped, as is a server whose panes do not read; no server holds no name.
         fn place(&self, start: &Start, _prior: Option<&str>, _recorded: Option<&str>) -> Result<Option<String>, HostError> {
             let name = self.session_name(&start.seat);
-            // fail-open-allow: an inventory that does not read stops nothing here; the start itself answers for tmux.
-            let panes = self.inventory().ok().flatten().map(|(_, panes)| panes).unwrap_or_default();
-            match panes.iter().filter(|p| p.handle == name && !p.dead).count() {
-                0 | 1 => Ok(None),
-                n => Err(HostError::refused(format!("tmux session {name} holds {n} panes, and a start needs that name free: close or move the others (`tmux list-panes -s -t {name}` lists them)"))),
-            }
+            let read = self.inventory().or_else(|err| no_server_or(err, true))?;
+            let holds: Vec<bool> = read.into_iter().flat_map(|(_, panes)| panes).filter(|p| p.handle == name).map(|p| p.dead).collect();
+            if let [] | [false] = holds.as_slice() { return Ok(None); }
+            let dead = holds.iter().filter(|dead| **dead).count();
+            Err(HostError::refused(format!("tmux session {name} holds {} panes ({dead} of them ended and kept), and a start needs that name free: close or move the others (`tmux list-panes -s -t {name}` lists them)", holds.len())))
         }
 
         fn draft(&self, handle: &str) -> Option<Draft> {
@@ -4969,6 +5063,24 @@ pub mod tmux {
                 self.height.to_string(),
                 marked(name, &start.line),
             ]
+        }
+
+        /// A start is "started" only if its program still runs `settle_s` after the pane opened; one that ended is closed,
+        /// so the name is free, and said with its last line.
+        fn still_open(&self, name: &str) -> Result<(), HostError> {
+            std::thread::sleep(fleetd_infra::time::safe_duration_secs(self.settle_s));
+            let target = format!("={name}:");
+            // A look that does not answer proves nothing ended, so the start stands.
+            let Ok(dead) = self.call(&["display-message", "-p", "-t", &target, "#{pane_dead}"], None, false) else { return Ok(()) };
+            if dead.trim() != "1" {
+                return self.call(&["set-option", "-p", "-t", &target, "remain-on-exit", "off"], None, false).map(|_| ());
+            }
+            // The whole screen: a program's few words stand at its top, tmux's own "Pane is dead" at its foot.
+            let shown = self.tail(name, usize::try_from(self.height).unwrap_or(0) + 40).unwrap_or_default();
+            let last = shown.lines().rev().map(str::trim).find(|l| !l.is_empty() && !l.starts_with("Pane is dead")).unwrap_or("it printed nothing");
+            let last = last.to_owned();
+            self.stop(name)?;
+            Err(HostError::refused(format!("its window closed as soon as it opened, so nothing runs in it; its last line: {last}")))
         }
 
         fn draft_read(&self, handle: &str) -> Draft {
@@ -5564,9 +5676,9 @@ pub mod headless {
                 if entry.path().extension().and_then(|e| e.to_str()) != Some("json") {
                     continue;
                 }
-                let bytes = match fleetd_infra::fs::read_regular(&entry.path()) {
+                let bytes = match fleetd_infra::filecache::read_bounded(&entry.path(), 1 << 20) {
                     Ok(bytes) => bytes,
-                    Err(_) => continue, // a row that would not read is skipped from the display list only
+                    Err(_) => continue, // fail-open-allow: a row that would not read is skipped from the display list only
                 };
                 let Ok(record) = fleetd_infra::json::decode::<serde_json::Value>(&bytes) else {
                     continue;
@@ -5919,9 +6031,40 @@ mod typing_tests {
         }
     }
 
+    // danger: false-green: a start said "started" of an agent whose window had already closed (0.1.6, a stranger's walk).
+    #[test]
+    fn a_window_that_closes_at_once_is_not_a_start() {
+        let dir = std::env::temp_dir().join(format!("tmux-closed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tmux = dir.join("tmux");
+        let body = "#!/bin/sh\ncase \"$1\" in display-message) echo 1;; capture-pane) printf 'sh: cd: null directory\\nPane is dead (status 1)\\n';; esac\n";
+        fleetd_infra::fs::replace_unsynced(&tmux, body.as_bytes(), fleetd_infra::fs::ReplaceOptions { mode: 0o755 }).unwrap();
+        let tmux = tmux.to_string_lossy().into_owned();
+        let host = tmux::Tmux::new(&Closed(tmux), None).unwrap();
+        let start = Start { cwd: dir.to_string_lossy().into_owned(), place: None, title: "a".into(), line: "true".into(), folder: None, seat: "a".into(), had: None };
+        let why = host.start(&start).unwrap_err().to_string();
+        assert!(why.contains("its window closed") && why.ends_with("sh: cd: null directory"), "{why}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct Closed(String);
+    impl Settings for Closed {
+        fn get(&self, key: &str) -> Result<serde_json::Value, String> {
+            Ok(match key {
+                "seats.tmux_exe" => serde_json::json!(self.0),
+                "seats.tmux_session_prefix" => serde_json::json!("seat-"),
+                "seats.tmux_width" => serde_json::json!(80),
+                "seats.tmux_height" => serde_json::json!(24),
+                "seats.host_timeout_s" => serde_json::json!(15),
+                "seats.tmux_start_settle_s" => serde_json::json!(0.01),
+                _ => return Err(format!("{key} is not set")),
+            })
+        }
+    }
+
     #[test]
     fn headless_start_launches_in_transient_service_and_falls_back_on_runner_error() {
-        assert_eq!(headless::headless_slice("fleet-demozb"), "agents-fleet_demozb.slice");
+        assert_eq!(headless::headless_slice("fleet-demobc"), "agents-fleet_demobc.slice");
         assert_eq!(headless::headless_slice("Seat.1"), "agents-seat_1.slice");
         assert_eq!(headless::headless_slice(""), "agents.slice");
         assert_eq!(headless::headless_slice("---"), "agents.slice");
@@ -5929,7 +6072,7 @@ mod typing_tests {
             "0::/user.slice/user-1000.slice/user@1000.service/fleet.slice/fleet-fleetd-current.service\n"
         ));
         assert!(!headless::running_in_resident_service(
-            "0::/user.slice/user-1000.slice/user@1000.service/agents.slice/agents-fleet_demozb.slice/fleet-headless-pane_1.service\n"
+            "0::/user.slice/user-1000.slice/user@1000.service/agents.slice/agents-fleet_demobc.slice/fleet-headless-pane_1.service\n"
         ));
         assert!(!headless::running_in_resident_service(
             "0::/user.slice/user-1000.slice/user@1000.service/fleet-checks.slice/fleet-check-1.service\n"
@@ -5965,8 +6108,10 @@ mod typing_tests {
                         "done\n",
                         "while [ \"$#\" -gt 0 ] && [ \"$1\" != -- ]; do shift; done\n",
                         "shift\n",
-                        "setsid \"$@\" </dev/null >>\"$log\" 2>&1 &\n",
-                        "echo $! > '{}'\n",
+                        // The real one answers once the service leads its own session: so does this, whoever runs first.
+                        "pid='{}'; rm -f \"$pid\"\n",
+                        "setsid sh -c 'echo $$ > \"$0.new\" && mv \"$0.new\" \"$0\" && exec \"$@\"' \"$pid\" \"$@\" </dev/null >>\"$log\" 2>&1 &\n",
+                        "while [ ! -s \"$pid\" ]; do sleep 0.01; done\n",
                         "exit 0\n"
                     ),
                     sr_calls.display(),
@@ -6000,10 +6145,10 @@ mod typing_tests {
             let start = Start {
                 cwd: dir.to_string_lossy().into_owned(),
                 place: None,
-                title: "fleet-demozb helper task/24093".into(),
+                title: "fleet-demobc helper task/24093".into(),
                 line: "echo isolated-ok; sleep 30".into(),
                 folder: None,
-                seat: "fleet-demozb".into(),
+                seat: "fleet-demobc".into(),
                 had: None,
             };
             let handle = host.start(&start).unwrap();
@@ -6011,7 +6156,7 @@ mod typing_tests {
             assert_eq!(calls.lines().count(), 1, "systemd-run must be attempted once: {calls}");
             let line = calls.lines().next().unwrap();
             assert!(line.contains("--user --collect --quiet --expand-environment=no"), "{line}");
-            assert!(line.contains("--slice=agents-fleet_demozb.slice"), "{line}");
+            assert!(line.contains("--slice=agents-fleet_demobc.slice"), "{line}");
             assert!(line.contains(&format!("--unit=fleet-headless-{handle}")), "{line}");
             assert!(line.contains("-p Type=exec"), "{line}");
             assert!(line.contains("-p StandardInput=null"), "{line}");
@@ -6549,6 +6694,13 @@ mod typing_tests {
         }
         let mut noop = |_: f64| {};
         let one = crate::cliprompt::Prompt::parse("Run a command\u{2026} => 1").unwrap();
+
+        // An agent at work draws no box: the line is held for the box, and nothing is typed.
+        let busy = DialogHost::new(true, vec![Some(Ok((String::new(), DraftState::Busy)))]);
+        let g = Gated::new(&busy, None, 0.0).with_harness(Some("vendor-cli"));
+        let typed = g.type_into("agy", "h1", "read your inbox", &mut noop);
+        assert!(matches!(&typed, Typed::Held { why, .. } if why.contains("at work")), "{typed:?}");
+        assert!(busy.sent.lock().unwrap().is_empty(), "nothing goes into a pane with no proven box");
 
         // 1. Orca modal dialog: no composer box (DraftState::Missing) on vendor-cli -> sends raw keys, enter=false.
         let orca_modal = DialogHost::new(true, vec![Some(Ok((String::new(), DraftState::Missing)))]);

@@ -118,7 +118,7 @@ fn serve(root: &Path, store: &fleetd_chat::ChatStore, st: &Settings, words: &[St
         return CliAnswer::out(if report.unavailable.is_empty() { 0 } else { 1 }, vec![pyjson::dumps_indented(&report.json(), 1)]);
     }
     let mut notes: Vec<String> = report.unavailable.iter().map(|why| format!("fleet stale sweep: source UNAVAILABLE — {why} (its rows are UNKNOWN, not fine)")).collect();
-    notes.extend(report.failed.iter().map(|(owner, _)| format!("fleet stale sweep: digest to @{owner} FAILED to post — its rows stay unlatched and re-propose next sweep")));
+    notes.extend(report.failed.iter().map(|(owner, why)| format!("fleet stale sweep: digest to @{owner} FAILED to post: {why} — its rows stay unlatched and re-propose next sweep")));
     let rc = if (!report.unavailable.is_empty() && report.swept == 0) || !report.failed.is_empty() { 1 } else { 0 };
     CliAnswer { lines: report.lines(dry), notes, rc }
 }
@@ -490,9 +490,11 @@ use std::os::unix::fs::DirBuilderExt;
 
 fn post_digest(store: &fleetd_chat::ChatStore, st: &Settings, _owner: &str, text: &str, key: &str) -> Result<bool, String> {
     let seed = fleetd_chat::agreement::load_machine_seed(store).ok().flatten();
-    fleetd_chat::post::machine_row(store, &st.alerts_room, SENDER, text, seed.as_ref(), Some(key))
-        .map(|row| row.id.is_some_and(|id| !id.is_empty()))
-        .map_err(|e| format!("ChatError: {e}"))
+    match fleetd_chat::post::machine_row(store, &st.alerts_room, SENDER, text, seed.as_ref(), Some(key)) {
+        Ok(row) => Ok(row.id.is_some_and(|id| !id.is_empty())),
+        Err(fleetd_chat::error::ChatError::KeyReused(_)) => Ok(true),
+        Err(e) => Err(format!("ChatError: {e}")),
+    }
 }
 
 struct Report {
@@ -647,23 +649,21 @@ fn sweep<R: std::borrow::Borrow<Map<String, Value>>>(root: &Path, st: &Settings,
         let prop_group = prop_by_lead.get(owner).map_or(&[][..], |v| &v[..]);
         let land_group = land_by_owner.get(owner).map_or(&[][..], |v| &v[..]);
         let print = fingerprint(owner, group, late_group, prop_group, land_group);
-        let still = |item: &&Item| still_latched(latched.get(&item.id), &print, now, st.stale_repropose_s);
-        let late_still = |item: &&Late| still_latched(latched.get(&item.id), &print, now, st.stale_repropose_s);
+        // One row can be asked of two: its owner, and the lead who alone ends it. Each ask has its own latch.
+        let mine = |id: &str| format!("{owner} {id}");
+        let still = |id: &str| still_latched(latched.get(&mine(id)), &print, now, st.stale_repropose_s);
+        let ids: Vec<&str> = (group.iter().map(|i| i.id.as_str()))
+            .chain(late_group.iter().map(|i| i.id.as_str()))
+            .chain(prop_group.iter().map(|p| p.id.as_str()))
+            .chain(land_group.iter().map(|l| l.id.as_str()))
+            .collect();
         // An ask is held only when there IS one and every row of it is still latched. `all` over an empty group is
         // vacuously true, so an owner with no untouched row but a row past its own due would be held by nothing.
-        let held = (!group.is_empty() || !late_group.is_empty() || !prop_group.is_empty() || !land_group.is_empty())
-            && group.iter().all(still)
-            && late_group.iter().all(late_still)
-            && prop_group.iter().all(|p| still_latched(latched.get(&p.id), &print, now, st.stale_repropose_s))
-            && land_group.iter().all(|l| still_latched(latched.get(&l.id), &print, now, st.stale_repropose_s));
-        if held {
+        if !ids.is_empty() && ids.iter().all(|id| still(id)) {
             kept += group.len();
             continue;
         }
-        let mut fresh: Vec<String> = group.iter().filter(|i| !still(i)).map(|i| i.id.clone()).collect();
-        fresh.extend(late_group.iter().filter(|i| !still_latched(latched.get(&i.id), &print, now, st.stale_repropose_s)).map(|i| i.id.clone()));
-        fresh.extend(prop_group.iter().filter(|p| !still_latched(latched.get(&p.id), &print, now, st.stale_repropose_s)).map(|p| p.id.clone()));
-        fresh.extend(land_group.iter().filter(|l| !still_latched(latched.get(&l.id), &print, now, st.stale_repropose_s)).map(|l| l.id.clone()));
+        let fresh: Vec<String> = ids.iter().filter(|id| !still(id)).map(|id| mine(id)).collect();
         let text = digest(owner, group, bound, late_group, prop_group, land_group);
         digests.push((if owner.is_empty() { "(unowned)".to_owned() } else { owner.to_string() }, text.clone()));
         if !post || quiet {
@@ -686,6 +686,8 @@ fn sweep<R: std::borrow::Borrow<Map<String, Value>>>(root: &Path, st: &Settings,
         }
     }
     if post && (!posted.is_empty() || quiet) && held.is_some() {
+        // An ask nobody has made for a whole window holds nothing back; it leaves with the pass that records.
+        latched.retain(|_, row| row["at"].as_f64().is_some_and(|at| now - at < st.stale_repropose_s as f64));
         record(&path, &latched, now);
     }
     drop(held);
@@ -834,8 +836,8 @@ pub fn tick(root: &Path, st: &Settings, rows: &BTreeMap<String, Map<String, Valu
     for why in &report.unavailable {
         err.push_str(&format!("staletick: source UNAVAILABLE \u{2014} {why}\n"));
     }
-    for (owner, _) in &report.failed {
-        err.push_str(&format!("staletick: digest to @{owner} FAILED to post \u{2014} its rows stay unlatched and re-propose next pass\n"));
+    for (owner, why) in &report.failed {
+        err.push_str(&format!("staletick: digest to @{owner} FAILED to post: {why} \u{2014} its rows stay unlatched and re-propose next pass\n"));
     }
     let rc = if (!report.unavailable.is_empty() && report.swept == 0) || !report.failed.is_empty() { 1 } else { 0 };
     (rc, out, err)

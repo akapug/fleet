@@ -352,6 +352,9 @@ pub fn committed(global_dir: &Path, s: &Settlement, why_max_chars: usize) {
     let session = text("session_id");
     let guard = guard(s.event);
     let seat = t.seat.as_deref();
+    if fleetd_infra::friction::is_synthetic_probe_fields(seat, session, text("tool_use_id")) {
+        return;
+    }
     for name in &t.through {
         let reason = format!("{}cant-tell.{name}", t.prefix);
         append(global_dir, Row { guard, reason: Some(&reason), session, seat, kind: None, n: 1, facts: Vec::new(), caught: None }, s.at);
@@ -616,6 +619,69 @@ mod hardening_tests {
         let rows: Vec<i64> = (0..700).filter_map(|s| count_rewrite(&dir, "bypass:rewrite.hub-cost", 1000.0 + f64::from(s))).collect();
         assert_eq!(rows, [1, 300, 300], "one row at once, then one each {REWRITE_ROW_S} s, with its count");
         assert_eq!(count_rewrite(&dir, "bypass:rewrite.other", 1000.0), Some(1), "another rung has its own count");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// danger: refusal: release probes deny on every certify tick; recording them fabricates ~73/day hub-cost refusals.
+    #[test]
+    fn synthetic_hook_decision_probe_is_not_recorded_while_real_seat_is() {
+        let dir = fresh_dir("probe-filter");
+        let make = |seat: &str, session: &str, tool_use_id: &str| {
+            let payload: Map<String, Value> = serde_json::from_value(serde_json::json!({
+                "hook_event_name": "PreToolUse",
+                "session_id": session,
+                "tool_name": "Bash",
+                "tool_input": {"command": "find / -name hook-probe-x"},
+                "tool_use_id": tool_use_id,
+            }))
+            .unwrap();
+            Settlement {
+                call_id: format!("c-{tool_use_id}"),
+                event: Event::PreToolUse,
+                payload: payload.into(),
+                action: String::new(),
+                stderr: String::new(),
+                exit: 0,
+                denied: true,
+                at: 1_796_504_400.0,
+                after: Vec::new(),
+                friction: Tally {
+                    rung: Some("hub-cost".into()),
+                    seat: Some(seat.into()),
+                    prefix: "bypass:".into(),
+                    ..Tally::default()
+                },
+                reads: None,
+                chat_name: Some(seat.into()),
+                chat_dir: None,
+                canonical: None,
+                held_notes: Vec::new(),
+            }
+        };
+
+        // Synthetic probe variants (release_follower.rs & scripts/hook-decision-probe): none may write friction rows.
+        for s in [
+            make("hook-decision-probe", "hook-decision-probe", "toolu_probe_deny"),
+            make("custom-probe-seat", "other-session", "toolu_probe_deny"),
+            make("custom-probe-seat", "hook-decision-probe", "toolu_other"),
+        ] {
+            committed(&dir, &s, 240);
+        }
+        let ledger = dir.join(".state").join("friction.jsonl");
+        assert!(
+            !ledger.exists(),
+            "synthetic hook-decision-probe calls must not record friction rows; got: {:?}",
+            fs::read_to_string(&ledger).ok()
+        );
+
+        // Real seat refusal still records as expected.
+        committed(&dir, &make("fleet-demobc", "real-session", "toolu_real_1"), 240);
+        let raw = fs::read_to_string(&ledger).expect("real seat refusal must write friction.jsonl");
+        let lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(lines.len(), 1, "expected exactly 1 row for real seat: {raw}");
+        let row: Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(row["seat"], serde_json::json!("fleet-demobc"));
+        assert_eq!(row["facts"]["tool_use_id"], serde_json::json!("toolu_real_1"));
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -7,7 +7,6 @@
 //! - `harness`, `hooks` — no rule reads them (harnessver, `seatpins.reading`).
 
 use crate::pytext::{py_str, py_truthy};
-use crate::lifecycle::{PARK_HOLDS, PARK_PHASES, PARK_TERMINAL};
 use crate::state::Facts;
 use crate::wake::{rest, Reader};
 use crate::{Fact, SeatRecord};
@@ -26,7 +25,6 @@ pub const FREEZE_RECORD_DIR: &str = "freeze";
 
 
 const KEY_DRIVER_STATE: &str = "driver_state";
-const KEY_WALL_PARK: &str = "wall_park";
 const KEY_STARTED_AT: &str = "started_at";
 
 /// One on-disk source, read to exactly one of three answers.
@@ -284,64 +282,13 @@ fn archived(loadout: &Loadout<'_>, seat: &str) -> (Fact, Option<String>) {
     }
 }
 
+// -- park (retired: dated walls hold via seat-rest + walldoor) --------------------------------
 
 fn park_of(record: RecordInput<'_>) -> (Fact, Option<String>) {
     if let Some(why) = record.unread_reason() {
         return (Fact::Unknown, Some(why));
     }
-    let Some(record) = record.read() else {
-        return (Fact::Bool(false), None);
-    };
-    let Some(held) = record.rest.get(KEY_WALL_PARK) else {
-        return (Fact::Bool(false), None);
-    };
-    if !custody_ok(held, record) {
-        return (Fact::Unknown, Some("wall park custody UNKNOWN".to_owned()));
-    }
-    let phase = held["phase"].as_str().expect("custody_ok checked a string");
-    if PARK_TERMINAL.contains(&phase) {
-        return (Fact::Bool(false), None);
-    }
-    let id = held["id"].as_str().expect("custody_ok checked a string");
-    (
-        Fact::word(phase),
-        Some(format!(
-            "seat wall park {id} is {phase}; unpark releases only this machine hold"
-        )),
-    )
-}
-
-fn custody_ok(held: &Value, record: &SeatRecord) -> bool {
-    let Some(object) = held.as_object() else {
-        return false;
-    };
-    let phase_ok = object
-        .get("phase")
-        .and_then(Value::as_str)
-        .is_some_and(|phase| PARK_PHASES.contains(&phase));
-    let id_ok = object
-        .get("id")
-        .and_then(Value::as_str)
-        .is_some_and(|id| !id.is_empty());
-    let binding_ok = object
-        .get("binding")
-        .and_then(|binding| binding.get("seat"))
-        .and_then(Value::as_str)
-        == record.seat.as_deref();
-    let process_ok = object
-        .get("process")
-        .and_then(|process| process.get("pid"))
-        .and_then(Value::as_i64)
-        .is_some_and(|pid| pid > 0);
-    let reset_ok = object
-        .get("reset_at")
-        .and_then(num)
-        .is_some_and(|reset| reset > 0.0);
-    let hold_ok = object
-        .get("hold")
-        .and_then(Value::as_str)
-        .is_some_and(|hold| PARK_HOLDS.contains(&hold));
-    phase_ok && id_ok && binding_ok && process_ok && reset_ok && hold_ok
+    (Fact::Bool(false), None)
 }
 
 

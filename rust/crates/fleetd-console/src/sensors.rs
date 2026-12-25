@@ -25,6 +25,9 @@ const KERNEL_READINGS: &[(&str, bool)] = &[
 const SEALED_ROW: &str = "a row from another project";
 const TAIL_BYTES: u64 = 2 << 20;
 const FRICTION_TAIL: u64 = 512 << 10;
+/// The bypass-rung prefix the shared friction fold (`fleetd_infra::friction::category`) reads. Every friction
+/// reader uses this default when `friction.bypass_prefix` is unset; the live settings carry no override.
+const BYPASS_PREFIX: &str = "bypass:";
 const ITEM_TEXT_CAP: usize = 24 << 10;
 const READING_FRESH_S: f64 = 60.0;
 /// A reading its own timer writes is stale once it is older than this many of that timer's intervals: one pass is missed.
@@ -73,6 +76,8 @@ fn file_mtime(path: &Path) -> Option<f64> {
     regular_meta(path)?.modified().ok()?.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs_f64())
 }
 
+/// Left as it is on purpose: this returns a u64 *fingerprint* (mtime combined with len) folded across
+/// several files into one hash, not a file-stamp copy.
 fn meta_stamp(path: &Path) -> Option<u64> {
     let meta = regular_meta(path)?;
     let mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_nanos() as u64).unwrap_or(0);
@@ -317,7 +322,11 @@ impl Scope {
     }
 }
 
-fn mask_emails(text: &str) -> String {
+fn mask_emails(text: &str) -> String { each_email(text, mask_identity) }
+
+/// The text with what `shown` gives in the place of every mail address in it: a whole one, one a cut title ends in, and
+/// the half of one, a name and its "@" with nothing after ("your kit@ account").
+pub(crate) fn each_email(text: &str, shown: impl Fn(&str) -> String) -> String {
     let (mut out, b, mut i) = (String::with_capacity(text.len()), text.as_bytes(), 0);
     let is_local = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'%' | b'+' | b'-');
     let is_dom = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-');
@@ -327,10 +336,14 @@ fn mask_emails(text: &str) -> String {
             while start > 0 && is_local(b[start - 1]) { start -= 1; }
             while end < b.len() && is_dom(b[end]) { end += 1; }
             while end > i + 1 && b[end - 1] == b'.' { end -= 1; }
-            let dom = &text[i + 1..end];
-            if dom.rsplit_once('.').is_some_and(|(h, t)| !h.is_empty() && t.len() >= 2 && t.bytes().all(|c| c.is_ascii_alphabetic())) {
+            let (dom, rest) = (&text[i + 1..end], &text[end..]);
+            let whole = dom.rsplit_once('.').is_some_and(|(h, t)| !h.is_empty() && t.len() >= 2 && t.bytes().all(|c| c.is_ascii_alphabetic()));
+            // "@{" and "@(" are code.
+            let half = if dom.is_empty() { rest.chars().next().is_none_or(|c| c.is_whitespace() || ".,;:!?)]}>\"'`|\u{2026}\u{2019}\u{201d}".contains(c)) }
+                else { dom.starts_with(|c: char| c.is_ascii_alphabetic()) && (rest.starts_with('\u{2026}') || rest.starts_with("...")) };
+            if whole || half && b[i - 1].is_ascii_alphanumeric() && b[start..i].iter().any(u8::is_ascii_alphabetic) {
                 out.truncate(out.len() - (i - start));
-                out.push_str(&mask_identity(&text[start..end]));
+                out.push_str(&shown(&text[start..end]));
                 i = end;
                 continue;
             }
@@ -383,14 +396,11 @@ fn find_transcript(entry: &SeatEntry) -> (Option<PathBuf>, Option<String>) {
 
 /// How much of an agent's newest message a seat record carries.
 const SAID_CAP: usize = 6 << 10;
-/// How much of all the exchange cards together a seat record carries.
-const SAID_TURNS_CAP: usize = 24 << 10;
-/// How many of the last turns a seat record carries.
-const SAID_TURNS_MAX: usize = 8;
 
 /// The words one transcript record carries: the agent's own text, never a helper's (a sidechain).
-fn words_of(line: &[u8]) -> Option<(String, Option<f64>)> {
-    let rec: Value = serde_json::from_slice(line).ok()?;
+fn words_of(line: &[u8]) -> Option<(String, Option<f64>)> { words_in(&serde_json::from_slice(line).ok()?) }
+
+fn words_in(rec: &Value) -> Option<(String, Option<f64>)> {
     if rec.get("type").and_then(Value::as_str) != Some("assistant") || rec.get("isSidechain").and_then(Value::as_bool) == Some(true) {
         return None;
     }
@@ -400,108 +410,319 @@ fn words_of(line: &[u8]) -> Option<(String, Option<f64>)> {
     (!said.is_empty()).then(|| (said.join("\n\n"), parse_epoch(rec.get("timestamp"))))
 }
 
-/// What was written to an agent between its own words, by the one reading the seat's feed uses (`fed_item`): a
-/// `<task-notification>`, a `Stop hook feedback` or a record marked meta is a notice to the agent and not a person's
-/// words. Only what a person or a peer typed is an `asked` turn; a record the transcript itself marks `prompt` is one.
-/// The card the page draws names the speaker from `by`: the record's own `origin.kind`, so a person's words never stand
-/// under the agent's name.
-fn asked_words(rec: &Value) -> Option<(String, String)> {
-    let text = rec.get("message")?.get("content")?.as_str()?.to_owned();
-    let kind = rec.get("origin").and_then(|o| str_field(o, "kind"));
-    let machine = kind.as_deref() == Some("task-notification") || text.trim_start().starts_with("<task-notification>")
-        || text.starts_with("Stop hook feedback") || rec.get("isMeta").and_then(Value::as_bool) == Some(true);
-    if machine { return None; }
-    match kind.as_deref() {
-        // The feed calls these `a person typed` and `a program typed`; anything else the transcript does not name is
-        // not shown as somebody's turn, because the record may be a notice under a kind the feed does not know.
-        Some("human") | Some("peer") => Some((text, kind?.to_owned())),
-        _ => rec.get("origin").is_none().then(|| (text, "prompt".to_owned())),
+/// What was typed to an agent, or handed to it as if typed: a prompt of its own, or one that waited in its queue while it
+/// worked. `kind` is the word the transcript itself has for who typed it.
+struct Typed { text: String, kind: Option<String>, mode: Option<String>, meta: bool, pictures: usize, at: Option<f64> }
+
+/// The one reading of what was typed, for the seat's feed and for the exchanges of its lane. A tool's answer is none.
+fn typed(rec: &Value) -> Option<Typed> {
+    let at = parse_epoch(rec.get("timestamp"));
+    let (from, content, mode, at) = match rec.get("type").and_then(Value::as_str)? {
+        "user" => (rec, rec.get("message")?.get("content")?, None, at),
+        "attachment" => {
+            let a = rec.get("attachment").filter(|a| a["type"] == "queued_command")?;
+            (a, a.get("prompt")?, Some(str_field(a, "commandMode").unwrap_or_else(|| "prompt".into())), parse_epoch(a.get("timestamp")).or(at))
+        }
+        _ => return None,
+    };
+    let kind = from.get("origin").and_then(|o| str_field(o, "kind"));
+    let meta = [rec, from].iter().any(|r| r.get("isMeta").and_then(Value::as_bool) == Some(true));
+    let (text, pictures) = match content {
+        Value::String(s) => (s.clone(), 0),
+        // Words that came with a picture are a list of blocks, as a tool's answer is; only a kind it names tells them apart
+        // from what the program itself put there.
+        Value::Array(blocks) if (kind.is_some() || !meta) && !blocks.iter().any(|b| b["type"] == "tool_result") => (
+            blocks.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n"),
+            blocks.iter().filter(|b| b["type"] == "image").count(),
+        ),
+        _ => return None,
+    };
+    (pictures > 0 || !text.trim().is_empty()).then_some(Typed { text, kind, mode, meta, pictures, at })
+}
+
+impl Typed {
+    /// A task that came back, whichever way it was handed over: a notice to the agent, nobody's words.
+    fn is_notice(&self) -> bool {
+        [&self.kind, &self.mode].iter().any(|k| k.as_deref() == Some("task-notification")) || self.text.trim_start().starts_with("<task-notification>")
+    }
+
+    /// Who the transcript says typed it: `human`, `peer`, or a bare `prompt` that names nobody. None for what the program
+    /// itself put there, and for a kind the feed does not know: it may be a notice.
+    fn by(&self) -> Option<&'static str> {
+        if self.is_notice() || self.text.starts_with("Stop hook feedback") { return None; }
+        match self.kind.as_deref() {
+            Some("human") if !self.meta => Some("human"),
+            Some("peer") => Some("peer"),
+            None if !self.meta => Some("prompt"),
+            _ => None,
+        }
     }
 }
 
-/// The last turns of an agent's own session, newest first, as one record per turn: what it said (`said`) and what was
-/// written to it by a person or a peer (`asked`), so a reader sees the exchange and not only its end. A notice, a
-/// hook's own words and a tool result are not anybody's turns and go. An `asked` turn carries `by`, the kind the
-/// transcript itself names for the record (`human`, `peer` or a bare prompt), so the page labels the speaker by the
-/// record's own word and never by the seat's name. The whole holds to [`SAID_TURNS_MAX`] turns and [`SAID_TURNS_CAP`]
-/// bytes, each passing the same `Scope::screen` the newest answer always passed.
-fn recent_turns(bytes: &[u8], cut: bool, scope: &Scope) -> (Vec<Value>, bool) {
-    let mut turns: Vec<Value> = Vec::new();
-    let mut whole = 0usize;
-    for line in parse_jsonl_lines(bytes, cut) {
-        let (kind, text, by, at): (&str, String, Option<String>, Option<f64>) = if let Some((text, at)) = words_of(line) {
-            ("said", text, None, at)
-        } else {
-            let Ok(rec) = serde_json::from_slice::<Value>(line) else { continue };
-            let when = parse_epoch(rec.get("timestamp"));
-            match (rec.get("type").and_then(Value::as_str), asked_words(&rec)) {
-                (Some("user"), Some((text, by))) => ("asked", text, Some(by), when),
-                _ => continue,
+/// What a turn carries of its words: the newest exchanges whole, up to this, and an earlier one up to [`SAID_CAP`].
+const WHOLE_CAP: usize = 64 << 10;
+/// Exchanges that carry their words whole: the newest, and the one before it while the newest has no answer yet.
+const WHOLE_EXCHANGES: usize = 2;
+/// How much of a remark made while working is carried, and how much of all of them; past it, and in an exchange that does
+/// not carry its words whole, they are only counted.
+const REMARK_CAP: usize = 600;
+const REMARKS_CAP: usize = 3 << 10;
+/// How many exchanges an open lane reads back.
+const EXCHANGES_MAX: usize = 5;
+
+/// Whether a transcript line can hold somebody's words. Most of a transcript is tools and what they answered, and only a
+/// line that passes here is parsed.
+fn may_hold_words(line: &[u8]) -> bool {
+    let Ok(line) = std::str::from_utf8(line) else { return false };
+    let has = |word: &str| line.contains(word);
+    // Asked first: a tool's answer names itself near its start, and those lines are nearly all there is to read.
+    !has("\"tool_result\"") && (has("\"user\"") || has("\"assistant\"") && has("\"text\"") || has("\"queued_command\""))
+}
+
+/// The exchanges at the end of an agent's own session, newest first, one record a turn: what it said (`said`; `going` when it
+/// went on working after it) and what was typed to it (`asked`, with `by`, [`Typed::by`], and `pictures`). Read from the end
+/// until [`EXCHANGES_MAX`] exchanges are whole, so the bounds drop the oldest; the flag says there are earlier ones, or may be.
+/// The last words before the next question are the answer; the ones before those are remarks, short, and past their bound
+/// one record says how many more there are. Every text passes `Scope::screen` before it is shortened. The second flag says
+/// that [`EXCHANGES_MAX`] are here.
+fn recent_turns(bytes: &[u8], cut: bool, scope: &Scope) -> (Vec<Value>, bool, bool) {
+    let (mut turns, mut remarks, mut dropped): (Vec<Value>, usize, usize) = (Vec::new(), 0, 0);
+    // The exchange being read, whether its answer is in, and whether what stands above it ends it.
+    let (mut exchange, mut answered, mut opened) = (0, false, false);
+    let clip = |text: &str, cap: usize| -> (String, bool) {
+        let mut text = scope.screen(text);
+        let over = text.len() > cap;
+        if over { text.truncate((0..=cap).rev().find(|&i| text.is_char_boundary(i)).unwrap_or(0)); }
+        (text, over)
+    };
+    for line in parse_jsonl_lines(bytes, cut).rev().filter(|l| may_hold_words(l)) {
+        let Ok(rec) = serde_json::from_slice::<Value>(line) else { continue };
+        let mut row;
+        if let Some((text, at)) = words_in(&rec) {
+            if opened {
+                (exchange, answered, opened) = (exchange + 1, false, false);
+                if exchange >= EXCHANGES_MAX { return (turns, true, true); }
             }
-        };
-        if text.trim().is_empty() { continue; }
-        let text = scope.screen(&text);
-        let at = at.map(Value::from).unwrap_or(Value::Null);
-        let mut row = json!({"kind": kind, "text": text, "at": at});
-        if let Some(by) = &by { row["by"] = json!(by); }
-        let len = row["text"].as_str().unwrap_or_default().len();
-        whole += len;
-        if turns.len() < SAID_TURNS_MAX && whole <= SAID_TURNS_CAP { turns.insert(0, row); continue; }
-        // The bounds are spent: keep the newest, and say that earlier turns are not here.
-        let end = (0..=len).rev().find(|&i| row["text"].as_str().unwrap_or_default().is_char_boundary(i)).unwrap_or(0);
-        row["text"] = json!(row["text"].as_str().unwrap_or_default()[..end].to_owned());
-        row["cut"] = json!(true);
-        turns.insert(0, row);
-        break;
+            let cap = if !std::mem::replace(&mut answered, true) { if exchange < WHOLE_EXCHANGES { WHOLE_CAP } else { SAID_CAP } }
+                else if exchange < WHOLE_EXCHANGES && remarks < REMARKS_CAP { REMARK_CAP } else { dropped += 1; continue };
+            let (text, over) = clip(&text, cap);
+            if cap == REMARK_CAP { remarks += text.len(); }
+            row = json!({"kind": "said", "text": text, "at": at});
+            if over { row["cut"] = json!(true); }
+            if rec["message"]["stop_reason"] == "tool_use" { row["going"] = json!(true); }
+        } else {
+            let Some(t) = typed(&rec).filter(|_| rec.get("isSidechain").and_then(Value::as_bool) != Some(true)) else { continue };
+            let Some(by) = t.by() else { continue };
+            let (text, over) = clip(&t.text, if by == "peer" { REMARK_CAP } else { SAID_CAP });
+            row = json!({"kind": "asked", "text": text, "at": t.at, "by": by});
+            // Words that waited in the queue can stand there and again as the prompt they became.
+            if turns.last().is_some_and(|l| l["kind"] == "asked" && l["by"] == by && l["text"] == row["text"]) { continue; }
+            if over { row["cut"] = json!(true); }
+            if t.pictures > 0 { row["pictures"] = json!(t.pictures); }
+            opened |= opens(&row);
+        }
+        if dropped > 0 { turns.push(json!({"kind": "more", "n": std::mem::take(&mut dropped)})); }
+        turns.push(row);
     }
-    let over = whole > SAID_TURNS_CAP || turns.iter().any(|t| t["cut"] == json!(true));
-    (turns, over)
+    if dropped > 0 { turns.push(json!({"kind": "more", "n": dropped})); }
+    (turns, cut, opened && exchange + 1 >= EXCHANGES_MAX)
 }
 
-/// `said` for one seat: `{text, at, cut, turns}`, or `{why}` when there are no words to show. The same transcript, the
-/// same tail bound and the same sealing as the seat's /sensors page: a closed seat reads nothing, and an open seat's
-/// words pass `Scope::screen` whole, before they are shortened. `turns` holds the last exchanges newest first, oldest
-/// last, and `cut` says whether an earlier one is not here.
-fn said_of(entry: &SeatEntry, program: &str, scope: &Scope, limits: &ReadLimits) -> Value {
-    if scope.is_seat_closed(&entry.seat) {
-        return json!({"why": "sealed: it belongs to a project outside this page's"});
+/// Whether a turn opens an exchange: a person's words, and a bare prompt that is no program's own mark. What a program typed
+/// belongs to the exchange it came in.
+pub(crate) fn opens(turn: &Value) -> bool {
+    turn["kind"] == "asked" && match turn["by"].as_str() {
+        Some("human") => true,
+        Some("prompt") => !turn["text"].as_str().unwrap_or("").trim_start().starts_with(['<', '[']),
+        _ => false,
     }
+}
+
+/// An agent's newest words: what a list of agents shows of each.
+fn newest_said(bytes: &[u8], cut: bool, scope: &Scope) -> Option<Value> {
+    let (text, at) = parse_jsonl_lines(bytes, cut).rev().filter(|l| may_hold_words(l)).find_map(words_of)?;
+    let mut text = scope.screen(&text);
+    let over = text.len() > SAID_CAP;
+    if over { text.truncate((0..=SAID_CAP).rev().find(|&i| text.is_char_boundary(i)).unwrap_or(0)); }
+    Some(json!({"text": text, "at": at, "cut": over}))
+}
+
+/// The end of one agent's own transcript, and whether an earlier part is not here; or why there is none to show. A closed
+/// seat reads nothing.
+fn own_tail(entry: &SeatEntry, program: &str, scope: &Scope, tail: u64) -> Result<(Arc<[u8]>, bool), String> {
+    if scope.is_seat_closed(&entry.seat) { return Err("sealed: it belongs to a project outside this page's".into()); }
     let path = match find_transcript(entry) {
         (Some(path), _) => path,
-        (None, why) => {
-            if !program.starts_with("claude") {
-                return json!({"why": format!("{program} keeps no transcript this page can read")});
-            }
-            return json!({"why": match why.as_deref() {
-                Some("seat session UNKNOWN") => "its record names no session to read",
-                Some("seat config home UNKNOWN") => "its record names no home to read from",
-                Some(why) => why,
-                None => "no transcript",
-            }});
-        }
+        (None, _) if !program.starts_with("claude") => return Err(format!("{program} keeps no transcript this page can read")),
+        (None, why) => return Err(match why.as_deref() {
+            Some("seat session UNKNOWN") => "its record names no session to read",
+            Some("seat config home UNKNOWN") => "its record names no home to read from",
+            Some(why) => why,
+            None => "no transcript",
+        }.to_owned()),
     };
-    let tail = TAIL_BYTES.min(limits.max_log_read_bytes.max(64 << 10) as u64);
     match read_opt(&path, tail, true) {
-        Ok(Some((bytes, cut))) => {
-            let (turns, over) = recent_turns(&bytes, cut, scope);
+        Ok(Some(read)) => Ok(read),
+        Ok(None) => Err("its transcript vanished before it was read".into()),
+        Err(why) => Err(format!("its transcript did not read: {why}")),
+    }
+}
+
+/// How much of a transcript's end every page reads.
+fn page_tail(limits: &ReadLimits) -> u64 { TAIL_BYTES.min(limits.max_log_read_bytes.max(64 << 10) as u64) }
+
+/// Initial small tail window before expanding toward `page_tail`: 64 KiB holds the newest 8 turns on most active
+/// seats and keeps 40+ seats' tails well under `FILE_CACHE_MAX_BYTES` instead of thrashing on every `/seats` draw.
+const SAID_TAIL_INITIAL: u64 = 64 << 10;
+/// How much wider each next look is, so that a quiet seat's whole page tail is reached in a few reads.
+const SAID_TAIL_GROWTH: u64 = 4;
+
+/// `said` for one seat: `{text, at, cut}`, its newest words, or `{why}` when there are none to show. The same transcript, the
+/// same tail bound and the same sealing as the seat's /sensors page: a closed seat reads nothing, and an open seat's
+/// words pass `Scope::screen` whole, before they are shortened.
+fn said_of(entry: &SeatEntry, program: &str, scope: &Scope, limits: &ReadLimits) -> Value {
+    let cap = page_tail(limits);
+    let mut step = SAID_TAIL_INITIAL.min(cap);
+    loop {
+        let (bytes, cut) = match own_tail(entry, program, scope, step) {
+            Ok(read) => read,
+            Err(why) => return json!({"why": why}),
+        };
+        if let Some(said) = newest_said(&bytes, cut, scope) { return said; }
+        if !cut || step >= cap { return no_words(bytes.len()); }
+        step = (step.saturating_mul(SAID_TAIL_GROWTH)).min(cap);
+    }
+}
+
+fn no_words(read: usize) -> Value { json!({"why": format!("it wrote no words in the newest {} KB of its transcript", read.div_ceil(1024))}) }
+
+/// `said` for the agent whose lane is open: [`said_of`] with `turns`, the newest first ([`recent_turns`]), `turns_earlier`,
+/// whether an earlier one is not here, and `read_to`, where a [`Follow`] goes on.
+pub(crate) fn lane_said(seat: &str, root: &Path, global: &Path, limits: &ReadLimits) -> Value {
+    let members = match read_seat_records(root, limits) { Ok((members, _)) => members, Err(why) => return json!({"why": format!("seat records: {why}")}) };
+    let scope = build_scope(root, global, limits, &members);
+    let Some(entry) = members.get(seat) else { return json!({"why": "it has no seat record to find its transcript by"}) };
+    // Taken before the read: what is written in between is told twice, never missed.
+    let read_to = find_transcript(entry).0.filter(|p| plain(p)).and_then(|p| regular_meta(&p)).map(|m| m.len());
+    let mut step = page_tail(limits);
+    loop {
+        let (bytes, cut) = match own_tail(entry, "its program", &scope, step) {
+            Ok(read) => read,
+            Err(why) => return json!({"why": why}),
+        };
+        let (turns, over, full) = recent_turns(&bytes, cut, &scope);
+        if full || !cut || step >= TAIL_BYTES {
             // The newest answer is the agent's own newest words: a turn written to it is not an answer.
-            let newest = turns.iter().find(|t| t["kind"].as_str() == Some("said")).cloned();
-            match &newest {
-                None => json!({"why": format!("it wrote no words in the newest {} KB of its transcript", bytes.len().div_ceil(1024))}),
-                Some(newest) => {
-                    let mut text = newest["text"].as_str().unwrap_or("").to_owned();
-                    let whole = text.len();
-                    if whole > SAID_CAP {
-                        let end = (0..=SAID_CAP).rev().find(|&i| text.is_char_boundary(i)).unwrap_or(0);
-                        text.truncate(end);
-                    }
-                    json!({"text": text, "at": newest["at"].clone(), "cut": whole > SAID_CAP, "turns": turns, "turns_earlier": over})
+            let Some(newest) = turns.iter().find(|t| t["kind"] == "said") else { return no_words(bytes.len()) };
+            return json!({"text": newest["text"], "at": newest["at"], "cut": newest["cut"] == json!(true), "turns": turns, "turns_earlier": over, "read_to": read_to});
+        }
+        // One lane alone reads this far back, and only while what every page reads holds too few exchanges.
+        step = TAIL_BYTES;
+    }
+}
+
+/// A transcript its session still writes; a packed one no longer grows.
+fn plain(path: &Path) -> bool { path.extension().is_some_and(|e| e == "jsonl") }
+
+/// How much of new transcript one look reads; past it there are words for certain.
+const FOLLOW_MAX: u64 = 1 << 20;
+
+/// An open lane's place in its agent's own transcript.
+pub(crate) struct Follow { path: PathBuf, at: u64 }
+
+/// Follow the transcript of the agent that owns `lane`, from `at`. None for a sealed agent, and for one without a transcript
+/// that grows. The seat records are read here and never again: a new session is found when the page asks anew.
+pub(crate) fn follow(lane: &str, at: u64, root: &Path, global: &Path, limits: &ReadLimits) -> Option<Follow> {
+    let (members, _) = read_seat_records(root, limits).ok()?;
+    let entry = members.values().find(|e| fleetd_chat::store::dm_room(&e.seat) == lane)?;
+    if build_scope(root, global, limits, &members).is_seat_closed(&entry.seat) { return None; }
+    find_transcript(entry).0.filter(|p| plain(p)).map(|path| Follow { path, at })
+}
+
+impl Follow {
+    /// Whether somebody's words were written since the last look. One stat when nothing was, else only what is new is read:
+    /// a tool that answers is no reason to draw the page again.
+    pub(crate) fn spoke(&mut self) -> bool {
+        let Some(len) = regular_meta(&self.path).map(|m| m.len()) else { return false };
+        if len == self.at { return false; }
+        if len < self.at || len - self.at > FOLLOW_MAX { self.at = len; return true; }
+        let mut new = Vec::new();
+        // fail-open-allow: a look that did not read says nothing new and keeps its place, so the next one reads it again
+        let read = fs::File::open(&self.path).and_then(|mut f| {
+            use std::io::{Read, Seek};
+            f.seek(std::io::SeekFrom::Start(self.at))?;
+            f.take(len - self.at).read_to_end(&mut new)
+        });
+        let Some(end) = read.ok().and_then(|_| new.iter().rposition(|&b| b == b'\n')) else { return false };
+        self.at += end as u64 + 1;
+        // A line whose start was read before does not parse here: it counts as words.
+        let spoke = parse_jsonl_lines(&new, false).filter(|l| may_hold_words(l)).any(|l| serde_json::from_slice::<Value>(l).map_or(true, |rec| {
+            words_in(&rec).is_some() || rec.get("isSidechain").and_then(Value::as_bool) != Some(true) && typed(&rec).is_some_and(|t| t.by().is_some())
+        }));
+        spoke
+    }
+}
+
+/// What the newest status line in `text` says has changed, when it holds one.
+fn status_in<'a>(text: &'a str, face: &str) -> Option<&'a str> { text.lines().rev().find_map(|l| fleetd_infra::statusline::changed(l, face)) }
+
+/// What a page reads where it shows one line of an agent's words: [`status_in`], else the words as they are.
+pub(crate) fn one_line<'a>(text: &'a str, face: &str) -> &'a str { status_in(text, face).unwrap_or(text) }
+
+/// The newest status line in the end of a transcript (`{status, at}`), else its newest words (`{text, at}`).
+fn newest_status(bytes: &[u8], cut: bool, face: &str, scope: &Scope) -> Option<Value> {
+    let holds = |line: &[u8], word: &str| std::str::from_utf8(line).is_ok_and(|l| l.contains(word));
+    let mut newest = None;
+    for line in parse_jsonl_lines(bytes, cut).rev() {
+        // With its newest words in hand, only a line that can hold a status line is worth reading.
+        if !holds(line, if newest.is_some() { "ACL" } else { "\"assistant\"" }) { continue; }
+        let Some((text, at)) = words_of(line) else { continue };
+        let text = scope.screen(&text);
+        if let Some(status) = status_in(&text, face) {
+            return Some(json!({"status": status, "at": at}));
+        }
+        newest.get_or_insert_with(|| json!({"text": text, "at": at}));
+    }
+    newest
+}
+
+/// What each of `seats` (its name, its program and its face) last said has changed, by [`newest_status`]; or `{why}`.
+pub(crate) fn statuses(seats: &[(&str, &str, &str)], root: &Path, global: &Path, limits: &ReadLimits) -> Vec<Value> {
+    let read = read_seat_records(root, limits).map(|(members, _)| (build_scope(root, global, limits, &members), members));
+    let near_cap = page_tail(limits);
+    seats.iter().map(|(seat, program, face)| {
+        let said = read.as_ref().map_err(|why| format!("seat records: {why}")).and_then(|(scope, members)| {
+            let entry = members.get(*seat).ok_or("it has no seat record to find its transcript by")?;
+            // Progressive tail: try 64 KiB first, then page_tail, then TAIL_BYTES only when no status line was found yet.
+            let mut fallback = None;
+            let mut last_cut = false;
+            let mut prev_step = 0u64;
+            for step in [SAID_TAIL_INITIAL.min(near_cap), near_cap, TAIL_BYTES] {
+                if step <= prev_step { continue; }
+                prev_step = step;
+                let (bytes, cut) = own_tail(entry, program, scope, step)?;
+                last_cut = cut;
+                let found = newest_status(&bytes, cut, face, scope);
+                if found.as_ref().is_some_and(|said| said["status"].is_string()) {
+                    return Ok(found.expect("status present"));
+                }
+                if fallback.is_none() { fallback = found; }
+                if !cut {
+                    return fallback.ok_or_else(|| "it wrote no words yet".to_owned());
                 }
             }
-        }
-        Ok(None) => json!({"why": "its transcript vanished before it was read"}),
-        Err(why) => json!({"why": format!("its transcript did not read: {why}")}),
-    }
+            fallback.ok_or_else(|| if last_cut { "it wrote no words lately" } else { "it wrote no words yet" }.to_owned())
+        });
+        said.unwrap_or_else(|why| json!({"why": why}))
+    }).collect()
+}
+
+/// An agent that has a record here.
+pub(crate) struct Agent { pub seat: String, pub project: Option<String>, pub session: Option<String> }
+
+/// Every agent that has a record here; None when the records do not read.
+pub(crate) fn agents(root: &Path, limits: &ReadLimits) -> Option<Vec<Agent>> {
+    Some(read_seat_records(root, limits).ok()?.0.into_values().map(|e| Agent { seat: e.seat, project: e.project, session: e.session }).collect())
 }
 
 /// Put `said` on the seat records of the Agents page. Without `only`, on every seat whose state read and that is not
@@ -566,9 +787,8 @@ fn parse_record(rec: &Value) -> Option<FedItem> {
                 let via = if atype == "hook_additional_context" { "hook_additional_context" } else { "hook_attachment" };
                 FedItem { kind: "hook", name: str_field(a, "hookName").unwrap_or_else(|| event.clone()), event, at, bytes: text.len(), text, via, cut: false, elided: 0 }
             } else if atype == "queued_command" {
-                let text = a.get("prompt").and_then(Value::as_str).unwrap_or_default().to_owned();
-                let mode = str_field(a, "commandMode").unwrap_or_else(|| "prompt".into());
-                FedItem { kind: if mode == "task-notification" { "notice" } else { "prompt" }, event: mode, name: "queued mid-turn".into(), at: parse_epoch(a.get("timestamp")).or(at), bytes: text.len(), text, via: "queued_command", cut: false, elided: 0 }
+                let t = typed(rec)?;
+                FedItem { kind: if t.is_notice() { "notice" } else { "prompt" }, event: t.mode.unwrap_or_default(), name: "queued mid-turn".into(), at: t.at, bytes: t.text.len(), text: t.text, via: "queued_command", cut: false, elided: 0 }
             } else { return None }
         }
         "system" if rec.get("subtype").and_then(Value::as_str) == Some("stop_hook_summary") => {
@@ -588,11 +808,10 @@ fn parse_record(rec: &Value) -> Option<FedItem> {
                         }
                     }
                 }
-                return None;
             }
-            let text = content.as_str()?.to_owned();
-            let okind = rec.get("origin").and_then(|o| str_field(o, "kind"));
-            if okind.as_deref() == Some("task-notification") || text.trim_start().starts_with("<task-notification>") {
+            let t = typed(rec)?;
+            let (notice, text, okind) = (t.is_notice(), t.text, t.kind);
+            if notice {
                 FedItem { kind: "notice", event: "task-notification".into(), name: "started a turn".into(), at, bytes: text.len(), text, via: "user", cut: false, elided: 0 }
             } else if text.starts_with("Stop hook feedback") {
                 FedItem { kind: "hook", event: "Stop".into(), name: "Stop feedback".into(), at, bytes: text.len(), text, via: "user", cut: false, elided: 0 }
@@ -613,7 +832,7 @@ fn parse_record(rec: &Value) -> Option<FedItem> {
     Some(item)
 }
 
-fn parse_jsonl_lines(bytes: &[u8], cut: bool) -> impl Iterator<Item = &[u8]> {
+fn parse_jsonl_lines(bytes: &[u8], cut: bool) -> impl DoubleEndedIterator<Item = &[u8]> {
     let end = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |p| p + 1);
     let mut slice = &bytes[..end];
     if cut { slice = slice.iter().position(|&b| b == b'\n').map_or(&[], |nl| &slice[nl + 1..]); }
@@ -657,13 +876,21 @@ fn read_rules(global: &Path, seat: &str, now: f64, limits: &ReadLimits) -> Value
 fn read_refusals(global: &Path, seat: &str, session: Option<&str>, now: f64, limits: &ReadLimits) -> (Value, Vec<Value>) {
     let path = global.join(".state/friction.jsonl");
     let (mut rows, mut read_bytes) = (Vec::new(), 0u64);
+    // The one shared fold (`fleetd_infra::friction::category`) tells a refusal, a bypass and a rewrite apart. Count
+    // each by its own name and show only the refusals under "Refusals": a rewrite — the grep that ran the cheaper way,
+    // nobody stopped — is never folded into the refusal count.
+    let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
     match read_opt(&path, FRICTION_TAIL.min(limits.max_log_read_bytes as u64), true) {
         Ok(Some((bytes, cut))) => {
             read_bytes = bytes.len() as u64;
             for line in parse_jsonl_lines(&bytes, cut) {
                 let Ok(row) = serde_json::from_slice::<Value>(line) else { continue };
                 if row.get("seat").and_then(Value::as_str) == Some(seat) || (session.is_some() && row.get("session").and_then(Value::as_str) == session) {
-                    rows.push(row);
+                    let cat = fleetd_infra::friction::category(&row, BYPASS_PREFIX).unwrap_or("unclassified");
+                    *counts.entry(cat).or_default() += 1;
+                    if cat == "refusal" {
+                        rows.push(row);
+                    }
                 }
             }
         }
@@ -672,10 +899,10 @@ fn read_refusals(global: &Path, seat: &str, session: Option<&str>, now: f64, lim
     }
     let keep = rows.len().saturating_sub(6);
     let recent: Vec<Value> = rows.into_iter().skip(keep).collect();
-    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-    for r in &recent { if let Some(reason) = str_field(r, "reason") { *counts.entry(reason).or_default() += 1; } }
-    let rungs = counts.into_iter().map(|(name, refused)| json!({"name": name, "refused": refused})).collect();
-    (json!({"label": "Refusals", "producer": "hooks:friction", "state": "ok", "at": now, "value": {"path": path.display().to_string(), "rows": recent, "read_bytes": read_bytes}}), rungs)
+    let mut rung_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for r in &recent { if let Some(reason) = str_field(r, "reason") { *rung_counts.entry(reason).or_default() += 1; } }
+    let rungs = rung_counts.into_iter().map(|(name, refused)| json!({"name": name, "refused": refused})).collect();
+    (json!({"label": "Refusals", "producer": "hooks:friction", "state": "ok", "at": now, "value": {"path": path.display().to_string(), "rows": recent, "counts": counts, "read_bytes": read_bytes}}), rungs)
 }
 
 fn freshness(now: f64, at: Option<f64>) -> &'static str {
@@ -1088,6 +1315,39 @@ mod packed_tests {
         );
         let _ = fs::remove_dir_all(&root);
     }
+
+    /// The fault: the seat page's "Refusals" channel folded every friction row into one count, so a rewrite — the grep
+    /// that ran the cheaper way, nobody stopped — was labelled a refusal. The shared fold
+    /// (`fleetd_infra::friction::category`) tells them apart; this fixture holds one refusal, one bypass and one
+    /// rewrite and requires three separate counts of one, never folded into one (a test that passes when all three are
+    /// folded proves nothing).
+    #[test]
+    fn read_refusals_keeps_a_refusal_a_bypass_and_a_rewrite_separate() {
+        let root = std::env::temp_dir().join(format!("fleet-console-sensors-refusal-fold-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let global = root.join("global");
+        fs::create_dir_all(global.join(".state")).unwrap();
+        let lines = [
+            // A real refusal: a guard stopped the seat (no kind, a reason that is not a bypass).
+            json!({"ts": "2026-12-24T00:00:01Z", "guard": "argv-guard", "seat": "lead-seat", "session": "s", "reason": "PreToolUse:Bash:hub-cost", "why": "a real refusal"}),
+            // A declared bypass: the seat skipped a rung on purpose.
+            json!({"ts": "2026-12-24T00:00:02Z", "guard": "argv-guard", "seat": "lead-seat", "session": "s", "reason": "bypass:FAB_DOCREF_SKIP"}),
+            // A rewrite: the grep ran the cheaper way, nobody was stopped.
+            json!({"ts": "2026-12-24T00:00:03Z", "guard": "argv-guard", "seat": "lead-seat", "session": "s", "reason": "bypass:rewrite.hub-cost", "kind": "rewrite"}),
+        ];
+        let doc = lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n") + "\n";
+        fs::write(global.join(".state/friction.jsonl"), doc).unwrap();
+        let limits = ReadLimits::from_settings(&crate::settings::ConsoleSettings::default());
+        let (refusals, _rungs) = read_refusals(&global, "lead-seat", None, 0.0, &limits);
+        let counts = &refusals["value"]["counts"];
+        assert_eq!(counts["refusal"], 1, "the real refusal is one refusal, not folded with the rest: {refusals}");
+        assert_eq!(counts["bypass"], 1, "a bypass is a bypass, never a refusal: {refusals}");
+        assert_eq!(counts["rewrite"], 1, "a rewrite is a rewrite, never a refusal: {refusals}");
+        let rows = refusals["value"]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "only the real refusal is shown as a refusal row: {rows:?}");
+        assert_eq!(rows[0]["why"], "a real refusal");
+        let _ = fs::remove_dir_all(&root);
+    }
 }
 
 #[cfg(test)]
@@ -1108,12 +1368,68 @@ mod asked_speaker_tests {
             rec(json!({"kind": "human"}), "Stop hook feedback: none").to_string(),
             json!({"type": "user", "timestamp": "2026-12-24T10:00:02Z", "toolUseResult": {"stdout": "a tool result"}, "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}}).to_string(),
         ].join("\n") + "\n";
-        let (turns, over) = recent_turns(bytes.as_bytes(), false, &scope);
+        let (turns, over, _) = recent_turns(bytes.as_bytes(), false, &scope);
         assert!(!over, "a few short turns are whole");
         let kinds: Vec<&Value> = turns.iter().collect();
         assert_eq!(turns.len(), 3, "only the person's, the peer's and the bare prompt stand: {:?}", turns);
         assert_eq!(kinds[2]["by"], json!("human"), "his question carries its own kind: {:?}", turns);
         assert_eq!(kinds[1]["by"], json!("peer"), "the peer's line carries its kind: {:?}", turns);
         assert_eq!(kinds[0]["by"], json!("prompt"), "the bare prompt reads as a prompt: {:?}", turns);
+        let many: String = (0..20).map(|n| json!({"type": "assistant", "message": {"content": [{"type": "text", "text": format!("answer {n}")}]}}).to_string() + "\n").collect();
+        let (turns, over, _) = recent_turns(many.as_bytes(), false, &scope);
+        assert!(!over && turns.len() == 20 && turns[0]["text"] == "answer 19", "{turns:?}");
+    }
+
+    /// danger: reached-people: 401 of 1,003 of his messages of a week were typed while the agent worked, and none of them stood in its
+    /// lane, nor one that came with a picture.
+    #[test]
+    fn words_typed_while_it_works_and_words_with_a_picture_are_not_lost() {
+        let scope = Scope { open_projects: BTreeSet::new(), closed_seats: BTreeSet::new(), open_names: BTreeSet::new(), closed_names: BTreeSet::new(), roots: Vec::new() };
+        let queued = |kind: &str, mode: &str, prompt: Value| json!({"type": "attachment", "timestamp": "2026-12-24T10:00:01Z", "attachment": {"type": "queued_command", "prompt": prompt, "commandMode": mode, "origin": {"kind": kind}}}).to_string();
+        let picture = json!([{"type": "text", "text": "look at this"}, {"type": "image", "source": {"data": "AAAA"}}]);
+        let bytes = [
+            json!({"type": "user", "timestamp": "2026-12-24T10:00:00Z", "origin": {"kind": "human"}, "message": {"role": "user", "content": picture}}).to_string(),
+            json!({"type": "assistant", "message": {"stop_reason": "tool_use", "content": [{"type": "text", "text": "Looking."}]}}).to_string(),
+            queued("human", "prompt", json!("and the other one")),
+            queued("task-notification", "task-notification", json!("a helper is done")),
+            queued("peer", "prompt", json!("a program's line")),
+        ].join("\n") + "\n";
+        let (turns, _, _) = recent_turns(bytes.as_bytes(), false, &scope);
+        let seen: Vec<_> = turns.iter().map(|t| (t["text"].as_str().unwrap(), t["by"].as_str(), t["pictures"].as_u64(), t["going"] == true)).collect();
+        assert_eq!(seen, [("a program's line", Some("peer"), None, false), ("and the other one", Some("human"), None, false), ("Looking.", None, None, true), ("look at this", Some("human"), Some(1), false)]);
+    }
+
+    /// danger: stuck: enrich_said reads 2 MiB per seat upfront, thrashing the 64 MiB console FILE_CACHE across 40+ seats on every /seats build
+    #[test]
+    fn enrich_said_uses_progressive_tail_instead_of_reading_2mib_upfront() {
+        let root = std::env::temp_dir().join(format!("fleet-console-said-prog-{}-{}", std::process::id(), fleetd_infra::time::unix_now_ns().unwrap_or(0)));
+        let _ = fs::remove_dir_all(&root);
+        let global = root.join("global");
+        let cfg = root.join("cfg");
+        let proj = cfg.join("projects/p");
+        fs::create_dir_all(root.join("seats")).unwrap();
+        fs::create_dir_all(&global).unwrap();
+        fs::create_dir_all(&proj).unwrap();
+        let sid = "22222222-3333-4444-8555-666666666666";
+        fs::write(
+            root.join("seats/beta.json"),
+            json!({"seat": "beta", "project": "demo", "session": sid, "config_home": cfg.to_string_lossy()}).to_string(),
+        ).unwrap();
+        // Build a 1.5 MiB transcript whose last 10 assistant turns sit inside the final 4 KiB.
+        let pad = json!({"type": "user", "timestamp": "2026-12-24T01:00:00Z", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": "Z".repeat(4000)}]}}).to_string() + "\n";
+        let mut body = pad.repeat(380);
+        for n in 0..10 {
+            body.push_str(&json!({"type": "assistant", "timestamp": format!("2026-12-24T02:00:{n:02}Z"), "message": {"content": [{"type": "text", "text": format!("recent turn {n}")}]}}).to_string());
+            body.push('\n');
+        }
+        fs::write(proj.join(format!("{sid}.jsonl")), body.as_bytes()).unwrap();
+        let limits = ReadLimits::from_settings(&crate::settings::ConsoleSettings::default());
+        let mut recs = vec![json!({"seat": "beta", "state": "Working", "program": "claude-code"})];
+        let mark = fleetd_infra::proc::thread_read_mark();
+        enrich_said(&mut recs, &root, &global, &limits, None);
+        let delta = fleetd_infra::proc::thread_read_delta(mark).unwrap_or(0);
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(recs[0]["said"]["text"], "recent turn 9");
+        assert!(delta < 96 * 1024, "enrich_said should stop at 64 KiB when its newest words fit (< 96 KiB, got {delta} B)");
     }
 }

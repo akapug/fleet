@@ -217,9 +217,7 @@ fn freshness_html(src: &Value, age: Option<f64>) -> String {
     if !failed.is_empty() {
         notes.push(format!("DEGRADED: upstream source failed: {}; each box keeps its last good values, with their ages", failed.join("; ")));
     }
-    if notes.is_empty() && src["degraded"] == true {
-        notes.push("DEGRADED: the box map reader marks this map degraded".to_owned());
-    }
+    if notes.is_empty() && src["degraded"] == true { notes.push("Something is missing on this map".to_owned()); }
     let age_line = match (age, stale) {
         (Some(a), Some(st)) => format!("map {} old, stale after {}", ago(a), ago(st)),
         (Some(a), None) => format!("map {} old", ago(a)),
@@ -336,7 +334,7 @@ fn box_card(row: &Value, map_age: Option<f64>) -> String {
     let (cls, word) = match state {
         "up" => ("ok", "up"),
         "asleep" => ("", "asleep"),
-        "maint" => ("warn", "maint"),
+        "maint" => ("warn", crate::nodes_page::hold_kind(state)),
         "down" => ("bad", "down"),
         _ => ("bad", "UNKNOWN"),
     };
@@ -382,6 +380,10 @@ fn boxes_html(doc: &Value) -> String {
     let Some(src) = doc["sources"].as_array().and_then(|s| s.iter().find(|r| r["source"] == "boxes")) else { return String::new() };
     let mut out = r#"<h2 id="boxes">Boxes <small>the physical box map, one card per box</small></h2>"#.to_owned();
     let now = now_s();
+    if src["state"] == fleetd_store::map_index::STATE_NOT_SET_UP {
+        out.push_str(&format!(r#"<p class="sub">Not set up: {}.</p>"#, esc(s(src, "reason"))));
+        return out;
+    }
     let (src, rows): (&Value, Vec<&Value>) = if src["readable"] == true {
         (src, doc["regions"].as_array().into_iter().flatten().filter(|r| r["source"] == "boxes").collect())
     } else {
@@ -408,12 +410,15 @@ fn regions_html(doc: &Value, picked: &str) -> String {
     let sources = doc["sources"].as_array().map_or(&[][..], Vec::as_slice);
     let tiles: String = sources.iter().map(|src| {
         let name = s(src, "source");
+        let unset = src["state"] == fleetd_store::map_index::STATE_NOT_SET_UP;
         let (big, sub) = if src["readable"] == true {
             (num(&src["count"]).unwrap_or_else(|| "0".into()), "regions".to_owned())
+        } else if unset {
+            ("not set up".to_owned(), s(src, "reason").to_owned())
         } else {
             ("not read".to_owned(), if s(src, "reason").is_empty() { "not read".to_owned() } else { s(src, "reason").to_owned() })
         };
-        crate::pages_b1::tile(&format!("/map?source={}", qenc(name)), name, &big, &sub, src["readable"] != true)
+        crate::pages_b1::tile(&format!("/map?source={}", qenc(name)), name, &big, &sub, src["readable"] != true && !unset)
     }).collect();
     let mut out = format!(r#"<h2>Regions</h2><div class="tiles">{tiles}</div>"#);
     if !picked.is_empty() {

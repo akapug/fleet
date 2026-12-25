@@ -867,7 +867,8 @@ mod tests {
         assert_eq!(source["reason"], "ValueError: map.box_map.url must use a literal IPv4 or bracketed IPv6 address; DNS is not started");
         assert!(box_rows(&res).is_empty());
         let home = Home::new("unset", settings("", json!({})));
-        assert_eq!(boxes_source(&home.regions())["reason"], "ValueError: map.box_map.url is not configured");
+        let unset = boxes_source(&home.regions());
+        assert_eq!((unset["state"].as_str(), unset["readable"].as_bool()), (Some("not set up"), Some(false)), "{unset}");
     }
 
     #[test]

@@ -316,26 +316,22 @@ impl Fabd for SocketWitness {
     }
 
     fn call(&self, request: &Map<String, Value>, timeout: Duration) -> Result<Value, CallError> {
+        self.call_with_keygen(request, timeout, std::ffi::OsStr::new("ssh-keygen"))
+    }
+}
+
+const SOCKET_AUTH_DOMAIN: &str = "fabd-socket/1";
+const SSHSIG_MAX_BYTES: usize = 64 << 10;
+
+impl SocketWitness {
+    fn call_with_keygen(
+        &self,
+        request: &Map<String, Value>,
+        timeout: Duration,
+        ssh_keygen_bin: &std::ffi::OsStr,
+    ) -> Result<Value, CallError> {
         if timeout.is_zero() {
             return Err(CallError::TimedOut("witness call timed out after 0ms".into()));
-        }
-        if let Some(id) = &self.identity {
-            let binding = fleetd_chat::relay::Binding {
-                socket: Some(self.socket.clone()),
-                identity: Some(id.clone()),
-                gateway: None,
-                project: (!self.project.is_empty()).then(|| self.project.clone()),
-                repo: (!self.repo.is_empty()).then(|| self.repo.clone()),
-            };
-            return fleetd_chat::relay::call_fabd(&binding, &Value::Object(request.clone()), timeout)
-                .map_err(|e| match e {
-                    fleetd_chat::relay::Transport::Refused { code, detail } => {
-                        if detail.is_empty() { CallError::Refused(code) } else { CallError::Refused(format!("{code}: {detail}")) }
-                    }
-                    fleetd_chat::relay::Transport::Unreachable(why) => {
-                        if why.contains("timed out") { CallError::TimedOut(why) } else { CallError::Unreachable(why) }
-                    }
-                });
         }
         let mut stream = fleetd_infra::accept::connect(&self.socket)
             .map_err(|e| CallError::Unreachable(format!("connect {}: {e}", self.socket.display())))?;
@@ -345,10 +341,84 @@ impl Fabd for SocketWitness {
         write_frame(&mut stream, &hello, MAX_FRAME_BYTES).map_err(wire_err)?;
         let ack: Value = read_frame(&mut stream, MAX_FRAME_BYTES).map_err(wire_err)?;
         check_hello_ack(&ack)?;
-        write_frame(&mut stream, request, MAX_FRAME_BYTES).map_err(wire_err)?;
+        if let Some(id) = &self.identity {
+            let auth = prove_socket_auth(id, &ack, timeout, ssh_keygen_bin)?;
+            let mut req = request.clone();
+            req.insert("auth".into(), auth);
+            write_frame(&mut stream, &req, MAX_FRAME_BYTES).map_err(wire_err)?;
+        } else {
+            write_frame(&mut stream, request, MAX_FRAME_BYTES).map_err(wire_err)?;
+        }
         let reply: Value = read_frame(&mut stream, MAX_FRAME_BYTES).map_err(wire_err)?;
         check_reply_value(reply)
     }
+}
+
+/// Prove a local fabd Unix socket identity (`fabd-socket/1` SSHSIG): native ed25519 when the key parses,
+/// bounded `ssh-keygen -Y sign` otherwise.
+fn prove_socket_auth(
+    identity: &Path,
+    ack: &Value,
+    timeout: Duration,
+    ssh_keygen_bin: &std::ffi::OsStr,
+) -> Result<Value, CallError> {
+    let non_empty = |k: &str| ack.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
+    let domain = non_empty("domain_id").ok_or_else(|| CallError::Unreachable("fabd hello omitted domain_id".into()))?;
+    let challenge = non_empty("challenge").ok_or_else(|| CallError::Unreachable("fabd hello omitted challenge".into()))?;
+    let pub_path = PathBuf::from(format!("{}.pub", identity.display()));
+    let pub_from_file = match read_regular(&pub_path) {
+        Ok(bytes) => {
+            let text = String::from_utf8(bytes).map_err(|_| CallError::Unreachable("identity.pub is not utf-8".into()))?;
+            let parts: Vec<&str> = text.split_whitespace().take(2).collect();
+            if parts.len() < 2 {
+                return Err(CallError::Unreachable("identity.pub is malformed".into()));
+            }
+            Some(parts.join(" "))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(CallError::Unreachable(format!("read {}: {e}", pub_path.display()))),
+    };
+    let (pk, sig) = match fleetd_chat::machinekey::seed_from_path(identity) {
+        Ok(Some(seed)) => {
+            let pk = pub_from_file.unwrap_or_else(|| {
+                fleetd_chat::agreement::openssh_public_key_for_pk(&fleetd_infra::crypto::ed25519_public_key(&seed))
+            });
+            let sig = fleetd_chat::agreement::sshsig_sign_ed25519(
+                &seed,
+                SOCKET_AUTH_DOMAIN,
+                format!("{domain}\0{challenge}\0{pk}").as_bytes(),
+            );
+            (pk, sig)
+        }
+        Ok(None) => return Err(CallError::Unreachable(format!("identity not found: {}", identity.display()))),
+        Err(fleetd_chat::error::ChatError::BadKey(_)) => {
+            let pk = pub_from_file.ok_or_else(|| CallError::Unreachable("identity.pub missing".into()))?;
+            let mut cmd = Command::new(ssh_keygen_bin);
+            cmd.args(["-q", "-Y", "sign", "-f"]).arg(identity).args(["-n", SOCKET_AUTH_DOMAIN]);
+            let out = fleetd_infra::child::capped(
+                &mut cmd,
+                Some(format!("{domain}\0{challenge}\0{pk}").as_bytes()),
+                timeout,
+                SSHSIG_MAX_BYTES,
+            )
+            .map_err(|e| CallError::Unreachable(format!("ssh-keygen: {e}")))?;
+            if !out.finished() {
+                return Err(CallError::TimedOut(format!(
+                    "ssh-keygen -Y sign timed out after {}ms",
+                    timeout.as_millis()
+                )));
+            }
+            if !out.ok() {
+                return Err(CallError::Refused(format!(
+                    "UNAUTHENTICATED: ssh-keygen -Y sign: rc {}",
+                    out.code().unwrap_or(-1)
+                )));
+            }
+            (pk, out.out_text())
+        }
+        Err(e) => return Err(CallError::Unreachable(e.to_string())),
+    };
+    Ok(json!({"public_key": pk, "signature": sig}))
 }
 
 fn wire_err(e: WireFrameError) -> CallError {
@@ -2978,5 +3048,81 @@ mod hardening_tests {
         assert!(gap_down_read < 64 * 1024, "RefusedGap unreachable pass read {gap_down_read} B");
 
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn socket_witness_prove_socket_enforces_timeout_on_stalled_ssh_keygen() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+        use std::sync::mpsc;
+
+        let dir = std::env::temp_dir().join(format!(
+            "fleetd-witness-keygen-timeout-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("keygen.pid");
+        let keygen_stub = dir.join("ssh-keygen");
+        std::fs::write(
+            &keygen_stub,
+            format!("#!/bin/sh\necho $$ > {}\nexec sleep 60\n", pid_file.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&keygen_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let id_path = dir.join("id_rsa");
+        let pub_path = dir.join("id_rsa.pub");
+        let sock_path = dir.join("fabd.sock");
+        std::fs::write(&id_path, "not-a-valid-ed25519-key-fixture\n").unwrap();
+        std::fs::write(&pub_path, "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAAAgQ test@host\n").unwrap();
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+                let _: Result<Value, _> = read_frame(&mut stream, MAX_FRAME_BYTES);
+                let _ = write_frame(
+                    &mut stream,
+                    &json!({"ok": true, "domain_id": "test-domain", "challenge": "chal-123"}),
+                    MAX_FRAME_BYTES,
+                );
+                let _ = release_rx.recv_timeout(crate::testwait::patience());
+            }
+        });
+        let witness = SocketWitness {
+            socket: sock_path,
+            identity: Some(id_path),
+            project: "notary".into(),
+            repo: "seats".into(),
+            pinned_pk: None,
+        };
+        let req = json!({"op": "ping"}).as_object().cloned().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let stub = keygen_stub.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(witness.call_with_keygen(&req, Duration::from_millis(250), stub.as_os_str()));
+        });
+        let res = rx
+            .recv_timeout(crate::testwait::patience())
+            .expect("socket witness hung past timeout");
+        let _ = release_tx.send(());
+        let _ = server.join();
+        assert!(matches!(res, Err(CallError::TimedOut(_))), "expected TimedOut, got: {res:?}");
+        let pid = crate::testwait::until("ssh-keygen stub pid recorded", || {
+            std::fs::read_to_string(&pid_file).ok().and_then(|t| t.trim().parse::<i32>().ok())
+        });
+        let dead = crate::testwait::seen(|| {
+            let state = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|s| s.rsplit_once(") ").and_then(|(_, rest)| rest.chars().next()));
+            matches!(state, None | Some('Z') | Some('X'))
+        })
+        .is_some();
+        if !dead {
+            let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+        }
+        assert!(dead, "stalled ssh-keygen {pid} must be killed at timeout");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

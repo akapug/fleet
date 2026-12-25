@@ -89,43 +89,6 @@ impl ScrubClass {
             Self::PublicCopyInvalid => "PUBLIC_COPY_INVALID",
         }
     }
-
-    pub fn from_code(code: &str) -> Option<Self> {
-        match code {
-            "UNDECIDED" => Some(Self::Undecided),
-            "STALE_RULE" => Some(Self::StaleRule),
-            "REPLACE_SHIPS_SOURCE" => Some(Self::ReplaceShipsSource),
-            "PRIVATE_NAMES_UNKNOWN" => Some(Self::PrivateNamesUnknown),
-            "PRIVATE_NEEDLES_UNKNOWN" => Some(Self::PrivateNeedlesUnknown),
-            "PRIVATE_NAME" => Some(Self::PrivateName),
-            "ESTATE_NAME" => Some(Self::EstateName),
-            "CLIENT_NAME" => Some(Self::ClientName),
-            "PRIVATE_NEEDLE" => Some(Self::PrivateNeedle),
-            "OWNER_PATH" => Some(Self::OwnerPath),
-            "TAILNET_ADDRESS" => Some(Self::TailnetAddress),
-            "HOSTNAME" => Some(Self::Hostname),
-            "SECRET" => Some(Self::Secret),
-            "AI_AUTHORING" => Some(Self::AiAuthoring),
-            "TOO_BIG" => Some(Self::TooBig),
-            "NOT_A_FILE" => Some(Self::NotAFile),
-            "PICTURE_WORDS" => Some(Self::PictureWords),
-            "LICENCE_MISSING" => Some(Self::LicenceMissing),
-            "DANGLING_REF" => Some(Self::DanglingRef),
-            "DANGLING_IMPORT" => Some(Self::DanglingImport),
-            "DANGLING_PATCH" => Some(Self::DanglingPatch),
-            "HISTORY_UNMARKED" => Some(Self::HistoryUnmarked),
-            "SOURCE_ONLY_UNREAD" => Some(Self::SourceOnlyUnread),
-            "HISTORY_RESIDUE" => Some(Self::HistoryResidue),
-            "REACH_DECLARATION_MISSING" => Some(Self::ReachDeclarationMissing),
-            "GRAPH_DECLARATION_MISSING" => Some(Self::GraphDeclarationMissing),
-            "GATE_DRIFT" => Some(Self::GateDrift),
-            "UNPROVEN_GATED_IMPORT" => Some(Self::UnprovenGatedImport),
-            "REACH_ADDED" => Some(Self::ReachAdded),
-            "REACH_UNAVAILABLE" => Some(Self::ReachUnavailable),
-            "PUBLIC_COPY_INVALID" => Some(Self::PublicCopyInvalid),
-            _ => None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

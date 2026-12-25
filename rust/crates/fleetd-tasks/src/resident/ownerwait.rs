@@ -6,7 +6,8 @@
 //!
 //! WHOSE MOVE: the one copy is `fleetd_infra::owner_wait::waits_on_owner` over the row's own `next`, `note` and last
 //! `clock_move.because`, with the phrases of `console.owner_wait_phrases`. An owner-ask row is one carrying
-//! `console.owner_ask_label`. No field is added to the task record.
+//! `console.owner_ask_label`. No field is added to the task record. A row he has answered is his agent's until he is asked
+//! something new (`owner_wait::answered`), here as on the page.
 //!
 //!   tick `owner-wait`  every `tasks.owner_wait.look_s`: duty 8's task rows; each open owner-ask row that waits on the owner
 //!                      and is past its due by `tasks.owner_wait.grace_s` is one keyed DM to the project's lead
@@ -35,11 +36,15 @@ pub const LOOK_S_DEFAULT: f64 = 300.0;
 const LABEL: &str = "console.owner_ask_label";
 pub(super) const PHRASES: &str = "console.owner_wait_phrases";
 
+/// Whether the owner has answered the row since he was last asked (`crate::owner::answered`).
+pub type Answered = Arc<dyn Fn(&Map<String, Value>) -> Result<bool, String> + Send + Sync>;
+
 /// The project's lead seat, or why none (`Tasks::project_lead`).
 pub type LeadOf = super::rowclock::LeadOf;
 
 pub struct Binds {
     pub rows: Rows,
+    pub answered: Answered,
     pub lead: LeadOf,
     pub tell: Tell,
 }
@@ -93,8 +98,8 @@ pub fn is_owner_ask(row: &Map<String, Value>, label: &str) -> bool {
     !label.is_empty() && row.get("labels").and_then(Value::as_array).is_some_and(|ls| ls.iter().filter_map(Value::as_str).any(|l| l == label))
 }
 
-/// Each open owner-ask row that waits on the owner and is late by the grace at `now`, by id.
-pub fn late_waiting(rows: &BTreeMap<String, Arc<Map<String, Value>>>, k: &Knobs, now: f64) -> Vec<Late> {
+/// Each open owner-ask row that waits on the owner, who has not answered it, and is late by the grace at `now`, by id.
+pub fn late_waiting(rows: &BTreeMap<String, Arc<Map<String, Value>>>, answered: &Answered, k: &Knobs, now: f64) -> Result<Vec<Late>, String> {
     let mut out = Vec::new();
     for (id, row) in rows {
         if row_ended(row) { continue; }
@@ -102,10 +107,10 @@ pub fn late_waiting(rows: &BTreeMap<String, Arc<Map<String, Value>>>, k: &Knobs,
         let Some(due) = row.get("due").and_then(Value::as_f64).filter(|d| d.is_finite() && *d > 0.0) else { continue };
         let val = Value::Object((**row).clone());
         if (!is_owner_ask(row, &k.label) && !fleetd_infra::owner_wait::marked_waits_on_owner(&val)) || now - due < k.grace_s { continue; }
-        if !fleetd_infra::owner_wait::waits_on_owner(&val, &k.owner, &k.phrases) { continue; }
+        if !fleetd_infra::owner_wait::waits_on_owner(&val, &k.owner, &k.phrases) || answered(row)? { continue; }
         out.push(Late { id: id.clone(), project: text("project").to_owned(), title: text("title").to_owned(), due });
     }
-    out
+    Ok(out)
 }
 
 /// One pass: page the lead of each late waiting row not yet paged. `told` holds the keys already sent by this process and
@@ -136,7 +141,7 @@ pub fn pass(late: &[Late], owner: &str, told: &mut BTreeSet<String>, lead_of: &L
 /// Mount the tick.
 pub fn mount(bones: &Bones, binds: Binds) -> Result<(), String> {
     let k = Knobs::of(&values_arc(bones.state_root()));
-    let Binds { rows, lead, tell } = binds;
+    let Binds { rows, answered, lead, tell } = binds;
     mount_row_watch(
         bones,
         TICK,
@@ -149,7 +154,10 @@ pub fn mount(bones: &Bones, binds: Binds) -> Result<(), String> {
                 Ok(r) => r,
                 Err(why) => return (k.look_s, Outcome::Failed(format!("the task rows did not read ({why})"))),
             };
-            let late = late_waiting(&rows, &k, now);
+            let late = match late_waiting(&rows, &answered, &k, now) {
+                Ok(late) => late,
+                Err(why) => return (k.look_s, Outcome::Failed(format!("his answers did not read ({why})"))),
+            };
             let outcome = match pass(&late, &k.owner, told, &lead, &tell) {
                 Ok(sent) if sent.is_empty() => Outcome::Unchanged,
                 Ok(_) => Outcome::Changed,
@@ -175,6 +183,10 @@ mod tests {
     fn knobs() -> Knobs {
         Knobs { page: true, grace_s: 600.0, look_s: 300.0, label: "test-ask".into(), owner: "quinn".into(),
                 phrases: fleetd_infra::owner_wait::DEFAULT_PHRASES.iter().map(|s| (*s).to_owned()).collect() }
+    }
+
+    fn late_waiting(rows: &BTreeMap<String, Arc<Map<String, Value>>>, k: &Knobs, now: f64) -> Vec<Late> {
+        super::late_waiting(rows, &(Arc::new(|_: &Map<String, Value>| Ok(false)) as Answered), k, now).unwrap()
     }
 
     #[test]

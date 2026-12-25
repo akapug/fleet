@@ -856,6 +856,15 @@ fn normalize_state_ignoring_local_probe(raw: &[u8]) -> Value {
             }
         }
     }
+    if let Some(rows) = doc.pointer_mut("/db/nodes").and_then(Value::as_array_mut) {
+        for row in rows {
+            let mut kept: Value = serde_json::from_str(row.as_str().unwrap_or("null")).unwrap_or_default();
+            if kept[0] == "local" && kept[1] == "local" {
+                kept[4] = Value::Null;
+                *row = json!(kept.to_string());
+            }
+        }
+    }
     // The same readings as the database keeps them for the next start.
     if let Some(rows) = doc.pointer_mut("/db/record_extras").and_then(Value::as_array_mut) {
         rows.retain(|row| !row.as_str().is_some_and(|r| r.starts_with("[\"node_tools\",\"local\",")));
@@ -877,12 +886,29 @@ fn local_probe_normalizer_strips_every_capability_the_probe_writes() {
     assert!(fleetd_fab::probe::PROBE_CAPABILITIES.contains(&"browser"));
 }
 
+/// Each place where two documents differ, with both values: the whole state on one line is cut in every job log.
+fn differences(at: &str, a: &Value, b: &Value, out: &mut Vec<String>) {
+    match (a, b) {
+        (Value::Object(x), Value::Object(y)) => {
+            for key in x.keys().chain(y.keys().filter(|k| !x.contains_key(*k))) {
+                differences(&format!("{at}/{key}"), x.get(key).unwrap_or(&Value::Null), y.get(key).unwrap_or(&Value::Null), out);
+            }
+        }
+        (Value::Array(x), Value::Array(y)) if x.len() == y.len() => {
+            for (n, (p, q)) in x.iter().zip(y).enumerate() {
+                differences(&format!("{at}/{n}"), p, q, out);
+            }
+        }
+        _ if a != b => out.push(format!("{at}: {a} -> {b}")),
+        _ => {}
+    }
+}
+
 fn assert_state_unchanged_except_local_probe(before: &[u8], after: &[u8], msg: &str) {
-    assert_eq!(
-        normalize_state_ignoring_local_probe(before),
-        normalize_state_ignoring_local_probe(after),
-        "{msg}"
-    );
+    let (was, is) = (normalize_state_ignoring_local_probe(before), normalize_state_ignoring_local_probe(after));
+    let mut moved = Vec::new();
+    differences("", &was, &is, &mut moved);
+    assert!(moved.is_empty(), "{msg}: {moved:#?}");
 }
 
 #[test]

@@ -3,6 +3,7 @@
 //! refuses startup.
 
 use crate::registry_read::key_is_malformed;
+use fleetd_infra::filecache::FileStamp;
 use fleetd_infra::pyjson::{loads_strict, PyJson};
 use std::collections::BTreeSet;
 use std::io::Read;
@@ -24,8 +25,6 @@ const CHANGED: &str = "operator registry bindings changed during startup";
 
 /// A Binding's physical location: canonical directory and `(dev, ino)` at resolution time.
 pub type Location = (String, u64, u64);
-
-type Stamp = (u64, u64, u64, i64, i64, i64, i64);
 
 /// One proved `(project_id, repo_id)` joined to one registry key and existing physical directory.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -148,8 +147,10 @@ pub fn load(state_root: &Path) -> Result<Vec<Binding>, String> {
     parse(document.ok_or_else(|| AMBIGUOUS_JSON.to_string())?)
 }
 
-fn stamp(m: &std::fs::Metadata) -> Stamp {
-    (m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec())
+/// The one workspace stamp ([`FileStamp`]): a registry document read between two stats is refused when the
+/// file moved under the read; dev, ino, len, mtime and ctime all carried.
+fn stamp(m: &std::fs::Metadata) -> FileStamp {
+    FileStamp::from_meta(m)
 }
 
 fn parse(doc: PyJson) -> Result<Vec<Binding>, String> {

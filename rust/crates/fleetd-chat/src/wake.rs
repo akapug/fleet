@@ -506,15 +506,23 @@ pub(crate) fn render_delivery(
     // The header spends the clip, never adds to it; his own stands beside the clip, so it cuts none of his words.
     let cap = if proven_owner { cap } else { cap.saturating_sub(header.len()).max(1) };
     let text = row.get("text").and_then(Value::as_str).unwrap_or("");
-    let body = crate::needs_act::lead_mention(text, names, cap);
+    let raw_body: Cow<'_, str> = if proven_owner && text.contains('\n') {
+        Cow::Owned(crate::doorbell::join_body(text))
+    } else {
+        Cow::Borrowed(text)
+    };
+    let body = crate::needs_act::lead_mention(&raw_body, names, cap);
     let rid = row.get("id").and_then(Value::as_str);
     let ts = match row.get("ts") {
         Some(v) if crate::render::truthy(Some(v)) => crate::render::py_str(v),
         _ => "?".to_string(),
     };
-    let from = match row.get("from") {
-        Some(v) if crate::render::truthy(Some(v)) => crate::render::py_str(v),
-        _ => "?".to_string(),
+    let from = match crate::render::helper_sender_label(row) {
+        Some(label) => label,
+        None => match row.get("from") {
+            Some(v) if crate::render::truthy(Some(v)) => crate::render::py_str(v),
+            _ => "?".to_string(),
+        },
     };
     let (shown, cut) = crate::names::scrub_cut(&body, cap);
     let shown = if cut { crate::names::row_text(&body, rid, cap) } else { shown };

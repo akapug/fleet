@@ -25,6 +25,35 @@ pub fn strip_deleted(exe: &str) -> &str {
     exe.strip_suffix(DELETED).unwrap_or(exe)
 }
 
+/// Whether this program started `pid`.
+pub fn is_own_child(pid: &str) -> bool {
+    pid.parse().ok().and_then(process_comm_and_ppid).is_some_and(|(_, parent)| parent == std::process::id())
+}
+
+/// Whether `held`, an entry of `pid`'s open files that named `target` just now, is but the copy that a child of this program
+/// carries of our own open file while it is being started: it has not run its own program yet, or it became that since and the
+/// copy is gone. What a child was handed as input and output, and the folder it starts in, are its own. What does not read
+/// is no such copy.
+pub fn is_own_copy(pid: &str, held: &Path, target: &Path) -> bool {
+    let fd = held.file_name().and_then(|n| n.to_str()?.parse::<u32>().ok());
+    if fd.is_none_or(|fd| fd <= 2) || !is_own_child(pid) {
+        return false;
+    }
+    let starting = still_starting(pid);
+    match std::fs::read_link(held) {
+        Ok(now) => starting || now != target,
+        Err(e) => e.kind() == io::ErrorKind::NotFound,
+    }
+}
+
+/// The kernel's own word that a process was forked and has run no program since (PF_FORKNOEXEC in the flags of its stat).
+fn still_starting(pid: &str) -> bool {
+    const FORKED_NO_PROGRAM: u64 = 0x40;
+    let stat = crate::fs::read_regular(&Path::new("/proc").join(pid).join("stat")).unwrap_or_default();
+    let after_name = stat.iter().rposition(|b| *b == b')').map_or(&[][..], |at| &stat[at + 1..]);
+    String::from_utf8_lossy(after_name).split_whitespace().nth(6).and_then(|f| f.parse::<u64>().ok()).is_some_and(|f| f & FORKED_NO_PROGRAM != 0)
+}
+
 /// The path this program was started from, whatever stands there now: a release or a rebuild swaps the file under a front
 /// that runs on, and the kernel then calls it "<path> (deleted)", a name nothing can start.
 pub fn own_exe() -> io::Result<PathBuf> {
@@ -403,6 +432,121 @@ pub fn children() -> Vec<u32> {
     direct_children_macos(std::process::id())
 }
 
+/// Query ESTABLISHED TCP `(remote_port, socket_inode)` pairs in the current Linux network namespace via
+/// `NETLINK_SOCK_DIAG` (`SOCK_DIAG_BY_FAMILY`), avoiding full `/proc/<pid>/net/{tcp,tcp6}` text dumps
+/// (which carry thousands of TIME_WAIT/LISTEN entries and burn hundreds of KiB of `rchar` per read).
+/// Returns `None` if the kernel does not support `NETLINK_SOCK_DIAG` or any syscall/parse check fails,
+/// so callers fall back cleanly to procfs.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+pub fn established_tcp_sockets() -> Option<Vec<(u16, u64)>> {
+    const NETLINK_SOCK_DIAG: libc::c_int = 4;
+    const SOCK_DIAG_BY_FAMILY: u16 = 20;
+    const NLM_F_REQUEST: u16 = 0x01;
+    const NLM_F_DUMP: u16 = 0x300;
+    const NLMSG_ERROR: u16 = 2;
+    const NLMSG_DONE: u16 = 3;
+    const TCP_ESTABLISHED: u8 = 1;
+    const NLMSG_HDR_LEN: usize = 16;
+    const INET_DIAG_REQ_V2_LEN: usize = 56;
+    const INET_DIAG_MSG_LEN: usize = 72;
+    const MAX_RECVS_PER_FAMILY: usize = 1024;
+
+    // SAFETY: socket() with valid constants returns a new fd or -1.
+    let raw_fd = unsafe { libc::socket(libc::AF_NETLINK, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, NETLINK_SOCK_DIAG) };
+    if raw_fd < 0 {
+        return None;
+    }
+    // SAFETY: raw_fd >= 0 is a freshly created, unshared file descriptor.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+    let timeout = libc::timeval { tv_sec: 0, tv_usec: 250_000 };
+    // SAFETY: valid owned fd and properly aligned timeval struct with exact byte size.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            (&timeout as *const libc::timeval).cast(),
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    for (idx, family) in [libc::AF_INET as u8, libc::AF_INET6 as u8].into_iter().enumerate() {
+        let mut req = [0u8; NLMSG_HDR_LEN + INET_DIAG_REQ_V2_LEN];
+        let req_len = req.len() as u32;
+        req[0..4].copy_from_slice(&req_len.to_ne_bytes());
+        req[4..6].copy_from_slice(&SOCK_DIAG_BY_FAMILY.to_ne_bytes());
+        req[6..8].copy_from_slice(&(NLM_F_REQUEST | NLM_F_DUMP).to_ne_bytes());
+        req[8..12].copy_from_slice(&((idx as u32) + 1).to_ne_bytes());
+        req[NLMSG_HDR_LEN] = family;
+        req[NLMSG_HDR_LEN + 1] = libc::IPPROTO_TCP as u8;
+        req[NLMSG_HDR_LEN + 4..NLMSG_HDR_LEN + 8].copy_from_slice(&(1u32 << TCP_ESTABLISHED).to_ne_bytes());
+
+        // SAFETY: fd is live and req is a valid 72-byte stack buffer.
+        let sent = unsafe { libc::send(fd.as_raw_fd(), req.as_ptr().cast(), req.len(), 0) };
+        if sent != req.len() as isize {
+            return None;
+        }
+
+        let mut done = false;
+        for _ in 0..MAX_RECVS_PER_FAMILY {
+            // SAFETY: fd is live and buf has 64 KiB of writable storage.
+            let n = unsafe { libc::recv(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
+            if n <= 0 {
+                return None;
+            }
+            let n = n as usize;
+            let mut off = 0usize;
+            while off + NLMSG_HDR_LEN <= n {
+                let mlen = u32::from_ne_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]) as usize;
+                let mtype = u16::from_ne_bytes([buf[off + 4], buf[off + 5]]);
+                if mlen < NLMSG_HDR_LEN || off.saturating_add(mlen) > n {
+                    return None;
+                }
+                if mtype == NLMSG_DONE {
+                    done = true;
+                    break;
+                }
+                if mtype == NLMSG_ERROR {
+                    return None;
+                }
+                if mtype == SOCK_DIAG_BY_FAMILY && mlen >= NLMSG_HDR_LEN + INET_DIAG_MSG_LEN {
+                    let msg = &buf[off + NLMSG_HDR_LEN..off + NLMSG_HDR_LEN + INET_DIAG_MSG_LEN];
+                    if msg[1] == TCP_ESTABLISHED {
+                        let dport = u16::from_be_bytes([msg[6], msg[7]]);
+                        let inode = u64::from(u32::from_ne_bytes([msg[68], msg[69], msg[70], msg[71]]));
+                        out.push((dport, inode));
+                    }
+                }
+                let step = (mlen + 3) & !3;
+                if step == 0 {
+                    return None;
+                }
+                off = off.saturating_add(step);
+            }
+            if done {
+                break;
+            }
+        }
+        if !done {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// `NETLINK_SOCK_DIAG` is Linux-only; off Linux callers use their existing fallback.
+#[cfg(not(target_os = "linux"))]
+pub fn established_tcp_sockets() -> Option<Vec<(u16, u64)>> {
+    None
+}
+
 /// Wait until none of `pids`, each sent SIGKILL, runs any more, for at most `within`; a zombie runs no more. -> those that
 /// still do. A stop that exits on the signal alone leaves them dying behind it, where whoever stopped it finds them.
 pub fn gone_within(pids: &[u32], within: std::time::Duration) -> Vec<u32> {
@@ -415,6 +559,28 @@ pub fn gone_within(pids: &[u32], within: std::time::Duration) -> Vec<u32> {
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
+}
+
+/// How long a stop waits for the children it ended to be gone.
+pub const EXIT_TAIL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// End every child this process started but `keep`, and wait for them to be gone, at most `EXIT_TAIL`: a service that has
+/// exited leaves none behind, not even one still dying. One that a thread still running starts meanwhile is ended too.
+/// `who` opens the line that names any left. -> the pids it ended.
+pub fn end_left_children(who: &str, keep: &[u32]) -> Vec<u32> {
+    let until = std::time::Instant::now() + EXIT_TAIL;
+    let (mut ended, mut left) = (Vec::new(), Vec::new());
+    loop {
+        let news: Vec<u32> = end_children_except(keep).into_iter().filter(|pid| !ended.contains(pid)).collect();
+        if news.is_empty() { break; }
+        left = gone_within(&news, until.saturating_duration_since(std::time::Instant::now()));
+        ended.extend(news);
+        if std::time::Instant::now() >= until { break; }
+    }
+    if !left.is_empty() { eprintln!("{who}: stop: children {left:?} still run {} s after SIGKILL", EXIT_TAIL.as_secs_f64()); }
+    ended.sort_unstable();
+    ended.dedup();
+    ended
 }
 
 /// Parse `(pgrp, starttime)` from `/proc/<pid>/stat`: `Ok(None)` when the process is gone (no stat file, ESRCH),
@@ -955,16 +1121,34 @@ fn schedstat(path: &Path) -> Option<Duration> {
     ))
 }
 
-/// Spawn `cmd` in a new session (`setsid(2)`), matching Python's `start_new_session=True`.
+/// `cmd`'s child starts with the control signals this process blocks for itself open again, for a program that hands its
+/// mask on: a tmux server does, to every window.
+#[allow(unsafe_code)]
+pub fn open_control_signals(cmd: &mut Command) {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: all that `restore_control_signals` calls is async-signal-safe.
+        unsafe { cmd.pre_exec(crate::managed_process::restore_control_signals) };
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = cmd;
+}
+
+/// Spawn `cmd` in a new session (`setsid(2)`), matching Python's `start_new_session=True`. The control signals the
+/// server blocks for itself are open again in the child, so a stop of the session ends all of its group.
 #[allow(unsafe_code)]
 pub fn spawn_new_session(cmd: &mut Command) -> io::Result<Child> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        // SAFETY: `libc::setsid()` is async-signal-safe and takes no pointers or shared state.
+        // SAFETY: `libc::setsid()` is async-signal-safe and takes no pointers or shared state; so is all that
+        // `restore_control_signals` calls.
         unsafe {
             cmd.pre_exec(|| {
                 crate::nofile::restore_current_process_after_fork();
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                crate::managed_process::restore_control_signals()?;
                 if libc::setsid() == -1 {
                     return Err(io::Error::last_os_error());
                 }
@@ -2374,6 +2558,30 @@ mod tests {
         }
     }
 
+    // danger: stuck: "stopped" is said and what the agent started works on, for it never hears the stop.
+    /// The server blocks SIGTERM on its threads, and a program that does not reset its mask (sleep) kept that.
+    #[test]
+    fn a_stop_ends_what_a_session_started_from_a_thread_that_blocks_the_signal() {
+        use std::io::BufRead;
+        std::thread::spawn(|| {
+            let _blocked = crate::signals::ControlSignals::block_before_threads().unwrap();
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", "sleep 300 & echo $!; wait"]).stdout(std::process::Stdio::piped());
+            let mut leader = spawn_new_session(&mut cmd).unwrap();
+            let mut line = String::new();
+            std::io::BufReader::new(leader.stdout.take().unwrap()).read_line(&mut line).unwrap();
+            let started: u32 = line.trim().parse().unwrap();
+            let born = process_starttime(leader.id()).unwrap();
+            let sent = terminate_group_if_same(leader.id(), born).unwrap();
+            let left = gone_within(&[leader.id(), started], Duration::from_secs(5));
+            signal_group(leader.id() as i32, SIGKILL);
+            let _ = leader.wait();
+            assert_eq!((sent, left), (GroupSignalOutcome::Signaled, vec![]));
+        })
+        .join()
+        .unwrap();
+    }
+
     #[test]
     fn macos_start_usec_packs_and_guards_overflow() {
         assert_eq!(macos_start_usec(1_700_000_000, 123_456), Some(1_700_000_000_123_456));
@@ -2669,5 +2877,43 @@ mod hardening_tests {
         let (_, sstart) = process_state_and_starttime(spid).expect("shared child start");
         assert_eq!(signal_verified(spid, sstart, SIGTERM).unwrap(), VerifiedSignalOutcome::SignaledPid);
         let _ = shared_child.wait();
+    }
+
+    /// danger: stuck: a child just being started carried copies of the cleaner's own open files, so a room or a trash entry
+    /// read as held and stayed for an hour more.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_child_is_still_starting_until_it_is_its_own_program() {
+        use std::io::{Read, Write};
+        use std::os::unix::process::CommandExt;
+        let ((mut told, tell), (wait, go)) = (std::io::pipe().unwrap(), std::io::pipe().unwrap());
+        let starting = std::thread::spawn(move || {
+            let mut cmd = Command::new("true");
+            // SAFETY: between fork and exec the child only asks its own pid and uses its own copies of two pipes.
+            #[allow(unsafe_code)]
+            unsafe {
+                cmd.pre_exec(move || {
+                    (&tell).write_all(&std::process::id().to_ne_bytes())?;
+                    (&wait).read_exact(&mut [0])
+                });
+            }
+            cmd.status()
+        });
+        let mut pid = [0; 4];
+        told.read_exact(&mut pid).unwrap();
+        let before = still_starting(&u32::from_ne_bytes(pid).to_string());
+        (&go).write_all(b"x").unwrap();
+        assert!(starting.join().unwrap().unwrap().success());
+        // The same program with the same words as this one, but started: only the kernel tells the two apart. It is asked
+        // once it IS its own program: the kernel says forked and no program yet of every child between its spawn and its
+        // exec, and the question is only what the kernel says after. What the child prints of its own words is that
+        // moment, so this waits for the thing itself and never for a clock.
+        let mut started = Command::new(std::env::current_exe().unwrap()).arg("--list").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+        let said = started.stdout.as_mut().unwrap().read(&mut [0; 4096]).unwrap_or(0);
+        let after = still_starting(&started.id().to_string());
+        started.kill().unwrap();
+        started.wait().unwrap();
+        assert!(said > 0, "the started child printed nothing, so what the kernel says of it says nothing of a program run");
+        assert_eq!((before, after), (true, false));
     }
 }

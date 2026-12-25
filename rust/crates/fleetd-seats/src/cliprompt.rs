@@ -1016,7 +1016,7 @@ pub(crate) mod tests {
     /// never typed. A new one ships its word, or is listed here until its idle screen is captured.
     #[test]
     fn every_pane_woken_cli_ships_an_idle_word() {
-        const OWED: [&str; 1] = ["cursor"];
+        const OWED: [&str; 2] = ["codex", "cursor"];
         let words = crate::duty::shipped_defaults()[IDLE_KEY].clone();
         let named: Vec<&str> = words.as_array().expect("a words default").iter().filter_map(|w| w.as_str()?.split_once('=')).map(|(cli, _)| cli).collect();
         let bare: Vec<&str> = crate::recipe::FAMILIES.iter().filter(|f| f.hookless()).filter_map(|f| f.cli).filter(|cli| !named.contains(cli)).collect();

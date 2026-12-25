@@ -165,7 +165,7 @@ pub(crate) fn traits_cached(
             Some(row) => eval_name(row),
             None => judge_names(global_dir, [(seat, Ok(Some(rec)))]).first().map_or_else(|| badge("yellow", "not judged"), eval_name),
         },
-        "cred_home": eval_cred_home(cred_home, login_store),
+        "cred_home": eval_cred_home((seat, rec), cred_home, login_store, (state_root, global_dir), max_bytes),
         "waiter": crate::seat_culture::eval_waiter(waiter, rec, stated_state),
     })
 }
@@ -287,11 +287,14 @@ fn eval_name(row: &NameRow) -> Value {
     if matches!(row.class, CANONICAL | KEPT) { badge("green", row.said()) } else { badge_standing(row.said()) }
 }
 
-/// The cred home is a real directory (or a symlink resolving to one) holding a settings or
-/// credential file. Each file inside it is stat'd with `symlink_metadata`, never opened. `login_store` names the one
-/// file a harness keeps its logins in among other things (OpenCode): present, a stat cannot prove a login is in it, so
-/// it reads yellow; absent, the seat has no login and reads red.
-fn eval_cred_home(cred_home: Option<&str>, login_store: Option<&str>) -> Value {
+/// The cred home is a real directory (or a symlink resolving to one) holding a settings or credential file.
+fn eval_cred_home(
+    (seat, rec): (&str, &Map<String, Value>),
+    cred_home: Option<&str>,
+    login_store: Option<&str>,
+    (state_root, global_dir): (&Path, &Path),
+    max_bytes: usize,
+) -> Value {
     let Some(home) = cred_home else { return badge("red", "no cred_home configured") };
     let dir = Path::new(home);
     let meta = match fs::symlink_metadata(dir) {
@@ -307,6 +310,9 @@ fn eval_cred_home(cred_home: Option<&str>, login_store: Option<&str>) -> Value {
         }
     } else { meta.is_dir() };
     if !is_dir { return badge("red", "cred_home is not a directory"); }
+    if crate::seat_culture::vendor_cli_word(rec) == Some("agy") {
+        return eval_agy_login(seat, rec, state_root, global_dir, max_bytes);
+    }
     let mut err_seen: Option<String> = None;
     for fname in ["settings.json", ".credentials.json", "auth.json", "key.json", "oauth_creds.json", "credentials.toml"] {
         match regular_file_present(&dir.join(fname)) {
@@ -323,6 +329,41 @@ fn eval_cred_home(cred_home: Option<&str>, login_store: Option<&str>) -> Value {
         (None, Some((f, _))) => badge("red", format!("login missing: no {f} in {home}")),
         (None, None) => badge("yellow", "cred_home exists, no credential/settings file yet"),
     }
+}
+
+fn eval_agy_login(seat: &str, rec: &Map<String, Value>, state_root: &Path, global_dir: &Path, max_bytes: usize) -> Value {
+    if let Some(refusal) = fleetd_seats::health::active_agy_signin_refusal(state_root, global_dir, seat, rec, max_bytes) {
+        return badge("red", format!("{}: {}", fleetd_seats::health::NEEDS_SIGNIN, refusal.why));
+    }
+    let standing = || badge_standing("no turn yet on this login");
+    let Some(session) = str_opt(rec, "session") else { return standing() };
+    let counters_path = fleetd_seats::gather::counters_path(global_dir, session);
+    let counters = match read_json_object(&counters_path, max_bytes) {
+        Ok(Some(counters)) => counters,
+        Ok(None) => return standing(),
+        Err(_) => return badge("yellow", "its last turn could not be read"),
+    };
+    let Some(ended) = counters.get("turn-ended-at").and_then(Value::as_f64).filter(|t| t.is_finite() && *t > 0.0) else {
+        return standing();
+    };
+    let Some(started) = rec.get("started_at").and_then(Value::as_f64).filter(|t| t.is_finite()) else {
+        return badge_standing("not known: when this agent was started is not on record");
+    };
+    if ended <= started { return standing(); }
+    let switched = match read_json_object(&global_dir.join(".state/autoswitch.json"), max_bytes) {
+        Ok(Some(doc)) => doc
+            .get("agy")
+            .and_then(|agy| agy.get(seat))
+            .and_then(|entry| entry.get("at"))
+            .and_then(Value::as_f64)
+            .filter(|t| t.is_finite()),
+        Ok(None) => None,
+        Err(_) => return badge("yellow", "its last account switch could not be read"),
+    };
+    if switched.is_some_and(|at| ended <= at) {
+        return standing();
+    }
+    badge("green", format!("worked at {}", fleetd_infra::time::epoch_ts_f64(ended)))
 }
 
 fn parse_end(val: &Value) -> Option<(f64, String)> {
@@ -487,6 +528,114 @@ mod tests {
         let saved = archive_read(&root, "t-raced").expect("read").expect("present");
         assert_eq!(saved["by"].as_str(), Some("owner"), "owner archive record must not be overwritten: {saved:?}");
         assert_eq!(saved["because"].as_str(), Some("owner chose this reason"), "{saved:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // danger: login: without surfacing a refused agy sign-in as a red dot and "needs a sign-in" on the board, the owner never sees a signed-out seat.
+    #[test]
+    fn agy_refused_sign_in_reads_needs_a_sign_in_on_board_and_red_dot() {
+        let root = tmp("agy-signin-refusal");
+        let cred_dir = root.join("agy-homes/acct2/.gemini");
+        fs::create_dir_all(&cred_dir).unwrap();
+        let live = crate::seat_culture::Live { max_bytes: 262_144, ..Default::default() };
+        let rec: Map<String, Value> = json!({
+            "seat": "seat-agy",
+            "harness": "vendor-cli",
+            "family": "gemini-agy",
+            "agent_cmd": "env HOME=/h/agy-homes/acct2 /opt/bin/agy --dangerously-skip-permissions",
+            "config_home": cred_dir,
+            "session": "sess-agy-refused",
+            "started_at": 1000.0,
+            "state": "Listening"
+        }).as_object().cloned().unwrap();
+
+        // 1. Fake `agy usage --json` refusal recorded in `.state/agy-usage.json` (zero login files in cred_dir).
+        put(&root.join(".state/agy-usage.json"), &json!({
+            "v": 1, "at": 1200.0, "bucket": "gemini-weekly", "source": "orca", "active_account_id": "id-1",
+            "accounts": [
+                {"name": "acct1", "account_id": "id-1", "ambient": true, "remaining": 0.5, "read_at": 1200.0, "why": null},
+                {"name": "acct2", "account_id": "id-2", "ambient": false, "read_at": 1100.0, "why": "Orca last read it 2.0h ago; its registered home acct2 did not read (agy usage --json exited 1: Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.)"}
+            ]
+        }).to_string());
+
+        let tr = traits("seat-agy", "seat-agy", &rec, &root, &root, &Faces::Absent, &live);
+        assert_eq!(tr["cred_home"]["color"], json!("red"), "refused sign-in must make cred_home dot red: {}", tr["cred_home"]);
+        assert!(
+            tr["cred_home"]["detail"].as_str().unwrap_or("").starts_with("needs a sign-in: "),
+            "detail must start with needs a sign-in: {}", tr["cred_home"]
+        );
+
+        // Render the Agents board across Now, All agents, and Setup tabs.
+        let mut row = rec.clone();
+        row.insert("traits".into(), tr);
+        row.insert("dots".into(), json!({"health": {"verdict": "firing", "reading": "api since 00:20: needs a sign-in: Error: Please sign in to view account usage."}}));
+        let mut facts = Map::new();
+        facts.insert("records".into(), json!([Value::Object(row)]));
+        let page = crate::backing::PageData::ready(
+            vec![crate::backing::SourceReport::ready("seat records", &root, true, 1)],
+            facts,
+        );
+        for tab in ["now", "all", "setup"] {
+            let mut q = Map::new();
+            q.insert("tab".into(), json!(tab));
+            let html = crate::pages_people_trace::draw("seats", &page, None, &q);
+            assert!(html.contains("needs a sign-in"), "tab={tab} must show 'needs a sign-in': {html}");
+            if tab == "setup" {
+                assert!(html.contains(r#"data-trait="cred_home" data-color="red""#), "setup tab must render red cred_home dot: {html}");
+            }
+        }
+
+        // 2. Recorded pane refusal in `.state/agy-sign-in.json` also turns dot red when agy-usage.json is absent.
+        let _ = fs::remove_file(root.join(".state/agy-usage.json"));
+        fleetd_seats::health::record_agy_signin_refusal(&root, "seat-agy", 1250.0, "pane", "Authentication required. Please visit the URL to log in").unwrap();
+        let tr2 = traits("seat-agy", "seat-agy", &rec, &root, &root, &Faces::Absent, &live);
+        assert_eq!(tr2["cred_home"]["color"], json!("red"), "recorded pane refusal must turn dot red: {}", tr2["cred_home"]);
+        assert!(tr2["cred_home"]["detail"].as_str().unwrap_or("").contains("needs a sign-in: Authentication required"), "{}", tr2["cred_home"]);
+
+        // 3. A finished turn newer than the refusal clears the red dot and turns it green ("worked at ...").
+        put(&fleetd_seats::gather::counters_path(&root, "sess-agy-refused"), &json!({"turn-ended-at": 1300.0}).to_string());
+        let tr3 = traits("seat-agy", "seat-agy", &rec, &root, &root, &Faces::Absent, &live);
+        assert_eq!(tr3["cred_home"]["color"], json!("green"), "newer finished turn must clear red refusal dot to green: {}", tr3["cred_home"]);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// danger: login: a working agy seat pages its owner yellow, or an agy seat switched since its last turn reads falsely green
+    #[test]
+    fn agy_cred_home_judges_by_finished_turn_on_present_login() {
+        let root = tmp("agy-cred-home");
+        let cred_dir = root.join("agy-homes/acct2/.config");
+        fs::create_dir_all(&cred_dir).unwrap();
+        let live = crate::seat_culture::Live { max_bytes: 262_144, ..Default::default() };
+        let (base_ts, session) = (1_798_152_900.0, "sess-agy-1");
+        let (counters, autoswitch) = (fleetd_seats::gather::counters_path(&root, session), root.join(".state/autoswitch.json"));
+        let read = |started_at: f64, cfg: &Path, sess: Option<&str>| {
+            let mut m = json!({"seat": "fleet-demobc", "harness": "vendor-cli", "family": "gemini-agy", "agent_cmd": "/opt/bin/agy", "config_home": cfg, "started_at": started_at});
+            if let Some(s) = sess { m["session"] = json!(s); }
+            traits("fleet-demobc", "fleet-demobc", m.as_object().unwrap(), &root, &root, &Faces::Absent, &live)["cred_home"].clone()
+        };
+        let ended = base_ts + 200.0;
+        let waiting = badge_standing("no turn yet on this login");
+        put(&counters, &json!({"turn-ended-at": ended}).to_string());
+        put(&autoswitch, &json!({"agy": {"fleet-demobc": {"at": base_ts + 50.0}}}).to_string());
+        // Finished turn newer than both started_at and autoswitch.json agy.<seat>.at -> green "worked at <time>".
+        assert_eq!(read(base_ts + 100.0, &cred_dir, Some(session)), json!({"color": "green", "detail": format!("worked at {}", fleetd_infra::time::epoch_ts_f64(ended))}));
+        // Account switched at or after last turn -> badge_standing (not green).
+        for at in [ended, ended + 10.0] {
+            put(&autoswitch, &json!({"agy": {"fleet-demobc": {"at": at}}}).to_string());
+            assert_eq!(read(base_ts + 100.0, &cred_dir, Some(session)), waiting);
+        }
+        // Restarted since last turn or no session known -> badge_standing.
+        put(&autoswitch, &json!({"agy": {"fleet-demobc": {"at": base_ts + 50.0}}}).to_string());
+        assert_eq!(read(ended + 5.0, &cred_dir, Some(session)), waiting);
+        assert_eq!(read(base_ts + 100.0, &cred_dir, None), waiting);
+        // Missing cred_home stays red even when a turn finished.
+        assert_eq!(read(base_ts + 100.0, &root.join("agy-homes/gone"), Some(session))["color"], json!("red"));
+        // Non-agy harness stays unchanged.
+        let claude_dir = root.join("claude-home");
+        put(&claude_dir.join("settings.json"), "{}");
+        let claude_rec: Map<String, Value> = json!({"seat": "fleet-demoqb-claude", "harness": "claude-native", "config_home": claude_dir}).as_object().cloned().unwrap();
+        assert_eq!(traits("fleet-demoqb-claude", "fleet-demoqb-claude", &claude_rec, &root, &root, &Faces::Absent, &live)["cred_home"], json!({"color": "green", "detail": "cred_home verified (settings.json)"}));
         let _ = fs::remove_dir_all(&root);
     }
 }

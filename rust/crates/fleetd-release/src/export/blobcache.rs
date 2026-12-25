@@ -310,7 +310,7 @@ pub(crate) struct CheckCacheKey {
     pull_label: Option<String>,
     home_env: Option<String>,
     path_env: Option<String>,
-    limits_sig: (Option<u64>, bool, Option<u64>),
+    timeout_s: Option<u64>,
 }
 
 impl CheckCacheKey {
@@ -336,7 +336,7 @@ impl CheckCacheKey {
             pull_label: opts.pull_label.clone(),
             home_env: std::env::var("HOME").ok(),
             path_env: std::env::var("PATH").ok(),
-            limits_sig: (limits.memory_max_bytes, limits.low_priority, limits.timeout_s),
+            timeout_s: limits.timeout_s,
         })
     }
 
@@ -355,16 +355,7 @@ impl CheckCacheKey {
         push_opt_bytes(&mut buf, self.pull_label.as_deref().map(str::as_bytes));
         push_opt_bytes(&mut buf, self.home_env.as_deref().map(str::as_bytes));
         push_opt_bytes(&mut buf, self.path_env.as_deref().map(str::as_bytes));
-        let (mem, low, timeout) = self.limits_sig;
-        match mem {
-            Some(v) => {
-                buf.push(1);
-                buf.extend_from_slice(&v.to_le_bytes());
-            }
-            None => buf.push(0),
-        }
-        buf.push(u8::from(low));
-        match timeout {
+        match self.timeout_s {
             Some(v) => {
                 buf.push(1);
                 buf.extend_from_slice(&v.to_le_bytes());
@@ -1233,7 +1224,7 @@ mod tests {
             pull_label: None,
             home_env: None,
             path_env: None,
-            limits_sig: (None, false, None),
+            timeout_s: None,
         }
     }
 

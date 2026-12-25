@@ -27,12 +27,23 @@ const K_TAIL_BYTES: &str = "punt.prompt_tail_bytes";
 const DEFAULT_TAIL_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_TAIL_BYTES: u64 = 64 * 1024 * 1024;
 
-/// How long a fresh prompt waits for the harness to flush its own record to the transcript.
-const RECORD_WAIT: Duration = Duration::from_secs(15);
-/// Poll interval for waiting prompts; a transcript is re-read only when its byte length changes.
-const RECORD_POLL: Duration = Duration::from_millis(25);
+/// How long a fresh prompt waits for the harness to flush its own record (or absorb a mid-turn `queued_command`
+/// attachment, observed up to ~40 s while a tool call runs) to the transcript.
+const RECORD_WAIT: Duration = Duration::from_secs(90);
+/// Initial poll interval for waiting prompts; backs off progressively while a transcript is only re-read on growth.
+const RECORD_POLL_FAST: Duration = Duration::from_millis(25);
+const RECORD_POLL_MID: Duration = Duration::from_millis(200);
+const RECORD_POLL_SLOW: Duration = Duration::from_secs(1);
 /// Upper bound on concurrent deferred prompt waits.
 const RECORD_WAITS_MAX: usize = 256;
+/// Byte needle identifying mid-turn `queued_command` attachment lines in a Claude Code transcript.
+const QUEUED_NEEDLE: &str = "\"queued_command\"";
+/// Bounded tail read used when `find_prompt_in_tail` reports `NotFound` to inspect an already-flushed
+/// mid-turn `queued_command` attachment without cold-reading 8 MiB.
+const QUEUED_TAIL_BYTES: u64 = 256 * 1024;
+/// Allowed clock skew between `UserPromptSubmit`'s arrival clock (`s.at`) and a `queued_command`
+/// attachment's own enqueue timestamp when matching a mid-turn message that carries no `promptId`.
+const QUEUED_CLOCK_SLOP_S: f64 = 120.0;
 
 /// A machine envelope or fleet's poster mark (`[from <seat>]`, `[ghost tip]`), read by the one list every owner reader
 /// shares (`owner_provenance`).
@@ -66,7 +77,7 @@ fn tail_limit(settings: &BTreeMap<String, Value>) -> u64 {
 /// Extract the required prompt fields after fast non-owner pre-filters.
 struct PromptFields<'a> {
     session_id: &'a str,
-    prompt_id: &'a str,
+    prompt_id: Option<&'a str>,
     prompt_text: &'a str,
     transcript_path: &'a str,
 }
@@ -84,7 +95,7 @@ fn extract_fields(payload: &Map<String, Value>) -> Option<PromptFields<'_>> {
     }
     let field = |k: &str| payload.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
     let session_id = field("session_id")?;
-    let prompt_id = field("prompt_id")?;
+    let prompt_id = field("prompt_id");
     let prompt_text = field("prompt").filter(|s| !s.trim().is_empty())?;
     if opens_a_machine_envelope(prompt_text) {
         return None;
@@ -113,25 +124,66 @@ struct DeltaScan {
     observed_len: u64,
 }
 
-/// Scan complete `\n`-terminated lines in `raw` (starting at `file_start`) for `prompt_id` + `session_id`.
-/// Returns `(found_record_and_offset, new_complete_line_end_offset)`.
-fn scan_lines_for_prompt(
+/// Whether `doc` is a mid-turn `queued_command` attachment for this `UserPromptSubmit` (`session_id`, exact
+/// `prompt_text`, and either an id match against `prompt_id` or an enqueue timestamp within `QUEUED_CLOCK_SLOP_S`
+/// of `hook_at`). Strict provenance (`Ledgers::backfill_row`) still decides whether the owner typed it.
+fn matches_queued_command(
+    doc: &Map<String, Value>,
+    session_id: &str,
+    prompt_id: Option<&str>,
+    prompt_text: &str,
+    hook_at: f64,
+) -> bool {
+    if doc.get("type").and_then(Value::as_str) != Some("attachment")
+        || doc.get("sessionId").and_then(Value::as_str) != Some(session_id)
+        || doc.get("isSidechain") != Some(&Value::Bool(false))
+    {
+        return false;
+    }
+    let Some(att) = doc.get("attachment").and_then(Value::as_object) else {
+        return false;
+    };
+    if att.get("type").and_then(Value::as_str) != Some("queued_command")
+        || att.get("commandMode").and_then(Value::as_str) != Some("prompt")
+        || att.get("humanTurn") != Some(&Value::Bool(true))
+        || att.get("origin").and_then(Value::as_object).and_then(|o| o.get("kind")).and_then(Value::as_str) != Some("human")
+    {
+        return false;
+    }
+    if super::owner_provenance::prompt_words(att.get("prompt")).as_deref() != Some(prompt_text) {
+        return false;
+    }
+    if let Some(pid) = prompt_id {
+        let same_id = att.get("delivery_id").and_then(Value::as_str) == Some(pid)
+            || att.get("source_uuid").and_then(Value::as_str) == Some(pid)
+            || doc.get("uuid").and_then(Value::as_str) == Some(pid);
+        if same_id {
+            return true;
+        }
+    }
+    let stamp = att
+        .get("timestamp")
+        .filter(|v| truthy(v))
+        .or_else(|| doc.get("timestamp"))
+        .and_then(Value::as_str);
+    stamp
+        .and_then(fleetd_infra::time::UtcTimestamp::parse_iso_utc)
+        .map(fleetd_infra::time::UtcTimestamp::as_unix_f64)
+        .is_some_and(|epoch| (epoch - hook_at).abs() <= QUEUED_CLOCK_SLOP_S)
+}
+
+/// Scan complete `\n`-terminated lines in `raw` (starting at `file_start`) for a matching `queued_command`
+/// attachment, newest first.
+fn scan_lines_for_queued(
     raw: &[u8],
     file_start: u64,
     truncated: bool,
     session_id: &str,
-    prompt_id: &str,
+    prompt_id: Option<&str>,
+    prompt_text: &str,
+    hook_at: f64,
 ) -> (Option<FoundPrompt>, u64) {
-    let begin = if truncated {
-        raw.iter().position(|&b| b == b'\n').map_or(raw.len(), |p| p + 1)
-    } else {
-        0
-    };
-    let end = if raw.ends_with(b"\n") {
-        raw.len()
-    } else {
-        raw.iter().rposition(|&b| b == b'\n').map_or(begin, |p| p + 1).max(begin)
-    };
+    let (begin, end) = crate::transcript_tail::complete_line_bounds(raw, truncated);
     let scanned_end = if end > begin {
         file_start.saturating_add(end as u64)
     } else {
@@ -140,22 +192,87 @@ fn scan_lines_for_prompt(
     let Ok(lines) = std::str::from_utf8(&raw[begin..end]) else {
         return (None, scanned_end);
     };
-    for (at, _) in lines.match_indices(prompt_id) {
+    let mut last_lo = None;
+    for (at, _) in lines.rmatch_indices(QUEUED_NEEDLE) {
         let lo = lines[..at].rfind('\n').map_or(0, |p| p + 1);
+        if last_lo == Some(lo) {
+            continue;
+        }
+        last_lo = Some(lo);
         let hi = lines[at..].find('\n').map_or(lines.len(), |p| at + p);
         let line_str = &lines[lo..hi];
         let Ok(Value::Object(doc)) = serde_json::from_str::<Value>(line_str) else {
             continue;
         };
-        if doc.get("promptId").and_then(Value::as_str) == Some(prompt_id) {
-            if doc.get("sessionId").and_then(Value::as_str) != Some(session_id) {
-                return (None, scanned_end);
-            }
+        if matches_queued_command(&doc, session_id, prompt_id, prompt_text, hook_at) {
             let offset = file_start + (begin + lo) as u64;
             return (Some((doc, offset)), scanned_end);
         }
     }
     (None, scanned_end)
+}
+
+/// Whether `doc` is the `user` transcript record for this `UserPromptSubmit` (`session_id` and exact
+/// `prompt_text`). A mid-turn queued `UserPromptSubmit` reuses the running turn's `prompt_id`
+/// (`settle::prompt_call_key`), which already belongs to the turn-opening `user` record and its `tool_result`
+/// lines; verifying the text keeps a reused `prompt_id` from matching the wrong record and aborting before
+/// scanning or waiting for the `queued_command` attachment.
+fn user_record_matches_prompt(doc: &Map<String, Value>, session_id: &str, prompt_text: &str) -> bool {
+    if doc.get("type").and_then(Value::as_str) != Some("user")
+        || doc.get("sessionId").and_then(Value::as_str) != Some(session_id)
+    {
+        return false;
+    }
+    if prompt_text.is_empty() {
+        return true;
+    }
+    let content = doc.get("message").and_then(Value::as_object).and_then(|m| m.get("content"));
+    super::owner_provenance::prompt_words(content).as_deref() == Some(prompt_text)
+}
+
+/// Scan complete `\n`-terminated lines in `raw` (starting at `file_start`) for `prompt_id` + `session_id`,
+/// or a mid-turn `queued_command` attachment matching this `UserPromptSubmit`.
+/// Returns `(found_record_and_offset, new_complete_line_end_offset)`.
+fn scan_lines_for_prompt(
+    raw: &[u8],
+    file_start: u64,
+    truncated: bool,
+    session_id: &str,
+    prompt_id: Option<&str>,
+    prompt_text: &str,
+    hook_at: f64,
+) -> (Option<FoundPrompt>, u64) {
+    let (begin, end) = crate::transcript_tail::complete_line_bounds(raw, truncated);
+    let scanned_end = if end > begin {
+        file_start.saturating_add(end as u64)
+    } else {
+        0
+    };
+    let Ok(lines) = std::str::from_utf8(&raw[begin..end]) else {
+        return (None, scanned_end);
+    };
+    if let Some(pid) = prompt_id {
+        let mut last_lo = None;
+        for (at, _) in lines.match_indices(pid) {
+            let lo = lines[..at].rfind('\n').map_or(0, |p| p + 1);
+            if last_lo == Some(lo) {
+                continue;
+            }
+            last_lo = Some(lo);
+            let hi = lines[at..].find('\n').map_or(lines.len(), |p| at + p);
+            let line_str = &lines[lo..hi];
+            let Ok(Value::Object(doc)) = serde_json::from_str::<Value>(line_str) else {
+                continue;
+            };
+            if doc.get("promptId").and_then(Value::as_str) == Some(pid)
+                && user_record_matches_prompt(&doc, session_id, prompt_text)
+            {
+                let offset = file_start + (begin + lo) as u64;
+                return (Some((doc, offset)), scanned_end);
+            }
+        }
+    }
+    scan_lines_for_queued(raw, file_start, truncated, session_id, prompt_id, prompt_text, hook_at)
 }
 
 /// Bounded tail scan of `transcript_path` returning the match plus `(dev, ino, file_len, scanned_end)`
@@ -164,25 +281,57 @@ fn scan_prompt_in_tail(
     settings: &BTreeMap<String, Value>,
     transcript_path: &str,
     session_id: &str,
-    prompt_id: &str,
+    prompt_id: Option<&str>,
+    prompt_text: &str,
+    hook_at: f64,
 ) -> Option<TailScan> {
     let limit = tail_limit(settings);
     if limit == 0 {
         return None;
     }
-    match crate::transcript_tail::find_prompt_in_tail(Path::new(transcript_path), limit, prompt_id, settings) {
-        crate::transcript_tail::PromptLookup::Found { doc, dev, ino, size, line_start, scanned_end, .. } => {
-            let found = (doc.get("sessionId").and_then(Value::as_str) == Some(session_id)).then_some((doc, line_start));
-            return Some(TailScan { found, dev, ino, file_len: size, scanned_end });
+    if let Some(pid) = prompt_id {
+        match crate::transcript_tail::find_prompt_in_tail(Path::new(transcript_path), limit, pid, settings) {
+            crate::transcript_tail::PromptLookup::Found { doc, dev, ino, size, line_start, scanned_end, .. }
+                if user_record_matches_prompt(&doc, session_id, prompt_text) =>
+            {
+                return Some(TailScan { found: Some((doc, line_start)), dev, ino, file_len: size, scanned_end });
+            }
+            crate::transcript_tail::PromptLookup::Found { dev, ino, size, scanned_end, .. }
+            | crate::transcript_tail::PromptLookup::NotFound { dev, ino, size, scanned_end, .. } => {
+                // Mid-turn `queued_command` attachments carry no `promptId` (and their `UserPromptSubmit` may
+                // reuse the running turn's `prompt_id`, which `find_prompt_in_tail` resolves to the older
+                // turn-opening `user` record). Check a bounded trailing slice (reusing warm TailCache) before
+                // deferring to incremental delta reads.
+                let found = crate::transcript_tail::read_tail(Path::new(transcript_path), limit.min(QUEUED_TAIL_BYTES), settings)
+                    .ok()
+                    .and_then(|tail| {
+                        scan_lines_for_prompt(
+                            tail.as_slice(),
+                            tail.file_start,
+                            tail.truncated,
+                            session_id,
+                            Some(pid),
+                            prompt_text,
+                            hook_at,
+                        )
+                        .0
+                    });
+                return Some(TailScan { found, dev, ino, file_len: size, scanned_end });
+            }
+            crate::transcript_tail::PromptLookup::Fallback => {}
         }
-        crate::transcript_tail::PromptLookup::NotFound { dev, ino, size, scanned_end, .. } => {
-            return Some(TailScan { found: None, dev, ino, file_len: size, scanned_end });
-        }
-        crate::transcript_tail::PromptLookup::Fallback => {}
     }
-    let tail = crate::transcript_tail::read_tail(Path::new(transcript_path), limit, settings).ok()?;
-    let (found, scanned_end) =
-        scan_lines_for_prompt(tail.as_slice(), tail.file_start, tail.truncated, session_id, prompt_id);
+    let window = if prompt_id.is_some() { limit } else { limit.min(QUEUED_TAIL_BYTES) };
+    let tail = crate::transcript_tail::read_tail(Path::new(transcript_path), window, settings).ok()?;
+    let (found, scanned_end) = scan_lines_for_prompt(
+        tail.as_slice(),
+        tail.file_start,
+        tail.truncated,
+        session_id,
+        prompt_id,
+        prompt_text,
+        hook_at,
+    );
     Some(TailScan {
         found,
         dev: tail.dev,
@@ -194,6 +343,7 @@ fn scan_prompt_in_tail(
 
 /// Incremental delta read from `from_offset` (guaranteed line boundary) for an append-only growing transcript.
 /// Rejects symlinks and non-regular files via `open_no_follow` + `is_file()`.
+#[allow(clippy::too_many_arguments)]
 fn scan_prompt_delta(
     transcript_path: &str,
     expected_dev: u64,
@@ -201,7 +351,9 @@ fn scan_prompt_delta(
     from_offset: u64,
     limit: u64,
     session_id: &str,
-    prompt_id: &str,
+    prompt_id: Option<&str>,
+    prompt_text: &str,
+    hook_at: f64,
 ) -> Option<DeltaScan> {
     // fail-open-allow: incremental delta read returns None on open/stat error so Deferred::look falls back to bounded tail scan
     let mut fh = open_no_follow(Path::new(transcript_path), OpenOptions::new().read(true), true).ok()?;
@@ -219,7 +371,7 @@ fn scan_prompt_delta(
     fh.seek(SeekFrom::Start(from_offset)).ok()?;
     let mut buf = Vec::with_capacity(delta_len.min(64 * 1024) as usize);
     fh.take(limit).read_to_end(&mut buf).ok()?;
-    let (found, next_end) = scan_lines_for_prompt(&buf, from_offset, false, session_id, prompt_id);
+    let (found, next_end) = scan_lines_for_prompt(&buf, from_offset, false, session_id, prompt_id, prompt_text, hook_at);
     let advanced = if next_end > from_offset { next_end } else { from_offset };
     Some(DeltaScan { found, next_end: advanced, observed_len: meta.len() })
 }
@@ -233,7 +385,7 @@ fn find_prompt_in_tail(
     session_id: &str,
     prompt_id: &str,
 ) -> Option<(Map<String, Value>, u64)> {
-    scan_prompt_in_tail(settings, transcript_path, session_id, prompt_id).and_then(|s| s.found)
+    scan_prompt_in_tail(settings, transcript_path, session_id, Some(prompt_id), "", 0.0).and_then(|s| s.found)
 }
 
 /// Bounded LRU incremental cache of recorded row IDs in `owner-words.jsonl`.
@@ -562,7 +714,14 @@ pub(crate) fn record(env: &Env<'_>, s: &Settlement) {
     let Some(fields) = extract_fields(&s.payload) else {
         return;
     };
-    let initial = scan_prompt_in_tail(env.settings, fields.transcript_path, fields.session_id, fields.prompt_id);
+    let initial = scan_prompt_in_tail(
+        env.settings,
+        fields.transcript_path,
+        fields.session_id,
+        fields.prompt_id,
+        fields.prompt_text,
+        s.at,
+    );
     if let Some(TailScan { found: Some((rec, offset)), .. }) = initial {
         write_if_owner(env, fields.transcript_path, s.chat_name.as_deref(), fields.prompt_text, rec, offset);
         return;
@@ -578,16 +737,20 @@ pub(crate) fn record(env: &Env<'_>, s: &Settlement) {
             (meta.as_ref().map(|m| m.dev()), meta.as_ref().map(|m| m.ino()), meta.as_ref().map(|m| m.len()), 0)
         }
     };
+    let now = Instant::now();
     waits().add(Deferred {
         global_dir: env.global_dir.to_path_buf(),
         settings: env.settings.clone(),
         home: env.home.map(str::to_owned),
         session_id: fields.session_id.to_owned(),
-        prompt_id: fields.prompt_id.to_owned(),
+        prompt_id: fields.prompt_id.map(str::to_owned),
         prompt_text: fields.prompt_text.to_owned(),
         transcript_path: fields.transcript_path.to_owned(),
         seat: s.chat_name.clone(),
-        deadline: Instant::now() + RECORD_WAIT,
+        hook_at: s.at,
+        started: now,
+        next_check: now + RECORD_POLL_FAST,
+        deadline: now + RECORD_WAIT,
         dev,
         ino,
         seen_len,
@@ -600,10 +763,13 @@ struct Deferred {
     settings: BTreeMap<String, Value>,
     home: Option<String>,
     session_id: String,
-    prompt_id: String,
+    prompt_id: Option<String>,
     prompt_text: String,
     transcript_path: String,
     seat: Option<String>,
+    hook_at: f64,
+    started: Instant,
+    next_check: Instant,
     deadline: Instant,
     dev: Option<u64>,
     ino: Option<u64>,
@@ -618,6 +784,17 @@ enum Look {
 }
 
 impl Deferred {
+    fn poll_step(&self, now: Instant) -> Duration {
+        let elapsed = now.saturating_duration_since(self.started);
+        if elapsed < Duration::from_secs(2) {
+            RECORD_POLL_FAST
+        } else if elapsed < Duration::from_secs(15) {
+            RECORD_POLL_MID
+        } else {
+            RECORD_POLL_SLOW
+        }
+    }
+
     fn look(&mut self) -> Look {
         let meta = fs::symlink_metadata(&self.transcript_path).ok().filter(|m| m.file_type().is_file());
         if let Some(m) = meta {
@@ -638,7 +815,9 @@ impl Deferred {
                             self.scanned_end,
                             limit,
                             &self.session_id,
-                            &self.prompt_id,
+                            self.prompt_id.as_deref(),
+                            &self.prompt_text,
+                            self.hook_at,
                         ) {
                             if let Some((rec, offset)) = found {
                                 return Look::Ready(rec, offset);
@@ -651,9 +830,14 @@ impl Deferred {
                             return Look::Wait;
                         }
                     }
-                    if let Some(scan) =
-                        scan_prompt_in_tail(&self.settings, &self.transcript_path, &self.session_id, &self.prompt_id)
-                    {
+                    if let Some(scan) = scan_prompt_in_tail(
+                        &self.settings,
+                        &self.transcript_path,
+                        &self.session_id,
+                        self.prompt_id.as_deref(),
+                        &self.prompt_text,
+                        self.hook_at,
+                    ) {
                         if let Some((rec, offset)) = scan.found {
                             return Look::Ready(rec, offset);
                         }
@@ -726,19 +910,34 @@ impl Waits {
                 }
                 std::mem::take(&mut *jobs)
             };
+            let now = Instant::now();
             let mut keep = Vec::new();
             for mut job in held {
+                if now < job.next_check {
+                    keep.push(job);
+                    continue;
+                }
                 fleetd_infra::dutyio::fold("ownerwords-wait", || match job.look() {
                     Look::Ready(rec, offset) => job.finish(rec, offset),
                     Look::Gone => {}
-                    Look::Wait => keep.push(job),
+                    Look::Wait => {
+                        let after = Instant::now();
+                        job.next_check = after + job.poll_step(after);
+                        keep.push(job);
+                    }
                 });
             }
             let mut jobs = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let waiting = !keep.is_empty();
             jobs.extend(keep);
-            if waiting {
-                let _ = self.changed.wait_timeout(jobs, RECORD_POLL);
+            if !jobs.is_empty() {
+                let after = Instant::now();
+                let wait = jobs
+                    .iter()
+                    .map(|j| j.next_check.saturating_duration_since(after))
+                    .min()
+                    .unwrap_or(RECORD_POLL_FAST)
+                    .clamp(Duration::from_millis(5), RECORD_POLL_SLOW);
+                let _ = self.changed.wait_timeout(jobs, wait);
             }
         }
     }
@@ -795,18 +994,23 @@ mod hardening_w4_tests {
         settings.insert(crate::transcript_tail::K_TAIL_HOLD_BYTES.into(), json!(0));
 
         let tp_s = tp.to_string_lossy().into_owned();
-        let init = scan_prompt_in_tail(&settings, &tp_s, "sess-p3", "prompt-target").expect("initial tail scan");
+        let init = scan_prompt_in_tail(&settings, &tp_s, "sess-p3", Some("prompt-target"), "hello owner", 0.0)
+            .expect("initial tail scan");
         assert!(init.found.is_none());
+        let now = Instant::now();
         let mut job = Deferred {
             global_dir: root.clone(),
             settings: settings.clone(),
             home: None,
             session_id: "sess-p3".into(),
-            prompt_id: "prompt-target".into(),
+            prompt_id: Some("prompt-target".into()),
             prompt_text: "hello owner".into(),
             transcript_path: tp_s.clone(),
             seat: Some("seat-p3".into()),
-            deadline: Instant::now() + Duration::from_secs(30),
+            hook_at: 0.0,
+            started: now,
+            next_check: now,
+            deadline: now + Duration::from_secs(30),
             dev: Some(init.dev),
             ino: Some(init.ino),
             seen_len: Some(init.file_len),

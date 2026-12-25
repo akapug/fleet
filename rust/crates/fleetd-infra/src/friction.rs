@@ -27,10 +27,36 @@ pub fn token_of(v: Option<&Value>) -> String {
     }
 }
 
-pub fn excluded(row: &Value, prefixes: &[String]) -> bool {
-    row.get("project")
+/// Synthetic release/certify hook-decision probe seat/session name
+/// (`fleetd-release/src/release_follower.rs`, `scripts/hook-decision-probe`).
+pub const PROBE_SEAT: &str = "hook-decision-probe";
+/// Synthetic hook-decision probe `tool_use_id` prefix (`toolu_probe_allow`, `toolu_probe_deny`, ...).
+pub const PROBE_TOOL_USE_PREFIX: &str = "toolu_probe_";
+
+/// Whether hook call fields identify a synthetic release/certify probe rather than real agent friction.
+pub fn is_synthetic_probe_fields(seat: Option<&str>, session: Option<&str>, tool_use_id: Option<&str>) -> bool {
+    seat == Some(PROBE_SEAT)
+        || session == Some(PROBE_SEAT)
+        || tool_use_id.is_some_and(|id| id.starts_with(PROBE_TOOL_USE_PREFIX))
+}
+
+/// Whether a persisted friction ledger row came from a synthetic hook-decision probe.
+pub fn is_synthetic_probe(row: &Value) -> bool {
+    let seat = row.get("seat").and_then(Value::as_str);
+    let session = row.get("session").and_then(Value::as_str);
+    let tool_use_id = row
+        .pointer("/facts/tool_use_id")
         .and_then(Value::as_str)
-        .is_some_and(|n| prefixes.iter().any(|p| n.starts_with(p.as_str())))
+        .or_else(|| row.get("tool_use_id").and_then(Value::as_str));
+    is_synthetic_probe_fields(seat, session, tool_use_id)
+}
+
+pub fn excluded(row: &Value, prefixes: &[String]) -> bool {
+    is_synthetic_probe(row)
+        || row
+            .get("project")
+            .and_then(Value::as_str)
+            .is_some_and(|n| prefixes.iter().any(|p| n.starts_with(p.as_str())))
 }
 
 pub fn category(row: &Value, prefix: &str) -> Option<&'static str> {

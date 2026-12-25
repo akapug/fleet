@@ -38,7 +38,56 @@ fn is_row_number(t: &str) -> bool {
 pub fn locate_rows(store: &ChatStore, ids: &[String], verb: &str) -> Vec<Result<(String, String), String>> {
     let tids: Vec<String> = ids.iter().map(|t| t.trim().to_string()).collect();
     let (hits, faults) = scan(store, &tids, false);
-    tids.iter().map(|t| resolve(t, hits.get(t).map(Vec::as_slice).unwrap_or(&[]), &faults, verb)).collect()
+    tids.iter()
+        .map(|t| {
+            resolve_rooms(t, hits.get(t).map(Vec::as_slice).unwrap_or(&[]), &faults, verb)
+                .map(|(rid, rooms)| (rid, rooms.into_iter().next().unwrap_or_default()))
+        })
+        .collect()
+}
+
+pub(crate) fn locate_rows_for_seat(
+    store: &ChatStore,
+    ids: &[String],
+    verb: &str,
+    seat: &str,
+) -> Vec<Result<(String, String), String>> {
+    let tids: Vec<String> = ids.iter().map(|t| t.trim().to_string()).collect();
+    let (hits, faults) = scan(store, &tids, false);
+    let mut scope: Option<(BTreeSet<String>, BTreeSet<String>)> = None;
+    tids.iter()
+        .map(|t| {
+            let (rid, rooms) = resolve_rooms(t, hits.get(t).map(Vec::as_slice).unwrap_or(&[]), &faults, verb)?;
+            if rooms.len() <= 1 || seat.trim().is_empty() {
+                return Ok((rid, rooms.into_iter().next().unwrap_or_default()));
+            }
+            let (aliases, my_lanes) = scope.get_or_insert_with(|| {
+                let aliases = crate::roster::aliases_for(store, seat);
+                let my_lanes = aliases.iter().map(|n| crate::store::dm_room(n)).collect();
+                (aliases, my_lanes)
+            });
+            if let Some(own) = rooms.iter().find(|r| {
+                r.starts_with(crate::store::DM_PREFIX) && crate::readop::dm_lane_allowed_for(store, my_lanes, r)
+            }) {
+                return Ok((rid, own.clone()));
+            }
+            if let Some(public) = rooms.iter().find(|r| !r.starts_with(crate::store::DM_PREFIX)) {
+                return Ok((rid, public.clone()));
+            }
+            if let Some(party) = rooms.iter().find(|r| {
+                let path = store.room_key_path(&crate::store::slug(r));
+                crate::span_index::find_first_obj_by_id_path(&path, &rid)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|row| {
+                        crate::readop::is_dm_sender(aliases, &row) || crate::readop::is_dm_recipient(aliases, &row)
+                    })
+            }) {
+                return Ok((rid, party.clone()));
+            }
+            Ok((rid, rooms.into_iter().next().unwrap_or_default()))
+        })
+        .collect()
 }
 
 /// A directive slug can be all digits. Prove that no chat id starts with it, even then;
@@ -95,7 +144,12 @@ fn scan(store: &ChatStore, tids: &[String], numeric_prefixes: bool) -> (Hits, BT
     (hits, faults)
 }
 
-fn resolve(tid: &str, hits: &[(String, String, bool)], faults: &BTreeSet<String>, verb: &str) -> Result<(String, String), String> {
+fn resolve_rooms(
+    tid: &str,
+    hits: &[(String, String, bool)],
+    faults: &BTreeSet<String>,
+    verb: &str,
+) -> Result<(String, Vec<String>), String> {
     if tid.is_empty() {
         return Err(format!("{verb} needs a message id (fleet chat read shows ids)"));
     }
@@ -118,5 +172,11 @@ fn resolve(tid: &str, hits: &[(String, String, bool)], faults: &BTreeSet<String>
     if chosen.iter().map(|h| &h.0).collect::<BTreeSet<_>>().len() > 1 {
         return Err(format!("id {} is ambiguous \u{2014} use more of it", py_quote(tid)));
     }
-    Ok((chosen[0].0.clone(), chosen[0].1.clone()))
+    let mut rooms = Vec::new();
+    for h in &chosen {
+        if !rooms.iter().any(|r| r == &h.1) {
+            rooms.push(h.1.clone());
+        }
+    }
+    Ok((chosen[0].0.clone(), rooms))
 }

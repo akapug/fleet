@@ -169,7 +169,7 @@ pub fn env_of(pid: i32, uid: u32, keep: impl Fn(&str) -> bool) -> Option<Map<Str
         let proc_dir = format!("/proc/{pid}");
         let env_meta = stat_environ(&proc_dir).ok()?;
         let before = proc_identity(&proc_dir).ok()?;
-        let cached = lookup_proc_environ(&proc_dir, &before, env_meta);
+        let cached = lookup_proc_environ(proc_environ_cache(), &proc_dir, &before, env_meta);
         if let Some(hit) = cached {
             let euid_ok = match hit.verified_euid {
                 Some(euid) => euid == uid,
@@ -204,7 +204,7 @@ pub fn env_of(pid: i32, uid: u32, keep: impl Fn(&str) -> bool) -> Option<Map<Str
         }
         let parsed = environ(&raw);
         let raw_empty = raw.is_empty();
-        insert_proc_environ(&proc_dir, before, env_meta, Arc::new(parsed.clone()), raw_empty, Some(uid));
+        insert_proc_environ(proc_environ_cache(), &proc_dir, before, env_meta, Arc::new(parsed.clone()), raw_empty, Some(uid));
         if raw_empty {
             return None;
         }
@@ -261,8 +261,8 @@ fn environ(raw: &[u8]) -> Map<String, Value> {
     env
 }
 
-const PROC_ENVIRON_CACHE_MAX_ENTRIES: usize = 256;
-const PROC_ENVIRON_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+const PROC_ENVIRON_CACHE_MAX_ENTRIES: usize = 1024;
+const PROC_ENVIRON_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 #[cfg(target_os = "linux")]
 const PROC_NANOS_PER_SEC: i128 = 1_000_000_000;
 
@@ -278,6 +278,8 @@ struct ProcIdentity {
 
 /// Zero-`rchar` metadata stamp of `<proc_dir>/environ`: refuses symlinks, verifies ownership/mode on
 /// real `/proc/<pid>`, and also tracks `(dev, ino, len, mtime, ctime)` for synthetic non-`/proc/` dirs.
+/// Left as its own shape on purpose: it carries `uid` and `mode` (the ownership/mode check on real
+/// `/proc/<pid>`) plus a `fake_stamp` for synthetic dirs, which the canonical `FileStamp` does not.
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct EnvironMeta {
@@ -367,11 +369,12 @@ struct CachedProcEnviron {
 
 #[cfg(target_os = "linux")]
 fn lookup_proc_environ(
+    cache: &Mutex<ProcEnvironCache>,
     proc_dir: &str,
     ident: &ProcIdentity,
     meta: EnvironMeta,
 ) -> Option<CachedProcEnviron> {
-    let mut cache = proc_environ_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
     let matches = cache
         .entries
         .get(proc_dir)
@@ -402,6 +405,7 @@ fn record_verified_euid(proc_dir: &str, ident: &ProcIdentity, meta: EnvironMeta,
 
 #[cfg(target_os = "linux")]
 fn insert_proc_environ(
+    cache: &Mutex<ProcEnvironCache>,
     proc_dir: &str,
     ident: ProcIdentity,
     meta: EnvironMeta,
@@ -416,7 +420,7 @@ fn insert_proc_environ(
     if approx_bytes > PROC_ENVIRON_CACHE_MAX_BYTES / 2 {
         return;
     }
-    let mut cache = proc_environ_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(old) = cache.entries.remove(proc_dir) {
         cache.total_bytes = cache.total_bytes.saturating_sub(old.approx_bytes);
     }
@@ -454,13 +458,18 @@ fn insert_proc_environ(
 
 #[cfg(target_os = "linux")]
 fn read_proc_dir(proc_dir: &str) -> Result<Caller, Unreadable> {
+    read_proc_dir_through(proc_environ_cache(), proc_dir)
+}
+
+#[cfg(target_os = "linux")]
+fn read_proc_dir_through(cache: &Mutex<ProcEnvironCache>, proc_dir: &str) -> Result<Caller, Unreadable> {
     // Warm path: read live cwd (0 rchar), stat environ (0 rchar, refuses symlinks), then read stat ONCE.
     // Because any cached entry was populated under a full before==after bracket, seeing the exact same
     // (start_ticks, startstack, comm) after read_link(cwd) proves the process stayed the same across cwd.
     let cwd = std::fs::read_link(format!("{proc_dir}/cwd")).map_err(|e| named(&e))?;
     let env_meta = stat_environ(proc_dir)?;
     let before = proc_identity(proc_dir).map_err(|e| named(&e))?;
-    if let Some(hit) = lookup_proc_environ(proc_dir, &before, env_meta) {
+    if let Some(hit) = lookup_proc_environ(cache, proc_dir, &before, env_meta) {
         return Ok(Caller {
             env: hit.env.as_ref().clone(),
             cwd: cwd.to_string_lossy().into_owned(),
@@ -474,6 +483,7 @@ fn read_proc_dir(proc_dir: &str) -> Result<Caller, Unreadable> {
     }
     let env_map = environ(&raw);
     insert_proc_environ(
+        cache,
         proc_dir,
         before,
         env_meta,
@@ -797,6 +807,67 @@ mod tests {
         assert_eq!(entry.source_field, "caller.rs:ProcEnvironCache::entries");
         assert!(entry.entries >= 1 && entry.bytes.is_some_and(|b| b > 0), "expected live entry: {entry:?}");
         assert!(entry.bound.is_some() && entry.bound_bytes.is_some(), "cache must report finite bounds: {entry:?}");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// danger: stuck: front.caller.proc_environ hit 99.8% of its 16 MiB byte cap at 621/1024 entries on live hub, thrashing /proc/<pid>/environ re-reads
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proc_environ_cache_holds_700_active_callers_without_byte_cap_thrashing() {
+        let base = std::env::temp_dir().join(format!(
+            "fleet-caller-cap-thrash-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cwd = base.join("cwd");
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        let mut env_bytes = b"FLEET_CHAT_NAME=seat-cap\0HOME=/mock/cap\0".to_vec();
+        // ~27 KiB HeapSize per entry (matching live heap_census: 16.75 MB / 621 entries), so 700
+        // entries (~19 MiB) overflow the old 16 MiB cap while leaving ample headroom under 32 MiB
+        // in a cache of this test's own: the process-wide one also holds what other tests read meanwhile.
+        for i in 0..120usize {
+            env_bytes.extend_from_slice(format!("ENV_KEY_{i:03}={}\0", "v".repeat(65)).as_bytes());
+        }
+        let mut dirs = Vec::with_capacity(700);
+        for idx in 0..700u64 {
+            let pdir = base.join(format!("proc_{idx}"));
+            std::fs::create_dir_all(&pdir).unwrap();
+            let stat = format!(
+                "{} (agent) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 {} 100 200 300 400 500 {} 0\n",
+                50_000 + idx,
+                90_000 + idx,
+                0x7fff_0000u64 + idx * 16
+            );
+            std::fs::write(pdir.join("stat"), stat).unwrap();
+            std::fs::write(pdir.join("environ"), &env_bytes).unwrap();
+            std::os::unix::fs::symlink(&cwd, pdir.join("cwd")).unwrap();
+            dirs.push(pdir.to_string_lossy().into_owned());
+        }
+
+        let cache = Mutex::new(ProcEnvironCache::default());
+        // Cold pass loads 700 distinct callers (~18-20 MiB heap accounted, matching live 621-entry saturation).
+        for p in &dirs {
+            let c = read_proc_dir_through(&cache, p).expect("cold read");
+            assert_eq!(c.env.get("FLEET_CHAT_NAME").and_then(Value::as_str), Some("seat-cap"));
+        }
+
+        // Warm pass over all 700 callers must hit cache without byte-cap eviction (~700 x ~100 B stat only).
+        let r0 = thread_rchar();
+        for p in &dirs {
+            let c = read_proc_dir_through(&cache, p).expect("warm read");
+            assert_eq!(c.env.get("FLEET_CHAT_NAME").and_then(Value::as_str), Some("seat-cap"));
+        }
+        let warm_rchar = thread_rchar().saturating_sub(r0);
+        eprintln!("[METRIC proc_environ_700_warm] warm_rchar={warm_rchar}");
+        assert!(
+            warm_rchar < 512 * 1024,
+            "700 warm read_proc_dir calls read {warm_rchar} B (expected < 512 KiB; byte-cap thrash re-reads ~16+ KiB environ per evicted caller)"
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -663,7 +663,7 @@ struct Front {
     pager: Option<Arc<dyn LeadPager>>,
     gate: (Mutex<GateState>, Condvar),
     custody: Mutex<()>,
-    owing: Mutex<crate::wallturn::Owing>,
+    owing: Mutex<crate::walldoor::Owing>,
     stop: Arc<AtomicBool>,
 }
 
@@ -679,8 +679,8 @@ impl Front {
             until: None, hold_since: None, frozen: false, freeze_seat: spec.seat.clone(), freeze_token: None,
             next_probe: None, probing: false, orphan: None, metrics: GateMetrics::default(),
         };
-        let mut owing = crate::wallturn::Owing::default();
-        let knobs = crate::wallturn::Knobs::read(&FrontSettings(&spec));
+        let mut owing = crate::walldoor::Owing::default();
+        let knobs = crate::walldoor::Knobs::read(&FrontSettings(&spec));
         if let Some(h) = held {
             state.until = Some(h.until);
             state.frozen = h.frozen;
@@ -712,7 +712,7 @@ impl Front {
 
     fn owe_wall(&self, reset_at: f64, now: f64) {
         if !reset_at.is_finite() || !now.is_finite() || reset_at <= now { return; }
-        let knobs = crate::wallturn::Knobs::read(&FrontSettings(&self.spec));
+        let knobs = crate::walldoor::Knobs::read(&FrontSettings(&self.spec));
         lock_unpoison(&self.owing).owe(&self.spec.seat, &format!("wallfront|{}", reset_at.trunc() as i64), reset_at, knobs.tolerance_s, now, &knobs);
     }
 
@@ -722,22 +722,22 @@ impl Front {
         if !now.is_finite() { return; }
         let mut owing = lock_unpoison(&self.owing);
         if !owing.owed.get(&self.spec.seat).is_some_and(|o| o.due(now)) { return; }
-        let knobs = crate::wallturn::Knobs::read(&FrontSettings(&self.spec));
+        let knobs = crate::walldoor::Knobs::read(&FrontSettings(&self.spec));
         let record = self.spec.seat_record().unwrap_or_else(|| {
             let mut m = Map::new();
             m.insert("seat".into(), Value::String(self.spec.seat.clone()));
             m
         });
         struct SpecWaker<'a>(&'a dyn ContinueWaker, &'a FrontSpec, f64);
-        impl crate::wallturn::Waker for SpecWaker<'_> {
+        impl crate::walldoor::Waker for SpecWaker<'_> {
             fn resume(&self, _seat: &str, line: &str, key: &str) -> Result<Option<(String, String)>, String> { self.0.resume(self.1, line, key, self.2) }
             fn typed_rows(&self, _seat: &str) -> BTreeMap<String, Value> { self.0.typed_rows(self.1) }
         }
         let waker_box = self.waker.as_deref().map(|w| SpecWaker(w, &self.spec, now));
-        let waker_ref = waker_box.as_ref().map(|w| w as &dyn crate::wallturn::Waker);
+        let waker_ref = waker_box.as_ref().map(|w| w as &dyn crate::walldoor::Waker);
         let lead_fn = |rec: &Map<String, Value>| self.pager.as_deref().and_then(|p| p.lead(&self.spec, rec));
         let deliver_fn = |to: &str, text: &str, key: &str| self.pager.as_deref().ok_or_else(|| "no pager bound".to_owned()).and_then(|p| p.deliver(&self.spec, to, text, key));
-        let pager_box = self.pager.as_ref().map(|_| crate::wallturn::Pager { lead: &lead_fn, deliver: &deliver_fn });
+        let pager_box = self.pager.as_ref().map(|_| crate::walldoor::Pager { lead: &lead_fn, deliver: &deliver_fn });
         let _ = owing.continue_owed(&self.spec.seat, &record, now, &knobs, waker_ref, pager_box.as_ref());
         match self.pending(&owing) {
             Some(rec) => { let _ = save_owed(&self.owed_path, &rec); }
@@ -746,7 +746,7 @@ impl Front {
     }
 
     /// This front's seat's turn while it is still pending, as [`OwedRecord`] keeps it.
-    fn pending(&self, owing: &crate::wallturn::Owing) -> Option<OwedRecord> {
+    fn pending(&self, owing: &crate::walldoor::Owing) -> Option<OwedRecord> {
         owing.owed.get(&self.spec.seat).filter(|o| !o.done)
             .map(|o| OwedRecord { seat: self.spec.seat.clone(), reset_at: o.reset_at, next_at: o.next_at, misses: o.misses })
     }
@@ -789,7 +789,7 @@ impl Front {
 
     fn release_with_custody(&self) -> Result<(), String> {
         // An early lift (the meter's probe) opens the gate only: the owed turn still waits for its stated reset
-        // ([`crate::wallturn::Owed::due`]), since the seat's own rest holds it until that instant. Any pending turn is
+        // ([`crate::walldoor::Owed::due`]), since the seat's own rest holds it until that instant. Any pending turn is
         // written to `<route>.owed.json` before the hold file goes, so a restart or a replaced listener still owes it.
         let _custody = lock_unpoison(&self.custody);
         let (until, frozen, freeze_seat, freeze_token) = {

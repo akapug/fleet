@@ -749,23 +749,101 @@ pub fn moves_ledger(settings: &Settings, global_dir: Option<&Path>) -> Option<Pa
     global_dir.map(|g| g.join(".state").join(MOVES_LEDGER))
 }
 
+#[derive(Clone)]
+struct CacheMove {
+    dest: PathBuf,
+    dev: u64,
+    ino: u64,
+    done_ns: i128,
+}
+
+fn cache_moved_ledger() -> &'static fleetd_infra::filecache::AppendLogCache<Vec<CacheMove>> {
+    static CACHE: std::sync::OnceLock<fleetd_infra::filecache::AppendLogCache<Vec<CacheMove>>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| fleetd_infra::filecache::AppendLogCache::new(4))
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn fold_cache_moves(chunk: &[u8], mover: &str, out: &mut Vec<CacheMove>) {
+    let needle = mover.as_bytes();
+    for line in chunk.split(|&b| b == b'\n') {
+        if line.is_empty() || (!contains_bytes(line, needle) && !contains_bytes(line, b"\\u")) {
+            continue;
+        }
+        let Ok(row) = serde_json::from_slice::<Value>(line) else { continue };
+        let ours = row["mover"] == mover
+            && row["phase"] == "done"
+            && row["act"] == "move"
+            && row["plan"].as_str().is_some_and(|p| !p.is_empty());
+        if !ours {
+            continue;
+        }
+        let (Some(dest), Some(dev), Some(ino), Some(done_ns)) = (
+            row["dest"].as_str(),
+            row["dev"].as_u64(),
+            row["ino"].as_u64(),
+            row["done_ns"].as_i64(),
+        ) else {
+            continue;
+        };
+        out.push(CacheMove { dest: PathBuf::from(dest), dev, ino, done_ns: i128::from(done_ns) });
+    }
+}
+
+fn match_cache_move(rows: &[CacheMove], unit: &Path) -> Option<(PathBuf, i128)> {
+    rows.iter().rev().find_map(|row| {
+        if row.dest == unit || !row.dest.starts_with(unit) {
+            return None;
+        }
+        let md = fs::symlink_metadata(&row.dest).ok()?;
+        // A disk hands a freed inode number out again at once, so the entry must also have been there when the move ended.
+        let born = md.created().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|t| t.as_nanos() as i128);
+        (row.dev == md.dev() && row.ino == md.ino() && born.is_none_or(|b| b <= row.done_ns)).then_some(())?;
+        Some((row.dest.clone(), row.done_ns))
+    })
+}
+
 /// The entry the disk step moved from a declared cache root into the trash folder `unit`, and when (ns since the epoch): the
 /// ledger's done row of that class, written for an entry its plan lists, still naming the object that lies there. A cache
 /// can be fetched again whatever it holds. None proves nothing: no such row, another object, or a move only a later pass
 /// settled (nobody saw when it ended).
 pub(crate) fn cache_moved(settings: &Settings, global_dir: &Path, unit: &Path) -> Option<(PathBuf, i128)> {
-    let bytes = fleetd_infra::fs::read_regular(&moves_ledger(settings, Some(global_dir))?).ok()?;
+    use std::io::{Read, Seek, SeekFrom};
+    let path = moves_ledger(settings, Some(global_dir))?;
+    let cache = cache_moved_ledger();
+    if let Some(rows) = cache.settled_hit(&path) {
+        return match_cache_move(&rows, unit);
+    }
+    // fail-open-allow: None fails closed in trash-reap (git metadata is kept, never deleted)
+    let mut file = fleetd_infra::fs::open_no_follow(&path, fs::OpenOptions::new().read(true), false).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let post_stamp = fleetd_infra::filecache::FileStamp::from_meta(&meta);
+    let (mut rows, start) = match cache.resume_or_hit(&path, &mut file, post_stamp) {
+        Ok(rows) => return match_cache_move(&rows, unit),
+        Err(state) => state,
+    };
+    if start > 0 {
+        file.seek(SeekFrom::Start(start)).ok()?;
+    }
+    let mut tail = Vec::new();
+    // fail-open-allow: None fails closed in trash-reap (git metadata is kept, never deleted)
+    file.read_to_end(&mut tail).ok()?;
+    let complete = tail.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
     let mover = format!("gc:disk:{}", CLASSES[0].name);
-    bytes.split(|&b| b == b'\n').rev().filter_map(|l| serde_json::from_slice::<Value>(l).ok()).find_map(|row| {
-        let dest = PathBuf::from(row["dest"].as_str()?);
-        let ours = row["mover"] == mover.as_str() && row["phase"] == "done" && row["act"] == "move" && row["plan"].as_str().is_some_and(|p| !p.is_empty());
-        if !ours || dest == unit || !dest.starts_with(unit) {
-            return None;
-        }
-        let md = fs::symlink_metadata(&dest).ok()?;
-        (row["dev"].as_u64() == Some(md.dev()) && row["ino"].as_u64() == Some(md.ino())).then_some(())?;
-        Some((dest, i128::from(row["done_ns"].as_i64()?)))
-    })
+    fold_cache_moves(&tail[..complete], &mover, &mut rows);
+    let read_to = start + complete as u64;
+    if read_to > start {
+        cache.store(&path, &mut file, post_stamp, read_to, rows.clone());
+    }
+    if complete < tail.len() {
+        fold_cache_moves(&tail[complete..], &mover, &mut rows);
+    }
+    match_cache_move(&rows, unit)
 }
 
 /// Open the moves ledger for append (created 0600, its folder made). A ledger that will not open moves nothing.
@@ -1736,9 +1814,11 @@ pub fn census(proc: &Path) -> Result<(BTreeSet<String>, Vec<String>), String> {
             if let Ok(exe) = fs::read_link(base.join("exe")) {
                 held.insert(exe.to_string_lossy().into_owned());
             }
+            let ours = real_proc && fleetd_infra::proc::is_own_child(&pid);
             for e in fs::read_dir(base.join("fd"))? {
                 let e = e?;
                 match fs::read_link(e.path()) {
+                    Ok(t) if ours && fleetd_infra::proc::is_own_copy(&pid, &e.path(), &t) => {}
                     Ok(t) => {
                         held.insert(t.to_string_lossy().into_owned());
                     }
@@ -1786,5 +1866,93 @@ mod slice_stop_timeout_tests {
         let _ = fs::remove_dir_all(&dir);
         assert!(rc.is_none(), "timed-out stop must return None rc, got {rc:?}");
         assert!(err.contains("timed out"), "expected timeout detail, got {err:?}");
+    }
+
+    /// danger: lost-data: cache_moved re-reads the entire gc-moves.jsonl ledger per trashed cache unit (593 MB / 168 CPU-s per trash-reap pass); incremental cache must stay exact on append, overwrite, inode swap, and symlink refusal
+    #[test]
+    fn cache_moved_reads_moves_ledger_incrementally_across_units() {
+        use std::io::Write;
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!(
+            "fleetd-gcdisk-cache-moved-{}-{}",
+            std::process::id(),
+            fleetd_infra::time::unix_now_ns().unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let global = dir.join("global");
+        let ledger = global.join(".state").join(MOVES_LEDGER);
+        fs::create_dir_all(ledger.parent().unwrap()).unwrap();
+        let (u1, u2, u3) = (dir.join("trash/fleet-cache/u1"), dir.join("trash/fleet-cache/u2"), dir.join("trash/fleet-cache/u3"));
+        for u in [&u1, &u2, &u3] {
+            fs::create_dir_all(u).unwrap();
+        }
+        let (p1, p2, p3) = (u1.join("a"), u2.join("b"), u3.join("c"));
+        fs::write(&p1, b"1").unwrap();
+        fs::write(&p2, b"2").unwrap();
+        fs::write(&p3, b"3").unwrap();
+        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as i64;
+        let row = |mover: &str, dest: &Path, done_ns: i64| -> String {
+            let md = fs::symlink_metadata(dest).unwrap();
+            json!({
+                "mover": mover, "phase": "done", "act": "move", "plan": "plan-1",
+                "dest": dest.to_string_lossy(), "dev": md.dev(), "ino": md.ino(), "done_ns": done_ns
+            }).to_string()
+        };
+        let pad = "x".repeat(420);
+        let mut content = String::with_capacity(800_000);
+        for i in 0..1500 {
+            content.push_str(&json!({"mover": "gc:disk:fleet_estate", "phase": "done", "act": "move", "plan": "p", "dest": format!("/tmp/other-{i}-{pad}")}).to_string());
+            content.push('\n');
+        }
+        content.push_str(&row("gc:disk:tool_caches", &p1, at));
+        content.push('\n');
+        content.push_str(&row("gc:disk:tool_caches", &p2, at + 1));
+        content.push('\n');
+        fs::write(&ledger, &content).unwrap();
+        let settings = Settings::default();
+
+        assert_eq!(cache_moved(&settings, &global, &u1), Some((p1.clone(), i128::from(at))));
+        let mark = fleetd_infra::proc::thread_read_mark();
+        for _ in 0..10 {
+            assert_eq!(cache_moved(&settings, &global, &u1), Some((p1.clone(), i128::from(at))));
+            assert_eq!(cache_moved(&settings, &global, &u2), Some((p2.clone(), i128::from(at + 1))));
+            assert_eq!(cache_moved(&settings, &global, &u3), None);
+        }
+        let delta = fleetd_infra::proc::thread_read_delta(mark).unwrap_or(0);
+        assert!(delta < 32 * 1024, "30 repeat cache_moved lookups must reuse folded ledger (< 32 KiB, got {delta} B)");
+
+        // Incremental append (including unterminated trailing line) reads only the appended delta.
+        let mut f = fs::OpenOptions::new().append(true).open(&ledger).unwrap();
+        write!(f, "{}", row("gc:disk:tool_caches", &p3, at + 2)).unwrap();
+        drop(f);
+        let mark_app = fleetd_infra::proc::thread_read_mark();
+        assert_eq!(cache_moved(&settings, &global, &u3), Some((p3.clone(), i128::from(at + 2))));
+        let app_delta = fleetd_infra::proc::thread_read_delta(mark_app).unwrap_or(0);
+        assert!(app_delta < 32 * 1024, "append lookup must read only the delta (< 32 KiB, got {app_delta} B)");
+
+        // Live dev/ino check still rejects a replaced destination entry.
+        // A file's birth is stamped by a clock that ticks every few ms: replaced until that clock has passed the move.
+        loop {
+            fs::remove_file(&p1).unwrap();
+            fs::write(&p1, b"replaced").unwrap();
+            let born = fs::metadata(&p1).unwrap().created().map(|t| t.duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as i64);
+            if born.is_ok_and(|b| b <= at) { continue; }
+            break;
+        }
+        assert_eq!(cache_moved(&settings, &global, &u1), None);
+
+        // In-place overwrite invalidates removed entries.
+        fs::write(&ledger, format!("{}\n", row("gc:disk:tool_caches", &p2, at + 1))).unwrap();
+        assert_eq!(cache_moved(&settings, &global, &u3), None);
+        assert_eq!(cache_moved(&settings, &global, &u2), Some((p2.clone(), i128::from(at + 1))));
+
+        // Symlinked ledger fails closed.
+        let real = dir.join("real-moves.jsonl");
+        fs::rename(&ledger, &real).unwrap();
+        symlink(&real, &ledger).unwrap();
+        assert_eq!(cache_moved(&settings, &global, &u2), None);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

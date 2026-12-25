@@ -188,6 +188,12 @@ fn settle(global_dir: &Path, release: &str, seat: &str, next: Option<f64>) {
     });
 }
 
+/// Whether the census names a process of the seat's. These passes go over every registered seat, and most do not run: a
+/// seat only a process with no name of fleet's holds is left out, and its next start looks at its home itself.
+fn runs(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, census: &crate::census::Census) -> bool {
+    crate::wake::relaunch::process_named(seat, record, census, &duty.proc_root) == Some(crate::wake::relaunch::ProcessGone::Live)
+}
+
 /// Whether the seat's turn is over, for its home alone: by its own hooks, or as its state reads it. Its helpers and
 /// background shells do not keep a turn open here: what of them works in the home is seen by crate::desk's process
 /// check. Left open: a helper between two commands on a clean home may find newer files at its next command. No
@@ -210,12 +216,17 @@ pub(super) fn converge_desks_on(duty: &SeatsDuty, release: &str, end: Instant, t
     let records = match duty.records_shared() { Ok(r) => r, Err(why) => return format!("not looked at ({why})") };
     let census = duty.walk_census();
     let running: Vec<_> = records.into_iter().filter(|(_, r)| r.get("worktree").and_then(Value::as_str).is_some_and(|w| !w.is_empty()))
-        .filter(|(seat, r)| duty.process_gone(seat, r, &census).0 == crate::wake::relaunch::ProcessGone::Live).collect();
+        .filter(|(seat, r)| runs(duty, seat, r, &census)).collect();
     // Written before the first look, and due when this pass is over: one that is cut short leaves the rest to the waker, and
     // the two never look at one home at the same time.
     let over = epoch() + end.saturating_duration_since(Instant::now()).as_secs_f64();
     let wait: Map<String, Value> = running.iter().map(|(seat, _)| (seat.clone(), json!({"at": over, "held": false}))).collect();
-    let kept = change_looks(&duty.global_dir, |doc| *doc = Map::from_iter([("release".to_owned(), json!(release)), ("wait".to_owned(), Value::Object(wait))])).is_some();
+    let kept = change_looks(&duty.global_dir, |doc| {
+        // Keep the daily telling's `judged` stamps across releases so live seats are not re-judged on every flip.
+        let judged = doc.remove("judged").filter(Value::is_object);
+        *doc = Map::from_iter([("release".to_owned(), json!(release)), ("wait".to_owned(), Value::Object(wait))]);
+        if let Some(judged) = judged { doc.insert("judged".to_owned(), judged); }
+    }).is_some();
     let mut facts = duty.beacon_facts_pass();
     let (mut moved, mut current, mut busy, mut held, mut late, mut said) = (0, 0, 0, 0, 0, Vec::new());
     for (seat, record) in &running {
@@ -261,18 +272,20 @@ impl SeatsDuty {
             (!super::observations::is_remote_node(record) && now - last >= every as f64).then_some((seat, record, home, last))
         }).collect();
         if due.is_empty() { return Vec::new(); }
-        // The oldest looked-at first, and no more than [`LOOK_AT_ONCE`] a look: the rest wait for the next one.
+        // The oldest looked-at first; filter to running seats BEFORE capping to [`LOOK_AT_ONCE`] so gone seats
+        // never starve live ones, and avoid cloning settings or building beacon-facts state when no live seat is due.
         due.sort_unstable_by(|a, b| a.3.partial_cmp(&b.3).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.0.cmp(b.0)));
-        due.truncate(LOOK_AT_ONCE);
-        let Ok(settings) = read_settings_map(&self.global_dir) else { return Vec::new() };
-        let (census, mut facts) = (self.walk_census_cached(), self.beacon_facts_pass());
+        let census = self.walk_census_cached();
+        let mut live_due: Vec<_> = due
+            .into_iter()
+            .filter(|(seat, record, _, _)| runs(self, seat, record, &census))
+            .collect();
+        if live_due.is_empty() { return Vec::new(); }
+        live_due.truncate(LOOK_AT_ONCE);
+        let Ok(settings) = read_settings_cached(&self.global_dir) else { return Vec::new() };
+        let mut facts = self.beacon_facts_pass();
         let mut said = Vec::new();
-        for (seat, record, home, _) in due {
-            match self.process_gone(seat, record, &census).0 {
-                crate::wake::relaunch::ProcessGone::Live => {}
-                // Its next start looks at its home itself, so a seat with no live process is not judged here.
-                crate::wake::relaunch::ProcessGone::Gone | crate::wake::relaunch::ProcessGone::Unknown => continue,
-            }
+        for (seat, record, home, _) in live_due {
             if !turn_over(self, seat, record, &census, &mut facts) { continue; }
             let got = match desk::waiting(&settings, record, Path::new(home), Instant::now() + WAIT_READ) {
                 Ok(got) => got,

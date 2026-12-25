@@ -134,7 +134,7 @@ impl<'a> Server<'a> {
         let (product, project) = self.resolve(request, None)?;
         let key = req_key(request, "settings.get")?;
         let Some((value, source)) = product.lookup(key, project.as_deref()) else {
-            return Err(unknown_key(product, key));
+            return Err(unknown_key(product, key, project.as_deref()));
         };
         let canon = product.cat.resolve_key(key).unwrap_or(key);
         ok_answer(
@@ -153,7 +153,7 @@ impl<'a> Server<'a> {
         let mut entries = Vec::with_capacity(keys.len());
         for key in &keys {
             let Some((value, source)) = product.lookup(key, project.as_deref()) else {
-                return Err(unknown_key(product, key));
+                return Err(unknown_key(product, key, project.as_deref()));
             };
             entries.push((
                 key.clone(),
@@ -188,7 +188,7 @@ impl<'a> Server<'a> {
         let key = req_key(request, "settings.explain")?;
         let host = hostbinding::Host::live();
         let Some(lines) = product.explain_lines(key, &host) else {
-            return Err(unknown_key(product, key));
+            return Err(unknown_key(product, key, None));
         };
         let (value, source) = product.lookup(key, None).unwrap();
         let canon = product.cat.resolve_key(key).unwrap_or(key);
@@ -292,7 +292,7 @@ impl<'a> Server<'a> {
             WriteResult::Refused(why) => Err(err_resp("refused", Some(&why))),
             WriteResult::VersionConflict => Err(err_resp("VERSION_CONFLICT", None)),
             WriteResult::AdmitDenied(why) => Err(err_resp("capability_denied", Some(&why))),
-            WriteResult::UnknownKey(k) => Err(unknown_key(product, &k)),
+            WriteResult::UnknownKey(k) => Err(unknown_key(product, &k, project.as_deref())),
         }
     }
 
@@ -335,7 +335,7 @@ impl<'a> Server<'a> {
             WriteResult::Refused(why) => Err(err_resp("refused", Some(&why))),
             WriteResult::VersionConflict => Err(err_resp("VERSION_CONFLICT", None)),
             WriteResult::AdmitDenied(why) => Err(err_resp("capability_denied", Some(&why))),
-            WriteResult::UnknownKey(k) => Err(unknown_key(product, &k)),
+            WriteResult::UnknownKey(k) => Err(unknown_key(product, &k, project.as_deref())),
         }
     }
 
@@ -521,14 +521,26 @@ fn invalid(detail: impl Into<String>) -> Value {
     err_resp("invalid_request", Some(&detail.into()))
 }
 
-fn unknown_key(product: &Product, key: &str) -> Value {
-    let detail = match product.cat.absent_why(key) {
+fn unknown_key(product: &Product, key: &str, project: Option<&str>) -> Value {
+    let mut detail = match product.cat.absent_why(key) {
         Some(why) => format!(
             "{key} is not a {} settings key ({} settings explain lists them; {why})",
             product.name, product.name
         ),
         None => format!("{key} is not a {} settings key ({})", product.name, product.not_a_key(key)),
     };
+    // A dead key — the file holds it and no catalog of this release knows it — is refused like any unknown key, but
+    // the refusal names the verb that ends it.
+    if product.holds_dead_key(key, project) {
+        let where_s = match project {
+            Some(p) => format!("project {p}'s override"),
+            None => format!("{}'s host override", product.name),
+        };
+        detail.push_str(&format!(
+            "; it sits in {where_s} unread — `{} settings revert {key} --because TEXT` ends it",
+            product.name
+        ));
+    }
     err_resp("unknown_key", Some(&detail))
 }
 

@@ -60,9 +60,7 @@ impl LocalRead {
         })
     }
 
-    /// The texts of `rows` (the seat, the session and the words of each message of the owner's) typed into a kept seat. A row
-    /// that names no seat is its session's, as the seat records or another row of that session name it.
-    pub fn kept_texts(&self, rows: &[(Option<String>, Option<String>, String)]) -> BTreeSet<String> {
+    fn session_seats(&self, rows: &[(Option<String>, Option<String>, String)]) -> HashMap<String, String> {
         let mut of: HashMap<String, String> = HashMap::new();
         for entry in std::fs::read_dir(&self.seats).into_iter().flatten().flatten() {
             let name = entry.file_name();
@@ -75,10 +73,33 @@ impl LocalRead {
         for (seat, session, _) in rows {
             if let (Some(seat), Some(session)) = (seat, session) { of.entry(session.clone()).or_insert_with(|| seat.clone()); }
         }
+        of
+    }
+
+    /// The texts of `rows` (the seat, the session and the words of each message of the owner's) typed into a kept seat. A row
+    /// that names no seat is its session's, as the seat records or another row of that session name it.
+    pub fn kept_texts(&self, rows: &[(Option<String>, Option<String>, String)]) -> BTreeSet<String> {
+        let of = self.session_seats(rows);
         let mut known: HashMap<Option<&String>, bool> = HashMap::new();
         rows.iter().filter(|(seat, session, _)| {
             let seat = seat.as_ref().or_else(|| session.as_ref().and_then(|s| of.get(s)));
             *known.entry(seat).or_insert_with(|| self.keeps(seat.map(String::as_str)))
+        }).map(|(_, _, words)| words.clone()).collect()
+    }
+
+    /// The texts of `rows` typed into a seat or family named in `list`. Unlike [`Self::kept_texts`], a row whose seat cannot
+    /// be determined is not matched (returns false), so an opt-in skip list never drops unrelated messages.
+    pub fn matches_listed(&self, list: &[String], rows: &[(Option<String>, Option<String>, String)]) -> BTreeSet<String> {
+        if list.is_empty() { return BTreeSet::new(); }
+        let of = self.session_seats(rows);
+        let mut known: HashMap<Option<&String>, bool> = HashMap::new();
+        rows.iter().filter(|(seat, session, _)| {
+            let seat = seat.as_ref().or_else(|| session.as_ref().and_then(|s| of.get(s)));
+            *known.entry(seat).or_insert_with(|| {
+                let Some(s) = seat.map(String::as_str).filter(|s| !s.is_empty()) else { return false };
+                if names(list, s) { return true; }
+                self.record(s).and_then(|r| r.get("family").and_then(Value::as_str).map(|f| names(list, f))).unwrap_or(false)
+            })
         }).map(|(_, _, words)| words.clone()).collect()
     }
 }

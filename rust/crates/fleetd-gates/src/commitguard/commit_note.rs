@@ -15,6 +15,7 @@ use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fleetd_infra::pyjson::PyJson;
+use fleetd_infra::transcript;
 use serde_json::Value;
 
 use super::git::Repo;
@@ -103,12 +104,18 @@ fn claude_transcripts(sid: &str, repo: &Repo) -> (Option<PathBuf>, Vec<PathBuf>)
             roots.push(root);
         }
     }
-    let name = format!("{sid}.jsonl");
     for root in roots {
-        let Some(parent) = sorted_dir(&root.join("projects")).into_iter().map(|d| d.join(&name)).find(|p| p.is_file()) else { continue };
-        let subs = sorted_dir(&parent.with_file_name(sid).join("subagents"))
-            .into_iter().filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("agent-") && n.ends_with(".jsonl")))
-            .collect();
+        let Some((parent, _)) = sorted_dir(&root.join("projects")).into_iter().find_map(|d| transcript::in_folder(&d, sid)) else { continue };
+        let sub_dir = parent.with_file_name(sid).join("subagents");
+        let mut stems = std::collections::BTreeSet::new();
+        for p in sorted_dir(&sub_dir) {
+            if let Some(stem) = p.file_name().and_then(|n| n.to_str()).and_then(transcript::stem) {
+                if stem.starts_with("agent-") {
+                    stems.insert(stem.to_owned());
+                }
+            }
+        }
+        let subs = stems.into_iter().filter_map(|s| transcript::in_folder(&sub_dir, &s).map(|(p, _)| p)).collect();
         return (Some(parent), subs);
     }
     (None, Vec::new())
@@ -140,6 +147,17 @@ fn tail(path: &Path, size: u64) -> Vec<Value> {
     }
     let lines = raw.split(|b| *b == b'\n').skip(usize::from(start > 0));
     lines.filter_map(|l| serde_json::from_slice(l).ok()).collect()
+}
+
+/// Uncompressed byte length and tail JSON records for a plain or packed transcript.
+fn tail_and_size(path: &Path) -> Option<(u64, Vec<Value>)> {
+    if transcript::is_packed(path) || transcript::partly_packed(path) {
+        let (raw, size) = transcript::tail_and_length(path, CHUNK).ok()?;
+        let lines = raw.split(|b| *b == b'\n').skip(usize::from(size > CHUNK));
+        return Some((size, lines.filter_map(|l| serde_json::from_slice(l).ok()).collect()));
+    }
+    let size = std::fs::metadata(path).ok()?.len();
+    Some((size, tail(path, size)))
 }
 
 fn last_cut(records: &[Value]) -> (Option<String>, Option<String>) {
@@ -177,7 +195,7 @@ pub fn note(repo: &Repo, now: f64) -> Option<PyJson> {
         if let (Some(p), Some(parent)) = (&path, &parent) {
             if p != parent {
                 let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-                row.push(("subagent", PyJson::str(name.strip_suffix(".jsonl").unwrap_or(name))));
+                row.push(("subagent", PyJson::str(transcript::stem(name).unwrap_or(name))));
             }
             let writers = all.iter().filter(|p| mtime(p).is_some_and(|t| now - t <= RECENT_S)).count();
             row.push(("writers", PyJson::int(writers as i64)));
@@ -189,9 +207,8 @@ pub fn note(repo: &Repo, now: f64) -> Option<PyJson> {
         None
     };
     if let Some(path) = path {
-        if let Ok(meta) = std::fs::metadata(&path) {
-            let size = meta.len();
-            let (cut, model) = last_cut(&tail(&path, size));
+        if let Some((size, records)) = tail_and_size(&path) {
+            let (cut, model) = last_cut(&records);
             row.push(("transcript", PyJson::str(&path.to_string_lossy())));
             row.push(("offset", PyJson::Int(size.to_string())));
             if let Some(c) = cut {
@@ -250,4 +267,61 @@ fn carry(repo: &Repo, reference: &str, prefix: &str) -> bool {
     let clone = &fleetd_infra::crypto::sha256_hex(common.as_bytes())[..16];
     let spec = format!("+{}:refs/notes/{prefix}/{clone}", notes_ref(reference));
     at_origin(&["fetch", "-q", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance", &common, &spec]).is_some_and(|b| b.code() == Some(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fleetd_infra::transcript::stored_frame;
+
+    #[test]
+    fn a_packed_transcript_and_subagent_are_recorded_in_commit_note() {
+        let dir = std::env::temp_dir().join(format!("g5-commit-note-packed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let proj = dir.join("projects/-w");
+        let subs = proj.join("sess-1/subagents");
+        std::fs::create_dir_all(&subs).unwrap();
+        let parent_plain = concat!(
+            r#"{"type":"user","uuid":"u-parent","message":{"role":"user","content":"go"}}"#, "\n",
+            r#"{"type":"assistant","uuid":"a-parent","message":{"role":"assistant","model":"claude-parent-1","content":[]}}"#, "\n",
+        );
+        let parent_packed = proj.join("sess-1.jsonl.zst");
+        std::fs::write(&parent_packed, stored_frame(parent_plain.as_bytes())).unwrap();
+        let repo = Repo {
+            root: dir.clone(),
+            env: vec![
+                ("CLAUDE_SESSION_ID".into(), "sess-1".into()),
+                ("CLAUDE_CONFIG_DIR".into(), dir.to_string_lossy().into_owned()),
+            ],
+        };
+        let got: Value = serde_json::from_str(&fleetd_infra::pyjson::dumps_spaced(&note(&repo, 1_800_000_000.0).unwrap())).unwrap();
+        assert_eq!(got["transcript"].as_str(), Some(parent_packed.to_string_lossy().as_ref()), "packed parent found: {got}");
+        assert_eq!(got["offset"].as_u64(), Some(parent_plain.len() as u64), "uncompressed offset: {got}");
+        assert_eq!(got["cut"].as_str(), Some("a-parent"), "cut decoded from zst: {got}");
+        assert_eq!(got["model"].as_str(), Some("claude-parent-1"), "model decoded from zst: {got}");
+
+        let sub_plain = concat!(
+            r#"{"type":"assistant","uuid":"a-sub","message":{"role":"assistant","model":"claude-sub-1","content":[]}}"#, "\n",
+        );
+        let sub_packed = subs.join("agent-helper1.jsonl.zst");
+        std::fs::write(&sub_packed, stored_frame(sub_plain.as_bytes())).unwrap();
+        // Make subagent strictly newer than parent so note picks it.
+        let older = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let newer = SystemTime::UNIX_EPOCH + Duration::from_secs(1_799_999_990);
+        std::fs::File::options().write(true).open(&parent_packed).unwrap().set_modified(older).unwrap();
+        std::fs::File::options().write(true).open(&sub_packed).unwrap().set_modified(newer).unwrap();
+
+        let got_sub: Value = serde_json::from_str(&fleetd_infra::pyjson::dumps_spaced(&note(&repo, 1_800_000_000.0).unwrap())).unwrap();
+        assert_eq!(got_sub["subagent"].as_str(), Some("agent-helper1"), "packed subagent stem stripped: {got_sub}");
+        assert_eq!(got_sub["offset"].as_u64(), Some(sub_plain.len() as u64), "subagent uncompressed offset: {got_sub}");
+        assert_eq!(got_sub["cut"].as_str(), Some("a-sub"), "subagent cut decoded: {got_sub}");
+        assert_eq!(got_sub["model"].as_str(), Some("claude-sub-1"), "subagent model decoded: {got_sub}");
+
+        // Corrupt zst must not emit bogus compressed length as offset.
+        std::fs::write(&sub_packed, b"not-a-valid-zstd-frame").unwrap();
+        std::fs::File::options().write(true).open(&sub_packed).unwrap().set_modified(newer).unwrap();
+        let got_bad: Value = serde_json::from_str(&fleetd_infra::pyjson::dumps_spaced(&note(&repo, 1_800_000_000.0).unwrap())).unwrap();
+        assert!(got_bad.get("offset").is_none(), "corrupt zst must not report compressed size as offset: {got_bad}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

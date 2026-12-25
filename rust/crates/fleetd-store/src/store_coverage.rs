@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use crate::settings_ops::SettingsEngine;
+use crate::settings::products::Product;
 use crate::store_cmd_argv::ParsedArgs;
 use crate::store_jit;
 use crate::store_model::{self, Generic, StoreEntry};
@@ -63,11 +63,11 @@ impl Refusal {
     }
 }
 
-fn setting_val(settings: &SettingsEngine, key: &str, now: f64) -> Option<Value> {
-    settings.get(key, None, now).ok().map(|r| r.value)
+fn setting_val(settings: &Product, key: &str, now: f64) -> Option<Value> {
+    settings.resolve(key, None, now).ok().map(|r| r.value)
 }
 
-fn setting_strings(settings: &SettingsEngine, key: &str, now: f64) -> Vec<String> {
+fn setting_strings(settings: &Product, key: &str, now: f64) -> Vec<String> {
     setting_val(settings, key, now)
         .and_then(|v| v.as_array().cloned())
         .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
@@ -76,7 +76,7 @@ fn setting_strings(settings: &SettingsEngine, key: &str, now: f64) -> Vec<String
 
 /// `store.coverage_files`, those that are there and those that are not. `{repo}` is the checkout the caller stands in, or
 /// its directory outside one.
-fn default_paths(settings: &SettingsEngine, cwd: &str, now: f64) -> (Vec<String>, Vec<String>) {
+fn default_paths(settings: &Product, cwd: &str, now: f64) -> (Vec<String>, Vec<String>) {
     let home = store_obs::home_dir().unwrap_or_default();
     let checkout = Path::new(cwd).ancestors().find(|d| d.join(".git").exists()).unwrap_or(Path::new(cwd));
     setting_strings(settings, "store.coverage_files", now)
@@ -154,7 +154,7 @@ fn read_text(path: &str) -> Result<(String, String), Refusal> {
     Ok((disp.to_string(), text))
 }
 
-fn compile_marks(settings: &SettingsEngine, now: f64) -> Result<Vec<Regex>, Refusal> {
+fn compile_marks(settings: &Product, now: f64) -> Result<Vec<Regex>, Refusal> {
     setting_strings(settings, "store.coverage_verbatim_marks", now)
         .into_iter()
         .map(|p| {
@@ -437,11 +437,11 @@ impl LaneView {
     }
 }
 
-fn get_f64(settings: &SettingsEngine, key: &str, now: f64, default: f64) -> f64 {
+fn get_f64(settings: &Product, key: &str, now: f64, default: f64) -> f64 {
     setting_val(settings, key, now).and_then(|v| v.as_f64()).unwrap_or(default)
 }
 
-fn get_usize(settings: &SettingsEngine, key: &str, now: f64, default: usize) -> usize {
+fn get_usize(settings: &Product, key: &str, now: f64, default: usize) -> usize {
     setting_val(settings, key, now).and_then(|v| v.as_u64()).map_or(default, |n| n as usize)
 }
 
@@ -462,7 +462,7 @@ struct ClauseReport {
 
 fn coverage(
     state_root: &Path,
-    settings: &SettingsEngine,
+    settings: &Product,
     registry: &RegistryLens,
     paths: &[String],
     project: Option<&str>,
@@ -721,7 +721,7 @@ fn entry_class(e: &StoreEntry, now: f64) -> (&'static str, String) {
 }
 
 /// The act-bound rules nothing says at their act (door_rules.rs), as rows.
-fn door_silent(rows: &[StoreEntry], state_root: &Path, settings: &SettingsEngine, now: f64) -> Value {
+fn door_silent(rows: &[StoreEntry], state_root: &Path, settings: &Product, now: f64) -> Value {
     let listed: BTreeSet<String> = setting_strings(settings, "door.rules", now)
         .into_iter()
         .chain(crate::door_rules::local_rules(state_root))
@@ -750,7 +750,7 @@ fn render_silent(silent: &Value, named: bool) -> Vec<String> {
     out
 }
 
-fn store_coverage(state_root: &Path, settings: &SettingsEngine, now: f64) -> Result<Value, Refusal> {
+fn store_coverage(state_root: &Path, settings: &Product, now: f64) -> Result<Value, Refusal> {
     let mut sorted = population(state_root, now)?;
     sorted.sort_by(|a, b| a.entry_type.cmp(&b.entry_type).then(typed_id(a).cmp(&typed_id(b))));
     let mut rows = Vec::with_capacity(sorted.len());
@@ -827,7 +827,7 @@ fn render_store(report: &Value) -> String {
 /// `commands.py` coverage arm -> (stdout, stderr, rc).
 pub fn cmd_coverage(
     state_root: &Path,
-    settings: &SettingsEngine,
+    settings: &Product,
     registry: &RegistryLens,
     ns: &ParsedArgs,
     project: Option<&str>,

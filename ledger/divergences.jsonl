@@ -194,7 +194,6 @@
 {"id":"unit-enrol-refused-add-leaves-no-key"}
 {"id":"fab-refuse-unplaceable-strict-pin"}
 {"id":"agy-pane-box-read-off-its-screen","job_service":"rust/crates/fleetd-seats/src/host.rs"}
-{"id":"fab-plain-p0-wakes-the-land-reserve"}
 {"id":"stack-layer4-reads-seat-surfaces","job_service":"rust/crates/fleetd-front/src/lib.rs"}
 {"id":"pty-wake-proved-by-the-held-master","job_service":"rust/crates/fleetd-seats/src/census.rs"}
 {"id":"a-typed-send-refuses-a-pane-at-its-clis-question"}
@@ -318,3 +317,5 @@
 {"id":"drop-helper-pool"}
 {"id":"drop-runnext-stub"}
 {"id":"self-rest-freezes-nothing"}
+{"id":"consolidate-wall-into-walldoor"}
+{"id":"chat-pending-names-what-you-owe-beside-what-you-sent"}

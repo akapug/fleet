@@ -860,6 +860,9 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
                 let n = v.as_u64().ok_or_else(|| format!("policy.{k} must be a whole number of seconds"))?;
                 cfg.extra.insert(crate::engine::SPILL_WARM_WAIT_S.to_owned(), Value::from(n));
             }
+            crate::engine::SPILL_IDLE_WARM | crate::engine::SPILL_FREES_SLOT | crate::engine::SLOT_PICK_WARM => {
+                cfg.extra.insert(k.to_owned(), Value::Bool(v.as_bool().ok_or_else(|| format!("policy.{k} must be a boolean"))?));
+            }
             crate::engine::IDLE_FLOOR_PCTS => {
                 crate::engine::parse_idle_floors(v)?;
                 cfg.extra.insert(k.to_owned(), v.clone());
@@ -999,7 +1002,7 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
             "node.log_stream_poll_ms" => { v.as_u64().filter(|n| *n >= 1).ok_or_else(|| format!("policy.{k} must be a whole number >= 1"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
             // GatewayConfig::from_fab_config reads them from cfg.extra when the door starts.
             crate::door_bridge::MAX_STARTUPS | crate::door_bridge::LOG_LEVEL => { crate::door_bridge::validate(k, v).unwrap_or(Ok(()))?; cfg.extra.insert(k.to_owned(), v.clone()); }
-            crate::engine::MEASURED_CLAIM | crate::engine::CLAIM_SETTLE | crate::engine::CLAIM_GROWTH | crate::engine::CREDITS_WRITTEN | crate::engine::CREDITS_LEASES => {
+            crate::engine::MEASURED_CLAIM | crate::engine::CLAIM_SETTLE | crate::engine::CLAIM_GROWTH | crate::engine::CLAIM_GROWTH_MAX_GB | crate::engine::CREDITS_WRITTEN | crate::engine::CREDITS_LEASES => {
                 crate::engine::validate_claim_setting(k, v)?;
                 cfg.extra.insert(k.to_owned(), v.clone());
             }
@@ -1075,6 +1078,61 @@ fn apply_policy_map_checked(cfg: &mut FabConfig, map: &Map<String, Value>) -> Re
     }
     *cfg = staged;
     Ok(())
+}
+
+/// The value the running fabd reads for `key` once nothing sets it, for the keys whose live readers fall back to what this
+/// fabd started with: taken from `FabConfig::default()` or the reader's own constant, so a key put back to its default is
+/// that at once (crate::server put_back). None: a reader of the key takes null as unset, or only a start reads it.
+pub(crate) fn built_in(key: &str) -> Option<Value> {
+    use crate::{compiler_use as cu, engine as e, gate_calm as gc, grant_release as gr, node_runner as nr};
+    let d = FabConfig::default();
+    let (g, c, h, b, m) = (&d.grant_policy, &d.gate_calm, &d.placement_health, &d.book_policy, &d.memory_policy);
+    Some(match key {
+        e::OVERCOMMIT_MAX => json!(d.admit_overcommit_max), e::IDLE_FLOOR_PCT => json!(d.admit_idle_floor_pct),
+        e::FLOOR_READS_MEASURED => json!(d.floor_reads_measured_speed),
+        "placement.admit_by_measured" => json!(d.admit_by_measured), "placement.gate_min_cores" => json!(d.gate_min_cores),
+        "placement.pack_first" => json!(d.pack_first), "placement.pack_sleepable_last" => json!(d.pack_sleepable_last),
+        "placement.rank_by_finish_all" => json!(d.rank_by_finish_all), "placement.rank_tie_margin" => json!(d.rank_tie_margin),
+        "placement.finish_wait_max_s" => json!(d.finish_wait_max_s), "placement.finish_runs_min" => json!(d.finish_runs_min),
+        "placement.admit_io_pressure_max_pct" => json!(d.admit_io_pressure_max_pct),
+        "placement.learned_claim_runs" => json!(b.learned_claim_runs), "placement.job_tmp_min_mb" => json!(d.job_tmp_min_mb),
+        "placement.learned_memory" => json!(b.learned_memory), "placement.memory_family_prior" => json!(b.memory_family_prior),
+        "placement.scratch_family_prior" => json!(b.scratch_family_prior), cu::BASH_COLD_KINDS => json!(b.scratch_bash_cold_prior_kinds),
+        cu::MEMORY_OWN_RUNS => json!(b.memory_own_sampled_runs), cu::MEMORY_OWN_HEADROOM => json!(b.memory_own_headroom_pct),
+        "placement.memory_claims" => json!(m.memory_claims), "placement.memory_claims_used" => json!(m.memory_claims_used),
+        "placement.learned_scratch" => json!(d.disk_policy.learned_scratch), "placement.disk_claims" => json!(d.disk_policy.disk_claims),
+        "placement.disk_claims_written" => json!(d.disk_policy.disk_claims_written),
+        nr::CACHE_CREDIT_PRESSURE => json!(nr::DEFAULT_CACHE_CREDIT_PRESSURE_MAX_PCT), crate::node_gc::GC_CACHE_HOLD => json!([]),
+        "node.pin_patience_s" => json!(d.pin_patience_ms() / 1000), "client.lost_grace_s" => json!(d.client_lost_grace_s),
+        "artifact.error_exit" => json!(crate::DEFAULT_ARTIFACT_ERROR_EXIT), "job.disk_full_requeue" => json!(d.disk_full_requeue),
+        "job.sandbox" => json!(d.job_sandbox), "job.sandbox_network" => json!(d.job_sandbox_network),
+        "job.silence_s" => json!(d.job_silence_s), "job.silence_busy_cpu_s" => json!(d.job_silence_busy_cpu_s),
+        "job.silence_declared_max_s" => json!(d.job_silence_declared_max_s), "job.silent_snapshot_bytes" => json!(d.job_silent_snapshot_bytes),
+        "disk.work_path" => json!(d.disk_work_path), "disk.work_warn_pct" => json!(d.disk_work_warn_pct), "disk.work_refuse_pct" => json!(d.disk_work_refuse_pct),
+        "read.waits_window_s" => json!(d.read_waits_window_s), "read.waits_window_max_s" => json!(d.read_waits_window_max_s),
+        "placement.gate_keeps_width" => json!(g.gate_keeps_width), "job.grant_release_reserve" => json!(g.grant_release_reserve),
+        "job.busy_window_s" => json!(g.busy_window_s), "job.busy_window_fab_s" => json!(g.busy_window_fab_s),
+        "job.grant_release_interval_s" => json!(g.grant_release_interval_s), "job.grant_release_margin" => json!(g.grant_release_margin),
+        "job.grant_release_floor_cores" => json!(g.grant_release_floor_cores), "job.grant_release_grow_share" => json!(g.grant_release_grow_share),
+        gr::POLICY_KEY_GRANT_RELEASE_GROW_MIN_FACTOR => json!(g.grant_release_grow_min_factor),
+        "placement.learned_claim_fresh_s" => json!(g.learned_claim_fresh_s),
+        gr::POLICY_KEY_HUB_PORT_PLACE_WAIT_S | gr::DOOR_SETTING_HUB_PORT_PLACE_WAIT_S => json!(g.hub_port_place_wait_s),
+        "placement.p0_is_gate_class" => json!(c.p0_is_gate_class), gc::RUNQ_KEY => json!(c.gate_max_runq_per_core),
+        "placement.timing_patience_s" => json!(c.timing_patience_s), "placement.gate_io_pressure_max_pct" => json!(c.gate_io_pressure_max_pct),
+        gc::CALM_HOLD_KEY => json!(c.gate_calm_hold), gc::RECLAIM_LENT_KEY => json!(c.gate_reclaim_lent), gc::RECLAIM_MAX_KEY => json!(c.gate_reclaim_max_cores),
+        "placement_health.enabled" => json!(h.enabled), "placement_health.interval_s" => json!(h.interval_s),
+        "placement_health.cure_enabled" => json!(h.cure_enabled), "placement_health.idle_fast_max_load_pct" => json!(h.idle_fast_max_load_pct),
+        "placement_health.threads_over_pct" => json!(h.threads_over_pct), "placement_health.runaway_p90_mult" => json!(h.runaway_p90_mult),
+        "placement_health.runaway_min_s" => json!(h.runaway_min_s), "placement_health.runaway_min_samples" => json!(h.runaway_min_samples),
+        "placement_health.duplicate_enabled" => json!(h.duplicate_enabled), "placement_health.stuck_enabled" => json!(h.stuck_enabled),
+        "placement_health.hold_without_work_enabled" => json!(h.hold_without_work_enabled),
+        "placement_health.hold_without_work_grace_s" => json!(h.hold_without_work_grace_s),
+        "placement_health.hold_without_work_warn_s" => json!(h.hold_without_work_warn_s),
+        "booking.ci_backlog_yield_enabled" => json!(h.ci_backlog_yield_enabled), "booking.ci_backlog_yield_s" => json!(h.ci_backlog_yield_s),
+        "booking.ci_backlog_check_s" => json!(h.ci_backlog_check_s), "booking.cards_hold_cpu" => json!(h.cards_hold_cpu),
+        "booking.ci_backlog_new" => json!(h.ci_backlog_new), "booking.ci_backlog_keep" => json!(h.ci_backlog_keep),
+        _ => return None,
+    })
 }
 
 /// One value of the fab settings file laid over the policy file's (crate::site_settings::at_start).
@@ -1987,8 +2045,34 @@ fn cmd_serve(
     };
     svc.stop_gateway();
     let _ = std::io::stdout().flush();
+    end_the_rest(svc);
     joined.map_err(|e| format!("fabd: serve: {e}"))?;
     bridge_joined.map_err(|e| format!("fabd: bridge serve: {e}"))
+}
+
+/// The last of a stop: the service closed (its attempt workers joined), then what no worker waits for any more is ended: a probe, a source push or a node's clean-up still in its ssh or git, and the shared ssh masters that did not leave by themselves.
+fn end_the_rest(svc: Arc<FabService>) {
+    let (store, data_dir) = (svc.store(), svc.config().data_dir.clone());
+    // A thread that still holds the service keeps it open: it is not closed here, nor by that thread under the lock below.
+    if let Err(held) = Arc::try_unwrap(svc).map(drop) { std::mem::forget(held); }
+    // From here on nothing is written, so no call ended below is recorded as its job's or its node's failure.
+    let until = Instant::now() + fleetd_infra::proc::EXIT_TAIL;
+    let closed = loop {
+        match store.try_lock() {
+            Ok(guard) => break Some(guard),
+            Err(std::sync::TryLockError::Poisoned(p)) => break Some(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) if Instant::now() < until => std::thread::sleep(BIND_POLL),
+            Err(std::sync::TryLockError::WouldBlock) => break None,
+        }
+    };
+    let Some(closed) = closed else {
+        eprintln!("fabd: stop: a thread holds the store; what it started is left to the service manager");
+        return;
+    };
+    std::mem::forget(closed);
+    let ended = fleetd_infra::proc::end_left_children("fabd", &[]);
+    let masters = crate::node_runner::end_ssh_masters(&data_dir);
+    if !ended.is_empty() || masters > 0 { eprintln!("fabd: stop: ended {} calls still running and {masters} shared ssh masters; exiting", ended.len()); }
 }
 
 pub(crate) fn default_executor_is_local(cfg: &FabConfig) -> bool {

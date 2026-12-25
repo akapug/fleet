@@ -882,8 +882,9 @@ pub fn judge_echo_metrics(
         said.push(format!("pane: {unanswered} of {trips} keys had no answer inside timeout"));
     }
     if let Some(p99) = shape.get("p99_ms").and_then(Value::as_f64) {
+        // One run over the bar is slow; whether it stands, the runs beside it say (stack_pass/stall.rs). Over the tail it fails.
         if p99 > ECHO_P99_BAR_MS {
-            fail = true;
+            fail |= p99 > ECHO_TAIL_MS;
             said.push(format!("pane: echo p99 {p99:.2} ms over {ECHO_P99_BAR_MS}"));
         }
     }

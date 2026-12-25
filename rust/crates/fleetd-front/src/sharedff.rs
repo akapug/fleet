@@ -38,11 +38,12 @@ owns; look that nothing else is writing the checkout. \
 refs/preserve/ and resets the tracked tree to HEAD; with --repo, only a shared checkout the registry holds. \
 --restore also drops a left-over MERGE_HEAD, CHERRY_PICK_HEAD or REVERT_HEAD when the index and every tracked file are \
 HEAD's and no git is at work here, and records what it dropped in <gitdir>/fleet-shared-ff.RESTORE.json, taking that \
-record away once the restore ends well; a rebase folder, \
-BISECT_LOG, index.lock or a tracked change stays the stop it is, and says what is not clean. Exit 0 current, fast-forwarded or would; 1 refused; 3 UNKNOWN; 2 usage.";
+record away once the restore ends well. Files in conflict are kept too, their marks included, and the merge, pick or revert that \
+left them ends. A rebase folder, BISECT_LOG, index.lock, or a left-over marker beside a tracked change with no conflict stays \
+the stop it is, and says what is not clean. Exit 0 current, fast-forwarded or would; 1 refused; 3 UNKNOWN; 2 usage.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Verdict { Current, Behind, Moved, Refused, Unknown }
+pub(crate) enum Verdict { Current, Behind, Moved, Off, Refused, Unknown }
 
 impl Verdict {
     fn as_str(self) -> &'static str {
@@ -50,12 +51,13 @@ impl Verdict {
             Self::Current => "current",
             Self::Behind => "behind",
             Self::Moved => "fast-forwarded",
+            Self::Off => "off",
             Self::Refused => "refused",
             Self::Unknown => "unknown",
         }
     }
     fn exit_code(self) -> i32 {
-        match self { Self::Current | Self::Behind | Self::Moved => 0, Self::Refused => 1, Self::Unknown => 3 }
+        match self { Self::Current | Self::Behind | Self::Moved | Self::Off => 0, Self::Refused => 1, Self::Unknown => 3 }
     }
 }
 
@@ -158,6 +160,11 @@ thread_local! {
 }
 
 fn run_git_raw(root: &str, args: &[&str], timeout_s: u64) -> Result<GitRes, String> {
+    run_git_with(root, args, timeout_s, None)
+}
+
+/// `index`: the index file this one git reads and writes in place of the checkout's own.
+fn run_git_with(root: &str, args: &[&str], timeout_s: u64, index: Option<&Path>) -> Result<GitRes, String> {
     #[cfg(test)]
     SHAREDFF_GIT_CALLS.with(|c| c.set(c.get() + 1));
     let mut cmd = Command::new("git");
@@ -168,6 +175,7 @@ fn run_git_raw(root: &str, args: &[&str], timeout_s: u64) -> Result<GitRes, Stri
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0");
     for key in SCRUB { cmd.env_remove(key); }
+    if let Some(index) = index { cmd.env("GIT_INDEX_FILE", index); }
     cmd.env("GIT_CONFIG_NOSYSTEM", "1")
         .env_remove("GIT_CONFIG").env_remove("GIT_CONFIG_COUNT").env_remove("GIT_CONFIG_PARAMETERS");
     // Only the two network operations may need the user's configured transport helper.
@@ -200,6 +208,15 @@ fn resolve_checkout(settings: &SharedFfSettings, release_root: Option<&Path>) ->
     let doc: Value = fleetd_infra::json::decode(&bytes).ok()?;
     let home = doc.get("home_repo")?.as_str()?;
     Path::new(home).is_absolute().then(|| home.to_owned())
+}
+
+/// Whether this install names no shared checkout at all: the settings read and name none, and this release's manifest, where
+/// it runs from one, reads and names no home_repo. One that is named and gone, or a file that does not read, is a fault.
+fn none_named(global: &Path, settings: &SharedFfSettings, release_root: Option<&Path>) -> bool {
+    if read_settings_doc(global).is_err() || !settings.checkout.trim().is_empty() { return false; }
+    let Some(release) = release_root else { return true };
+    let manifest = read_no_follow(&release.join("artifact-manifest.json"), FILE_READ_MAX, false).ok().and_then(|(bytes, _)| fleetd_infra::json::decode::<Value>(&bytes).ok());
+    manifest.is_some_and(|doc| doc.is_object() && doc.get("home_repo").is_none_or(|home| home.is_null() || home == ""))
 }
 
 fn identity(root: &str) -> Result<String, String> {
@@ -430,6 +447,53 @@ fn check_restore_grant(global: &Path, caller: Option<&str>) -> Option<String> {
     None
 }
 
+/// The checkout's files in conflict and what each side of them was (`git ls-files -u`), none in conflict: empty.
+fn conflicts(root: &str) -> Result<(Vec<String>, String), String> {
+    let res = run_git_raw(root, &["ls-files", "-u", "-z"], LOCAL_TIMEOUT_S)?;
+    if res.rc != 0 || res.timed_out || res.truncated { return Err(format!("the files in conflict could not be read ({})", first_line(&String::from_utf8_lossy(&res.stderr)))); }
+    let said = String::from_utf8(res.stdout).map_err(|_| "a file in conflict has a name that is no UTF-8".to_owned())?;
+    let mut paths: Vec<String> = said.split('\0').filter_map(|row| row.split_once('\t')).map(|(_, path)| path.to_owned()).collect();
+    paths.dedup();
+    Ok((paths, said.replace('\0', "\n")))
+}
+
+/// A commit that holds every tracked file as it lies, conflict marks included, and in its message what each side of a file
+/// in conflict was; empty where nothing differs from HEAD. `git stash create` refuses an index with files in conflict, so
+/// those are added to a copy of the index: the checkout itself is only read.
+fn kept_as_it_lies(root: &str, gitdir: &str, paths: &[String], sides: &str, standing: &[&str]) -> Result<String, String> {
+    let title = "shared-ff restore: tracked changes before reset --hard HEAD";
+    let read = |why: &str| format!("the tracked changes could not be read ({why})");
+    if paths.is_empty() {
+        let (rc, kept) = git(root, &["stash", "create", title], None);
+        return if rc == 0 { Ok(kept.trim().to_owned()) } else { Err(read(first_line(&kept))) };
+    }
+    let copy = Path::new(gitdir).join(format!("fleet-shared-ff.index.{}", std::process::id()));
+    let run = |args: &[&str]| -> Result<String, String> {
+        let res = run_git_with(root, args, LOCAL_TIMEOUT_S, Some(&copy)).map_err(|e| read(&e))?;
+        let err = String::from_utf8_lossy(&res.stderr).into_owned();
+        if res.rc != 0 || res.timed_out { return Err(read(first_line(&err))); }
+        Ok(String::from_utf8_lossy(&res.stdout).trim().to_owned())
+    };
+    let keep = || {
+        fs::copy(Path::new(gitdir).join("index"), &copy).map_err(|e| read(&e.to_string()))?;
+        for some in paths.chunks(200) {
+            let mut args = vec!["--literal-pathspecs", "add", "-A", "--sparse", "--"];
+            args.extend(some.iter().map(String::as_str));
+            run(&args)?;
+        }
+        // One argument holds 128 KB: of more than that the message keeps the first files.
+        let cut = sides.char_indices().map(|(i, _)| i).take_while(|i| *i < 100_000).last().unwrap_or(0);
+        let sides = if sides.len() > 100_000 { &sides[..cut] } else { sides };
+        let open = if standing.is_empty() { String::new() } else { format!("\n\nleft open: {}", standing.join(", ")) };
+        let kept = run(&["stash", "create", &format!("{title}{open}\n\nin conflict (git ls-files -u):\n{sides}")])?;
+        if kept.is_empty() { return Err(read("git kept nothing of the files in conflict")); }
+        Ok(kept)
+    };
+    let kept = keep();
+    let _ = fs::remove_file(&copy);
+    kept
+}
+
 fn do_restore(root: &str, gitdir: &str, branch: &str, cur: &str, detached: bool, grant: &dyn Fn() -> Option<String>) -> Result<String, String> {
     let Some(real) = realpath_checked(root) else {
         return Err(format!("{root} cannot be resolved to a physical path"));
@@ -441,12 +505,20 @@ fn do_restore(root: &str, gitdir: &str, branch: &str, cur: &str, detached: bool,
     if let Some(why) = grant() { return Err(why); }
     // One step of this path is the door out of a left-over operation state: the markers the step drops are gone before
     // the rest is read, so what it reads is the checkout it is about to restore.
-    let (dropped, rec) = drop_left_over_markers(root, gitdir, grant)?;
-    let held = in_flight(gitdir, true);
-    if !held.is_empty() { return Err(format!("a git operation is in flight in {root} ({})", held.join(", "))); }
-    let (rc, kept) = git(root, &["stash", "create", "shared-ff restore: tracked changes before reset --hard HEAD"], None);
-    if rc != 0 { return Err(format!("the tracked changes could not be read ({})", first_line(&kept))); }
-    let kept = kept.trim();
+    let (paths, sides) = conflicts(root)?;
+    let mut standing = in_flight(gitdir, true);
+    let (dropped, rec) = if !paths.is_empty() && standing.iter().all(|m| DROPPABLE.contains(m)) {
+        // A pick, merge or revert that stopped in conflict: what lies there is kept first, and the reset ends it.
+        if let Some(why) = git_process_at_work(Path::new(gitdir), Path::new("/proc")) { return Err(format!("a git may still be writing this checkout: {why}")); }
+        (Vec::new(), PathBuf::new())
+    } else {
+        let dropped = drop_left_over_markers(root, gitdir, grant)?;
+        standing = in_flight(gitdir, true);
+        if !standing.is_empty() { return Err(format!("a git operation is in flight in {root} ({})", standing.join(", "))); }
+        dropped
+    };
+    let kept = kept_as_it_lies(root, gitdir, &paths, &sides, &standing)?;
+    let kept = kept.as_str();
     let note = if !kept.is_empty() {
         let pref = format!("{PRESERVE_REF_PREFIX}{}", now_epoch_f64() as u64);
         let (rc, out) = git(root, &["update-ref", &pref, kept], None);
@@ -729,6 +801,9 @@ impl SharedFfPass {
         let _held = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let s = load_settings(&self.global);
         let configured = resolve_checkout(&s, self.release_root.as_deref());
+        if repo.is_none() && configured.is_none() && restore.is_none() && !unlock && none_named(&self.global, &s, self.release_root.as_deref()) {
+            return (Verdict::Off, "no shared checkout is set up (shared_ff.checkout names none)".into());
+        }
         let root = match repo.or(configured.as_deref()) {
             Some(r) => match trusted_checkout(&self.global, r, configured.as_deref()) {
                 // Do not canonicalize away the physical-path check in do_restore.
@@ -978,6 +1053,27 @@ mod hardening_tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    // danger: false-green: a checkout that is gone, or a file that does not read, is told as "never set up".
+    #[test]
+    fn only_an_install_that_names_no_checkout_is_off() {
+        let global = temp_dir("none-named");
+        let release = global.join("release");
+        fs::create_dir_all(&release).unwrap();
+        let run = || SharedFfPass::new(global.clone(), Some(release.clone())).run(true, false, None, None).0;
+        let manifest = |text: &str| fs::write(release.join("artifact-manifest.json"), text).unwrap();
+        assert!(matches!(run(), Verdict::Refused), "no manifest reads");
+        manifest(r#"{"schema": 1}"#);
+        assert!(matches!(run(), Verdict::Off));
+        manifest(&serde_json::json!({"home_repo": global.join("gone")}).to_string());
+        assert!(matches!(run(), Verdict::Refused), "the release's checkout is gone");
+        manifest(r#"{"schema": 1}"#);
+        fs::write(global.join("settings.json"), serde_json::json!({"shared_ff.checkout": global.join("gone")}).to_string()).unwrap();
+        assert!(matches!(run(), Verdict::Refused), "the named checkout is gone");
+        fs::write(global.join("settings.json"), "not json").unwrap();
+        assert!(matches!(run(), Verdict::Refused), "what the settings name is not known");
+        let _ = fs::remove_dir_all(&global);
     }
 
     #[test]

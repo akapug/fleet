@@ -23,7 +23,7 @@
 //! the readings `fleet seat status` prints as `[behind: runs X, installed Y]`.
 
 use crate::bodies::{num, on, read_record, text, words, write_record, Emitted, Pass, Seams, Worker};
-use crate::health_read::SeatPassCache;
+use crate::relaunchwatch::LivePass;
 use crate::{relaunchqueue, SeatsDuty};
 use fleetd_bones::clock::Mount;
 use fleetd_bones::Bones;
@@ -34,6 +34,8 @@ use std::sync::Arc;
 
 /// The record this pass keeps under `<fleet global>/.state/`.
 pub const RECORD: &str = "seat-harness.json";
+/// The `fleet q` projection reading this pass's record and queued relaunches.
+pub const PROJECTION: &str = crate::relaunchwatch::HARNESS_PROJECTION;
 pub const TICK: &str = "timer:kernel:tick:seat-harness";
 /// The event every ask, refusal and reading is filed as.
 pub const EVENT: &str = "seat.stale_binary";
@@ -45,6 +47,13 @@ const ASKS: &str = "stale binary: ";
 /// Whether the words of a relaunch are this rule's ask: its reason, naming its switch.
 pub(crate) fn asked(args: &[String]) -> bool {
     args.windows(2).any(|w| w[0] == "--why" && w[1].starts_with(ASKS) && w[1].contains(ENABLED_KEY))
+}
+/// When this rule first asked the process of `pids` that `seat` runs, from the pass's record; None when it never did.
+pub(crate) fn asked_since(global: &Path, seat: &str, pids: &[i64]) -> Option<f64> {
+    let doc = read_record(&global.join(".state").join(RECORD)).ok().flatten()?;
+    let ask = doc.get("seats")?.get(seat)?;
+    ask.get("pid").and_then(Value::as_i64).filter(|pid| pids.contains(pid))?;
+    ask.get("since").or_else(|| ask.get("at")).and_then(Value::as_f64)
 }
 /// The per-family allow list: only a family it names is judged and asked.
 pub const FAMILIES_KEY: &str = "seats.stale_binary_families";
@@ -565,16 +574,19 @@ impl<R: Readers> Watch<R> {
                 return with_why(format!("{}; {stuck}: not asked again, alarmed ({said})", reading.why));
             }
         }
+        // How long this process has been asked to move, over every ask and release of it: a queue dropped for a rest and
+        // asked again keeps its age ([`asked_since`]).
+        let since = st.asked.get(seat)
+            .filter(|a| a.get("pid").and_then(Value::as_i64) == Some(pid) && a.get("starttime").and_then(Value::as_u64) == identity)
+            .and_then(|a| a.get("since").or_else(|| a.get("at"))).and_then(Value::as_f64).unwrap_or(now);
         let said = format!("{ASKS}{}. It is asked to relaunch at its idle ({ENABLED_KEY})", reading.why);
-        let pid_word = pid.to_string();
-        let args: Vec<String> = ["--expect-pid", pid_word.as_str(), "--why", said.as_str()].iter().map(|s| (*s).to_owned()).collect();
-        let (rc, line) = self.seams.relaunch(seat, &args);
+        let (rc, line) = crate::relaunchwatch::ask_relaunch(&self.seams, seat, pid, false, &said);
         let accepted = rc.is_none_or(|rc| rc == 0);
         out.push((EVENT.to_owned(), format!("{seat}@{pid}"),
                   json!({"seat": seat, "action": if accepted { "relaunch" } else { "refused" }, "pid": pid,
                          "running": running.clone(), "installed": installed.clone(), "exe": exe.clone(), "rc": rc, "said": line,
                          "asks": asks + 1})));
-        st.asked.insert(seat.to_owned(), json!({"pid": pid, "starttime": identity, "at": now, "rc": rc,
+        st.asked.insert(seat.to_owned(), json!({"pid": pid, "starttime": identity, "at": now, "since": since, "rc": rc,
                                                 "running": running, "target": installed, "asks": asks + 1}));
         with_why(format!("{}; relaunch {}: {line}", reading.why, if accepted { "asked" } else { "refused" }))
     }
@@ -614,8 +626,6 @@ fn readings_same(a: &Map<String, Value>, b: &Map<String, Value>) -> bool {
     })
 }
 
-type HarnessCandidate = (String, Arc<Map<String, Value>>, String);
-
 impl<R: Readers> Pass for Watch<R> {
     fn tick(&mut self, now: f64) -> Vec<Emitted> {
         let s = self.seams.setting.clone();
@@ -635,49 +645,32 @@ impl<R: Readers> Pass for Watch<R> {
         let initial_asked = asked.clone();
         let initial_readings = readings.clone();
         let mut st = PassState { asks_on: on(&s, ENABLED_KEY), asked, readings, retry_s: num(&s, RETRY_KEY, 3600.0), max_asks: num(&s, MAX_ASKS_KEY, 2.0).max(1.0) as u64 };
-        let register = self.duty.seat_register();
-        let names = match register.names() {
-            Ok(n) => n,
-            Err(e) => {
-                self.why = Some(format!("the seat register did not read: {e}"));
-                return Vec::new();
-            }
+        let Some(scan) = crate::relaunchwatch::scan_seats(
+            &self.duty,
+            &mut self.why,
+            |register, seat| self.readers.seat_record(register, seat),
+            |seat, record| {
+                let family = self.readers.family(&record)?;
+                allow.contains(&family).then_some((seat, record, family))
+            },
+        ) else {
+            return Vec::new();
         };
-        let state_root = register
-            .records_dir()
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| self.duty.fleet_global().to_path_buf());
-        let mut active_seats: BTreeSet<String> = BTreeSet::new();
-        let mut vendored: BTreeSet<String> = BTreeSet::new();
-        let mut candidates: Vec<HarnessCandidate> = Vec::new();
-        for seat in names {
-            active_seats.insert(seat.clone());
-            // One unreadable record is no reason to skip the others.
-            let Ok(Some(record)) = self.readers.seat_record(&register, &seat) else { continue };
-            vendored.extend(crate::census::vendor_names(&record));
-            if record.get("error").is_some_and(|v| !v.is_null()) {
-                continue;
-            }
-            let Some(family) = self.readers.family(&record) else { continue };
-            if !allow.contains(&family) {
-                continue;
-            }
-            candidates.push((seat, record, family));
-        }
-
-        self.readers.set_pass_context(vendored, state_root);
+        self.readers.set_pass_context(scan.vendored, scan.state_root);
         let (mut out, mut seen) = (Vec::new(), Map::new());
         let mut memo = JudgeMemo::default();
         let _pass = self.readers.enter_pass();
-        for (seat, record, family) in candidates {
+        // A name the register no longer lists (renamed away, or removed) is no seat: its old ask and reading go.
+        st.asked.retain(|seat, _| scan.active_seats.contains(seat));
+        st.readings.retain(|seat, _| scan.active_seats.contains(seat));
+        for (seat, record, family) in scan.candidates {
             let mut got = self.one(&seat, &record, &family, now, &mut st, &mut memo, &mut out);
             got["family"] = json!(family);
             st.readings.insert(seat.clone(), got.clone());
             seen.insert(seat, got);
         }
         drop(_pass);
-        self.readers.finish_pass(&active_seats);
+        self.readers.finish_pass(&scan.active_seats);
 
         let unchanged = st.asked == initial_asked && readings_same(&st.readings, &initial_readings);
         let empty = st.asked.is_empty() && st.readings.is_empty();
@@ -697,59 +690,29 @@ impl<R: Readers> Pass for Watch<R> {
 }
 
 pub struct Live {
-    pub duty: Arc<SeatsDuty>,
+    pass: LivePass,
     pub home: PathBuf,
-    census: crate::bodies::PassCensus,
-    cache: SeatPassCache,
 }
 
 impl Live {
     pub fn new(duty: Arc<SeatsDuty>, home: PathBuf) -> Self {
-        Self { duty, home, census: Default::default(), cache: SeatPassCache::default() }
+        Self { pass: LivePass::new(duty), home }
     }
 }
 
 impl Readers for Live {
-    fn enter_pass(&self) -> Option<crate::bodies::PassGuard<'_>> {
-        self.cache.clear_census();
-        Some(self.census.enter())
-    }
-
-    fn seat_record(&self, register: &crate::record::Register, seat: &str) -> Result<Option<Arc<Map<String, Value>>>, crate::Error> {
-        self.cache.seat_record(register, seat)
-    }
-
-    fn family(&self, record: &Map<String, Value>) -> Option<String> {
-        crate::recipe::program_row(record).map(|f| f.name.to_owned())
-    }
-
-    fn mains(&self, seat: &str) -> Vec<i64> {
-        let Ok(Some(record)) = self.duty.seat_register().get(seat) else { return Vec::new() };
-        crate::lifecycle::own_window(&record, &self.census.seat_process_rows(&self.duty, seat)).unwrap_or_default()
-    }
-
-    fn mains_for(&self, seat: &str, record: &Map<String, Value>) -> Vec<i64> {
-        self.cache.mains_over(&self.duty, &self.census, seat, record)
-    }
-
-    fn set_pass_context(&self, vendored: BTreeSet<String>, state_root: PathBuf) {
-        self.cache.set_pass_context(vendored, state_root);
-    }
-
-    fn read_state_record(&self, path: &Path) -> Result<Option<Value>, String> {
-        self.cache.state_record(RECORD, path)
-    }
-
-    fn finish_pass(&self, active_seats: &BTreeSet<String>) {
-        self.cache.finish_pass(active_seats);
-    }
+    fn enter_pass(&self) -> Option<crate::bodies::PassGuard<'_>> { self.pass.enter_pass() }
+    fn seat_record(&self, register: &crate::record::Register, seat: &str) -> Result<Option<Arc<Map<String, Value>>>, crate::Error> { self.pass.seat_record(register, seat) }
+    fn family(&self, record: &Map<String, Value>) -> Option<String> { LivePass::family(record) }
+    fn mains(&self, seat: &str) -> Vec<i64> { self.pass.mains(seat) }
+    fn mains_for(&self, seat: &str, record: &Map<String, Value>) -> Vec<i64> { self.pass.mains_for(seat, record) }
+    fn set_pass_context(&self, vendored: BTreeSet<String>, state_root: PathBuf) { self.pass.set_pass_context(vendored, state_root); }
+    fn read_state_record(&self, path: &Path) -> Result<Option<Value>, String> { self.pass.read_state_record(RECORD, path) }
+    fn finish_pass(&self, active_seats: &BTreeSet<String>) { self.pass.finish_pass(active_seats); }
+    fn starttime(&self, pid: i64) -> Option<u64> { self.pass.starttime(pid) }
 
     fn exe(&self, pid: i64) -> Option<String> {
-        std::fs::read_link(self.duty.proc_dir().join(pid.to_string()).join("exe")).ok().map(|p| p.to_string_lossy().into_owned())
-    }
-
-    fn starttime(&self, pid: i64) -> Option<u64> {
-        self.cache.with_census(&self.duty, &self.census, |c| c.rows.iter().find(|r| i64::from(r.pid) == pid).map(|r| r.starttime))
+        std::fs::read_link(self.pass.duty.proc_dir().join(pid.to_string()).join("exe")).ok().map(|p| p.to_string_lossy().into_owned())
     }
 
     fn home(&self) -> PathBuf {
@@ -792,9 +755,12 @@ pub fn mount_of<R: Readers + 'static>(watch: Watch<R>) -> Mount {
     }
 }
 
-/// Mount the stale-binary bound beside duty 2's other seat passes.
+/// Mount the stale-binary bound and its `fleet q seat-harness` projection beside duty 2's other seat passes.
 pub fn mount(bones: &Bones, duty: Arc<SeatsDuty>, seams: Seams) -> Result<(), String> {
     let home = std::env::var("HOME").ok().filter(|h| !h.is_empty()).map_or_else(|| PathBuf::from("/root"), PathBuf::from);
+    let global = duty.fleet_global().to_path_buf();
+    let records_dir = duty.seat_register().records_dir().to_path_buf();
     let readers = Live::new(Arc::clone(&duty), home);
-    bones.mount(TICK, mount_of(Watch { duty, seams, readers, why: None, last: Map::new() }))
+    bones.mount(TICK, mount_of(Watch { duty, seams, readers, why: None, last: Map::new() }))?;
+    crate::relaunchwatch::mount_harness_projection(bones, global, records_dir)
 }

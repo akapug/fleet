@@ -1,12 +1,3 @@
-//!   tail `said-done`       `<global>/.state/said-done.jsonl`, read past its byte cursor via `Input::Ledger`,
-//!   folded into a shared `SaidDoneState` through `apply_saiddone_line` over
-//!   `saiddone.window_days`, emitting `promise.said`, `promise.started`, and `promise.due`
-//!   at each row's own instant. An unmoved file reads no byte (`Outcome::Unchanged`).
-//!   sub `said-done-due`    subscribes to `promise.due`, delivers ONE keyed DM (`said-done/<id>`) per fresh
-//!   unstarted due promise using `saiddone_due_text` clipped to `saiddone.sentence_chars`.
-//!   Stays silent when `saiddone.enabled` is false, `saiddone.remind_after_turns` is 0,
-//!   the due row is older than `saiddone.remind_fresh_s`, the promise was already started,
-//!   its explicit `due_at` has not yet arrived, or it was already reminded.
 
 use super::{secs, values, Tell};
 use fleetd_bones::clock::{hold, Body, Ctx, Input, Mount, Outcome};
@@ -185,17 +176,18 @@ fn deliver_due(
             reminded.insert(id.clone());
             continue;
         }
-        let mut anchor = at;
-        if let Some(due_at) = py_float(row.get("due_at")).filter(|t| t.is_finite()) {
-            if due_at > now {
-                let wait = (due_at - now).max(1.0);
-                next_wait = Some(next_wait.map_or(wait, |cur| cur.min(wait)));
-                continue;
-            }
-            // Its due moment has arrived: the age the freshness bound reads is from there, so the row a morning wrote
-            // for tonight is still fresh when tonight comes.
-            anchor = anchor.max(due_at);
+        let Some(due_at) = py_float(row.get("due_at")).filter(|t| t.is_finite()) else {
+            reminded.insert(id.clone());
+            continue;
+        };
+        if due_at > now {
+            let wait = (due_at - now).max(1.0);
+            next_wait = Some(next_wait.map_or(wait, |cur| cur.min(wait)));
+            continue;
         }
+        // Its due moment has arrived: the age the freshness bound reads is from there, so the row a morning wrote
+        // for tonight is still fresh when tonight comes.
+        let anchor = at.max(due_at);
         if now - anchor > knobs.remind_fresh_s {
             reminded.insert(id.clone());
             continue;
@@ -316,6 +308,7 @@ mod tests {
             "id": "p1",
             "seat": "seat-a",
             "at": NOW - 10.0,
+            "due_at": NOW - 5.0,
             "sentence": long,
             "turns": 3
         })]);
@@ -340,10 +333,10 @@ mod tests {
     #[test]
     fn stale_started_disabled_and_below_bar_stay_silent() {
         let st = fold_lines(&[
-            json!({"kind": "due", "id": "stale", "seat": "s1", "at": NOW - 25_000.0, "sentence": "I'll ship by noon.", "turns": 3}),
-            json!({"kind": "due", "id": "done", "seat": "s2", "at": NOW - 10.0, "sentence": "I'll ship by 1pm.", "turns": 3}),
+            json!({"kind": "due", "id": "stale", "seat": "s1", "at": NOW - 25_000.0, "due_at": NOW - 25_000.0, "sentence": "I'll ship by noon.", "turns": 3}),
+            json!({"kind": "due", "id": "done", "seat": "s2", "at": NOW - 10.0, "due_at": NOW - 5.0, "sentence": "I'll ship by 1pm.", "turns": 3}),
             json!({"kind": "started", "id": "done", "seat": "s2", "at": NOW - 5.0, "turn": 5, "turns_later": 2}),
-            json!({"kind": "due", "id": "early", "seat": "s3", "at": NOW - 10.0, "sentence": "I'll ship by 2pm.", "turns": 2}),
+            json!({"kind": "due", "id": "early", "seat": "s3", "at": NOW - 10.0, "due_at": NOW - 5.0, "sentence": "I'll ship by 2pm.", "turns": 2}),
         ]);
         let (tell, sent) = fake_tell();
         let mut reminded = Reminded::new();
@@ -355,7 +348,7 @@ mod tests {
 
         // Also check switches: saiddone.enabled=false and remind_after_turns=0.
         let fresh = fold_lines(&[
-            json!({"kind": "due", "id": "ok", "seat": "s4", "at": NOW - 5.0, "sentence": "I'll ship by 4pm.", "turns": 3}),
+            json!({"kind": "due", "id": "ok", "seat": "s4", "at": NOW - 5.0, "due_at": NOW - 2.0, "sentence": "I'll ship by 4pm.", "turns": 3}),
         ]);
         let mut off = default_knobs();
         off.enabled = false;
@@ -398,6 +391,7 @@ mod tests {
             "id": "r1",
             "seat": "s1",
             "at": NOW - 5.0,
+            "due_at": NOW - 2.0,
             "sentence": "I'll retry at 5pm.",
             "turns": 3
         })]);
@@ -422,5 +416,33 @@ mod tests {
         let (out, _) = deliver_due(&st, &default_knobs(), NOW, &reused_tell, &mut reminded2);
         assert_eq!(out, Outcome::Unchanged);
         assert!(reminded2.contains("r1"));
+    }
+
+    /// danger: reached-people: without this guard, due rows lacking `due_at` page seats immediately on turn count.
+    #[test]
+    fn due_without_due_at_is_never_sent_and_timed_sends_once_at_due_at() {
+        let st = fold_lines(&[
+            json!({"kind": "due", "id": "5cbb630c9846", "seat": "seat-a", "at": NOW - 10.0,
+                   "sentence": "Both my lanes are busy, so I'll build it at the next free one.", "turns": 3}),
+            json!({"kind": "due", "id": "1e5a1870bf72", "seat": "seat-a", "at": NOW - 10.0, "due_at": NOW + 3600.0,
+                   "sentence": "I'll check the real pace at 6 PM and adjust it if one helper uses more than I expect.", "turns": 3}),
+        ]);
+        let (tell, sent) = fake_tell();
+        let mut reminded = Reminded::new();
+
+        let (out_before, wake) = deliver_due(&st, &default_knobs(), NOW, &tell, &mut reminded);
+        assert_eq!(out_before, Outcome::Unchanged);
+        assert_eq!(wake, Some(3600.0));
+        assert!(sent.lock().unwrap().is_empty());
+
+        let (out_at, wake2) = deliver_due(&st, &default_knobs(), NOW + 3600.0, &tell, &mut reminded);
+        assert_eq!(out_at, Outcome::Changed);
+        assert!(wake2.is_none());
+        let rows = sent.lock().unwrap().clone();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].2, "said-done/1e5a1870bf72");
+
+        assert_eq!(deliver_due(&st, &default_knobs(), NOW + 3605.0, &tell, &mut reminded).0, Outcome::Unchanged);
+        assert_eq!(sent.lock().unwrap().len(), 1);
     }
 }

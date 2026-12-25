@@ -560,6 +560,9 @@ pub const PASS_DOC: &str = "the vendor meter's pass: each credential's vendor me
                             Z.ai; antigravity off by owner policy), and the OpenCode Go walls it reads stated on the usage-stated \
                             ledger, on one worker thread off duty 5's clock";
 
+/// Whether an account of the Go plan is configured among `creds`.
+pub(crate) fn go_account(creds: &[Cred]) -> bool { creds.iter().any(|c| c.provider == GO) }
+
 /// A non-negative number setting, else its shipped default.
 fn seconds(s: &Settings, key: &str) -> f64 {
     s.number(key).filter(|v| v.is_finite() && *v >= 0.0).or_else(|| Settings::empty().number(key)).unwrap_or_default()
@@ -568,12 +571,14 @@ fn seconds(s: &Settings, key: &str) -> f64 {
 /// One pass at `now` over `opener`: the worker's whole job.
 fn tick_with(root: &Path, opener: &dyn Opener, golimits_opener: Option<&dyn Opener>, now: f64) -> Ticked {
     let s = Settings::load(root)?;
-    if !s.flag("vendorread.enabled") { return Ok(None); }
+    if s.meter_off("vendorread.enabled").is_some() { return Ok(None); }
     let creds = credentials(root, &s);
     let rec = read_once(&creds, now, opener, &s);
     write_record(root, &s, &rec)?;
     let walls = state_walls(root, &s, &rec, &creds, now);
-    if let Some(go_opener) = golimits_opener {
+    // The Go plan's model list is asked for only where an account of that plan is configured: the same credentials the
+    // plan's usage call reads.
+    if let Some(go_opener) = golimits_opener.filter(|_| go_account(&creds)) {
         let _ = crate::golimits::tick(root, &s, now, go_opener);
     }
     Ok(Some((rec, walls)))
@@ -643,7 +648,7 @@ impl Body for Pass {
                 Err(why) => Outcome::Failed(why),
             };
         }
-        if !s.flag("vendorread.enabled") { ctx.wake_in(poll); return Outcome::Unchanged; }
+        if s.meter_off("vendorread.enabled").is_some() { ctx.wake_in(poll); return Outcome::Unchanged; }
         match self.start(now) {
             Ok(()) => { ctx.wake_in(look); Outcome::Unchanged }
             Err(why) => { ctx.wake_in(poll); Outcome::Failed(why) }
@@ -654,6 +659,29 @@ impl Body for Pass {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // danger: secret: a new install calls an outside address nobody asked for
+    #[test]
+    fn the_go_model_list_is_asked_only_where_a_go_account_is_configured() {
+        let root = std::env::temp_dir().join(format!("g5-go-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&asked);
+        let vendor = |_: &Request<'_>| -> Result<(u16, Vec<u8>), String> { Err("URLError".into()) };
+        let list = move |req: &Request<'_>| -> Result<(u16, Vec<u8>), String> {
+            seen.lock().unwrap().push(req.url.to_owned());
+            Err("URLError".into())
+        };
+        tick_with(&root, &vendor, Some(&list), 1.0).unwrap();
+        assert!(asked.lock().unwrap().is_empty(), "{asked:?}");
+        let card = root.join("providers").join(GO);
+        std::fs::create_dir_all(&card).unwrap();
+        std::fs::write(card.join(PROVIDER_KEY), "made-up-key").unwrap();
+        tick_with(&root, &vendor, Some(&list), 2.0).unwrap();
+        assert_eq!(*asked.lock().unwrap(), [crate::golimits::GO_MODELS]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn curl_config_does_not_follow_redirects() {

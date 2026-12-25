@@ -382,7 +382,7 @@ fn asleep_candidate(states: &BTreeMap<String, String>, name: &str) -> bool {
 /// the same bar). A seat held or resting on purpose is not told of, and its time starts again when the hold ends; a
 /// turn clock that does not read proves nothing.
 fn no_turn_notes(store: &ChatStore, settings: &Settings, latch: &mut Map<String, Value>, now: f64, seams: &dyn crate::deafwake::Seams) -> usize {
-    use fleetd_seats::{state, wallstate::{wall_state, Records, WallState}};
+    use fleetd_seats::{state, walldoor::{wall_state, Records, WallState}};
     let bar = settings.number("beacons.pane_answer_s");
     let (mut told, mut states) = (0, BTreeMap::new());
     for (key, held) in latch.iter_mut() {
@@ -477,7 +477,6 @@ const READER_VERDICTS: [&str; 3] = ["READ-OK", "APPROVED", "FIX"];
 
 /// Whether `stalled` answered its ask after `asked`: a sentence of its own with a verdict word and the tip, not one that is still pending, or its `done` ack with the tip's sha, in the ask's room or its asker's (`rooms`).
 fn reader_answered(store: &ChatStore, rooms: &[String], stalled: &str, tip: &str, asked: f64) -> bool {
-    let since = |ts: Option<&Value>| epoch(ts).is_some_and(|ts| ts as f64 >= asked.floor());
     let answers = |text: &str| text.split(['.', ';', '\n']).any(|s| {
         names_tip(s, tip) && !contains_ascii_ci(s, "pending")
             && s.split(|c: char| !c.is_ascii_alphabetic() && c != '-').any(|w| CHAT_VERDICTS.contains(&w) || READER_VERDICTS.contains(&w))
@@ -485,11 +484,7 @@ fn reader_answered(store: &ChatStore, rooms: &[String], stalled: &str, tip: &str
     rooms.iter().any(|room| {
         crate::reachsaid::of(store, room, tip, |said| said.named.iter().any(|r| {
             r.at.is_some_and(|at| at as f64 >= asked.floor()) && recipient_matches(&r.from, stalled) && answers(&r.text)
-        })).unwrap_or(false) || crate::pending::ack_acts_shared(store, room).0.iter().any(|a| {
-            let word = |key: &str| a.get(key).and_then(Value::as_str).unwrap_or("");
-            word("ackstate").eq_ignore_ascii_case("done") && recipient_matches(word("from"), stalled) && since(a.get("ts"))
-                && a.get("evidence").and_then(|e| e.get("sha")).and_then(Value::as_str).is_some_and(|sha| names_tip(sha, tip))
-        })
+        })).unwrap_or(false) || crate::pending::has_done_sha_since(store, room, stalled, asked, tip)
     })
 }
 
@@ -914,20 +909,30 @@ pub fn sweep(store: &ChatStore, settings: &Settings, root: &Path, now: f64, seam
                 done.reached += 1;
                 continue;
             }
-            TypeAs::Held(_) => continue,
+            // Held is waited for, and ends a no-box spell: the next one is timed from its own start.
+            TypeAs::Held(_) => {
+                if let Some(row) = latch.get_mut(&format!("{REFUSED}{key}")).and_then(Value::as_object_mut) {
+                    if row.remove("no_box_since").is_some_and(|since| !since.is_null()) {
+                        save_latch(&path, &latch)?;
+                    }
+                }
+                continue;
+            }
             TypeAs::Usage => "the line was empty".to_owned(),
             TypeAs::Refused(why) => why,
         };
-        // The lead hears of it once, with the reason; the row stays due, so the next pass asks the door again.
+        // The lead hears of it once, with the reason; the row stays due, so the next pass asks the door again. A box
+        // nothing proves may be a pane between two draws: it is told only once it has stood chat.reach_no_box_s.
         let rkey = format!("{REFUSED}{key}");
         let mut told = latch.get(&rkey).is_some_and(|v| v["told"].as_bool() == Some(true));
-        if !told {
+        let since = why.contains(fleetd_seats::host::BOX_UNKNOWN).then(|| latch.get(&rkey).and_then(|v| v["no_box_since"].as_f64()).unwrap_or(now));
+        if !told && since.is_none_or(|since| now - since >= settings.int("chat.reach_no_box_s") as f64) {
             let at = seams.lead(seat).map(|l| format!("@{l} ")).unwrap_or_default();
             let note = format!("{at}{REACH} row {id} in #{room} from {from} has not reached {seat} in {age}s (chat.reach_s) and its pane refused the wake: {why}. It is tried again each pass until it goes in; {seat} stays reachable with {how}");
             told = seams.post(&note, &format!("reach:{id}:{}", fold(seat))).unwrap_or(false);
             done.reached += usize::from(told);
         }
-        latch.insert(rkey, json!({"at": now, "act": "refused", "why": why, "told": told}));
+        latch.insert(rkey, json!({"at": now, "act": "refused", "why": why, "told": told, "no_box_since": since}));
         save_latch(&path, &latch)?;
     }
     done.reached += no_turn_notes(store, settings, &mut latch, now, seams);
@@ -1002,7 +1007,7 @@ pub fn sweep(store: &ChatStore, settings: &Settings, root: &Path, now: f64, seam
         if !crate::meld::review::takes_reviews(rows, name, seams.recorded_role(name).as_deref()) {
             return true;
         }
-        use fleetd_seats::wallstate::{wall_state, Records, WallState};
+        use fleetd_seats::walldoor::{wall_state, Records, WallState};
         !matches!(wall_state(&Records::global(&store.global_dir), name, now), Ok(WallState::Closed | WallState::Due { confirmed: false, .. }))
     };
     let due_reviews: Vec<&Value> = clocks.review_waits.iter().filter(|w| w["overdue"].as_bool() == Some(true)).collect();

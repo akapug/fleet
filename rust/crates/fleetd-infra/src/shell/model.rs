@@ -21,6 +21,9 @@ pub struct ShellReadConfig {
     pub max_depth: usize,
     pub max_bytes: usize,
     pub max_paren_frames: usize,
+    /// A cd to a folder that is there is taken to have moved the shell: only one that is not there can fail
+    /// ([`Command::cwds`]). It reads the disk; off, whichever cd may have failed counts.
+    pub dirs_on_disk: bool,
 }
 
 impl Default for ShellReadConfig {
@@ -29,6 +32,7 @@ impl Default for ShellReadConfig {
             max_depth: 4,
             max_bytes: 1 << 20,
             max_paren_frames: 990,
+            dirs_on_disk: false,
         }
     }
 }
@@ -933,6 +937,8 @@ pub struct Read {
     pub(super) cwd_opaque: bool,
     /// A relative cd may land outside its folder: a CDPATH, the caller's or one the text names, or `cdable_vars`.
     pub(super) cd_searches: bool,
+    /// [`ShellReadConfig::dirs_on_disk`].
+    pub(super) dirs_on_disk: bool,
     /// A shell of the text resolves `..` physically (`set -P`): past a link that is not the path's own parent.
     pub(super) cd_physical: bool,
     /// Every folder a cd read so far names; None once one cannot be said.

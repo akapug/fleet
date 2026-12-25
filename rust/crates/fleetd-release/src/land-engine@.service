@@ -1,0 +1,25 @@
+# Landing engine, one per project (land-engine@PROJECT.service), so landing does not end with the seat that started it.
+# Not named fleet-*: fleet-.service.d/10-agent-weight.conf would give it CPUWeight 40, CPUQuota 400% and a CPU life limit.
+# New release: point the release link at the new folder, then systemctl --user restart land-engine@PROJECT.
+# Rollback: systemctl --user disable --now land-engine@PROJECT.
+[Unit]
+Description=landing engine for %i
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=@WORKING_DIRECTORY@
+@ENV_PATH@
+@EXTRA_ENV@UnsetEnvironment=GIT_CONFIG_GLOBAL
+EnvironmentFile=-%h/.config/land-engine/%i.env
+ExecStart=@FLEET_LAND_BIN@ run %i
+Restart=always
+RestartSec=@RESTART_SEC@
+KillMode=control-group
+TimeoutStopSec=@TIMEOUT_STOP_SEC@
+Slice=@SLICE@
+CPUWeight=@CPU_WEIGHT@
+MemoryHigh=@MEMORY_HIGH@
+
+[Install]
+WantedBy=default.target

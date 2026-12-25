@@ -76,10 +76,10 @@ impl Estate {
             fs::create_dir_all(d).unwrap();
         }
         fs::write(hub.join("probe/SKILL.md"), "---\nname: probe\n---\n").unwrap();
-        // ~/.claude/skills -> the hub; the profile home's skills -> ~/.claude/skills; fleet-demopb-claude-home -> the profile home.
+        // ~/.claude/skills -> the hub; the profile home's skills -> ~/.claude/skills; fleet-claude-home -> the profile home.
         symlink(&hub, user.join(".claude/skills")).unwrap();
         symlink(user.join(".claude/skills"), profile.join("skills")).unwrap();
-        symlink(&profile, fleet_home.join("fleet-demopb-claude-home")).unwrap();
+        symlink(&profile, fleet_home.join("fleet-claude-home")).unwrap();
         fs::write(profile.join("CLAUDE.md"), CLAUDE_MD).unwrap();
         trust(&profile, &wt);
         symlink(&hub, codex.join("claude/skills")).unwrap();
@@ -99,7 +99,7 @@ impl Estate {
 
         let (w, dcfg, acfg) = (wt.to_string_lossy().into_owned(), devin_cli.join("config"), agy.join(".config"));
         let seats = [
-            ("demo-expert", json!({"harness": "claude-native", "claude_exe": claude.to_string_lossy(), "config_home": fleet_home.join("fleet-demopb-claude-home").to_string_lossy()})),
+            ("demo-expert", json!({"harness": "claude-native", "claude_exe": claude.to_string_lossy(), "config_home": fleet_home.join("fleet-claude-home").to_string_lossy()})),
             ("codex", json!({"harness": "claude-proxy", "family": "codex", "directory": codex.to_string_lossy(), "config_home": codex.join("claude").to_string_lossy()})),
             ("vendor-devin-a", json!({"harness": "vendor-cli", "family": "vendor-devin-a", "config_home": dcfg.to_string_lossy(),
                 "agent_cmd": format!("env XDG_DATA_HOME={} XDG_CONFIG_HOME={} devin --config {}/config.json --permission-mode dangerous", devin_cli.display(), dcfg.display(), dcfg.display())})),
@@ -180,8 +180,8 @@ fn every_launch_rendering_family_starts_in_the_estate_layout() {
             }
         }
         // The linked home stays a link and its real CLAUDE.md keeps the owner's line; the guide lands where the culture says.
-        let link = e.global.parent().unwrap().join("fleet-demopb-claude-home");
-        if !fs::symlink_metadata(&link).is_ok_and(|m| m.file_type().is_symlink()) { misses.push(format!("[{culture}] fleet-demopb-claude-home is no longer a link")); }
+        let link = e.global.parent().unwrap().join("fleet-claude-home");
+        if !fs::symlink_metadata(&link).is_ok_and(|m| m.file_type().is_symlink()) { misses.push(format!("[{culture}] fleet-claude-home is no longer a link")); }
         if !fs::read_to_string(e.profile.join("CLAUDE.md")).unwrap_or_default().starts_with(CLAUDE_MD) { misses.push(format!("[{culture}] the profile's CLAUDE.md lost its line")); }
         let codex_md = fs::read_to_string(e.global.join("seats/codex/claude/rules/fleet-seat-guide.md")).unwrap_or_default();
         let agents = e.global.join("seats/vendor-devin-a/devin-cli/config/devin/AGENTS.md");
@@ -895,8 +895,10 @@ fn a_walled_seat_rested_by_hand_with_its_folder_gone_is_resumed_by_one_wall_door
             .env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").output().unwrap();
         assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
     };
-    git(&["init", "-q"]);
+    git(&["init", "-q", "-b", "main"]);
     git(&["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "trunk"]);
+    // A room made again fetches its trunk, so the fixture's remote answers.
+    git(&["remote", "add", "origin", "."]);
     git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
     let room = e.user.join("dev/repo-wt/seats").join(seat);
     trust(&e.profile, &room);
@@ -920,7 +922,7 @@ fn a_walled_seat_rested_by_hand_with_its_folder_gone_is_resumed_by_one_wall_door
     // One wall door pass past the wall's end: the pool's meter reads clear, the door's own resume door is bound, and the
     // pane waker finds no pane (its pane was closed), on any node whether or not a pane host is present there.
     struct NoPane;
-    impl crate::wallturn::Waker for NoPane {
+    impl crate::walldoor::Waker for NoPane {
         fn resume(&self, _: &str, _: &str, _: &str) -> Result<Option<(String, String)>, String> { Ok(None) }
         fn typed_rows(&self, _: &str) -> std::collections::BTreeMap<String, Value> { std::collections::BTreeMap::new() }
     }

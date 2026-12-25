@@ -65,6 +65,23 @@ fn time_is_up(env: &Env) {
 
 fn typed(env: &Env) -> bool { env.events().iter().any(|e| e == "send \"/exit\" enter=true") }
 
+// danger: reached-people: the relaunch log says its turn has not ended when only its helpers hold it
+#[test]
+fn a_queued_relaunch_whose_turn_holds_on_helpers_says_the_helpers_not_its_turn() {
+    let env = lead("door-holds", 900.0, 120.0);
+    let (rc, text) = env.relaunch(&[]);
+    assert_eq!(rc, 0, "{text}");
+    assert!(env.queued() && !typed(&env), "helpers run, so nothing is typed yet: {text} {:?}", env.events());
+    // The look holds the queue on its helpers: the hold leads with the helpers, never opens on the blanket turn phrase.
+    let said = env.tick();
+    let log = fs::read_to_string(env.root.join("_global/fleetd-front/seats/me.relaunch.log")).unwrap();
+    assert!(said.iter().any(|s| s.contains("helper(s) of it run")), "{said:?}");
+    let hold = log.lines().find(|l| l.contains("its queued relaunch waits")).unwrap_or_default();
+    let reason = hold.split_once(": ").map(|(_, r)| r).unwrap_or_default();
+    assert!(!reason.starts_with("its turn has not ended"), "the hold leads with the helpers, not the turn: {hold}");
+    assert!(reason.contains("helper(s) of it run"), "{hold}");
+}
+
 /// RED ON MAIN: the relaunch of a lead whose helpers never all end waited for ever and typed nothing, and its start named
 /// none of them.
 #[test]
@@ -144,6 +161,8 @@ fn a_queued_ask_without_a_door_opens_one_at_the_next_look() {
     assert!(typed(&env), "{:?}", env.events());
 }
 
+fn orca_ask() -> String { format!("orca roll: me runs on the old Orca daemon 1.4.312 while 1.4.316 is current; it is relaunched at its idle onto the current one ({})", crate::orcaroll::ENABLED_KEY) }
+
 fn version_ask() -> String { format!("stale binary: it runs 2.1.354. It is asked to relaunch at its idle ({})", crate::harnessver::ENABLED_KEY) }
 
 /// One helper that was briefed and has not ended.
@@ -153,14 +172,19 @@ fn one_helper(env: &Env) {
     add(env, EDITS, &row("user", json!("BRIEF of cure the parser")));
 }
 
-// danger: lost-data: a new Claude Code version cuts a seat's running helpers in the middle of their work
+// danger: lost-data: a new Claude Code or Orca version cuts a seat's running helpers in the middle of their work
 #[test]
 fn a_version_alone_never_cuts_a_helper_and_says_once_a_day_that_it_waits() {
-    let why = version_ask();
-    let mut env = Env::claude("door-version", &quiet_session());
+    never_cuts("door-version", &version_ask());
+    never_cuts("door-orca", &orca_ask());
+}
+
+fn never_cuts(tag: &str, why: &str) {
+    let mut env = Env::claude(tag, &quiet_session());
     one_helper(&env);
+    version_days(&env, 0.0);
     let told = told(&mut env);
-    let (rc, text) = env.relaunch(&["--why", why.as_str()]);
+    let (rc, text) = env.relaunch(&["--why", why]);
     assert!(rc == 0 && text.contains("seats.version_restart_days"), "{text}");
     for _ in 0..3 {
         time_is_up(&env);
@@ -168,8 +192,8 @@ fn a_version_alone_never_cuts_a_helper_and_says_once_a_day_that_it_waits() {
     }
     let (_, status) = env.seat(&["status", "me"]);
     assert!(env.queued() && !door_open(&env, "me") && !typed(&env) && status.contains("seats.version_restart_days"), "{status} {:?}", env.events());
-    assert_eq!(told.lock().unwrap().iter().map(|(to, _)| to.clone()).collect::<Vec<_>>(), ["me"], "once a day, to the seat");
-    // Past its days nothing is cut either; the lead is told as well.
+    assert_eq!(told.lock().unwrap().iter().map(|(to, _)| to.clone()).collect::<Vec<_>>(), ["me", "operator"], "once a day each");
+    // Days later nothing is cut either.
     redo(&env, "me.relaunch.queued", |q| (q["queued_at"], q["said_at"]) = (json!(now() - 4.0 * 86_400.0), json!(1.0)));
     for _ in 0..3 {
         time_is_up(&env);
@@ -184,6 +208,148 @@ fn a_version_alone_never_cuts_a_helper_and_says_once_a_day_that_it_waits() {
     turn_ended(&env);
     let said = env.tick();
     assert!(typed(&env), "{said:?} {:?}", env.events());
+}
+
+fn version_days(env: &Env, days: f64) {
+    let path = env.root.join("_global/settings.json");
+    let mut settings: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    settings["seats.version_restart_days"] = json!(days);
+    fs::write(&path, settings.to_string()).unwrap();
+}
+
+/// What was said, and to whom.
+type Told = Arc<Mutex<Vec<(String, String)>>>;
+
+/// Ask for a version with a helper running, date the ask `age_s` back, and give the looks every bound there is.
+fn aged_ask(tag: &str, age_s: f64, days: Option<f64>) -> (Env, Told) {
+    let armed = launched("toolu_cron", "CronCreate", json!({"cron": "7 * * * *", "prompt": "the hourly check", "recurring": true}), json!({"id": "c1"}));
+    let mut env = Env::claude(tag, &(quiet_session() + &armed));
+    one_helper(&env);
+    if let Some(days) = days { version_days(&env, days); }
+    let told = told(&mut env);
+    assert_eq!(env.relaunch(&["--why", &version_ask()]).0, 0);
+    redo(&env, "me.relaunch.queued", |q| q["queued_at"] = json!(now() - age_s));
+    for _ in 0..3 {
+        time_is_up(&env);
+        env.tick();
+    }
+    (env, told)
+}
+
+// danger: stuck: a busy lead is never without a helper, so its restart for a newer version never comes
+#[test]
+fn a_version_ask_older_than_its_days_takes_the_ordinary_door_and_the_cut_helper_is_continued() {
+    let (env, told) = aged_ask("door-aged", 86_400.0 + 60.0, None);
+    assert!(typed(&env), "{:?}", env.events());
+    let opened = told.lock().unwrap().iter().filter(|(to, text)| to == "operator" && text.contains("restart door is open now")).count();
+    assert_eq!(opened, 1, "{:?}", told.lock().unwrap());
+    env.screen(EXIT_DIALOG);
+    let said = env.tick();
+    assert!(said.iter().any(|s| s.contains("confirmed on \"Exit and stop tasks\"")), "{said:?} {:?}", env.events());
+    env.exit();
+    let said = env.tick();
+    assert!(said.iter().any(|s| s.contains("queued relaunch fired")), "{said:?} {:?}", env.events());
+    let line = first_turn(&env);
+    assert!(line.contains("SendMessage(") && line.contains(EDITS), "the cut helper is on the list to be continued: {line}");
+    assert!(line.contains("CronCreate") && line.contains("the hourly check"), "its timers are named with their calls: {line}");
+
+    for (tag, age_s, days) in [("door-young", 3600.0, None), ("door-never", 400.0 * 86_400.0, Some(0.0))] {
+        let (env, _) = aged_ask(tag, age_s, days);
+        assert!(env.queued() && !typed(&env) && !door_open(&env, "me"), "{tag}: {:?}", env.events());
+    }
+}
+
+// danger: stuck: a queued version ask dropped for a rest is asked again as a new one, and its days never run out
+#[test]
+fn a_version_ask_made_again_counts_from_the_rules_first_ask_of_the_process() {
+    let env = Env::claude("door-since", &quiet_session());
+    one_helper(&env);
+    env.relaunch(&["--why", &version_ask()]);
+    let pid: Value = serde_json::from_slice::<Value>(&fs::read(env.root.join("_global/fleetd-front/seats/me.relaunch.queued")).unwrap()).unwrap()["pids"][0][0].clone();
+    fs::remove_file(env.root.join("_global/fleetd-front/seats/me.relaunch.queued")).unwrap();
+    let state = env.duty.fleet_global().join(".state");
+    fs::create_dir_all(&state).unwrap();
+    fs::write(state.join(crate::harnessver::RECORD), json!({"v": 1, "readings": {}, "seats": {"me": {"pid": pid, "since": now() - 2.0 * 86_400.0}}}).to_string()).unwrap();
+    env.relaunch(&["--why", &version_ask()]);
+    env.tick();
+    assert!(door_open(&env, "me"), "{:?}", env.events());
+}
+
+// danger: lost-data: the version ask ages while the exit question is up, before a late helper has had its grace.
+#[test]
+fn version_boundary_a_day_is_not_a_helpers_grace() {
+    let env = Env::claude("door-aged-dialog", &quiet_session());
+    assert_eq!(env.relaunch(&["--why", &version_ask()]).0, 0);
+    assert!(typed(&env));
+    one_helper(&env);
+    let first = now() - 86_460.0;
+    redo(&env, "me.relaunch.queued", |q| q["queued_at"] = json!(first));
+    env.screen(EXIT_DIALOG);
+    let said = env.tick();
+    assert!(said.iter().any(|s| s.contains("Esc backed it out")), "{said:?} {:?}", env.events());
+    let q = crate::relaunchqueue::read(&env.root.join("_global/fleetd-front/seats"), "me").unwrap();
+    assert!(q["queued_at"].as_f64().unwrap() < now() - 86_400.0, "a fresh grace must not give the ask another day");
+    env.screen("\u{276f} \n");
+    let exits = || env.events().iter().filter(|e| e.contains("/exit")).count();
+    env.tick();
+    assert_eq!(exits(), 1, "still within the helper wait");
+    time_is_up(&env);
+    env.tick();
+    assert_eq!(exits(), 1, "still within the commit window");
+    time_is_up(&env);
+    env.tick();
+    assert_eq!(exits(), 2, "the helper got both windows, not another day");
+    env.screen(EXIT_DIALOG);
+    let said = env.tick();
+    assert!(said.iter().any(|s| s.contains("confirmed on")), "{said:?}");
+    env.exit();
+    env.tick();
+    assert!(first_turn(&env).contains(EDITS));
+}
+
+// danger: lost-data: a helper first seen at the dialog inherits another helper's expired cut on the next look.
+#[test]
+fn version_boundary_a_late_helper_does_not_inherit_an_expired_cut() {
+    let (env, _) = aged_ask("door-late-cut", 86_460.0, None);
+    assert!(typed(&env));
+    meta(&env, WAITS, "a delayed brief", false);
+    add(&env, WAITS, &row("user", json!("BRIEF of a delayed brief")));
+    env.screen(EXIT_DIALOG);
+    let said = env.tick();
+    assert!(said.iter().any(|s| s.contains("Esc backed it out")), "{said:?}");
+    env.screen("\u{276f} \n");
+    env.tick();
+    assert_eq!(env.events().iter().filter(|e| e.contains("/exit")).count(), 1, "{:?}", env.events());
+    for _ in 0..2 {
+        time_is_up(&env);
+        env.tick();
+    }
+    assert_eq!(env.events().iter().filter(|e| e.contains("/exit")).count(), 2, "repeated reads of the same helpers must not keep extending the wait");
+    env.screen(EXIT_DIALOG);
+    let said = env.tick();
+    assert!(said.iter().any(|s| s.contains("confirmed on")), "{said:?}");
+    env.exit();
+    env.tick();
+    let line = first_turn(&env);
+    assert!(line.contains(EDITS) && line.contains(WAITS), "{line}");
+}
+
+// danger: stuck: a declined first exit leaves a queue whose age begins again on every look.
+#[test]
+fn version_boundary_a_declined_first_exit_keeps_its_age() {
+    let env = Env::claude("door-declined-age", &quiet_session());
+    assert_eq!(env.relaunch(&["--why", &version_ask()]).0, 0);
+    assert!(typed(&env));
+    env.screen("\u{276f} \n");
+    // A typed record written before this repair has only the time of typing.
+    redo(&env, "me.relaunch.queued", |q| {
+        q.as_object_mut().unwrap().remove("queued_at");
+        q["typed_at"] = json!(now() - 86_460.0);
+    });
+    let said = env.tick();
+    assert!(said.iter().any(|s| s.contains("waits again")), "{said:?}");
+    let q = crate::relaunchqueue::read(&env.root.join("_global/fleetd-front/seats"), "me").unwrap();
+    assert!(q.get("queued_at").and_then(Value::as_f64).is_some_and(|t| t < now() - 86_400.0), "lost the original ask: {q:?}");
 }
 
 // danger: lost-data: the exit question of a version-only restart is answered Exit over a living helper
@@ -302,7 +468,7 @@ fn a_time_that_is_up_types_no_exit_into_a_pane_too_narrow_to_read() {
 }
 
 /// `env` with an integrator for its lead, and what is told to seats.
-fn told(env: &mut Env) -> Arc<Mutex<Vec<(String, String)>>> {
+fn told(env: &mut Env) -> Told {
     let path = env.root.join("_global/settings.json");
     let mut settings: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     settings["seats.integrator_seat"] = json!("operator");
@@ -613,11 +779,14 @@ fn closing(env: &mut Env) {
 // danger: revert: a restart that a setting took back ends its seat's process all the same
 #[test]
 fn a_restart_the_stale_version_rule_queued_asks_its_rule_again() {
-    let key = crate::harnessver::ENABLED_KEY;
-    let why = format!("stale binary: it runs 2.1.337. It is asked to relaunch at its idle ({key})");
+    asks_its_rule_again("rule", crate::harnessver::ENABLED_KEY, &version_ask());
+    asks_its_rule_again("orca-rule", crate::orcaroll::ENABLED_KEY, &orca_ask());
+}
+
+fn asks_its_rule_again(name: &str, key: &str, why: &str) {
     let ask = |tag: &str| {
-        let env = lead(tag, 900.0, 120.0);
-        let (rc, text) = env.duty.relaunch_by_kernel("me", &["--why".to_owned(), why.clone()]);
+        let env = lead(&format!("{name}-{tag}"), 900.0, 120.0);
+        let (rc, text) = env.duty.relaunch_by_kernel("me", &["--why".to_owned(), why.to_owned()]);
         assert!(rc == Some(0) && env.queued(), "{text}");
         env
     };
@@ -771,7 +940,13 @@ fn a_fleet_drain_answers_the_exit_dialog_within_its_bound_with_helpers_listed() 
     names_each(&env);
 }
 
-const WALLED: &str = "\u{23bf} You've hit your session limit \u{b7} resets 11:59pm (UTC)\n\u{276f} ";
+/// Its reset is three hours ahead of the real clock the park reads: a fixed one had passed for an hour of every day.
+fn walled() -> String {
+    let at = (now() as u64 + 3 * 3600) % 86_400;
+    let (h, m) = (at / 3600, at % 3600 / 60);
+    let (h12, half) = (if h % 12 == 0 { 12 } else { h % 12 }, if h < 12 { "am" } else { "pm" });
+    format!("\u{23bf} You've hit your session limit \u{b7} resets {h12}:{m:02}{half} (UTC)\n\u{276f} ")
+}
 
 // danger: lost-data: a wall park stops a lead's pane and its wake names no helper
 #[test]
@@ -794,7 +969,8 @@ fn a_wall_park_that_stops_the_pane_leaves_the_list_the_wake_carries() {
     fs::create_dir_all(&panes).unwrap();
     let stat = fs::read_to_string("/proc/self/stat").unwrap();
     let start: u64 = stat.rsplit_once(") ").unwrap().1.split(' ').nth(19).unwrap().parse().unwrap();
-    fs::write(panes.join("pane-1.log"), WALLED).unwrap();
+    let banner = walled();
+    fs::write(panes.join("pane-1.log"), &banner).unwrap();
     fs::write(panes.join("pane-1.json"), json!({"handle": "pane-1", "pid": std::process::id(), "start": start, "log": panes.join("pane-1.log")}).to_string()).unwrap();
     let record = env.root.join("_global/fleetd-front/seats/me.json");
     let mut doc: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
@@ -804,14 +980,16 @@ fn a_wall_park_that_stops_the_pane_leaves_the_list_the_wake_carries() {
     let path = env.root.join("_global/settings.json");
     let mut settings: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     settings["seats.pane_list_max_age_s"] = json!(0);
-    settings["seats.wall_park_enabled"] = json!(true);
+    settings["bones.seathealth.wall_door"] = json!(true);
+    settings["bones.seathealth.wall_door_min_s"] = json!(0);
+    settings["bones.seathealth.wall_door_stop_min_s"] = json!(0);
     settings["seats.integrator_seat"] = json!("operator");
     settings["seats.wall_regex_by_harness"] = json!(["claude-native=(?i)you(?:'|’)?ve hit your [\\w-]+ limit\\b"]);
     fs::write(&path, settings.to_string()).unwrap();
     let chat = env.root.join("chat");
     fs::create_dir_all(&chat).unwrap();
     env.duty.chat_dir = Some(chat);
-    env.screen(WALLED);
+    env.screen(&banner);
     let (dir, census) = (helpers(&env), Arc::clone(&env.census));
     env.host.seen.lock().unwrap().at_end = Some(Box::new(move || {
         finishes(&dir);
@@ -820,6 +998,7 @@ fn a_wall_park_that_stops_the_pane_leaves_the_list_the_wake_carries() {
     let (rc, text) = env.seat(&["park", "me"]);
     assert!(rc == 0 && !env.old_alive(), "{text} {:?}", env.events());
     env.exit();
+    assert_eq!(env.seat(&["unpark", "me"]).0, 0);
     let (rc, text) = env.relaunch(&[]);
     assert_eq!(rc, 0, "{text}");
     names_each(&env);
@@ -850,4 +1029,122 @@ fn a_nodes_own_relaunch_names_each_helper_and_never_says_none_over_what_does_not
     torn(&env, EDITS);
     let (rc, text) = wire(&env);
     assert!(rc == 1 && text.contains(EDITS) && text.contains("did not read") && env.old_alive(), "{text} {:?}", env.events());
+}
+
+// danger: stuck: a lead whose own turn ended while helpers run is reported "its turn has not ended" instead of waiting for N helpers
+#[test]
+fn relaunch_log_and_status_say_waits_for_helpers_when_only_helpers_run_and_turn_not_ended_only_mid_turn() {
+    let env = lead("orca-14848", 900.0, 120.0);
+    let hooks_dir = env.root.join("_global/.state/reflex-state").join(SID);
+    fs::create_dir_all(&hooks_dir).unwrap();
+    let write_hooks = |opened: f64, call: f64, ended: f64, helper_call: f64| {
+        fs::write(
+            hooks_dir.join("counters.json"),
+            json!({
+                "turn-opened-at": opened,
+                "call-at": call,
+                "turn-ended-at": ended,
+                "helper-call-at": helper_call,
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    let log_text = || fs::read_to_string(env.root.join("_global/fleetd-front/seats/me.relaunch.log")).unwrap_or_default();
+
+    // Seat's own turn ended 20s ago; a helper called a tool 3s ago and subagent transcripts are fresh.
+    let t = now();
+    write_hooks(t - 60.0, t - 40.0, t - 20.0, t - 3.0);
+    // Main transcript ends cleanly too (no mid-turn tool_use after turn-ended-at); pane footer shows running helpers.
+    env.transcript(&(quiet_session() + &tline(json!({"type": "system", "subtype": "turn_duration", "timestamp": crate::record::epoch_ts(t - 20.0).unwrap()}))));
+    env.screen("  \u{23f5}\u{23f5} bypass permissions on \u{b7} 3 background tasks\n  \u{25cf} main\n  \u{25ef} builder  Running tests \u{b7} \u{2193} 195.5k tokens");
+
+    let (rc, text) = env.relaunch(&[]);
+    assert_eq!(rc, 0, "{text}");
+    assert!(env.queued() && !typed(&env), "{text} {:?}", env.events());
+
+    // 3 helpers running, own turn over -> log & status say "waits for 3 helpers", NOT "its turn has not ended".
+    let said = env.tick();
+    let (_, status) = env.seat(&["status", "me"]);
+    let log = log_text();
+    assert!(said.iter().any(|s| s.contains("waits for 3 helpers")), "{said:?}");
+    assert!(log.contains("waits for 3 helpers") && !log.contains("its turn has not ended"), "log:\n{log}");
+    assert!(status.contains("waits for 3 helpers") && !status.contains("its turn has not ended"), "status:\n{status}");
+
+    // Pane token counter ticking does not spam the log on every tick.
+    env.screen("  \u{23f5}\u{23f5} bypass permissions on \u{b7} 3 background tasks\n  \u{25cf} main\n  \u{25ef} builder  Running tests \u{b7} \u{2193} 201.2k tokens");
+    assert!(env.tick().is_empty(), "token counter drift must not rewrite held status");
+
+    // 2 helpers left -> "waits for 2 helpers".
+    meta(&env, DONE, "read the log", true);
+    let said = env.tick();
+    let (_, status) = env.seat(&["status", "me"]);
+    assert!(said.iter().any(|s| s.contains("waits for 2 helpers")), "{said:?}");
+    assert!(status.contains("waits for 2 helpers") && !status.contains("its turn has not ended"), "{status}");
+
+    // 1 helper left, and past seats.relaunch_drain_s (600s) -> STILL "waits for 1 helper", never "its turn has not ended within seats.relaunch_drain_s".
+    meta(&env, EDITS, "cure the parser", true);
+    redo(&env, "me.relaunch.queued", |q| q["queued_at"] = json!(now() - 700.0));
+    let said = env.tick();
+    let (_, status) = env.seat(&["status", "me"]);
+    assert!(said.iter().any(|s| s.contains("waits for 1 helper")), "{said:?}");
+    assert!(status.contains("waits for 1 helper") && !status.contains("its turn has not ended"), "{status}");
+
+    // Now the seat's OWN turn genuinely opens -> BOTH log and status say "its turn has not ended".
+    let t2 = now();
+    write_hooks(t2 - 2.0, t2 - 1.0, t2 - 30.0, t2 - 3.0);
+    let said = env.tick();
+    let (_, status) = env.seat(&["status", "me"]);
+    let log = log_text();
+    assert!(said.iter().any(|s| s.contains("its turn has not ended")), "{said:?}");
+    assert!(status.contains("its turn has not ended"), "{status}");
+    assert!(log.contains("its turn has not ended"), "{log}");
+
+    // Own turn ends again and the last helper finishes (even with fresh helper-call-at and fresh subagent mtime < 300s)
+    // -> types /exit at once instead of waiting 300s for seats.working_write_s.
+    let t3 = now();
+    write_hooks(t3 - 10.0, t3 - 5.0, t3 - 2.0, t3 - 1.0);
+    meta(&env, WAITS, "green the suite", true);
+    env.screen("\u{276f} \n");
+    let said = env.tick();
+    assert!(typed(&env), "last helper ended and own turn ended -> must type /exit immediately: {said:?} {:?}", env.events());
+}
+
+// danger: stuck: a restart without helpers waits past the first turn end
+#[test]
+fn a_restart_without_helpers_goes_at_the_first_turn_end() {
+    // 1. Claude Code seat with no running helpers (including one that just finished 2s ago, hot helper-call-at):
+    //    /exit is typed immediately, confirmed at the first turn end's dialog, and restarts once the process ends.
+    let env = Env::claude("no-helpers-claude", &quiet_session());
+    fs::create_dir_all(helpers(&env)).unwrap();
+    meta(&env, DONE, "just finished", true);
+    add(&env, DONE, &row("assistant", json!([{"type": "text", "text": "done"}])));
+    let hooks_dir = env.root.join("_global/.state/reflex-state").join(SID);
+    fs::create_dir_all(&hooks_dir).unwrap();
+    let t = now();
+    fs::write(
+        hooks_dir.join("counters.json"),
+        json!({"turn-opened-at": t - 5.0, "call-at": t - 2.0, "turn-ended-at": t - 10.0, "helper-call-at": t - 1.0}).to_string(),
+    )
+    .unwrap();
+    let (rc, text) = env.relaunch(&[]);
+    assert_eq!(rc, 0, "{text}");
+    assert!(typed(&env), "without helpers, /exit is typed at once for the first turn end: {text} {:?}", env.events());
+    env.screen(EXIT_DIALOG);
+    let said = env.tick();
+    assert!(said.iter().any(|s| s.contains("confirmed on \"Exit and stop tasks\"")), "{said:?}");
+    env.exit();
+    let said = env.tick();
+    assert!(said.iter().any(|s| s.contains("queued relaunch fired")), "{said:?}");
+    assert!(!env.queued(), "queue clears once restarted");
+
+    // 2. Vendor seat without helpers, mid-turn: queued to turn end and fires at the first turn end.
+    let env = Env::new("no-helpers-vendor", "", true, false, json!({}));
+    let (rc, text) = env.relaunch(&[]);
+    assert_eq!(rc, 0, "{text}");
+    assert!(env.events().is_empty() && env.queued(), "mid-turn vendor waits: {text}");
+    turn_ended(&env);
+    let said = env.tick();
+    assert!(said.iter().any(|s| s.contains("fired at its turn end")), "{said:?} {:?}", env.events());
+    assert!(!env.queued());
 }

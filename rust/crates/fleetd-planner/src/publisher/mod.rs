@@ -765,6 +765,29 @@ fn fold_pool(root: &Path, counts: &mut RequestCounts, cfg: &Cfg, family: &str, p
     p["fold"] = fig;
 }
 
+/// Whether an account of these pools was ever read: one is counted now, or was before it was lost. The UNKNOWN row a
+/// reader that had not run yet left behind counts none, and is no account.
+fn stood<'a>(mut pools: impl Iterator<Item = &'a Value>) -> bool {
+    pools.any(|p| n(&p["accounts"]).is_some_and(|count| count > 0.0) || p["lost"] == true)
+}
+
+/// Whether a family with no pool has nothing set up: its reader ran and said no reason, no account is kept out by a hold,
+/// and the record held no pool of it before. Where a pool stood, the account is lost and the pool stays, UNKNOWN.
+fn none_set_up(why: Option<&str>, held: bool, stood: bool) -> bool {
+    why.is_none() && !held && !stood
+}
+
+/// The setting that rests the reader of `family`'s record, where that record is not there: a reader that is off leaves
+/// none, and that is no failed read. The pane host's reader also rests where no seat stands in Orca.
+fn reader_rests(root: &Path, s: &Settings, facts: &Facts, family: &str) -> Option<&'static str> {
+    match family {
+        "anthropic" | "codex" => None,
+        "devin" | "kimi" => s.meter_off("moneyread.enabled").filter(|_| facts.money.is_none()),
+        _ if facts.orca.is_some() => None,
+        _ => s.meter_off("orcaread.enabled").or_else(|| (!fleetd_bones::panehost::orca_used(root)).then_some("seats.pane_host")),
+    }
+}
+
 pub fn produce(root: &Path, user: &Path, s: &Settings, now: f64, prior: Option<&Value>, held: &mut Histories) -> Value {
     let cfg = Cfg::of(s);
     let mut facts = Facts::acquire(root, user, s, &cfg, now, held);
@@ -773,7 +796,9 @@ pub fn produce(root: &Path, user: &Path, s: &Settings, now: f64, prior: Option<&
         .map(|p| ((text(&p["family"]), text(&p["scope"]), text(&p["pool_id"])), p)).collect();
     let (mut pools, mut families) = (Vec::<Value>::new(), Map::new());
     for family in FAMILIES {
+        let rests = reader_rests(root, s, &facts, family);
         let (accounts, why) = match family {
+            _ if rests.is_some() => (if family == "antigravity" { adapters::agy_accounts(&cfg, &facts, now, true) } else { vec![] }, None),
             "anthropic" => claude::accounts(&cfg, &mut facts, now),
             "codex" => adapters::codex(&cfg, &mut facts, now),
             "devin" => adapters::devin(&cfg, &mut facts, now),
@@ -795,7 +820,8 @@ pub fn produce(root: &Path, user: &Path, s: &Settings, now: f64, prior: Option<&
                 json!({"weekly": get("weekly"), "fable": get("fable")})
             });
             let horizon = (family == "anthropic").then(|| facts.claude.as_ref().map(|c| c.horizon.clone())).flatten().filter(|h| !h.is_null());
-            let args = kernel::PoolArgs { name, family, hours: pace_hours.unwrap_or_else(|| cfg.window_h(family)), why: why.clone(),
+            let hours = pace_hours.or_else(|| kernel::named_window(scope, members, cfg.window_h(family))).unwrap_or_else(|| cfg.window_h(family));
+            let args = kernel::PoolArgs { name, family, hours, why: why.clone(),
                 horizon: horizon.as_ref(), prior: old.get(&identity).copied(), scope, pool_id: pool_id.clone(), owner_resets };
             let mut p = kernel::pool_pace(&cfg, args, members, now);
             p["keys"] = json!(members.iter().map(|m| m["key"].clone()).collect::<Vec<_>>());
@@ -847,12 +873,26 @@ pub fn produce(root: &Path, user: &Path, s: &Settings, now: f64, prior: Option<&
             if pace_hours.is_some() { p["own_meter"] = json!(true); }
             current.push((p, pace_hours.is_some()));
         }
-        if current.is_empty() && why.as_deref() == Some(NO_ACCOUNT) {
-            families.insert(family.into(), unknown_pool(family, &json!(why), &json!(now)));
+        // A reader that ran and named no account, where the record held no pool of the family either, has nothing set up:
+        // no pool. Where a pool stood before, the account is lost and the pool stays, UNKNOWN.
+        let stood = stood(old.iter().filter(|(k, _)| k.0 == family).map(|(_, p)| *p));
+        // Under `proxy.provider` none the pool the proxy feeds is not asked for, so its reader's reason is no fault; a
+        // pool that stood before stays UNKNOWN all the same.
+        let unasked = family == "codex" && s.text(fleetd_infra::parts::PROXY) == "none";
+        if current.is_empty() && (why.as_deref() == Some(NO_ACCOUNT) || none_set_up(why.as_deref().filter(|_| !unasked), !kept_out.is_empty(), stood)) {
+            families.insert(family.into(), unknown_pool(family, &json!(NO_ACCOUNT), &json!(now)));
             continue;
         }
         if current.is_empty() {
-            current.push((unknown_pool(family, &json!(why.unwrap_or_else(|| "no account read".into())), &json!(now)), false));
+            let gone = || match rests {
+                Some(key) => format!("an account was read before; its reader is off now ({key})"),
+                None if stood => "an account was read before and is not listed now".into(),
+                None => "no account read".into(),
+            };
+            let mut pool = unknown_pool(family, &json!(why.unwrap_or_else(gone)), &json!(now));
+            // Kept on the row, so the next round still knows an account stood here.
+            if stood { pool["lost"] = json!(true); }
+            current.push((pool, false));
         }
         let mut main: Vec<&Value> = current.iter().filter(|(p, alt)| p["scope"] == kernel::SHARED && !alt).map(|(p, _)| p).collect();
         if main.is_empty() { main = current.iter().filter(|(p, _)| p["scope"] == kernel::SHARED).map(|(p, _)| p).collect(); }
@@ -1265,5 +1305,43 @@ mod clock_tests {
                 OLD,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // danger: stuck: an account that was there and is gone reads as never set up, and nobody is told its pool is unread.
+    #[test]
+    fn only_a_pool_that_never_stood_is_left_out() {
+        assert!(none_set_up(None, false, false), "a reader that ran and named nothing");
+        assert!(!none_set_up(None, false, true), "a pool that stood stays UNKNOWN");
+        assert!(!none_set_up(None, true, false), "an account kept out by a hold");
+        assert!(!none_set_up(Some("Codex watch-pass facts absent"), false, false), "a reader that did not run is unread");
+        let unread = unknown_pool("codex", &json!("Codex watch-pass facts absent"), &json!(1.0));
+        assert!(!stood([&unread].into_iter()), "a row left before the reader ran is no account");
+        for was in [json!({"accounts": 2}), json!({"accounts": 0, "lost": true})] {
+            assert!(stood([&was].into_iter()), "{was}");
+        }
+    }
+
+    // danger: false-green: an account that was read before is told as "none yet" because its reader is off.
+    #[test]
+    fn a_meter_switched_off_hides_no_account_that_stood() {
+        let root = std::env::temp_dir().join(format!("g5-meters-none-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("settings.json"), r#"{"usage.meters": "none"}"#).unwrap();
+        let s = Settings::load(&root).unwrap();
+        let of = |prior: Option<&Value>| {
+            let doc = produce(&root, &root, &s, 1000.0, prior, &mut Histories::new(&s));
+            doc["pools"].as_array().unwrap().iter().filter(|p| p["family"] == "antigravity" || p["family"] == "devin").cloned().collect::<Vec<_>>()
+        };
+        assert!(of(None).is_empty(), "nothing was ever read here, so nothing is missing");
+        let was = json!({"pools": [{"family": "antigravity", "scope": "shared", "pool_id": "antigravity pool", "accounts": 1}]});
+        let now = of(Some(&was));
+        assert_eq!((now.len(), &now[0]["family"], &now[0]["lost"]), (1, &json!("antigravity"), &json!(true)));
+        assert!(now[0].to_string().contains("usage.meters"), "it says what is off: {}", now[0]);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

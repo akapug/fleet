@@ -150,6 +150,7 @@ pub fn next_ceiling(seat: &Seat<'_>, prev: Option<i64>, meter: Result<&EngineRow
         measured_at: None,
         fallback: false,
         would: None,
+        until: None,
     };
     if row.state == "idle" {
         let cap = prev.or(Some(running)).map(|c| c.max(1)).map(|c| bound.map_or(c, |b| c.min(b)));
@@ -247,6 +248,7 @@ fn hold_ceiling(seat: &Seat<'_>, lanes: i64, row: &EngineRow, s: &Settings) -> C
         measured_at: None,
         fallback: false,
         would: None,
+        until: None,
     }
 }
 

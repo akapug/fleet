@@ -245,7 +245,7 @@ fn wake(watch: &Held, row: &str, tell: &Tell, retry: Duration) -> Answer {
             return Answer::Retry { why: format!("task union unread: {why}"), after: retry };
         }
         let (now, window_min) = (secs(now_system_time()), (w.window / 60.0) as u64);
-        let land = "through the train, fleet land --apply (no read gates a land; a plain push to main needs the one BNW \
+        let land = "with fleet land enter (no read gates a land; a plain push to main needs the one BNW \
                     lease, land.bnw_lease), or say on the row why it cannot go live. fleet q bnw";
         let about = |t: &str| if t.is_empty() { String::new() } else { format!(": {}", t.chars().take(120).collect::<String>()) };
         if let Some(m) = w.missed.get(row).cloned() {

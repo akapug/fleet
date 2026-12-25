@@ -187,7 +187,7 @@ pub(crate) struct RoomMake {
     pub main: PathBuf,
     /// Where the room is made: a path that is not there yet, or an empty folder.
     pub new: String,
-    /// The trunk ref it is made at (`origin/main`), and that ref's commit.
+    /// The trunk ref it is made at (`origin/main`), and that ref's commit as fetched for this plan.
     pub base: String,
     pub sha: String,
     /// git still lists NEW as a worktree whose folder is gone, so the add needs `--force` past that stale entry.
@@ -215,8 +215,12 @@ pub(crate) fn of_another_repo(old: &str, new: &str) -> bool {
     main.is_some_and(|main| matches!((common(Path::new(old)), common(&main)), (Some(a), Some(b)) if a != b))
 }
 
-/// Plans a fresh room at `new`, or says why none can be made, with nothing touched: NEW lies under a `<root>-wt` room
+/// Seconds a new room waits for its trunk's fetch.
+const ROOM_FETCH: Duration = Duration::from_secs(30);
+
+/// Plans a fresh room at `new`, or says why none can be made, with no room touched: NEW lies under a `<root>-wt` room
 /// directory whose `<root>` is a repository's main checkout with a trunk ref, and is not there yet (or an empty folder).
+/// The trunk is fetched first, by the one start every home shares: a remote that does not answer is no room, never an old one.
 pub(crate) fn plan_room_make(new: &str) -> Result<RoomMake, String> {
     let new = new.trim_end_matches('/');
     match fs::symlink_metadata(new) {
@@ -227,7 +231,8 @@ pub(crate) fn plan_room_make(new: &str) -> Result<RoomMake, String> {
     }
     let resolved = resolve_room_path(new, false);
     let main = repo_of_room(&resolved).or_else(|| repo_of_room(Path::new(new))).ok_or_else(|| format!("{new} lies under no <repo>-wt room directory of a repository's main checkout, so no repository owns a room there: name NEW as <repo>-wt/seats/<name>"))?;
-    let trunk = fleetd_infra::trunk::start_from(&main, None)?;
+    let trunk = fleetd_infra::trunk::start_from(&main, Some(std::time::Instant::now() + ROOM_FETCH))
+        .map_err(|why| format!("the trunk of {} could not be fetched ({why}), and a room cut from its last fetch may be old", main.display()))?;
     let (base, sha) = trunk.map(|t| (t.short().to_owned(), t.sha)).ok_or_else(|| format!("{} names no origin/main to make the room at", main.display()))?;
     let canon_new = resolved.to_string_lossy().into_owned();
     let stale = worktrees(&main)?.iter().any(|(p, prunable)| *prunable && (p == new || *p == canon_new));

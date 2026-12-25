@@ -35,8 +35,10 @@ fn words(n: usize) -> String {
 
 /// The cards waiting per folder; None while no reader is bound.
 fn counted(duty: &SeatsDuty, settings: &Map<String, Value>) -> Result<Option<BTreeMap<String, usize>>, String> {
-    if super::settings::fleet_setting(settings, KEY, &duty.state_root).ok().and_then(|v| v.as_bool()) != Some(true) {
-        // Off takes fleet's own notes away.
+    if super::settings::fleet_setting(settings, KEY, &duty.state_root).ok().and_then(|v| v.as_bool()) != Some(true)
+        || !fleetd_bones::panehost::orca_used(&duty.global_dir)
+    {
+        // Off, or no seat here stands in Orca: fleet's own notes are taken away, and with none there Orca is not asked.
         return Ok(Some(BTreeMap::new()));
     }
     let Some(read) = duty.waiting.get() else { return Ok(None) };
@@ -55,7 +57,7 @@ fn counted(duty: &SeatsDuty, settings: &Map<String, Value>) -> Result<Option<BTr
 
 // writes: fleet's own
 pub(super) fn pass(duty: &SeatsDuty) -> Result<(), String> {
-    let settings = super::settings::read_settings_map(&duty.global_dir)?;
+    let settings = super::settings::read_settings_cached(&duty.global_dir)?;
     let Some(counts) = counted(duty, &settings)? else { return Ok(()) };
     let path = duty.global_dir.join(KEPT);
     let mut kept: BTreeMap<String, Kept> = match fleetd_infra::fs::read_regular(&path) {

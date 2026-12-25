@@ -148,18 +148,37 @@ impl Cursor {
     fn refresh(&mut self, path: &Path, from: f64, now: f64, k: &Knobs) {
         self.used = now;
         // A gone, symlinked, or non-regular transcript reads as no records, and its cursor starts over when it is back.
-        let mut opts = std::fs::OpenOptions::new();
-        opts.read(true);
-        let Ok(mut file) = fleetd_infra::fs::open_no_follow(path, &mut opts, true) else {
-            *self = Cursor { used: now, ..Cursor::default() };
-            return;
+        let packed = fleetd_infra::transcript::is_packed(path) || fleetd_infra::transcript::partly_packed(path);
+        let (mut file, meta, key) = if packed {
+            let Ok(disk) = std::fs::symlink_metadata(path) else {
+                *self = Cursor { used: now, ..Cursor::default() };
+                return;
+            };
+            if !disk.file_type().is_file() {
+                *self = Cursor { used: now, ..Cursor::default() };
+                return;
+            }
+            let Ok(file) = fleetd_infra::transcript::open_own(path) else {
+                *self = Cursor { used: now, ..Cursor::default() };
+                return;
+            };
+            let Ok(meta) = file.metadata() else { return };
+            (file, meta, (disk.dev(), disk.ino()))
+        } else {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.read(true);
+            let Ok(file) = fleetd_infra::fs::open_no_follow(path, &mut opts, true) else {
+                *self = Cursor { used: now, ..Cursor::default() };
+                return;
+            };
+            let Ok(meta) = file.metadata() else { return };
+            if !meta.is_file() {
+                *self = Cursor { used: now, ..Cursor::default() };
+                return;
+            }
+            let key = (meta.dev(), meta.ino());
+            (file, meta, key)
         };
-        let Ok(meta) = file.metadata() else { return };
-        if !meta.is_file() {
-            *self = Cursor { used: now, ..Cursor::default() };
-            return;
-        }
-        let key = (meta.dev(), meta.ino());
         let mut head = vec![0u8; k.head.min(meta.len() as usize)];
         if file.read_exact(&mut head).is_err() {
             return;
@@ -529,11 +548,16 @@ impl CodeMode {
             let Ok(projects) = std::fs::read_dir(&root) else { continue };
             for project in projects.flatten().filter(|p| p.file_type().is_ok_and(|t| t.is_dir())) {
                 let Ok(names) = std::fs::read_dir(project.path()) else { continue };
-                let mut found: Vec<PathBuf> = names.flatten().filter(|e| {
+                let mut stems = BTreeSet::new();
+                for e in names.flatten() {
                     let name = e.file_name().to_string_lossy().into_owned();
-                    name.ends_with(".jsonl") && sessions.iter().any(|s| name.starts_with(s.as_str()))
-                }).map(|e| e.path()).collect();
-                found.sort();
+                    if let Some(stem) = fleetd_infra::transcript::stem(&name) {
+                        if sessions.iter().any(|s| stem.starts_with(s.as_str())) {
+                            stems.insert(stem.to_owned());
+                        }
+                    }
+                }
+                let found: Vec<PathBuf> = stems.into_iter().filter_map(|s| fleetd_infra::transcript::in_folder(&project.path(), &s).map(|(p, _)| p)).collect();
                 out.extend(found);
             }
         }
@@ -737,5 +761,40 @@ mod hardening_w2_tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(cur.marks.is_empty(), "Cursor::refresh must refuse symlinked transcript");
         assert_eq!(cur.offset, 0, "Cursor::refresh must not advance offset on symlink");
+    }
+
+    #[test]
+    fn a_packed_transcript_is_read_by_code_mode() {
+        use fleetd_infra::transcript::stored_frame;
+
+        let base = std::env::temp_dir().join(format!("g5-codemode-packed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let global = base.join("_global");
+        let projects = base.join("home/projects/-w");
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::create_dir_all(&projects).unwrap();
+        std::fs::write(
+            global.join("settings.json"),
+            json!({"seatconfig.claude_homes": ["{fleet_home}/home"], "seatconfig.code_mode_seats": ["s1"]}).to_string(),
+        )
+        .unwrap();
+        let now = 1_800_000_000.0;
+        let mode_row = r#"{"type":"repl-mode","replMode":true}"#;
+        let line = json!({
+            "type": "assistant", "timestamp": "2027-01-15T07:50:00Z",
+            "message": {"id": "m1", "model": "claude-opus-5-5", "stop_reason": "end_turn",
+                        "usage": {"input_tokens": 10, "cache_read_input_tokens": 100, "cache_creation_input_tokens": 0, "output_tokens": 5},
+                        "content": [{"type": "tool_use", "id": "t1", "name": "REPL", "input": {}}]}
+        });
+        let plain = format!("{mode_row}\n{line}\n");
+        std::fs::write(projects.join("sess-packed.jsonl.zst"), stored_frame(plain.as_bytes())).unwrap();
+
+        let cm = CodeMode::new(&global, Arc::new(BTreeMap::new));
+        let args: Vec<String> = ["--seat", "s1", "--session", "sess-packed", "--json"].iter().map(|x| (*x).to_owned()).collect();
+        let out = cm.lines(&args, now);
+        let doc: Value = serde_json::from_str(&out.join("\n")).unwrap();
+        assert_eq!(doc[0]["state"].as_str(), Some("on"), "packed transcript must read on: {doc}");
+        assert_eq!(doc[0]["after"]["requests"].as_u64(), Some(1), "packed transcript request counted: {doc}");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -44,15 +44,12 @@ const GATE_EVENTS: [&str; 2] = ["PreToolUse", "Stop"];
 const MEASURED: &str = ".measured";
 /// The most event names the writer keeps a rename reading for; past it the readings are read again.
 const RENAMES_MAX: usize = 256;
-/// File identity and modification stamp: `(dev, ino, len, mtime_ns, ctime_ns)`.
-type FileStamp = (u64, u64, u64, i64, i64);
+/// File identity and modification stamp: the canonical `FileStamp`.
+type FileStamp = fleetd_infra::filecache::FileStamp;
 /// Settled stamp of a proven-absent path: inode 0 never matches a real file.
-const ABSENT_STAMP: FileStamp = (0, 0, 0, 0, 0);
-/// Nanoseconds per second for filesystem timestamp conversion.
-const NANOS_PER_SEC: i64 = 1_000_000_000;
-/// Racy-write settle window in nanoseconds (2 s): a stat younger than this is never cached
-/// so two writes inside one timestamp tick cannot serve a stale reading.
-const STAT_RACY_NS: i64 = 2_000_000_000;
+const ABSENT_STAMP: FileStamp = fleetd_infra::filecache::FileStamp {
+    dev: 0, ino: 0, len: 0, mtime: 0, mtime_nsec: 0, ctime: 0, ctime_nsec: 0,
+};
 /// Maximum entries kept in the process-incarnation proof cache (`proved`).
 const PROVED_CACHE_MAX: usize = 256;
 /// Maximum entries kept in the per-writer agy parent-transcript resolution cache.
@@ -61,12 +58,8 @@ const AGY_PARENTS_MAX: usize = 256;
 const IDLE_COUNT_CACHE_MAX: usize = 256;
 
 fn settled_stamp_from_meta(st: &std::fs::Metadata) -> Option<FileStamp> {
-    let now = fleetd_infra::time::unix_now_ns()?;
-    let mtime_ns = st.mtime().checked_mul(NANOS_PER_SEC)?.checked_add(st.mtime_nsec())?;
-    let ctime_ns = st.ctime().checked_mul(NANOS_PER_SEC)?.checked_add(st.ctime_nsec())?;
-    let latest = mtime_ns.max(ctime_ns);
-    (now - i128::from(latest) > i128::from(STAT_RACY_NS))
-        .then_some((st.dev(), st.ino(), st.size(), mtime_ns, ctime_ns))
+    let stamp = fleetd_infra::filecache::FileStamp::from_meta(st);
+    stamp.settled().then_some(stamp)
 }
 
 fn settled_file_or_absent(path: &Path) -> Option<FileStamp> {
@@ -980,7 +973,8 @@ impl Readers for Wired {
         use crate::capacity::Limit;
         let held = self.resident.held();
         let s = held.inputs.settings.as_ref().map_err(|why| Unread::Other(format!("the settings did not read ({why})")))?;
-        match held.inputs.limit(seat) {
+        // The door's own question, so the free places the note offers are places a spawn gets.
+        match held.inputs.spawn_limit(seat) {
             Ok(cap) => match cap.limit {
                 Limit::Lanes(n) => Ok(Some(n as i64)),
                 // An uncapped word is judged at the width the door admits at (capacity.rs Inputs::word_width): the

@@ -25,6 +25,8 @@ const MCP_DOC_CACHE_MAX_ITEM_BYTES: usize = 4 << 20;
 /// and never served from or inserted into [`MCP_DOC_CACHE`].
 const MCP_DOC_RACY_NS: i128 = 2_000_000_000;
 
+/// Left as its own stamp on purpose: it carries `mode` and `uid` so the MCP doc cache invalidates
+/// on a permission or owner change, which the canonical `FileStamp` does not carry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct McpFileStamp {
     dev: u64,
@@ -702,7 +704,7 @@ mod cache_tests {
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&cwd).unwrap();
 
-        // Realistic ~320 KB .claude.json + ~32 KB settings.json (matching live fleet-demopb-claude-home).
+        // Realistic ~320 KB .claude.json + ~32 KB settings.json (matching live fleet-claude-home).
         let claude_path = home.join(".claude.json");
         let settings_path = home.join("settings.json");
         let pad_claude = "p".repeat(320_000);

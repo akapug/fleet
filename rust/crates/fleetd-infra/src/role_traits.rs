@@ -27,14 +27,24 @@ pub const GOAL_PERIOD: &str = "goal_period";
 pub const REVIEWS: &str = "reviews";
 pub const BRIEF: &str = "brief";
 pub const OFFERS: &str = "offers";
+pub const EFFORT: &str = "effort";
+
+/// Valid Claude Code `--effort` levels (`claude --help`).
+pub const EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+/// Whether `level` is a valid Claude Code effort level.
+pub fn valid_effort(level: &str) -> bool {
+    EFFORT_LEVELS.contains(&level)
+}
 
 /// Every trait, the values it takes (none listed: a period, `90m`) and its default.
-pub const TRAITS: [(&str, &[&str], &str); 5] = [
+pub const TRAITS: [(&str, &[&str], &str); 6] = [
     (GOAL_LOOP, &["on", "off"], "off"),
     (GOAL_PERIOD, &[], "2h"),
     (REVIEWS, &["on", "off"], "on"),
     (BRIEF, &["pm", "worker"], "pm"),
     (OFFERS, &["on", "off"], "on"),
+    (EFFORT, &EFFORT_LEVELS, "high"),
 ];
 
 /// The settings these rows replaced. A settings file that still holds one is read through [`carried`].

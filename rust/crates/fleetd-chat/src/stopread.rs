@@ -62,10 +62,8 @@ fn order(rooms: &BTreeSet<String>, seat: &str, primary: &str, home: Option<&str>
     pins
 }
 
-/// `_owed_start`: where a session with no cursor in a room stands, from the rows its wake cursors hold for the hook. ->
-/// (a cursor at the first held row, the held rows' offsets), or None when nothing is held.
-fn owed_start(wakes: &[Option<Value>], dev: u64, ino: u64) -> Option<(Value, BTreeSet<u64>)> {
-    let starts: BTreeSet<u64> = wakes
+fn held_starts(wakes: &[Option<Value>], dev: u64, ino: u64) -> BTreeSet<u64> {
+    wakes
         .iter()
         .flatten()
         .filter_map(|w| w.get("held").and_then(Value::as_array))
@@ -74,9 +72,7 @@ fn owed_start(wakes: &[Option<Value>], dev: u64, ino: u64) -> Option<(Value, BTr
         .filter_map(cursor::occurrence_parts)
         .filter(|(d, i, _)| (*d, *i) == (dev, ino))
         .map(|(_, _, off)| off)
-        .collect();
-    let first = *starts.first()?;
-    Some((json!({"dev": dev, "ino": ino, "off": first}), starts))
+        .collect()
 }
 
 /// Bounded stat-validated per-room memo (`stopclean._SEEN`).
@@ -251,8 +247,20 @@ fn plan_room(store: &ChatStore, room: &str, seat: &str, session: &str, unread: &
     } else if cur.is_none() {
         let Some(w1) = check_cur(Some(session), true, unread) else { return RoomPlan::Empty };
         let Some(w2) = check_cur(None, true, unread) else { return RoomPlan::Empty };
-        let Some((s, k)) = owed_start(&[w1, w2], st.dev(), st.ino()) else { return RoomPlan::Empty };
-        (start, keep) = (Some(s), Some(k));
+        let held = held_starts(&[w1, w2], st.dev(), st.ino());
+        if !held.is_empty() {
+            let first = *held.iter().next().expect("held non-empty");
+            (start, keep) = (Some(json!({"dev": st.dev(), "ino": st.ino(), "off": first})), Some(held));
+        } else if let Some(at) = crate::wake::joined_at(store, seat, Some(session)) {
+            // A seat with no read position and nothing held starts at its own start time: the room stood
+            // where it was at the session's native join, read back by its rows' stamps.
+            match crate::wake::baseline(store, room, false, Some(at as i64)) {
+                Ok(base) => (start, keep) = (Some(Value::Object(base)), None),
+                Err(e) => { unread.push(format!("room {room}: {e}")); return RoomPlan::Empty; }
+            }
+        } else {
+            return RoomPlan::Empty;
+        }
     }
     RoomPlan::Scan { start, keep }
 }

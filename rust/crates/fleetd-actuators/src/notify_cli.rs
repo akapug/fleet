@@ -73,6 +73,7 @@ impl Settings {
             BODY_MAX_KEY,
             "notify.opt_out_word",
             "alive.notifications",
+            fleetd_infra::parts::PHONE,
             REVIEW_WINDOW_KEY,
         ];
         let duty = fleetd_store::SettingsDuty::new(global);
@@ -123,6 +124,10 @@ impl Settings {
     /// alive_toggles `on`: off only when the switch reads off.
     fn switched_off(&self) -> bool {
         !self.switched_on()
+    }
+
+    fn phone(&self) -> Option<&str> {
+        self.values.get(fleetd_infra::parts::PHONE).and_then(Value::as_str)
     }
 
     /// `notify.opt_out_word` (catalog default "off"); a non-text value matches no topic.
@@ -437,7 +442,7 @@ impl Notifier<'_> {
 
     fn endpoint(&self) -> Option<String> {
         let topic = self.topic();
-        if topic.is_empty() || self.opted_out() || self.settings.switched_off() {
+        if topic.is_empty() || self.opted_out() || self.settings.switched_off() || !fleetd_infra::parts::phone_ntfy(self.settings.phone()) {
             return None;
         }
         Some(if topic.starts_with("http://") || topic.starts_with("https://") { topic } else { format!("{NTFY_BASE}{topic}") })
@@ -449,25 +454,36 @@ impl Notifier<'_> {
 
     /// The Web Push leg when it has a device to reach; his opt-out word quiets it like ntfy.
     fn web_leg(&self) -> Option<&dyn WebLeg> {
-        self.web.filter(|web| !self.opted_out() && web.ready())
+        self.web.filter(|web| fleetd_infra::parts::phone_web(self.settings.phone()) && !self.opted_out() && web.ready())
     }
 
-    /// No topic and no web device to send to: no way to reach a person is set up, which is off and not a fault.
+    /// No leg to send by (`notify.phone`, no topic, no web device): no phone is set up, which is off and not a fault.
     fn not_set_up(&self) -> bool {
-        self.settings.switched_on() && self.topic().is_empty() && self.web_leg().is_none()
+        let no_topic = self.topic().is_empty() || !fleetd_infra::parts::phone_ntfy(self.settings.phone());
+        self.settings.switched_on() && no_topic && self.web_leg().is_none()
     }
 
     fn unreachable_note(&self) -> Option<String> {
         if self.configured() {
             return None;
         }
-        Some(if self.settings.switched_off() {
+        Some(if self.settings.phone() == Some("none") {
+            "no phone is set (notify.phone is none), so no message was sent and this card waits in the web queue".to_string()
+        } else if self.settings.switched_off() {
             "the owner's phone pushes are switched off (alive.notifications, `fleet seat toggle notifications on` turns \
              them back on) — this card waits in the web queue"
                 .to_string()
         } else if self.opted_out() {
             "the owner has OPTED OUT of pages (the notify.opt_out_word in FLEET_NTFY_TOPIC) — this card waits in the web \
              queue because he asked for the quiet"
+                .to_string()
+        } else if self.settings.phone() == Some("web") {
+            "no phone is set up (notify.phone is web and no device takes the web console's notifications), so no message \
+             was sent and this card waits in the web queue"
+                .to_string()
+        } else if self.settings.phone() == Some("ntfy") {
+            "no phone is set up (notify.phone is ntfy and FLEET_NTFY_TOPIC is unset), so no message was sent and this \
+             card waits in the web queue"
                 .to_string()
         } else {
             "phone messages are not set up (FLEET_NTFY_TOPIC unset), so this card waits in the web queue. To get it on \
@@ -574,7 +590,7 @@ impl Notifier<'_> {
         let said = fleetd_infra::fs::read_regular(&ledger_path(self.global))
             .is_ok_and(|bytes| String::from_utf8_lossy(&bytes).lines().any(same));
         if !said {
-            let why = Some(NO_WAY.to_string());
+            let why = Some(if self.settings.phone() == Some("none") { "no phone is set: notify.phone is none" } else { NO_WAY }.to_string());
             record(self.global, &PushRow { why, phase: NO_WAY_PHASE, accepted: Some(false), legs: Some(Vec::new()), ..row });
         }
     }
@@ -1005,6 +1021,23 @@ mod tests {
             assert!(owner_push(&global, "b", "stalled", "storm", "land-still", None));
             assert_eq!(*bound.1.lock().unwrap(), [(None, "stalled".to_string())]);
         }
+        let _ = std::fs::remove_dir_all(&global);
+    }
+
+    // danger: false-green: a filer believes a message went out when `notify.phone` is none and a topic is still set
+    #[test]
+    fn with_no_phone_chosen_the_sender_is_told_and_nothing_is_sent() {
+        let global = std::env::temp_dir().join(format!("phone-none-{}", std::process::id()));
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::write(global.join("settings.json"), r#"{"notify.phone": "none"}"#).unwrap();
+        let mut host = Host::resident();
+        host.env.clear();
+        host.env.insert("FLEET_NTFY_TOPIC".into(), "http://127.0.0.1:9/unused".into());
+        assert!(!push_through(&global, &host, None, "b", "t", "decision", "decision-cards", None));
+        let note = unreachable_through(&global, &host, None).unwrap_or_default();
+        assert!(note.starts_with("no phone is set (notify.phone is none), so no message was sent"), "{note}");
+        let rows = std::fs::read_to_string(ledger_path(&global)).unwrap_or_default();
+        assert!(rows.contains(r#""why":"no phone is set: notify.phone is none""#) && !rows.contains("ntfy\","), "{rows}");
         let _ = std::fs::remove_dir_all(&global);
     }
 

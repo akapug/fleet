@@ -46,9 +46,21 @@ impl BoardColdFlight {
     }
 }
 
+/// How long a held board still tells what an agent's helper places do now.
+const BOARD_TOLD_S: f64 = 300.0;
+const BEING_READ: &str = "they are being read now";
+
+/// Each agent's `free_places` on a board (fleetd-planner board.rs), under its name.
+pub(crate) fn free_places(board: &Value) -> Map<String, Value> {
+    board["projects"].as_object().into_iter().flatten().flat_map(|(_, p)| p["seats"].as_array().into_iter().flatten())
+        .filter_map(|r| Some((r["seat"].as_str()?.to_owned(), r.get("free_places")?.clone()))).collect()
+}
+
 #[derive(Default)]
 struct BoardCacheState {
     cached: Option<(Instant, Arc<Value>)>,
+    /// Why the last read gave no board, for a draw that does not wait for one.
+    failed: Option<String>,
     filling: bool,
     cold_flight: Option<Arc<BoardColdFlight>>,
 }
@@ -77,6 +89,30 @@ impl BoardCache {
     /// Board cache reading elapsed age from `now` (`Default` uses `Instant::now`).
     pub fn with_clock(now: Arc<dyn Fn() -> Instant + Send + Sync>) -> Self {
         Self { state: Arc::new(Mutex::new(BoardCacheState::default())), now }
+    }
+
+    /// The board as held, for a page that must not wait for it: past `ttl_s` it is read again behind the draw, and until one
+    /// is held the answer is why there is none. One held longer than [`BOARD_TOLD_S`] tells no more what an agent does now.
+    pub(crate) fn beside(&self, op: Option<&LocalOp>, ttl_s: f64) -> Result<Arc<Value>, String> {
+        let Some(op) = op else { return Err("the list that shares out helpers is not bound to this console".into()) };
+        if ttl_s <= 0.0 || self.state.lock().unwrap_or_else(|p| p.into_inner()).cached.is_some() {
+            let read = self.get_or_refresh(op, ttl_s)?;
+            return if read.held_age.is_some_and(|age| age.as_secs_f64() > BOARD_TOLD_S.max(ttl_s * 2.0)) { Err(BEING_READ.into()) } else { Ok(read.doc) };
+        }
+        let failed = {
+            let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.cold_flight.is_some() { return Err(guard.failed.clone().unwrap_or_else(|| BEING_READ.into())); }
+            guard.failed.clone()
+        };
+        let (cache, op) = (self.clone(), Arc::clone(op));
+        let _ = std::thread::Builder::new().name("console-cap-board".into()).spawn(move || cache.get_or_refresh(&op, ttl_s));
+        Err(failed.unwrap_or_else(|| BEING_READ.into()))
+    }
+
+    /// The held board where one is fresh enough to tell of now; it asks for no reading.
+    pub(crate) fn held(&self) -> Option<Arc<Value>> {
+        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.cached.as_ref().filter(|(at, _)| (self.now)().saturating_duration_since(*at).as_secs_f64() <= BOARD_TOLD_S).map(|(_, doc)| Arc::clone(doc))
     }
 
     pub(crate) fn get_or_refresh(&self, op: &LocalOp, ttl_s: f64) -> Result<BoardRead, String> {
@@ -116,11 +152,11 @@ impl BoardCache {
                                     let mut g = cache.state.lock().unwrap_or_else(|p| p.into_inner());
                                     g.cached = Some(((cache.now)(), Arc::new(fresh)));
                                 }
-                                Err(_) => {
+                                Err(why) => {
                                     // Drop the stale board when refresh fails so the next draw
                                     // reads synchronously and surfaces UNKNOWN with the reason.
                                     let mut g = cache.state.lock().unwrap_or_else(|p| p.into_inner());
-                                    g.cached = None;
+                                    (g.cached, g.failed) = (None, Some(why));
                                 }
                             }
                         });
@@ -163,7 +199,7 @@ impl BoardCache {
             let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
             match &res {
                 Ok(fresh) => guard.cached = Some(((self.now)(), fresh.clone())),
-                Err(_) => guard.cached = None,
+                Err(why) => (guard.cached, guard.failed) = (None, Some(why.clone())),
             }
             if guard.cold_flight.as_ref().is_some_and(|f| Arc::ptr_eq(f, &flight)) {
                 guard.cold_flight = None;
@@ -325,6 +361,9 @@ fn dead_parts_facts(op: &LocalOp) -> Value {
     }
     let text = got.get("lines").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n")).unwrap_or_default();
     let doc = match serde_json::from_str::<Value>(&text) { Ok(doc) => doc, Err(_) => return json!({"state": "unknown", "why": "the dead parts answer is no JSON"}) };
+    if let Some(why) = doc.get("none").and_then(Value::as_str) {
+        return json!({"state": "none", "why": why});
+    }
     let count = doc.get("count").and_then(Value::as_u64).unwrap_or(0);
     let largest = doc.get("largest").and_then(Value::as_array).cloned().unwrap_or_default();
     json!({"state": "ok", "count": count, "largest": largest.iter().take(5).collect::<Vec<_>>()})

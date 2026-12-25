@@ -5,7 +5,7 @@
       "default": 5,
       "min": 1,
       "max": 100000,
-      "doc": "The incident watch's restart-loop probe reads a user service RED when systemd restarted it at least this many times (NRestarts) inside incidents.restart_window_s and it has not since stayed active for window / this many seconds."
+      "doc": "The incident watch's restart-loop probe reads a user service RED when systemd restarted it at least this many times (NRestarts) inside incidents.restart_window_s and incidents.restart_down_s later it has not yet stayed active for window / this many seconds."
     },
     "seats.do_not_track": {
       "type": "bool",
@@ -26,7 +26,7 @@
     },
     "accounts.fleet_home_path": {
       "type": "text",
-      "default": "{fleet}/fleet-demopb-claude-home",
+      "default": "{fleet}/fleet-claude-home",
       "doc": "The stable DIRECTORY symlink every fleet seat runs as CLAUDE_CONFIG_DIR, used as given and never through its realpath; {fleet} expands to the fleet home. It is what `fleet autoswitch` gauges, switches and retargets: the account the alias points at is the one the fleet burns. Its parent must already exist; the pass refuses a target inside the owner's own ~/.claude, and a regular file or directory in the alias's place is never replaced."
     },
     "servicetier.slice": {
@@ -174,6 +174,18 @@
       "default": "estate-defaults.json",
       "empty_ok": true,
       "doc": "This node's estate defaults file, whose `home_settings` effort rows are the effort policy each claude seat's home is judged by: a row's `keys` name the settings.json key path ([\"effortLevel\"] for every name Claude Code does not list, [\"modelSettings\", model, \"effortLevel\"] for one it does), `value` the level it must hold, and `retired` the values an earlier policy wrote. A relative name is under the fleet global dir; an absolute one stands; empty means no policy, so the seat doctor's `effort` check reads n/a. Read whole by fleetd's effort module; only the effort rows are read today, and nothing writes them (the provisioning act, has no 0.1 verb)."
+    },
+    "seats.role_traits": {
+      "type": "words",
+      "keyed": true,
+      "word_grammar": "role_traits",
+      "default": [
+        "*=goal_loop:off,goal_period:2h,reviews:on,brief:pm,offers:on,effort:high"
+      ],
+      "doc": "What a seat's role DOES, the one place that says it: one <role>=<trait>:<value>[,<trait>:<value>] row per role word a seat's record names (fleet seat set SEAT --role WORD), seat:<seat>=... for one seat, *=... for every role with no row. A trait is answered by the first of these that names it: the seat's own row, its role's row, the * row. The traits: goal_loop:on|off, whether the boot brief of a Claude Code seat arms the goal-refresh loop (off as shipped: idle capacity never creates recurring work); goal_period:<N>s|m|h|d, how often it runs (a period of N hours is 24/N refresh turns a day); reviews:on|off, whether an automatic route may ask the seat for a review: the reroute of an overdue ask, the reader pick of a land ticket and of `fab dispatch send auto` (off: it still receives an ask that names it); brief:pm|worker, which posture lines its boot brief carries (seats.brief_pm_line, seats.brief_team_line and seats.brief_pm_lines, or seats.brief_worker_lines; the role a brief names is always the recorded one); offers:on|off, whether the hourly run-next row to a project's lead may pair the seat with a waiting row, or tell its lead that it stands idle (off suits the lead that reads the row, whose own helper places always read free; its places still count); effort:low|medium|high|xhigh|max, the Claude Code `--effort` launch level for Claude seats of that role or seat (high as shipped, passed on the launch line so settings.json is never written and interactive `/effort` still works; overridden when the seat's record or caller names another level). as:<role>, in a seat's own row only, has it behave by that role's row while its record keeps its role. Examples: front-door=goal_loop:off,reviews:off for a new role word, which needs no code; seat:SEAT=as:front-door for one seat; seat:SEAT=reviews:off,goal_period:6h,effort:xhigh. Rows merge by word over the shipped one, so --add changes one row, and <role>= takes a row out. fleet seat where SEAT says what a seat does and which row decided it. Behaviour only: no row gives or takes a right (seats.role_grants and a project's team do).",
+      "authority": {
+        "steers_nothing": "what a seat's boot brief tells it, whether an automatic route offers it a read, whether the lead's row offers it a waiting row, and which `--effort` level a Claude start passes; it admits, refuses and grants no act and names no credential"
+      }
     },
     "seat.model_window_suffix": {
       "type": "text",

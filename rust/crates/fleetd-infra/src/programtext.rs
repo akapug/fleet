@@ -75,7 +75,23 @@ fn after_orca_line(s: &str) -> Option<&str> {
 pub fn machine_words(s: &str) -> bool {
     let marked = |s: &str| opens_a_machine_envelope(s) || poster_mark(s);
     let whole = |s: &str| marked(s) || after_orca_line(s).is_some_and(|rest| rest.trim_matches(py_space).is_empty() || marked(rest));
-    whole(s) || lone_paste(s).is_some_and(whole)
+    whole(s) || paste_body(s).is_some_and(whole)
+}
+
+/// The text one harness paste holds and nothing else stands beside: its whole when the envelope is closed ([`lone_paste`]),
+/// and from its opening tag on when the tag opens the words and no closing one follows, the record cut off mid-block. Words
+/// before, after or between pastes are the owner's own, so neither is a paste of a program alone.
+fn paste_body(words: &str) -> Option<&str> {
+    if let Some(body) = lone_paste(words) {
+        return Some(body);
+    }
+    let rest = lstrip(words).strip_prefix("<pasted_content")?;
+    if rest.starts_with(|c: char| c.is_alphanumeric() || c == '_') {
+        return None;
+    }
+    let inner = rest.find('>').map(|gt| &rest[gt + 1..])?;
+    // A tag of another paste stands in it, or this paste is closed further on: neither is one paste alone.
+    (!inner.contains("<pasted_content") && !inner.contains("</pasted_content")).then_some(inner)
 }
 
 /// panetyped.py `_PASTE`: the inner text of one harness paste envelope that is the whole of the words.
@@ -141,7 +157,10 @@ pub fn typed_part(text: &str) -> Option<Cow<'_, str>> {
     while let Some(next) = text[at..].find(|c: char| letters.contains(&c)).map(|n| at + n) {
         let rest = &text[next..];
         if rest.starts_with("<pasted_content") {
-            let Some(shut) = rest.find("</pasted_content").and_then(|n| rest[n..].find('>').map(|m| n + m + 1)) else { break };
+            let Some(shut) = rest.find("</pasted_content").and_then(|n| rest[n..].find('>').map(|m| n + m + 1)) else {
+                kept.push_str(&text[from..next]);
+                return (!kept.trim_matches(py_space).is_empty()).then_some(Cow::Owned(kept));
+            };
             at = next + shut;
         } else if mark_at(rest) || (opens_a_line(text, next) && program(rest)) {
             kept.push_str(&text[from..next]);
@@ -223,5 +242,27 @@ mod tests {
         }
         let pasted = "paint the shed\n<pasted_content id=\"1\">\n[fleet keeper] a line that stands in a paste\n</pasted_content id=\"1\">\nand more of his";
         assert_eq!(typed_part(pasted).as_deref(), Some(pasted));
+    }
+
+    #[test]
+    fn a_paste_with_no_closing_tag_holds_a_programs_text_and_no_persons() {
+        let watch =
+            "[from gpu-seat-watch] 4 of your helpers run and up to 10 can: 6 lanes have stood free for 197 minutes. CUT-UNCLOSED";
+        let cut = format!("<pasted_content id=\"812c\">\n{watch}");
+        let closed = format!("{cut}\n</pasted_content id=\"812c\">");
+        let part = |s: &str| typed_part(s).map(|p| p.trim().to_owned());
+        assert!(machine_words(&cut), "a cut-off paste of a watch's line: {cut}");
+        assert!(machine_words(&closed), "a closed paste of it still is");
+        assert!(!machine_words(&format!("HIS-BEFORE <pasted_content id=\"812c\">\n{watch}")), "his words before a cut-off paste stay his");
+        assert!(!machine_words("<pasted_content id=\"812c\">\nHIS-INSIDE words of his\n"), "his words inside a cut-off paste stay his");
+        assert!(!machine_words(&format!("<pasted_content id=\"1\">\n{watch}\n</pasted_content id=\"812c\">")), "two different pastes: not one paste alone");
+        // The record's reader asks the same of a row: the reminder is a program and never his proof, and nothing behind a
+        // paste the record cut off is his either.
+        let row = |id: &str, text: &str| serde_json::json!({"id": id, "text": text}).as_object().unwrap().clone();
+        let owned = row("24f785f9-e779-4f81-80ff-e6108e44dd31", "HIS-CUT words of his");
+        assert_eq!(crate::ownerwords::attributed(&row("b95a6ca4-a91e-4952-9892-7cfdf72ef93d", &cut)), Err("a program"), "the cut-off paste read as his proof");
+        assert!(crate::ownerwords::attributed(&owned).is_ok(), "his own row beside it was lost");
+        assert_eq!(part(&cut), None, "the whole of a cut-off paste is the program's");
+        assert_eq!(part(&format!("paint the shed {cut}")), Some("paint the shed".to_owned()), "his words before it stay, and nothing behind it is his");
     }
 }

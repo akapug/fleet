@@ -50,13 +50,13 @@ func TestALandServiceRefusalIsNotWaitedOut(t *testing.T) {
 // fleet land check, revert, withdraw and batch are the service's, with every flag they take (--json, --all, --apply, --repo): no lander
 // process in the caller.
 func TestLandCheckGoesToTheService(t *testing.T) {
-	for _, args := range [][]string{{"check"}, {"check", "--json"}, {"check", "--all", "--repo", "x"}, {"revert", "abc", "--because", "x", "--apply", "--json"}, {"withdraw", "abc", "--because", "x", "--json"}, {"batch", "lane/a", "lane/b", "--apply", "--json"}, {"on-main", "abc", "--commit", "c", "--files", "a.txt", "--json"}, {"on-main", "abc", "--withdraw", "--because", "x"}} {
+	for _, args := range [][]string{{"check"}, {"check", "--json"}, {"check", "--all", "--repo", "x"}, {"revert", "abc", "--because", "x", "--apply", "--json"}, {"withdraw", "abc", "--because", "x", "--json"}, {"batch", "lane/a", "lane/b", "--apply", "--json"}, {"on-main", "abc", "--commit", "c", "--files", "a.txt", "--json"}, {"on-main", "abc", "--withdraw", "--because", "x"}, {"report", "--json"}, {"trains", "--last", "3"}} {
 		if !landServiceServes(args) {
 			t.Fatalf("%v went to the release's lander", args)
 		}
 	}
-	if landServiceServes([]string{"report"}) || landServiceServes([]string{"--json"}) {
-		t.Fatal("report or a --json land left the release's lander")
+	if landServiceServes([]string{"help"}) || landServiceServes([]string{"--json"}) {
+		t.Fatal("a help ask or a --json land went to the service")
 	}
 }
 

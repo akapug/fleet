@@ -1,5 +1,5 @@
 
-use crate::settings_ops::{SettingsEngine, SettingsError};
+use crate::settings::products::{Product, ResolveError};
 use crate::store_model::{act_route, recency, routes, StoreEntry, STATUS_PROVISIONAL};
 use crate::store_resolve::Lane;
 use fleetd_infra::shell;
@@ -21,8 +21,8 @@ const SHELL_DEPTH: &str = "judge.max_depth";
 type Route = (String, String);
 type Cells<'a> = BTreeMap<String, Vec<&'a StoreEntry>>;
 
-pub(crate) fn settings_for(state_root: &Path) -> SettingsEngine {
-    SettingsEngine::new(state_root, crate::store_command::shipped_catalog())
+pub(crate) fn settings_for(state_root: &Path) -> Product {
+    crate::settings::products::store_product(state_root)
 }
 
 /// Detect the `(route, label)` pairs a tool act (or raw shell command when `tool` is `None`)
@@ -32,9 +32,9 @@ pub(crate) fn stands(
     input: &Value,
     raw_command: &str,
     cells: &BTreeSet<String>,
-    settings: &SettingsEngine,
+    settings: &Product,
     now: f64,
-) -> Result<Option<Vec<Route>>, SettingsError> {
+) -> Result<Option<Vec<Route>>, ResolveError> {
     let field = |name| input[name].as_str().unwrap_or("");
     let detected = match tool {
         Some("Write" | "Edit" | "MultiEdit" | "NotebookEdit") => {
@@ -52,7 +52,7 @@ pub(crate) fn stands(
             } else {
                 raw_command
             };
-            let found = settings.get_many(
+            let found = settings.resolve_many(
                 &[
                     READ_ONLY,
                     CMD_DEPTH,
@@ -77,7 +77,7 @@ pub(crate) fn stands(
             detected
         }
         Some(tool) => {
-            let found = settings.get_many(&[BRIEF_HEAD, BRIEF_KINDS, CHANGE_CONES], None, now)?;
+            let found = settings.resolve_many(&[BRIEF_HEAD, BRIEF_KINDS, CHANGE_CONES], None, now)?;
             brief_routes(
                 tool,
                 field("description"),
@@ -95,7 +95,7 @@ pub(crate) fn stands(
 pub(crate) fn act_cell(
     tool: &str,
     input: &Value,
-    settings: &SettingsEngine,
+    settings: &Product,
     now: f64,
 ) -> Option<String> {
     if tool != "Bash" {
@@ -111,12 +111,12 @@ pub(crate) fn act_cell(
         }
     }
     let runners: BTreeSet<String> = settings
-        .get(CMD_RUNNERS, None, now)
+        .resolve(CMD_RUNNERS, None, now)
         .ok()
         .map(|r| words(&r.value).map(str::to_lowercase).collect())
         .unwrap_or_default();
-    let options = settings.get(OPTION_VALUES, None, now).map_or(Value::Null, |r| r.value);
-    let depth = settings.get(SHELL_DEPTH, None, now).ok().and_then(|r| r.value.as_u64()).unwrap_or(4) as usize;
+    let options = settings.resolve(OPTION_VALUES, None, now).map_or(Value::Null, |r| r.value);
+    let depth = settings.resolve(SHELL_DEPTH, None, now).ok().and_then(|r| r.value.as_u64()).unwrap_or(4) as usize;
     let values = parse_option_values(&options);
     let read = read_local_shell(command, depth)?;
     for c in read.commands.iter().filter(|c| c.host.is_none() && matches!(c.origin, "top" | "shell-c")) {
@@ -176,9 +176,9 @@ pub(crate) fn explain(
     text: &str,
     lane: &Lane,
     project: Option<&str>,
-    settings: &SettingsEngine,
+    settings: &Product,
     now: f64,
-) -> Result<Option<String>, SettingsError> {
+) -> Result<Option<String>, ResolveError> {
     let text = text.trim();
     let payload = text
         .starts_with('{')
@@ -225,7 +225,7 @@ pub(crate) fn explain(
         .map(|(route, _)| route.as_str())
         .collect::<Vec<_>>();
     let mut out = format!("routes: {}\n", names.join(", "));
-    let cap = size(&settings.get(LINE_CAP, None, now)?.value);
+    let cap = size(&settings.resolve(LINE_CAP, None, now)?.value);
     let mut seen = BTreeSet::new();
     // The route header shows detection order; a brief's own rules speak before
     // the bare spawn's. Sort only the bound rows actually reached.

@@ -1,3 +1,4 @@
+//! [`look`] asks the same of every commit a change brings, for the door of a project that no engine stands for (land/alone.rs).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -8,7 +9,7 @@ use super::git::{self, show, Repo, GITLINK};
 
 pub const SKIP_ENV: &str = "FAB_SECRET_SKIP";
 const TAG: &str = "[fab secret]";
-const ADMIT_FILE: &str = ".fab/secret-admit";
+pub(crate) const ADMIT_FILE: &str = ".fab/secret-admit";
 const ADMIT_ID_LEN: usize = 12;
 
 pub fn line_id(line: &[u8]) -> String {
@@ -16,13 +17,45 @@ pub fn line_id(line: &[u8]) -> String {
     fleetd_infra::crypto::sha256_hex(line)[..ADMIT_ID_LEN].to_uppercase()
 }
 
-pub fn staged_hits(repo: &Repo, pats: &[(String, Regex)]) -> Result<Vec<(String, usize, String, String)>, String> {
+/// A file with a NUL byte in its first 8 KiB, git's own mark of a binary one, is looked at up to so many bytes.
+const BINARY_MAX: usize = 16_000_000;
+
+/// A key-shaped line of a file: its number, its shape, its id, and the digest where it holds nothing else.
+type Shaped = (usize, String, String, Option<String>);
+
+/// The key-shaped lines of a file; None: a binary one too big to look at, which the caller names by [`unread`].
+fn shaped(blob: &[u8], pats: &[(String, Regex)]) -> Option<Vec<Shaped>> {
+    if blob.len() > BINARY_MAX && blob[..8192].contains(&0) {
+        return None;
+    }
+    let lines = blob.split(|b| *b == b'\n').enumerate();
+    Some(lines.filter_map(|(n, line)| Some((n + 1, shape(&String::from_utf8_lossy(line.strip_suffix(b"\r").unwrap_or(line)), pats)?.to_owned(), line_id(line), bare_digest(line)))).collect())
+}
+
+/// The first shape that a text has.
+fn shape<'a>(text: &str, pats: &'a [(String, Regex)]) -> Option<&'a str> {
+    pats.iter().find(|(_, p)| p.is_match(text)).map(|(label, _)| label.as_str())
+}
+
+fn unread(path: &[u8], bytes: usize) -> String {
+    format!("not looked at: {}, {} MB (of a binary file at most {} MB)", show(path), bytes.div_ceil(1_000_000), BINARY_MAX / 1_000_000)
+}
+
+/// (path, line, label, line id) of a staged line.
+type Hit = (String, usize, String, String);
+
+#[cfg(test)]
+pub(super) fn staged_hits(repo: &Repo, pats: &[(String, Regex)]) -> Result<Vec<Hit>, String> {
+    staged_look(repo, pats).map(|(hits, _)| hits)
+}
+
+fn staged_look(repo: &Repo, pats: &[(String, Regex)]) -> Result<(Vec<Hit>, Vec<String>), String> {
     let blobs = git::index_blobs(repo)?;
     let parents = git::parents_or_head(repo);
     let entries = git::own_entries(repo, git::staged_entries(repo)?, &parents)?;
     let oids = entries.iter().filter_map(|e| blobs.get(&e.path).filter(|(m, _)| m != GITLINK).map(|(_, o)| o.clone())).collect();
     let read = git::batch_blobs(repo, &oids)?;
-    let mut out = Vec::new();
+    let (mut out, mut notes) = (Vec::new(), Vec::new());
     for e in &entries {
         let (mode, oid) = match blobs.get(&e.path) {
             Some(b) => b,
@@ -32,30 +65,23 @@ pub fn staged_hits(repo: &Repo, pats: &[(String, Regex)]) -> Result<Vec<(String,
             continue;
         }
         let blob = read.get(oid).ok_or_else(|| format!("staged blob unreadable for {}", show(&e.path)))?;
-        if blob[..blob.len().min(8192)].contains(&0) {
+        let Some(mut found) = shaped(blob, pats) else {
+            notes.push(unread(&e.path, blob.len()));
             continue;
-        }
-        let mut found = Vec::new();
-        for (n, line) in blob.split(|b| *b == b'\n').enumerate() {
-            let text = String::from_utf8_lossy(line.strip_suffix(b"\r").unwrap_or(line));
-            if let Some((label, _)) = pats.iter().find(|(_, p)| p.is_match(&text)) {
-                found.push((n + 1, label.clone(), line_id(line)));
-            }
-        }
+        };
         if found.is_empty() {
             continue;
         }
         let ranges = git::diff_ranges(repo, e, &parents)?;
-        found.retain(|(n, _, _)| ranges.as_ref().is_none_or(|r| r.iter().any(|(lo, hi)| lo <= n && n <= hi)));
+        found.retain(|(n, ..)| ranges.as_ref().is_none_or(|r| r.iter().any(|(lo, hi)| lo <= n && n <= hi)));
         // A digest of a file this same index holds is worked out from that file, so it is no secret.
-        let lines: Vec<&[u8]> = blob.split(|b| *b == b'\n').collect();
-        if found.iter().any(|(n, _, _)| bare_digest(lines[n - 1]).is_some()) {
+        if found.iter().any(|(.., digest)| digest.is_some()) {
             let beside = digests_beside(repo, &blobs, &e.path)?;
-            found.retain(|(n, _, _)| bare_digest(lines[n - 1]).is_none_or(|d| !beside.contains(&d)));
+            found.retain(|(.., digest)| digest.as_ref().is_none_or(|d| !beside.contains(d)));
         }
-        out.extend(found.into_iter().map(|(n, label, lid)| (git::rel(&e.path), n, label, lid)));
+        out.extend(found.into_iter().map(|(n, label, lid, _)| (git::rel(&e.path), n, label, lid)));
     }
-    Ok(out)
+    Ok((out, notes))
 }
 
 /// The 64 lower-case hex digits a line holds and nothing else: a sha256 checksum with no file name, or a bare token.
@@ -75,6 +101,10 @@ fn digests_beside(repo: &Repo, blobs: &git::IndexBlobs, path: &[u8]) -> Result<B
         .filter(|(p, (mode, _))| p.as_slice() != path && mode != GITLINK && folder(p) == home.len() && p.starts_with(home))
         .map(|(_, (_, oid))| oid.clone())
         .collect();
+    digests(repo, oids)
+}
+
+fn digests(repo: &Repo, oids: BTreeSet<String>) -> Result<BTreeSet<String>, String> {
     if oids.len() > BESIDE_MAX {
         return Ok(BTreeSet::new());
     }
@@ -106,12 +136,19 @@ fn way_out(rel: &str, label: &str, bare: bool, lid: &str, admit: &str) -> String
     }
 }
 
-pub fn admission(repo: &Repo, rel: &str) -> Result<BTreeMap<String, (usize, String)>, String> {
+type Admission = (BTreeMap<String, (usize, String)>, Vec<String>);
+
+/// The admission the index holds; Err for a malformed line.
+fn admission(repo: &Repo, rel: &str, pats: &[(String, Regex)]) -> Result<Admission, String> {
     let blobs = git::index_blobs(repo)?;
-    let Some((_, oid)) = blobs.get(rel.as_bytes()) else { return Ok(BTreeMap::new()) };
+    let Some((_, oid)) = blobs.get(rel.as_bytes()) else { return Ok(Admission::default()) };
     let raw = git::blob(repo, oid).ok_or_else(|| format!("staged blob unreadable for {}", show(rel.as_bytes())))?;
+    admitted(raw, rel, pats)
+}
+
+fn admitted(raw: Vec<u8>, rel: &str, pats: &[(String, Regex)]) -> Result<Admission, String> {
     let text = String::from_utf8(raw).map_err(|_| format!("{} is not UTF-8 text", show(rel.as_bytes())))?;
-    let mut out = BTreeMap::new();
+    let (mut out, mut notes) = Admission::default();
     for (n, raw) in text.split('\n').enumerate() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -123,23 +160,149 @@ pub fn admission(repo: &Repo, rel: &str) -> Result<BTreeMap<String, (usize, Stri
         if id.len() != ADMIT_ID_LEN || !id.chars().all(|c| c.is_ascii_hexdigit()) || rest.is_empty() {
             return Err(bad());
         }
+        if shape(rest, pats).is_some() {
+            notes.push(format!("{} line {} gives a reason that looks like a key: take it out", show(rel.as_bytes()), n + 1));
+            continue;
+        }
         out.insert(id.to_uppercase(), (n + 1, rest.to_owned()));
+    }
+    Ok((out, notes))
+}
+
+/// One line that a commit adds and that looks like a key. Its text is nowhere in here.
+pub(crate) struct Added {
+    pub commit: String,
+    pub path: Vec<u8>,
+    pub line: usize,
+    pub label: String,
+    pub id: String,
+    /// Where the admit file of the last commit lets it through, and why.
+    pub admitted: Option<(usize, String)>,
+}
+
+/// So many files are read at once.
+const FILES_AT_ONCE: usize = 256;
+
+/// Every key-shaped line that the commits of `from..to` add, each commit by itself: a line that a later one takes out again
+/// is in the history of whoever gets them. A merge adds what none of its parents has, a moved file only its new lines.
+/// With them the words to say beside: a file that was not looked at, a reason that does not count.
+pub(crate) fn look(repo: &Repo, from: &str, to: &str, pats: &[(String, Regex)]) -> Result<(Vec<Added>, Vec<String>), String> {
+    let ask = |args: &[&str], stdin: Option<&[u8]>| {
+        let o = repo.git_in(args, stdin);
+        if o.ok() { Ok(o.out) } else { Err(format!("git {} failed: {}", args[0], show(o.err_text().as_bytes()))) }
+    };
+    let listed = String::from_utf8_lossy(&ask(&["rev-list", "--parents", &format!("{from}..{to}"), "--"], None)?).into_owned();
+    let parents: BTreeMap<&str, Vec<&str>> = listed.lines().filter_map(|l| l.split_once(' ').or(Some((l, "")))).map(|(c, p)| (c, p.split_whitespace().collect())).collect();
+    let commits: String = parents.keys().map(|c| format!("{c}\n")).collect();
+    let raw = ask(&["diff-tree", "--stdin", "--root", "-r", "-c", "-M", "-z", "--raw", "--no-abbrev"], Some(commits.as_bytes()))?;
+    let files = files(&raw)?;
+    let oids: Vec<&String> = files.iter().map(|f| &f.oid).collect::<BTreeSet<_>>().into_iter().collect();
+    let mut lines: BTreeMap<String, Vec<Shaped>> = BTreeMap::new();
+    let mut notes = BTreeSet::new();
+    for some in oids.chunks(FILES_AT_ONCE) {
+        let some: BTreeSet<String> = some.iter().map(|o| (*o).clone()).collect();
+        let read = git::batch_blobs(repo, &some)?;
+        for oid in some {
+            let blob = read.get(&oid).ok_or_else(|| format!("the file {oid} is not here"))?;
+            match shaped(blob, pats) {
+                Some(found) => {
+                    lines.insert(oid, found);
+                }
+                None => notes.extend(files.iter().filter(|f| f.oid == oid).map(|f| unread(&f.path, blob.len()))),
+            }
+        }
+    }
+    let mut notes: Vec<String> = notes.into_iter().collect();
+    let mut out = Vec::new();
+    for f in files.iter().filter(|f| lines.get(&f.oid).is_some_and(|l| !l.is_empty())) {
+        let mut own: Option<Vec<(usize, usize)>> = None;
+        for p in parents.get(f.commit.as_str()).into_iter().flatten() {
+            if let Some(r) = git::ranges_between(repo, p, &f.commit, f.old.as_deref(), &f.path)? {
+                own = Some(own.map_or(r.clone(), |o| git::overlap(&o, &r)));
+            }
+        }
+        let mut found: Vec<_> = lines[&f.oid].iter().filter(|(n, ..)| own.as_ref().is_none_or(|r| r.iter().any(|(lo, hi)| lo <= n && n <= hi))).collect();
+        if found.iter().any(|(.., digest)| digest.is_some()) {
+            let beside = digests_in(repo, &f.commit, &f.path)?;
+            found.retain(|(.., digest)| digest.as_ref().is_none_or(|d| !beside.contains(d)));
+        }
+        out.extend(found.into_iter().map(|(line, label, id, _)| Added { commit: f.commit.clone(), path: f.path.clone(), line: *line, label: label.clone(), id: id.clone(), admitted: None }));
+    }
+    if !out.is_empty() && !ask(&["ls-tree", "-z", to, "--", ADMIT_FILE], None)?.is_empty() {
+        let (admits, bad) = admitted(ask(&["cat-file", "blob", &format!("{to}:{ADMIT_FILE}")], None)?, ADMIT_FILE, pats)?;
+        notes.extend(bad);
+        out.iter_mut().for_each(|a| a.admitted = admits.get(&a.id).cloned());
+    }
+    Ok((out, notes))
+}
+
+/// A file as one commit leaves it.
+struct Left {
+    commit: String,
+    oid: String,
+    old: Option<Vec<u8>>,
+    path: Vec<u8>,
+}
+
+/// What `git diff-tree --stdin -c -z --raw` prints: a commit, then a row and its path, or two of a file that moved, for each
+/// file. A row begins with a colon for each parent and holds a mode and an id for each, then those of the commit itself.
+fn files(raw: &[u8]) -> Result<Vec<Left>, String> {
+    let mut fields = raw.split(|b| *b == 0).filter(|f| !f.is_empty());
+    let (mut commit, mut out) = (String::new(), Vec::new());
+    while let Some(field) = fields.next() {
+        let text = String::from_utf8_lossy(field);
+        let row = text.trim_start_matches(':');
+        let parents = text.len() - row.len();
+        if parents == 0 {
+            commit = text.trim().to_owned();
+            continue;
+        }
+        let words: Vec<&str> = row.split(' ').collect();
+        let bad = || format!("git diff-tree named a file of {commit} in words that do not read");
+        let [mode, oid, status] = [parents, 2 * parents + 1, 2 * parents + 2].map(|at| words.get(at).copied());
+        let (mode, oid, status) = (mode.ok_or_else(bad)?, oid.ok_or_else(bad)?, status.ok_or_else(bad)?);
+        let first = fields.next().ok_or_else(bad)?.to_vec();
+        let (old, path) = if parents == 1 && status.starts_with(['R', 'C']) { (Some(first), fields.next().ok_or_else(bad)?.to_vec()) } else { (None, first) };
+        if mode.as_bytes() != GITLINK && !oid.bytes().all(|b| b == b'0') {
+            out.push(Left { commit: commit.clone(), oid: oid.to_owned(), old, path });
+        }
     }
     Ok(out)
 }
 
+/// As [digests_beside], in a commit.
+fn digests_in(repo: &Repo, commit: &str, path: &[u8]) -> Result<BTreeSet<String>, String> {
+    let folder = path.iter().rposition(|b| *b == b'/').map_or(0, |at| at + 1);
+    let tree = format!("{commit}:{}", String::from_utf8_lossy(&path[..folder]));
+    let o = repo.git(&["ls-tree", "-z", &tree]);
+    if !o.ok() {
+        return Err(format!("git ls-tree failed: {}", show(o.err_text().as_bytes())));
+    }
+    let blob = |rec: &[u8]| {
+        let tab = rec.iter().position(|b| *b == b'\t')?;
+        let head = String::from_utf8_lossy(&rec[..tab]).into_owned();
+        let mut words = head.split(' ').skip(1);
+        (words.next() == Some("blob") && rec[tab + 1..] != path[folder..]).then(|| words.next().map(str::to_owned))?
+    };
+    digests(repo, o.out.split(|b| *b == 0).filter_map(blob).collect())
+}
+
 pub fn refuse(repo: &Repo, pats: &[(String, Regex)], admit_file: &str, err: &mut dyn Write) -> i32 {
-    let judged = staged_hits(repo, pats).and_then(|hits| {
-        let admitted = if hits.is_empty() { BTreeMap::new() } else { admission(repo, admit_file)? };
-        Ok((hits, admitted))
+    let judged = staged_look(repo, pats).and_then(|(hits, mut notes)| {
+        let (admitted, bad) = if hits.is_empty() { Admission::default() } else { admission(repo, admit_file, pats)? };
+        notes.extend(bad);
+        Ok((hits, admitted, notes))
     });
-    let (hits, admitted) = match judged {
+    let (hits, admitted, notes) = match judged {
         Ok(v) => v,
         Err(why) => {
             let _ = writeln!(err, "{TAG} REFUSED: staged secret scan is UNKNOWN — {why}");
             return 2;
         }
     };
+    for note in notes {
+        let _ = writeln!(err, "{TAG} WARN: {note}");
+    }
     let shown = show(admit_file.as_bytes());
     let mut refused = Vec::new();
     for (rel, n, label, lid) in &hits {
@@ -258,6 +421,31 @@ mod tests {
             assert!(err.contains("x/RULE.sha256:") && err.contains("`sha256sum FILE > x/RULE.sha256`"), "{err}");
             assert!(!err.contains(&token) && !err.contains(&digest), "the value is never printed: {err}");
         }
+    }
+
+    // danger: secret: a key behind a NUL byte is committed unseen.
+    #[test]
+    fn a_key_after_an_early_nul_is_refused_and_a_file_too_big_to_look_at_is_named() {
+        let key = format!("ghp_{}", "a1B2".repeat(9));
+        let (_, rc, err) = staged(&[("a.bin", &format!("\0\x01\nx {key}\0\n"))]);
+        assert!(rc == 1 && err.contains("REFUSED: a.bin:2 carries a github token-shaped value") && !err.contains(&key), "{err}");
+        assert_eq!((staged(&[("a.bin", "\0\x01\nno key\n")]).1, staged(&[("a.bin", "\0")]).2.as_str()), (0, ""));
+        let (_, rc, err) = staged(&[("big.bin", &"\0".repeat(16_000_001))]);
+        assert!(rc == 0 && err.contains("WARN: not looked at: big.bin, 17 MB"), "{err}");
+    }
+
+    // danger: secret: a key written as the reason reaches the answer and the job's log.
+    #[test]
+    fn a_reason_that_looks_like_a_key_lets_nothing_through_and_is_not_repeated() {
+        let line = format!("ghp_{}", "a1B2".repeat(9));
+        let id = line_id(line.as_bytes());
+        // Beside the line id its line is no key by the shapes: only the reason alone is.
+        let reason = fleetd_infra::crypto::sha256_hex(b"planted as a reason");
+        let (_, rc, err) = staged(&[("a.md", &line), (ADMIT_FILE, &format!("# why\n{id} {reason}\n"))]);
+        assert!(rc == 1 && err.contains("REFUSED: a.md:1 ") && err.contains(".fab/secret-admit line 2 gives a reason that looks like a key: take it out"), "{rc}");
+        assert!(!err.contains(&reason) && !err.contains(&line), "neither is repeated");
+        let (_, rc, err) = staged(&[("a.md", &line), (ADMIT_FILE, &format!("{id} made up\n"))]);
+        assert!(rc == 0 && err.contains("admitted by .fab/secret-admit:1: made up"), "{err}");
     }
 
     /// A merge's own files are those no parent holds: a token in the resolution is refused, and the file a parent

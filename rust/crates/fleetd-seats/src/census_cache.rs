@@ -53,13 +53,14 @@ pub struct CensusCache {
 }
 
 impl CensusCache {
-    pub(crate) fn get(&self, proc_root: &Path, options: &WalkOptions, ttl: Duration) -> Option<Census> {
+    pub(crate) fn get_with_age(&self, proc_root: &Path, options: &WalkOptions, ttl: Duration) -> Option<(Census, Duration)> {
         if ttl.is_zero() {
             return None;
         }
         let key = CensusCacheKey::new(proc_root, options);
         let entry = self.entries.get(&key)?;
-        (entry.at.elapsed() < ttl).then(|| entry.census.clone())
+        let age = entry.at.elapsed();
+        (age < ttl).then(|| (entry.census.clone(), age))
     }
 
     pub(crate) fn put(&mut self, proc_root: &Path, options: &WalkOptions, census: Census) {
@@ -102,19 +103,20 @@ impl CensusCache {
     }
 }
 
-/// Look up or populate `cache` without holding its mutex across `walk_fn`.
-pub fn walk_with_cache(
+/// Look up or populate `cache` without holding its mutex across `walk_fn`, returning `(census, age)`
+/// (`Duration::ZERO` when freshly walked).
+pub(crate) fn walk_with_cache_age(
     cache: &Mutex<CensusCache>,
     proc_root: &Path,
     options: &WalkOptions,
     ttl: Duration,
     walk_fn: impl FnOnce() -> Census,
-) -> Census {
+) -> (Census, Duration) {
     if ttl.is_zero() {
-        return walk_fn();
+        return (walk_fn(), Duration::ZERO);
     }
     if let Ok(guard) = cache.lock() {
-        if let Some(hit) = guard.get(proc_root, options, ttl) {
+        if let Some(hit) = guard.get_with_age(proc_root, options, ttl) {
             return hit;
         }
     }
@@ -122,7 +124,7 @@ pub fn walk_with_cache(
     if let Ok(mut guard) = cache.lock() {
         guard.put(proc_root, options, census.clone());
     }
-    census
+    (census, Duration::ZERO)
 }
 
 static SHARED_PROC_CENSUS: OnceLock<Mutex<CensusCache>> = OnceLock::new();
@@ -131,12 +133,23 @@ fn shared_proc_cache() -> &'static Mutex<CensusCache> {
     SHARED_PROC_CENSUS.get_or_init(|| Mutex::new(CensusCache::default()))
 }
 
-/// Walk the live `/proc` tree with a custom TTL against the shared process-global cache.
-pub(crate) fn walk_cached_proc_ttl(options: &WalkOptions, ttl: Duration) -> Census {
+/// Walk the live `/proc` tree with a custom TTL against the shared process-global cache, returning `(census, age)`.
+pub(crate) fn walk_cached_proc_ttl_with_age(options: &WalkOptions, ttl: Duration) -> (Census, Duration) {
     let proc_root = Path::new("/proc");
-    walk_with_cache(shared_proc_cache(), proc_root, options, ttl, || {
+    walk_with_cache_age(shared_proc_cache(), proc_root, options, ttl, || {
         census::walk(&RealProc { root: proc_root.to_path_buf() }, options)
     })
+}
+
+/// Seed the process-global `/proc` census cache from a complete direct `/proc` walk (e.g. `beacon-pass`)
+/// so read-only callers immediately following it share that walk instead of scanning `/proc` again.
+pub fn put_shared_proc_census(options: &WalkOptions, census: &Census) {
+    if !census.complete() {
+        return;
+    }
+    if let Ok(mut guard) = shared_proc_cache().lock() {
+        guard.put(Path::new("/proc"), options, census.clone());
+    }
 }
 
 /// Drop cached `/proc` snapshots associated with `root` (matching either `state_dir` or `global_dir`).

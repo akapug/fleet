@@ -73,12 +73,14 @@ pub fn main(args: &[String], estate: &Path, global: &Path, out: &mut dyn Write, 
         .unwrap_or_default();
     let unconditional: BTreeSet<PathBuf> = named.iter().map(|p| install::canon(p)).collect();
     let mut todo: BTreeSet<PathBuf> = unconditional.clone();
-    let mut quiet = 0usize;
+    let (mut quiet, mut gone) = (0usize, 0usize);
     for path in &candidates {
         if unconditional.contains(&install::canon(path)) {
             continue;
         }
-        if expected(path, &recorded) {
+        if no_repository(path) {
+            gone += 1;
+        } else if expected(path, &recorded) {
             todo.insert(install::canon(path));
         } else {
             quiet += 1;
@@ -94,7 +96,7 @@ pub fn main(args: &[String], estate: &Path, global: &Path, out: &mut dyn Write, 
         regressed += 1;
         let _ = writeln!(out, "{}: {}", path.display(), findings.join("; "));
     }
-    let _ = writeln!(out, "{} repositories audited, {} regressed; {} candidates carry no guard and no record", audited, regressed, quiet);
+    let _ = writeln!(out, "{} repositories audited, {} regressed; {} candidates carry no guard and no record; {} are no repository any more", audited, regressed, quiet, gone);
     if regressed > 0 {
         // A listing is real evidence; a refused source beside it does not hide it (its note already went to stderr).
         1
@@ -108,6 +110,14 @@ pub fn main(args: &[String], estate: &Path, global: &Path, out: &mut dyn Write, 
 
 fn process_env(key: &str) -> Option<String> {
     std::env::var(key).ok()
+}
+
+/// Whether `path` holds no repository: neither a HEAD nor an object store in its `.git` (or in itself, for a bare one).
+/// The guard record keeps a link for every clone ever armed, scratch ones too, and nobody can commit or push in a folder
+/// that is gone or whose `.git` was emptied. A worktree's `.git` file is another read error than "not found".
+fn no_repository(path: &Path) -> bool {
+    [".git/HEAD", ".git/objects", "HEAD"].iter()
+        .all(|name| matches!(std::fs::metadata(path.join(name)), Err(e) if e.kind() == std::io::ErrorKind::NotFound))
 }
 
 /// Whether the repository at `path` is one the guard is expected in: on the installer's record (by canonical top),
@@ -303,9 +313,11 @@ fn fleetd_finding(text: &str, path: &Path, estate: &Path) -> Option<String> {
 }
 
 /// Baked names whose path is OPTIONAL by the hook's own contract — every use sits behind `[ -x "$name" ]`, so a
-/// missing one is no dead path (the user's own hook slot and the friction recorder's `fleet`). `native_fleetd` is
+/// missing one is no dead path (the user's own hook slot and the friction recorder's `fleet`), or, for the
+/// reference-transaction v6 hook's `landlock_claims`, a missing file reads as "nobody holds the lock" and the hook's
+/// other checks (shared checkout, occupied branches) go on. `native_fleetd` is
 /// required and is judged by `door_finding` where the file sits in a venue.
-const OPTIONAL_PATHS: [&str; 2] = ["user_hook", "native_fleet"];
+const OPTIONAL_PATHS: [&str; 3] = ["user_hook", "native_fleet", "landlock_claims"];
 
 /// The absolute paths a hook text names that do not exist. `NAME=/abs` assignments are collected first (the shell's
 /// last-wins) so `$NAME/rest` uses resolve; `~` is the home. A token still holding `$` after expansion, a `$(`, a

@@ -107,14 +107,18 @@ impl Door {
 struct Bound {
     lanes: u64,
     said: String,
-    until: Option<String>,
+    /// The instant it ends, epoch seconds: [`Bound::said_in`] writes its UTC stamp and the owner's-zone saying.
+    until_at: Option<f64>,
+    /// The seat's own pace set it (a pace cut or a pace rest): the plan working, which the spawn rule pages nobody about.
+    paced: bool,
 }
 
 impl Bound {
-    /// The door's evidence names it and when it ends, which the spawn rule's refusal repeats.
-    fn said_in(&self, evidence: &mut Value) {
+    fn said_in(&self, evidence: &mut Value, clock: &Clock) {
         evidence["ceiling_word"] = json!(self.said);
-        evidence["ceiling_until"] = json!(self.until);
+        evidence["ceiling_until"] = json!(self.until_at.map(crate::clock::utc_stamp));
+        evidence["ceiling_until_said"] = json!(self.until_at.map(|t| clock.day_said(t)));
+        evidence["ceiling_paced"] = json!(self.paced);
     }
 }
 
@@ -633,10 +637,10 @@ impl Inputs {
             .chain(family)
             .filter_map(|name| self.ceilings.get(name))
             .filter_map(|w| w.standing().filter(|n| *n >= 0).map(|n| (n as u64, w)))
-            .map(|(n, w)| Bound { lanes: n, said: format!("ceiling {}={n}", w.name), until: w.ends.map(crate::clock::utc_stamp) });
+            .map(|(n, w)| Bound { lanes: n, said: format!("ceiling {}={n}", w.name), until_at: w.ends, paced: false });
         // The main-seat pace's lane cut is the pace's own limit, never an ambient measured one: it bounds the own word too.
         let cut = self.pace_cuts.get(seat).filter(|(_, until, _)| *until > self.clock.now)
-            .map(|(n, until, what)| Bound { lanes: *n, said: format!("{what} {seat}={n}"), until: Some(crate::clock::utc_stamp(*until)) });
+            .map(|(n, until, what)| Bound { lanes: *n, said: format!("{what} {seat}={n}"), until_at: Some(*until), paced: *what != "pre-wall drain" });
         words.chain(cut).min_by_key(|b| b.lanes).filter(|b| cap.lanes_over(b.lanes))
     }
 
@@ -682,6 +686,8 @@ impl Inputs {
         if let Some((lanes, said)) = self.measured_under(seat, &door.cap) {
             door.cap = Limit::Lanes(lanes);
             door.evidence["measured_ceiling"] = json!({"lanes": lanes, "said": said});
+            // A SIP mode's lanes are the pace too; a walled, empty or reserved pool's are not.
+            door.evidence["ceiling_paced"] = json!(self.measured.get(seat).is_some_and(|(_, from)| crate::ceilings::is_pace_source(from)));
             door.source = format!("{said} caps {}", door.source);
         }
         Ok(door)
@@ -884,7 +890,7 @@ impl Inputs {
             }
             // The authorization already stands under the hard ceiling: the evidence names it unless the share is lower still.
             if let (Some(b), None) = (&limit_bound, &binds) {
-                b.said_in(&mut evidence);
+                b.said_in(&mut evidence, &self.clock);
             }
             return Ok(Door {
                 cap,
@@ -932,7 +938,7 @@ impl Inputs {
         let bound = if ceilings { self.ceiling_under(seat, family.as_deref(), &cap) } else { None };
         if let Some(b) = &bound {
             cap = Limit::Lanes(b.lanes);
-            b.said_in(&mut evidence);
+            b.said_in(&mut evidence, &self.clock);
             source.push_str(&format!("; {} caps it", b.said));
         }
         Ok(Door {
@@ -997,9 +1003,7 @@ pub fn read_register_with_front(root: &Path, s: &Settings) -> Result<BTreeMap<St
 /// global), else `planner.seats_dir` (`root` is duty 2's own state root). Never both: a record left at
 /// `<fleet global>/seats` is no seat. `planner.seats_dir` stays the seats' own folders' root either way.
 pub(crate) fn register_dir(root: &Path, s: &Settings) -> PathBuf {
-    let front = s.text("planner.front_seats_dir");
-    let front = (!front.is_empty()).then(|| root.join(front)).filter(|d| d.is_dir());
-    front.unwrap_or_else(|| s.path(root, "planner.seats_dir"))
+    fleetd_bones::panehost::register_dir(root, &s.text("planner.front_seats_dir"), &s.text("planner.seats_dir"))
 }
 
 const REGISTER_CACHE_CAP: usize = 1024;
@@ -1427,6 +1431,20 @@ pool measurement UNKNOWN; no fallback: an unread meter is never room"
         assert_eq!(hard("0", Some(until)), Limit::Lanes(0));
         assert_eq!(hard("2", Some(now - 1.0)), Limit::Lanes(2), "the hard cap survives the pace lift");
         assert_eq!(hard("8", Some(until)), Limit::Lanes(6));
+        let paced = |cap: u64, what: &'static str, hard: Option<u64>| {
+            let ceilings: Vec<String> = hard.iter().map(|c| format!("a={c}")).collect();
+            let mut h = inputs(json!({"subagent_cap.by_family": ["a=10"], "subagent_cap.ceiling": ceilings}), vec![seat("a", "flash")]);
+            h.pace_cuts = BTreeMap::from([("a".to_owned(), (cap, until, what))]);
+            h.spawn_door("a").unwrap().evidence["ceiling_paced"].clone()
+        };
+        assert_eq!(paced(0, "pace rest, answers only", None), json!(true));
+        assert_eq!(paced(0, "pre-wall drain", None), json!(false));
+        assert_eq!(paced(0, "pace rest, answers only", Some(0)), json!(false), "a hard cap of 0 is not the pace's");
+        for (mode, is_pace) in [("SIP", true), ("WALLED", false), ("EMPTY", false), ("RESERVED", false)] {
+            let mut h = inputs(json!({"subagent_cap.by_family": ["claude=48"]}), vec![seat("m", "claude")]);
+            h.measured = BTreeMap::from([("m".to_owned(), (0, format!("mode claude {mode}: 0 lanes for 1 live seat")))]);
+            assert_eq!(h.spawn_door("m").unwrap().evidence["ceiling_paced"], json!(is_pace), "{mode}");
+        }
         i.clock = Clock::utc(until + 1.0);
         assert_eq!(i.spawn_limit("a").unwrap().limit, Limit::Lanes(10), "after the window the seat reads its word again");
         assert_eq!(i.next_expiry(), None);
@@ -1446,6 +1464,23 @@ pool measurement UNKNOWN; no fallback: an unread meter is never room"
         // The probe removed its ceiling: the same word answers again.
         let i = inputs(json!({"subagent_cap.by_family": ["a=3"]}), vec![seat("a", "flash")]);
         assert_eq!(i.door("a").unwrap().cap, Limit::Lanes(3));
+    }
+
+    #[test]
+    fn a_bound_until_is_said_in_the_owners_zone() {
+        let until = 2.0 * 86400.0 + 7200.0;
+        let mut i = inputs(json!({"subagent_cap.by_family": ["a=10"]}), vec![seat("a", "flash")]);
+        i.pace_cuts = BTreeMap::from([("a".to_owned(), (0, until, "pace rest, answers only"))]);
+        let a = i.spawn_door("a").unwrap();
+        assert_eq!(a.evidence["ceiling_until"], json!(crate::clock::utc_stamp(until)));
+        assert_eq!(a.evidence["ceiling_until_said"], json!(i.clock.day_said(until)));
+        // A hard ceiling word's end reads the same way.
+        let i = inputs(
+            json!({"subagent_cap.by_family": ["a=3"], "subagent_cap.ceiling": ["a=0:valid_until=2026-12-20"]}),
+            vec![seat("a", "flash")],
+        );
+        let said = i.door("a").unwrap().evidence["ceiling_until_said"].as_str().unwrap_or_default().to_owned();
+        assert!(said.ends_with("UTC") && said.contains("2026"), "{said}");
     }
 
     #[test]

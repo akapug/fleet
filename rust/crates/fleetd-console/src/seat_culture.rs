@@ -132,7 +132,7 @@ pub(crate) fn vendor_cli_word(rec: &Map<String, Value>) -> Option<&str> {
 }
 
 /// The absolute folder a record's `agent_cmd` assigns to `key` before its command (the last one wins).
-fn launch_dir(rec: &Map<String, Value>, key: &str) -> Option<PathBuf> {
+pub(crate) fn launch_dir(rec: &Map<String, Value>, key: &str) -> Option<PathBuf> {
     let env = fleetd_seats::recipe::launch_env(str_opt(rec, "agent_cmd")?);
     env.into_iter().rev().find(|(k, v)| k == key && v.starts_with('/') && !v.contains('\0')).map(|(_, v)| PathBuf::from(v))
 }
@@ -258,7 +258,7 @@ impl Culture {
 }
 
 /// The vendor skills folder one CLI reads, by its exact cli word first, then any word naming it.
-fn vendor_skills_home(words: &[String], cli: &str, user_home: &Path) -> Option<PathBuf> {
+pub(crate) fn vendor_skills_home(words: &[String], cli: &str, user_home: &Path) -> Option<PathBuf> {
     let folder = words.iter().rev().find_map(|w| {
         let (k, v) = w.split_once('=')?;
         (k.trim() == cli && !v.trim().is_empty()).then_some(v.trim())
@@ -401,7 +401,7 @@ fn inspect_hooks(map: &Map<String, Value>, allow_grouped: bool) -> (usize, Optio
 /// One hook file's badge. `hook_home` is the kind of file it is (`fleetd_seats::recipe`), and `rows` what fleet would
 /// write into it now: the file is red when the writer would change it, and the badge says the first change.
 fn hook_badge_from_doc(map: &Map<String, Value>, (label, hook_home): (&str, &str), hookless: bool, rows: Option<&HookRows>) -> Value {
-    let (n, cmd) = inspect_hooks(map, !matches!(hook_home, "claude-settings" | "devin-config"));
+    let (n, cmd) = inspect_hooks(map, !matches!(hook_home, "claude-settings" | "devin-config" | "codex-hooks"));
     if n == 0 {
         return if hookless {
             badge_standing("hookless harness")
@@ -485,7 +485,7 @@ pub(crate) fn eval_hooks(
     let cfg_pb = config_home.map(PathBuf::from);
     let rows = culture.hook_rows.as_deref();
     let family_hook_file = match family.and_then(|f| f.hooks) {
-        Some(home @ ("gemini-hooks" | "cursor-hooks")) => str_opt(rec, "hooks_file")
+        Some(home @ ("gemini-hooks" | "cursor-hooks" | "codex-hooks")) => str_opt(rec, "hooks_file")
             .map(PathBuf::from)
             .or_else(|| vendor_home.as_ref().or(cfg_pb.as_ref()).map(|d| d.join("hooks.json")))
             .map(|p| (p, ("hooks.json", home))),

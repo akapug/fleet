@@ -12,6 +12,11 @@ With "layer_s" the length of a check is ACTED too, and it is like that of a proj
 area stands in one of LAYERS layers, a room builds again the lowest one that changed and all above it, layer_s seconds each,
 and the first layer with an error ends the check and hides what is wrong above it. "asked_at": the second at which each change
 comes, instead of rate. "areas", "bad", "clash" stand for AREAS, BAD and CLASH; "by_test": how many of the bad only a test sees.
+
+MANY PROJECTS: "projects": N stands N engines side by side, each with a home, a copy, rooms and authors of its own, each asked
+at "rate". "rates": [..] gives each its own pace instead; 0 leaves that one out and the others keep their number, so their
+changes. With "seed" set, project n asks the same changes in every rung: compare a rung with the rung of one project in the
+same job. A TABLE line is one project, an ARM line one rung whole.
 """
 import collections
 import gzip
@@ -31,6 +36,7 @@ WORK = os.path.join(os.environ.get("FAB_JOB_SCRATCH") or os.environ["TMPDIR"], "
 OUT = os.path.join(SRC, "climb-out")  # the engine's own log: fab run --artifact climb-out
 AREAS, BAD, CLASH = 400, 0.05, 0.05
 WHO = {f"GIT_{a}_{b}": v for a in ("AUTHOR", "COMMITTER") for b, v in (("NAME", "toy"), ("EMAIL", "toy@example.invalid"))}
+WHO.update(GIT_CONFIG_COUNT="2", GIT_CONFIG_KEY_0="gc.auto", GIT_CONFIG_VALUE_0="0", GIT_CONFIG_KEY_1="maintenance.auto", GIT_CONFIG_VALUE_1="false")
 ENV = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", CLIMB_WORK=WORK, CLIMB_SECOND="6", CLIMB_BOXES="1", FAB_CACHE_HOME=WORK, **WHO)
 
 CHECK = r"""
@@ -100,6 +106,7 @@ def made(folder, count, seed, r):
     AREAS_, BAD_, CLASH_, by_test = r.get("areas", AREAS), r.get("bad", BAD), r.get("clash", CLASH), r.get("by_test", 0.5)
     check = f"LAYERS, LAYER_S = {LAYERS}, {r['layer_s']}\n" + LAYERED if "layer_s" in r else CHECK
     git(copy, "init", "-q", "--bare", copy)
+    quiet(copy)
     lines = max(60, 3 * (count // AREAS_ + 1))  # Git joins two changes only where a line stands between them
     free = [(area, line) for area in range(AREAS_) for line in range(0, lines, 3)]
     dice.shuffle(free)
@@ -151,108 +158,178 @@ def core_s():
         return None
 
 
-def rung(number, r):
-    rate, minutes, follow = r["rate"], r.get("minutes", 15), r.get("follow")
-    rooms = follow["highest"] if follow else r.get("rooms", 8)
-    came = r.get("asked_at") or [n * 3600 / rate for n in range(round(rate * minutes / 60))]
-    folder = os.path.join(WORK, f"rung{number}")
-    land = os.path.join(folder, "home/_global/land")
-    os.makedirs(land)
-    copy, changes = made(folder, len(came), r.get("seed", 1223 + number), r)
-    seed = git(copy, "rev-parse", "refs/heads/main")
-    if r.get("push_ms"):
-        hook = os.path.join(copy, "hooks/pre-receive")
-        open(hook, "w").write(f"#!/bin/sh\nexec sleep {r['push_ms'] / 1000}\n")
-        os.chmod(hook, 0o755)
-    for name in (os.path.join(land, "toy"), os.path.join(folder, "rooms-from")):
-        subprocess.run(["git", "init", "-q", name], check=True, env=ENV)
-        open(os.path.join(name, ".git/objects/info/alternates"), "w").write(copy + "/objects\n")
-    engine = json.load(open(os.path.join(SRC, "rust/crates/fleetd-land/scoreboard.json")))["engine"]
-    engine["engine"]["behind"].update(cores=6, round_ms=30000)
-    engine["engine"]["out"].update(apart_ms=120000, out_an_hour=5000, tests_at=["tests.py"])
-    project = {"name": "toy", "url": copy, "trunk": "main", "secrets": [], "types": ["python3", "check.py"], "test": ["sh", "-c", "exit 0"], "tests": ["python3", "tests.py"],
-               "parts": ["sh", "-c", 'git ls-tree -d --name-only "$1"', "parts", "{commit}"], "dangers": {}, "job": [], "door_core_ms": 1000, "chosen_core_ms": 1000}
-    start = ["bash", "-c", 'cd "$0" && exec "$@"', os.path.join(folder, "rooms-from"), os.path.join(SRC, "scripts/land-room"), "{port}", "{word}", str(rooms), "1", "first"]
-    log = os.path.join(land, "toy.jsonl")
-    json.dump({"project": project, "log": log, "fab": os.path.join(HERE, "fab_here.py"), "door": {**engine["door"], "checks_at_once": rooms, **r.get("door", {})}, "engine": engine["engine"], "compact_log": r.get("compact_log", False), "list_wall_ms": 60000, "tests_a_job": 400, "tests_jobs": [],
-               "rooms": {"start": start, "dir": os.path.join(folder, "said"), "runner": "rooms", "follow": follow, "again_ms": 5000, "free_ms": 600000, "silent_ms": 600000}}, open(os.path.join(land, "toy.json"), "w"), indent=1)
-    orders = os.path.join(land, "toy.orders")
-    os.makedirs(orders)
-    said_to, wrote = open(os.path.join(folder, "engine.txt"), "w"), None
-    stands = subprocess.Popen([BINARY, "--home", os.path.join(folder, "home"), "run", "toy"], env=ENV, stdout=said_to, stderr=said_to)
-    asked, ends, line, size, spent, used = {}, {}, [], [], [], resource.getrusage(resource.RUSAGE_CHILDREN)
+class Project:
+    """One landing engine with a home, a copy, rooms and authors of its own. It shares with its neighbours what the job has: cores, memory and disk."""
 
-    def hand_in(name, tip):
-        path = os.path.join(orders, name)
+    def __init__(self, number, i, r, rate, neighbours):
+        self.i, self.r, self.rate, minutes, follow = i, r, rate, r.get("minutes", 15), r.get("follow")
+        rooms = follow["highest"] if follow else r.get("rooms", 8)
+        came = r.get("asked_at") or [n * 3600 / rate for n in range(round(rate * minutes / 60))]
+        # Neighbours at one pace do not ask in the same instant; project 0 asks at the same seconds with or without them.
+        self.came = [at + i * 3600 / rate / neighbours for at in came]
+        self.folder = os.path.join(WORK, f"rung{number}", f"p{i}")
+        land = os.path.join(self.folder, "home/_global/land")
+        os.makedirs(land)
+        self.copy, self.changes = made(self.folder, len(came), r.get("seed", 1223 + number) + i, r)
+        self.seed = git(self.copy, "rev-parse", "refs/heads/main")
+        if r.get("push_ms"):
+            hook = os.path.join(self.copy, "hooks/pre-receive")
+            open(hook, "w").write(f"#!/bin/sh\nexec sleep {r['push_ms'] / 1000}\n")
+            os.chmod(hook, 0o755)
+        for name in (os.path.join(land, "toy"), os.path.join(self.folder, "rooms-from")):
+            subprocess.run(["git", "init", "-q", name], check=True, env=ENV)
+            quiet(os.path.join(name, ".git"))
+            open(os.path.join(name, ".git/objects/info/alternates"), "w").write(self.copy + "/objects\n")
+        engine = json.load(open(os.path.join(SRC, "rust/crates/fleetd-land/scoreboard.json")))["engine"]
+        engine["engine"]["behind"].update(cores=6, round_ms=30000)
+        engine["engine"]["out"].update(apart_ms=120000, out_an_hour=5000, tests_at=["tests.py"])
+        project = {"name": "toy", "url": self.copy, "trunk": "main", "secrets": [], "types": ["python3", "check.py"], "test": ["sh", "-c", "exit 0"], "tests": ["python3", "tests.py"],
+                   "parts": ["sh", "-c", 'git ls-tree -d --name-only "$1"', "parts", "{commit}"], "dangers": {}, "job": [], "door_core_ms": 1000, "chosen_core_ms": 1000}
+        start = ["bash", "-c", 'cd "$0" && exec "$@"', os.path.join(self.folder, "rooms-from"), os.path.join(SRC, "scripts/land-room"), "{port}", "{word}", str(rooms), "1", "first"]
+        self.log, self.orders = os.path.join(land, "toy.jsonl"), os.path.join(land, "toy.orders")
+        self.settings = os.path.join(land, "toy.json")
+        json.dump({"project": project, "log": self.log, "fab": os.path.join(HERE, "fab_here.py"), "door": {**engine["door"], "checks_at_once": rooms, **r.get("door", {})}, "engine": engine["engine"], "compact_log": r.get("compact_log", False), "list_wall_ms": 60000, "tests_a_job": 400, "tests_jobs": [],
+                   "rooms": {"start": start, "dir": os.path.join(self.folder, "said"), "runner": "rooms", "follow": follow, "again_ms": 5000, "free_ms": 600000, "silent_ms": 600000}}, open(self.settings, "w"), indent=1)
+        os.makedirs(self.orders)
+        self.rooms, self.asked, self.ends, self.line, self.size, self.peak, self.wrote, self.n = rooms, {}, {}, [], [], 0, {}, 0
+
+    def start(self):
+        self.said_to = open(os.path.join(self.folder, "engine.txt"), "w")
+        self.stands = subprocess.Popen([BINARY, "--home", os.path.join(self.folder, "home"), "run", "toy"], env=dict(ENV, CLIMB_WORK=self.folder, FAB_CACHE_HOME=self.folder), stdout=self.said_to, stderr=self.said_to)
+
+    def hand_in(self, name, tip):
+        path = os.path.join(self.orders, name)
         with open(path + ".new", "w") as f:
-            json.dump({"enter": {"project": "toy", "asked": {"from": copy, "branch": name, "tip": tip, "base": seed, "author": "toy", "author_family": "toy"}}}, f)
+            json.dump({"enter": {"project": "toy", "asked": {"from": self.copy, "branch": name, "tip": tip, "base": self.seed, "author": "toy", "author_family": "toy"}}}, f)
         os.rename(path + ".new", path + ".order")
-        asked[name] = time.time()
+        self.asked[name] = time.time()
 
-    def look():
-        for entry in os.scandir(orders):
+    def step(self, now):
+        while self.n < len(self.changes) and now >= self.came[self.n]:
+            self.hand_in(f"c{self.n}", self.changes[self.n][0])
+            self.n += 1
+        for entry in os.scandir(self.orders):
             name = entry.name[:-5]
-            if entry.name.endswith(".said") and name in asked and name not in ends:
-                ends[name] = (time.time(), json.load(open(entry.path)))
+            if entry.name.endswith(".said") and name in self.asked and name not in self.ends:
+                self.ends[name] = (time.time(), json.load(open(entry.path)))
                 os.remove(entry.path)
 
-    say(f"RUNG {number}: {rate} an hour for {minutes} minutes, {len(changes)} changes, {sum(k in ("types", "test") for _, k in changes)} planted bad, {sum(k == "clash" for _, k in changes)} planted clashes, {rooms} rooms of 1 core, push acted {r.get('push_ms', 0)} ms")
-    zero, n, next_mark = time.time() + 20, 0, 60  # the rooms come up
-    after, begun = minutes * 60 + r.get("after_s", 300), core_s() or 0
-    while (now := time.time() - zero) < after + 600 and stands.poll() is None and (len(ends) < len(changes) or now < after):
-        while n < len(changes) and now >= came[n]:
-            hand_in(f"c{n}", changes[n][0])
-            n += 1
-        look()
+    def stop(self):
+        own = open(f"/proc/{self.stands.pid}/stat").read().rsplit(")", 1)[1].split() if self.stands.poll() is None else ["0"] * 20
+        self.died = self.stands.poll()
+        self.stands.terminate()
+        self.stands.wait()
+        self.said_to.close()
+        self.own_cpu_s, self.children_cpu_s = round((int(own[11]) + int(own[12])) / 100), round((int(own[13]) + int(own[14])) / 100)
+
+    def table(self, zero, name):
+        os.makedirs(OUT, exist_ok=True)
+        with open(self.log, "rb") as whole, gzip.open(os.path.join(OUT, f"{name}.jsonl.gz"), "wb") as kept:
+            shutil.copyfileobj(whole, kept)
+        shutil.copy(self.said_to.name, os.path.join(OUT, f"{name}-engine.txt"))
+        r, asked, ends, minutes = self.r, self.asked, self.ends, self.r.get("minutes", 15)
+        kind = {f"c{i}": k for i, (_, k) in enumerate(self.changes)}
+        good = {name: e for name, e in ends.items() if e[1]["done"]}
+        self.waits = waits = sorted(e[0] - asked[name] for name, e in good.items())
+        on = collections.Counter()
+        for _, e in good.values():
+            for words in e["lines"][1:]:
+                part = words.split()
+                if part[0] == "waited" and part[2] == "ms":
+                    on[part[-1]] += int(part[1])
+        rows = [json.loads(row) for row in open(self.log)]
+        kinds = collections.Counter(next(iter(row["event"])) for row in rows)
+        at = {row["event"]["landed"]["change"]: row["at_ms"] for row in rows if "landed" in row["event"]}
+        out = {row["event"]["taken_out"]["change"]: row["at_ms"] for row in rows if "taken_out" in row["event"]}
+        checks = [row["event"]["answered"] for row in rows if "answered" in row["event"] and "types" in str(row["event"]["answered"]["check"])[:8]]
+        bad = {name for name, k in kind.items() if k in ("types", "test")}
+        seen = [c for c in out if c in bad]
+        refused = {name: e[1]["lines"][0].split("): ", 1)[-1] for name, e in ends.items() if not e[1]["done"]}
+        unplanned = {name: words for name, words in refused.items() if not kind[name]}
+        minutes_out = sorted((out[c] - at[c]) / 60000 for c in seen if c in at)
+        in_time = sum(e[0] - zero <= minutes * 60 for e in good.values())
+        self.landed, self.innocent_out, self.bad_still_in = len(good), len([c for c in out if c not in bad]), sorted(c for c in good if c in bad and c not in out)
+        print("TABLE", json.dumps({"rung": name, "project": self.i, "asked_an_hour": self.rate, "minutes": minutes, "push_ms_acted": r.get("push_ms", 0), "asked": self.n, "in": len(good), "in_an_hour_while_asked": round(in_time * 60 / minutes), "half_s": share(waits, 0.5), "p90_s": share(waits, 0.9), "p95_s": share(waits, 0.95), "last_in_s": round(max(e[0] for e in good.values()) - zero) if good else None, "worst_s": share(waits, 1),
+              "line_by_minute": self.line, "no_answer": self.n - len(ends), "good_refused": len(unplanned), "why": [f"{name}: {words[:300]}" for name, words in list(unplanned.items())[:5]], "clashes": sum(k == "clash" for k in kind.values()), "clashes_refused": sum(kind[name] == "clash" for name in refused), "clash_words": next((words[:200] for name, words in refused.items() if kind[name] == "clash"), None),
+              "bad_by_types": sum(k == "types" for k in kind.values()), "of_those_in": sum(kind[c] == "types" for c in good), "bad_by_test_in": sum(kind[c] == "test" for c in good), "bad_out": len(seen), "out_min_half": share(minutes_out, 0.5), "out_min_worst": share(minutes_out, 1), "bad_still_in": self.bad_still_in[:9], "innocent_out": self.innocent_out, "innocent_names": [c for c in out if c not in bad][:9],
+              "waited_s_a_landing": {k: round(v / 1000 / max(1, len(good)), 2) for k, v in on.most_common()}, "types_checks": len(checks), "check_s_half": share(sorted((c["ended_ms"] - c["started_ms"]) / 1000 for c in checks), 0.5), "engine_mb_peak": self.peak, "engine_mb_by_minute": self.size, "written": self.wrote, "log_mb": round(os.path.getsize(self.log) / 1e6, 1), "log_rows": dict(kinds.most_common(6)),
+              "engine_cpu_s": self.own_cpu_s, "engine_children_cpu_s": self.children_cpu_s, "engine_died": self.died}), flush=True)
+
+
+def share(all_, p):
+    return round(all_[min(int(len(all_) * p), len(all_) - 1)], 1) if all_ else None
+
+
+def quiet(gitdir):
+    """No git of this trial tidies up behind its back. (ENV says the same to the gits the engine and its rooms start.)"""
+    for key, value in (("gc.auto", "0"), ("maintenance.auto", "false")):
+        git(gitdir, "config", key, value)
+
+
+def waited_for_cpu_s():
+    """Seconds in which something in this job stood ready and had no core: the box's answer to "were cores short". None: it does not say."""
+    try:
+        group = open("/proc/self/cgroup").read().strip().rsplit("::", 1)[-1]
+        return int(open(f"/sys/fs/cgroup{group}/cpu.pressure").readline().split("total=")[1]) / 1e6
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+ARMS = []
+
+
+def rung(number, r):
+    minutes = r.get("minutes", 15)
+    rates = r.get("rates") or [r["rate"]] * r.get("projects", 1)
+    projects = [Project(number, i, r, rate, len(rates)) for i, rate in enumerate(rates) if rate]
+    for p in projects:
+        say(f"RUNG {number} project {p.i}: {p.rate} an hour for {minutes} minutes, {len(p.changes)} changes, {sum(k in ('types', 'test') for _, k in p.changes)} planted bad, {sum(k == 'clash' for _, k in p.changes)} planted clashes, {p.rooms} rooms of 1 core, push acted {r.get('push_ms', 0)} ms")
+    ran = json.load(open(projects[0].settings))
+    print("SETTINGS", json.dumps({"rung": number, "rates": rates, "door": ran["door"], "engine": ran["engine"], "compact_log": ran["compact_log"], "follow": ran["rooms"]["follow"], "cores_of_job": len(os.sched_getaffinity(0))}), flush=True)
+    for p in projects:
+        p.start()
+    zero, next_look, next_mark = time.time() + 20, 0, 60  # the rooms come up
+    after, begun, waited = minutes * 60 + r.get("after_s", 300), core_s() or 0, waited_for_cpu_s()
+    marks = 0
+    while (now := time.time() - zero) < after + 600 and all(p.stands.poll() is None for p in projects) and (any(len(p.ends) < len(p.changes) for p in projects) or now < after):
+        for p in projects:
+            p.step(now)
+        if now >= next_look:
+            for p in projects:
+                p.peak = max(p.peak, memory(p.stands.pid) or 0)
+            next_look += 5
         if now >= next_mark:
-            line.append(len(asked) - len(ends))
-            size.append(memory(stands.pid))
-            wrote = written(stands.pid) or wrote
-            spent.append(round((core_s() or 0) - begun))
-            say(f"minute {len(size)}: engine {size[-1]} MB, landed {sum(e[1]['done'] for e in ends.values())}, answered {len(ends)} of {len(asked)}, {line[-1]} stand, {spent[-1]} core-s, log {os.path.getsize(log) / 1e6:.1f} MB, written {wrote}")
-            if spent[-1] > r.get("core_s_max", 1e9) and len(changes) > n:
-                say(f"stopped after {now:.0f} s: {spent[-1]} core-seconds are spent")
-                del changes[n:]
+            marks, spent = marks + 1, round((core_s() or 0) - begun)
+            for p in projects:
+                p.line.append(len(p.asked) - len(p.ends))
+                p.size.append(memory(p.stands.pid))
+                p.wrote = written(p.stands.pid) or p.wrote  # the last it said, should it end
+            say(f"minute {marks}: engines {[p.size[-1] for p in projects]} MB, landed {[sum(e[1]['done'] for e in p.ends.values()) for p in projects]}, answered {[len(p.ends) for p in projects]} of {[len(p.asked) for p in projects]}, {[p.line[-1] for p in projects]} stand, {spent} core-s")
+            if spent > r.get("core_s_max", 1e9) and any(len(p.changes) > p.n for p in projects):
+                say(f"stopped asking after {now:.0f} s: {spent} core-seconds are spent")
+                for p in projects:
+                    del p.changes[p.n:]
             next_mark += 60
         time.sleep(0.05)
-    took = resource.getrusage(resource.RUSAGE_CHILDREN)
-    own = open(f"/proc/{stands.pid}/stat").read().rsplit(")", 1)[1].split() if stands.poll() is None else ["0"] * 20
-    stands.terminate()
-    stands.wait()
-    end = resource.getrusage(resource.RUSAGE_CHILDREN)
-    said_to.close()
-    os.makedirs(OUT, exist_ok=True)
-    with open(log, "rb") as whole, gzip.open(os.path.join(OUT, f"toy{number}.jsonl.gz"), "wb") as kept:
-        shutil.copyfileobj(whole, kept)
-    shutil.copy(said_to.name, os.path.join(OUT, f"toy{number}-engine.txt"))
-    print("".join(row for row in open(said_to.name, errors="replace") if " landed" not in row)[-1500:], flush=True)
-    kind = {f"c{i}": k for i, (_, k) in enumerate(changes)}
-    good = {name: e for name, e in ends.items() if e[1]["done"]}
-    waits, on = sorted(e[0] - asked[name] for name, e in good.items()), collections.Counter()
-    for _, e in good.values():
-        for words in e["lines"][1:]:
-            part = words.split()
-            if part[0] == "waited" and part[2] == "ms":
-                on[part[-1]] += int(part[1])
-    rows = [json.loads(row) for row in open(log)]
-    kinds = collections.Counter(next(iter(row["event"])) for row in rows)
-    at = {row["event"]["landed"]["change"]: row["at_ms"] for row in rows if "landed" in row["event"]}
-    out = {row["event"]["taken_out"]["change"]: row["at_ms"] for row in rows if "taken_out" in row["event"]}
-    checks = [row["event"]["answered"] for row in rows if "answered" in row["event"] and "types" in str(row["event"]["answered"]["check"])[:8]]
-    bad = {name for name, k in kind.items() if k in ("types", "test")}
-    seen = [c for c in out if c in bad]
-    refused = {name: e[1]["lines"][0].split("): ", 1)[-1] for name, e in ends.items() if not e[1]["done"]}
-    unplanned = {name: words for name, words in refused.items() if not kind[name]}
-    minutes_out = sorted((out[c] - at[c]) / 60000 for c in seen if c in at)
-    share = lambda all_, p: round(all_[min(int(len(all_) * p), len(all_) - 1)], 1) if all_ else None
-    in_time = sum(e[0] - zero <= minutes * 60 for e in good.values())
-    print("TABLE", json.dumps({"asked_an_hour": rate, "minutes": minutes, "push_ms_acted": r.get("push_ms", 0), "asked": n, "in": len(good), "in_an_hour_while_asked": round(in_time * 60 / minutes), "half_s": share(waits, 0.5), "p90_s": share(waits, 0.9), "p95_s": share(waits, 0.95), "last_in_s": round(max(e[0] for e in good.values()) - zero) if good else None, "worst_s": share(waits, 1),
-          "line_by_minute": line, "no_answer": n - len(ends), "good_refused": len(unplanned), "why": [f"{name}: {words[:300]}" for name, words in list(unplanned.items())[:5]], "clashes": sum(k == "clash" for k in kind.values()), "clashes_refused": sum(kind[name] == "clash" for name in refused), "clash_words": next((words[:200] for name, words in refused.items() if kind[name] == "clash"), None),
-          "bad_by_types": sum(k == "types" for k in kind.values()), "of_those_in": sum(kind[c] == "types" for c in good), "bad_by_test_in": sum(kind[c] == "test" for c in good), "bad_out": len(seen), "out_min_half": share(minutes_out, 0.5), "out_min_worst": share(minutes_out, 1), "bad_still_in": sorted(c for c in good if c in bad and c not in out)[:9], "innocent_out": len([c for c in out if c not in bad]), "innocent_names": [c for c in out if c not in bad][:9],
-          "waited_s_a_landing": {k: round(v / 1000 / max(1, len(good)), 2) for k, v in on.most_common()}, "types_checks": len(checks), "check_s_half": share(sorted((c["ended_ms"] - c["started_ms"]) / 1000 for c in checks), 0.5), "engine_mb_by_minute": size, "core_s_by_minute": spent, "written": wrote, "log_mb": round(os.path.getsize(log) / 1e6, 1), "log_rows": dict(kinds.most_common(6)),
-          "engine_cpu_s": round((int(own[11]) + int(own[12])) / 100), "engine_children_cpu_s": round((int(own[13]) + int(own[14])) / 100), "all_core_s": round(end.ru_utime + end.ru_stime - used.ru_utime - used.ru_stime)}), flush=True)
+    wall = time.time() - zero
+    for p in projects:
+        p.stop()
+    used, ready = (core_s() or 0) - begun, waited_for_cpu_s()
+    for p in projects:
+        name = f"toy{number}" if len(rates) == 1 else f"toy{number}-p{p.i}"
+        print("".join(row for row in open(p.said_to.name, errors="replace") if " landed" not in row)[-600:], flush=True)
+        p.table(zero, name)
+    landed = sum(p.landed for p in projects)
+    first = next((p for p in projects if p.i == 0), None)
+    others = sorted(w for p in projects if p.i for w in p.waits)
+    arm = {"rung": number, "projects": len(projects), "rates": rates, "landed": landed, "asked": sum(p.n for p in projects), "innocent_out": sum(p.innocent_out for p in projects), "bad_still_in": sum(len(p.bad_still_in) for p in projects),
+           "first_half_s": first and share(first.waits, 0.5), "first_p95_s": first and share(first.waits, 0.95), "others_half_s": share(others, 0.5), "others_p95_s": share(others, 0.95), "others_worst_s": share(others, 1),
+           "core_s": round(used), "core_s_a_landing": round(used / max(1, landed), 2), "cores_busy_mean": round(used / (wall + 20), 1), "waited_for_cpu_s": None if ready is None or waited is None else round(ready - waited), "wall_s": round(wall), "engine_mb_peak": [p.peak for p in projects]}
+    ARMS.append(arm)
+    print("ARM", json.dumps(arm), flush=True)
 
 
 os.makedirs(WORK, exist_ok=True)
 for i, one in enumerate(RUNGS):
     rung(i, one)
+print("ARMS", json.dumps(ARMS), flush=True)

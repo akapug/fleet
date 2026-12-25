@@ -5,7 +5,7 @@ use crate::backing::PageData;
 use crate::look::{sheet, tab_on};
 use crate::look_supply::{facts, folded, hours_words, left_bar, share, Fact};
 use crate::pages_b2::{arr_field, form_link, fopt, qenc, qv, sopt};
-use crate::pages_ops_supply::{accounts_tab, age_phrase, break_identities, pool_words};
+use crate::pages_ops_supply::{accounts_tab, age_phrase, break_identities, planned_burn, pool_words};
 use crate::render::esc;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -29,7 +29,7 @@ pub(crate) fn draw(data: &PageData, door: Option<&str>, query: &Map<String, Valu
     let body = match on {
         "seats" => seats_tab(data, door, query),
         "accounts" => match data.facts.get("supply") {
-            Some(s) => format!(r#"<p class="sub">Each account pool, {}.</p>{}"#, esc(&age_phrase(s, data)), accounts_tab(s, door, query)),
+            Some(s) => format!(r#"<p class="sub">Each account pool, {}.</p>{}"#, esc(&age_phrase(s, data)), accounts_tab(s, door, query, crate::signed::withheld(data))),
             None => unread_supply(&Value::Null),
         },
         _ => now_tab(data),
@@ -57,6 +57,8 @@ pub(crate) struct Outlook {
     refill_left: Option<f64>,
     /// Its meter is a wall that is up or down (Devin's free limit), not a share of anything: no speed can be read off it.
     flag: bool,
+    /// It is to be used up before it refills, so a short one is no alarm.
+    planned: bool,
 }
 
 impl Outlook {
@@ -91,6 +93,7 @@ impl Outlook {
         let flag = sopt(p, "meter") == Some("free");
         Outlook {
             flag,
+            planned: planned_burn(p),
             left: read.or_else(|| fopt(p, "left_floor_pct")),
             floor: read.is_none(),
             whole: fopt(p, "capacity_pct").filter(|c| *c > 0.0).unwrap_or(100.0),
@@ -118,9 +121,16 @@ impl Outlook {
         Some((at_refill - rate.max(0.0) * refill).max(0.0))
     }
 
+    /// The hours until a pool that will not last refills, None where that did not read; None at all for one that lasts, or
+    /// that is to be used up.
+    pub(crate) fn short_refill_h(&self) -> Option<Option<f64>> {
+        let empty = self.left.is_some_and(|left| left <= 0.0);
+        (empty || self.short() && !self.planned).then_some(self.refill_h)
+    }
+
     fn left_cell(&self) -> String {
         let Some(left) = self.left else { return "not read".into() };
-        format!("{}{}{:.0}%", left_bar(left, self.whole, self.short()), if self.floor { "at least " } else { "" }, share(left, Some(self.whole)))
+        format!("{}{}{:.0}%", left_bar(left, self.whole, self.short() && !self.planned), if self.floor { "at least " } else { "" }, share(left, Some(self.whole)))
     }
 
     fn out_cell(&self) -> String {
@@ -161,6 +171,26 @@ pub(crate) fn short_pool_name(name: &str) -> String {
     if free { format!("{pool}, free limit") } else if plan.is_empty() { pool.to_owned() } else { format!("{pool}, {plan}") }
 }
 
+/// How a pool is doing: the one word for it on Capacity, on Accounts and on Pulse, and the pill that says so. What its own
+/// numbers say comes before the word its budget was given; a pool that is to be used up burns fast on purpose.
+pub(crate) fn verdict(p: &Value) -> (&str, &'static str) {
+    let o = Outlook::of(p);
+    match o.rank().0 {
+        0 if planned_burn(p) => ("being used up, as planned", "ok"),
+        0 => ("burning too fast", "warn"),
+        3 if p["weekly"] == true => ("on pace", "ok"),
+        _ if o.flag && o.left.is_some_and(|l| l > 0.0) => ("speed not read", "unknown"),
+        _ => match pool_words(p) {
+            // A speed read as 0 burns nothing, however far ahead of its budget the pool is.
+            ("burning too fast", tone) if o.rate.is_some_and(|r| r <= 0.0) => ("ahead of its budget", tone),
+            said => said,
+        },
+    }
+}
+
+/// Whether a pool is empty now: the one reading /capacity and Home's count of pools both take.
+pub(crate) fn pool_empty(p: &Value) -> bool { Outlook::of(p).left.is_some_and(|left| left <= 0.0) }
+
 /// The one sentence that answers "will they last".
 fn lead(pools: &[(&Value, Outlook)]) -> String {
     let name = |p: &Value| break_identities(&short_pool_name(sopt(p, "name").unwrap_or("a pool")));
@@ -173,6 +203,7 @@ fn lead(pools: &[(&Value, Outlook)]) -> String {
         Some((p, o)) => {
             let _ = write!(out, "At this pace <b>{}</b> runs out in about {}", name(p), hours_words(o.runs_out_h().unwrap_or(0.0)));
             match o.refill_h { Some(h) => { let _ = write!(out, "; most of its room refills in {}.", hours_words(h)); } None => out.push_str("; when it refills did not read.") }
+            if planned_burn(p) { out.push_str(" That is planned."); }
             if count(1) > 0 { let _ = write!(out, " {} empty now.", many(count(1), "pool is", "pools are")); }
         }
         None => match pools.iter().find(|(_, o)| o.rank().0 == 1) {
@@ -230,10 +261,12 @@ fn now_tab(data: &PageData) -> String {
     let (seats, _) = living(data);
     let (running, running_note) = seat_sum(&seats, "running");
     let (free_lanes, free_note) = free_lanes_sum(data, &seats);
-    let numbers = facts(&[
+    // No helper on a board that read: nothing to count, and "not read" would call that a fault.
+    let counts = if seats.is_empty() && !data.facts.contains_key("board_why") { String::new() } else { facts(&[
         Fact { label: "helpers running", value: running, note: running_note, href: "/capacity?tab=seats".into(), warn: false },
         Fact { label: "more helpers can start", value: free_lanes, note: free_note, href: "/capacity?tab=seats".into(), warn: false },
-    ]) + r#"<p><a href="/activity?by=lanes">Last 48 hours</a></p>"#;
+    ]) };
+    let numbers = counts + r#"<p><a href="/activity?by=lanes">Last 48 hours</a></p>"#;
     if sopt(supply, "state") != Some("ok") {
         return format!("{}{}{numbers}", unread_supply(supply), board_note(data));
     }
@@ -241,11 +274,10 @@ fn now_tab(data: &PageData) -> String {
     let place = |(p, o): &(&Value, Outlook)| { let (rank, h) = o.rank(); (rank, sopt(p, "scope") == Some("detail"), h) };
     pools.sort_by(|a, b| place(a).partial_cmp(&place(b)).unwrap_or(std::cmp::Ordering::Equal));
     if pools.is_empty() {
-        return format!(r#"<p class="lead">No pool of accounts has been read yet.</p>{}{numbers}"#, board_note(data));
+        return format!(r#"<p class="lead">No AI account is set up yet.</p>{}{numbers}"#, board_note(data));
     }
     let rows: String = pools.iter().map(|(p, o)| {
-        // What the numbers of this row say comes before the word its budget was given.
-        let (word, class) = match o.rank().0 { 0 => ("burning too fast", "warn"), 3 if p["weekly"] == true => ("on pace", "ok"), _ if o.flag && o.left.is_some_and(|l| l > 0.0) => ("speed not read", "unknown"), _ => pool_words(p) };
+        let (word, class) = verdict(p);
         let long = sopt(p, "name").unwrap_or("pool");
         let title = match sopt(p, "says").filter(|s| !s.is_empty()) { Some(says) => format!("{long}: {says}"), None => long.to_owned() };
         let only = if sopt(p, "scope") == Some("detail") { " <small>some seats only</small>" } else { "" };
@@ -255,8 +287,13 @@ fn now_tab(data: &PageData) -> String {
             esc(&o.refill_h.map_or_else(|| "not read".into(), hours_words)), esc(&o.unused_cell()), esc(word),
         )
     }).collect();
+    // Said once under the table: why a cell of it says "not read".
+    let mut why = String::new();
+    if pools.iter().any(|(_, o)| o.left.is_none()) { why.push_str(" Room not read: none of the pool's accounts gave a figure for what is left, so how long it lasts is not known."); }
+    if pools.iter().any(|(_, o)| o.left.is_some() && o.rate.is_none() && !o.flag) { why.push_str(" Speed not read: the usage record holds no speed for that pool."); }
+    if pools.iter().any(|(_, o)| o.flag) { why.push_str(" A free limit is only open or shut, so it has no speed."); }
     format!(
-        r#"{}{}{numbers}<div class="scroll"><table class="cols labelled pools"><thead><tr><th>Pool</th><th>Left</th><th>Runs out in</th><th>Refills in</th><th>Will go unused</th><th>Pace</th></tr></thead><tbody>{rows}</tbody></table></div><p class="sub">Accounts {}. Refills in: when the next account of the pool refills.</p>"#,
+        r#"{}{}{numbers}<div class="scroll"><table class="cols labelled pools"><thead><tr><th>Pool</th><th>Left</th><th>Runs out in</th><th>Refills in</th><th>Will go unused</th><th>Pace</th></tr></thead><tbody>{rows}</tbody></table></div><p class="sub">Accounts {}. Refills in: when the next account of the pool refills.{why}</p>"#,
         lead(&pools), board_note(data), esc(&age_phrase(supply, data)),
     )
 }
@@ -296,18 +333,24 @@ fn seats_tab(data: &PageData, door: Option<&str>, query: &Map<String, Value>) ->
             None => folded("no limit", &source),
         };
         format!(
-            r#"<tr><td>{}</td><td data-l="Free lanes">{}</td><td data-l="Running">{}</td><td data-l="Limit">{limit}</td><td data-l="State">{state}</td><td data-l="Project">{}</td><td data-l="Family">{}</td><td>{}</td></tr>"#,
+            r#"<tr><td>{}</td><td data-l="Free lanes">{}</td><td data-l="Running">{}</td><td data-l="Limit">{limit}</td><td data-l="State">{state}</td><td data-l="Project">{}</td><td data-l="Family">{}</td>{}</tr>"#,
             esc(sopt(r, "seat").unwrap_or("")), cell(r, "room", "room_why"), cell(r, "running", "running_why"), esc(&project(r)),
-            esc(sopt(r, "family").unwrap_or(fleetd_seats::seatwords::UNKNOWN_WORD)), change(r),
+            esc(sopt(r, "family").unwrap_or(fleetd_seats::seatwords::UNKNOWN_WORD)), if door.is_some() { format!("<td>{}</td>", change(r)) } else { String::new() },
         )
     }).collect();
     let table = if rows.is_empty() { r#"<p class="sub">No seat is awake here.</p>"#.to_owned() } else {
-        format!(r#"<div class="scroll"><table class="cols labelled"><thead><tr><th>Seat</th><th>Free lanes</th><th>Running</th><th>Limit</th><th>State</th><th>Project</th><th>Family</th><th></th></tr></thead><tbody>{rows}</tbody></table></div>{nav}"#)
+        format!(r#"<div class="scroll"><table class="cols labelled"><thead><tr><th>Seat</th><th>Free lanes</th><th>Running</th><th>Limit</th><th>State</th><th>Project</th><th>Family</th>{}</tr></thead><tbody>{rows}</tbody></table></div>{nav}"#, if door.is_some() { "<th></th>" } else { "" })
     };
     let sleeping = if quiet.is_empty() { String::new() } else {
         let names: Vec<String> = quiet.iter().map(|r| format!("{} {}", esc(sopt(r, "seat").unwrap_or("")), change(r))).collect();
         folded(&format!("{} asleep: they take no lanes until they are woken", quiet.len()), &format!("<p>{}</p>", names.join(", ")))
     };
     let gone = if left_out == 0 { String::new() } else { format!(r#"<p class="sub">{left_out} archived or gone, not shown.</p>"#) };
-    format!(r#"{}<div class="chips">{chips}</div>{table}{sleeping}{gone}"#, board_note(data))
+    // The board leaves out an agent that has slept with no place in it; the Agents page counts that one too.
+    let of = r#"<p class="sub">The agents on the list that shares out helpers. <a href="/seats?tab=all">Agents</a> counts every agent, also those asleep and not on this list.</p>"#;
+    // One limit for every agent of a kind, by the same form (crate::owner_forms).
+    let families: std::collections::BTreeSet<&str> = living(data).0.iter().filter_map(|r| sopt(r, "family")).filter(|f| !f.is_empty()).collect();
+    let all: String = families.iter().map(|f| form_link(door, "family-cap", f, &format!("all {f} agents"))).collect();
+    let kinds = if all.is_empty() { all } else { format!(r#"<p class="sub">One limit for{all}</p>"#) };
+    format!(r#"{}<div class="chips">{chips}</div>{of}{kinds}{table}{sleeping}{gone}"#, board_note(data))
 }

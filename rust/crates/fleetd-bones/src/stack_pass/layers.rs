@@ -3,7 +3,7 @@ use fleetd_infra::filecache::FileStamp;
 use super::{fab_items, fmt_g, queue_coverage, queue_hold, summarize_fab, FabSettings, LayerState, QueueCoverage, QueueHold, StackItem};
 use crate::clock::{hold, Body, Ctx, Mount, Outcome};
 use crate::kernel::secs;
-use crate::settings::{file_values, value};
+use crate::settings::{fab_off, file_values, value, NO_FAB};
 use crate::Bones;
 use fleetd_infra::time::ago_words;
 use serde_json::{Map, Value};
@@ -92,6 +92,10 @@ pub struct OverdueSwitch { pub product: String, pub key: String, pub why: String
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DefaultOffCensus {
     pub switches: u64,
+    /// Whether the dates bind this box, in the census's own words.
+    pub judged: String,
+    /// The whole reading where they do not (a box that does not build fleet): a plain fact with no bar.
+    pub plain: Option<String>,
     pub overdue: Vec<OverdueSwitch>,
     pub source: String,
     /// Which tree the census read: the catalogs this binary shipped with.
@@ -111,7 +115,9 @@ pub mod readiness;
 /// The live release against origin/main: commits main took that the release lacks, and the commit time of main's first
 /// land past the release (first-parent), None when the window does not read.
 #[derive(Clone, Debug, PartialEq)]
-pub struct LiveLag { pub release: String, pub main: String, pub behind: u64, pub since: Option<f64>, pub source: String }
+pub struct LiveLag { pub release: String, pub main: String, pub behind: u64, pub since: Option<f64>, pub source: String,
+    /// While `release` is on trial: the release that live still names, and since when.
+    pub trial: Option<(String, f64)> }
 
 /// Live seats' effective releases against the live release (`fleet q stack` Layer 4): each seat's release read from the
 /// surfaces it runs fleet code through now (fleetd_seats::record::seat_release_surfaces), never its launch record alone.
@@ -562,6 +568,8 @@ pub struct LayerSettings {
     pub look_s: f64,
     pub fab_timeout_s: f64,
     pub capacity_argv: Vec<String>,
+    /// `forge.fab_cli` is empty: this box uses no fab, so nothing here asks it.
+    pub fab_off: bool,
     pub held_cores_max_pct: f64,
     pub held_excludes_stated_bookings: bool,
     pub idle_claimed_max_pct: f64,
@@ -578,7 +586,7 @@ pub struct LayerSettings {
     /// `stack.fab.probe_cwd`: the registered checkout the `fab whoami` probe runs from; empty: the project
     /// `console.fabd_client_root` is bound to in the fleet registry.
     pub fab_probe_cwd: String,
-    /// `stack.fab.shell_probe`: false runs no probe and shows no `fab client binds` item.
+    /// `stack.fab.shell_probe`: false, or no fab here (`fab_off`), runs no probe and shows no `fab client binds` item.
     pub fab_shell_probe: bool,
     /// `stack.fab.shell_seen_s`: seconds back the fab binding sensor compares seats' own fab calls.
     pub fab_shell_seen_s: f64,
@@ -596,6 +604,7 @@ impl LayerSettings {
             look_s: num("stack.fab_look_s")?,
             fab_timeout_s: num("stack.fab_timeout_s")?,
             capacity_argv: words("stack.fab.capacity_argv")?,
+            fab_off: fab_off(values),
             held_cores_max_pct: num("stack.fab.held_cores_max_pct")?,
             held_excludes_stated_bookings: value(values, "stack.fab.held_excludes_stated_bookings")?.as_bool().unwrap_or(true),
             idle_claimed_max_pct: num("stack.fab.idle_claimed_max_pct")?,
@@ -608,7 +617,7 @@ impl LayerSettings {
             census_max_age_h: num("stack.work.census_max_age_h")?,
             lane_refs: words("stack.work.lane_refs")?,
             fab_probe_cwd: value(values, "stack.fab.probe_cwd")?.as_str().unwrap_or_default().trim().to_owned(),
-            fab_shell_probe: value(values, "stack.fab.shell_probe")?.as_bool().unwrap_or(true),
+            fab_shell_probe: value(values, "stack.fab.shell_probe")?.as_bool().unwrap_or(true) && !fab_off(values),
             fab_shell_seen_s: num("stack.fab.shell_seen_s")?,
             needs: super::NeedsSettings::from_values(values),
         })
@@ -960,7 +969,25 @@ pub fn fab_extra_items(fab: &FabSettings, s: &LayerSettings, reply: &Value, now:
     items
 }
 
+/// Fab never set up here: the client knows no root and the utilization meter never wrote a row.
+pub const FAB_NEVER_SET_UP: &str = "this box has no fab root and no usage was ever recorded";
+
+/// `read`, saying [`FAB_NEVER_SET_UP`] for the no-root refusal where `usage` (`.state/utilization.jsonl`) is absent. A
+/// root lost after use has rows there, and a file that does not stat is not absent: both keep the refusal.
+pub fn fab_never_used(read: Read<Value>, usage: PathBuf) -> Read<Value> {
+    source(move |s, now| {
+        read(s, now).map_err(|why| {
+            let absent = matches!(std::fs::symlink_metadata(&usage), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+            if absent && why.contains("no fabd client root") { FAB_NEVER_SET_UP.to_owned() } else { why }
+        })
+    })
+}
+
 pub fn fab_layer(fab: &FabSettings, s: &LayerSettings, reads: &LayerReads, now: f64) -> Vec<StackItem> {
+    if s.fab_off { return vec![StackItem::new("fab", LayerState::Ok, NO_FAB, "-")]; }
+    if reads.fab.as_ref().is_some_and(|t| t.good.is_none() && t.why.as_ref().is_some_and(|w| w.contains(FAB_NEVER_SET_UP))) {
+        return vec![StackItem::new("fab", LayerState::Ok, format!("not set up: {FAB_NEVER_SET_UP}"), "-")];
+    }
     if !reads.bound.fab {
         return fab_items(fab, None, None, Some("not read: no stack-fab source is bound on this front (fabd capacity.read every stack.fab_look_s)"), now);
     }
@@ -1002,12 +1029,16 @@ pub(super) fn land_measures(reads: &LayerReads) -> std::collections::BTreeMap<St
     half.filter(|m| m.is_finite()).map(|m| (P50_LEG.to_owned(), m)).into_iter().collect()
 }
 
+/// The land and release readers' error where nobody named a checkout: that is not set up, never an unread one.
+pub const NO_CHECKOUT_NAMED: &str = "no checkout is named (release.follow.repo is empty)";
+
 /// The land layer: the oldest change that waits, the time from ask to main, and what landed in the last hour.
 pub fn land_layer(s: &LayerSettings, reads: &LayerReads, now: f64) -> Vec<StackItem> {
     let wait_bar = format!("< {}m", fmt_g(s.land_oldest_wait_max_min));
     let half_bar = format!("< {}m", fmt_g(s.land_p50_max_min));
     let (wait, half, hour) = ("oldest change waiting", P50_LEG, "landed in the last hour");
     let p = match fresh(reads.bound.land, &reads.land, "landing log", s.max_age_s(), now) {
+        Err(why) if why.ends_with(NO_CHECKOUT_NAMED) => return vec![StackItem::new("landing", LayerState::Ok, format!("not set up: {NO_CHECKOUT_NAMED}"), "-")],
         Err(why) => return vec![unread(wait, why.clone(), wait_bar), unread(half, why.clone(), half_bar), unread(hour, why, "-")],
         Ok((_, p)) => p,
     };
@@ -1028,9 +1059,11 @@ pub fn live_layer(max_behind_min: f64, s: &LayerSettings, reads: &LayerReads, no
     let bar = format!("< {}m", fmt_g(max_behind_min));
     let name = "live release behind main";
     let lag = match fresh(reads.bound.live, &reads.live, "release lag", s.max_age_s(), now) {
+        Err(why) if why.ends_with(NO_CHECKOUT_NAMED) => StackItem::new(name, LayerState::Ok, format!("not set up: {NO_CHECKOUT_NAMED}"), "-"),
         Err(why) => unread(name, why, bar),
         Ok((_, l)) => {
-            let rel = l.release.chars().take(10).collect::<String>();
+            let mut rel = l.release.chars().take(10).collect::<String>();
+            if let Some((live, since)) = &l.trial { rel.push_str(&format!(" (on trial since {}, live still {})", clock_words(*since, now), live.chars().take(10).collect::<String>())); }
             match (l.behind, l.since) {
                 (0, _) => StackItem::new(name, LayerState::Ok, format!("release {rel} level with main (git)"), bar).from_source(&l.source),
                 (n, Some(since)) if since <= now => StackItem::new(
@@ -1205,6 +1238,7 @@ pub fn esteem_layer(s: &LayerSettings, reads: &LayerReads, now: f64) -> Vec<Stac
 pub fn work_layer(s: &LayerSettings, reads: &LayerReads, now: f64) -> Vec<StackItem> {
     let lanes_bar = format!("<= {}", s.abandoned_max);
     let lanes = match fresh(reads.bound.lanes, &reads.lanes, "lane refs", s.max_age_s(), now) {
+        Err(why) if why.ends_with(NO_CHECKOUT_NAMED) => StackItem::new("abandoned lanes", LayerState::Ok, format!("not set up: {NO_CHECKOUT_NAMED}"), "-"),
         Err(why) => unread("abandoned lanes", why, lanes_bar),
         Ok((_, l)) => {
             let n = l.abandoned.len() as u64;
@@ -1252,16 +1286,20 @@ pub fn work_layer(s: &LayerSettings, reads: &LayerReads, now: f64) -> Vec<StackI
         }
     };
     let settings_owed = match reads.owed_now(now) {
+        Err(why) if why.ends_with(NO_CHECKOUT_NAMED) => StackItem::new("settings owed", LayerState::Ok, format!("not set up: {NO_CHECKOUT_NAMED}"), "-"),
         Err(why) => unread("settings owed", why, "0 owed"),
         Ok(o) => StackItem::new("settings owed", if o.n == 0 { LayerState::Ok } else { LayerState::Broken }, format!("{} owed ({})", o.n, tree_words(&o.tree)), "0 owed"),
     };
     const DEFAULT_OFF_NAMES_MAX: usize = 8;
     let default_off = match reads.off_now(now) {
         Err(why) => unread("default-off switches", why, "0 overdue"),
+        Ok(DefaultOffCensus { plain: Some(plain), source, tree, .. }) => {
+            StackItem::new("default-off switches", LayerState::Ok, format!("{plain} ({source}; {})", tree_words(tree)), "-")
+        }
         Ok(c) if c.overdue.is_empty() => StackItem::new(
             "default-off switches",
             LayerState::Ok,
-            format!("{} switches, none overdue ({}; {})", c.switches, c.source, tree_words(&c.tree)),
+            format!("{} switches, none overdue; {} ({}; {})", c.switches, c.judged, c.source, tree_words(&c.tree)),
             "0 overdue",
         ),
         Ok(c) => {
@@ -1277,7 +1315,7 @@ pub fn work_layer(s: &LayerSettings, reads: &LayerReads, now: f64) -> Vec<StackI
             StackItem::new(
                 "default-off switches",
                 LayerState::Broken,
-                format!("{} of {} overdue: {named}{more} ({}, {})", c.overdue.len(), c.switches, c.source, tree_words(&c.tree)),
+                format!("{} of {} overdue: {named}{more}; {} ({}, {})", c.overdue.len(), c.switches, c.judged, c.source, tree_words(&c.tree)),
                 "0 overdue",
             )
         }
@@ -1356,7 +1394,7 @@ impl Body for Look {
         };
         // Each source is read with no lock held: the hub is taken only to fold what they returned.
         let mut costs = Vec::new();
-        let fab = self.sources.fab.as_ref().map(|f| timed(&mut costs, "fab", || f(&s, at)));
+        let fab = self.sources.fab.as_ref().filter(|_| !s.fab_off).map(|f| timed(&mut costs, "fab", || f(&s, at)));
         let fab_bind = if s.fab_shell_probe { self.sources.fab_bind.as_ref().map(|f| timed(&mut costs, "fab_bind", || f(&s, at))) } else { None };
         let land = self.sources.land.as_ref().map(|f| timed(&mut costs, "land", || f(&s, at)));
         let live = self.sources.live.as_ref().map(|f| timed(&mut costs, "live", || f(&s, at)));
@@ -1382,7 +1420,7 @@ impl Body for Look {
         let mut hub = hold(&self.hub);
         let before = hub.layers.clone();
         let l = &mut hub.layers;
-        if let Some(got) = fab { l.fab = Some(Taken::absorb(l.fab.take(), at, got)); }
+        if let Some(got) = fab { l.fab = Some(Taken::absorb(l.fab.take(), at, got)); } else if s.fab_off { l.fab = None; }
         if let Some(got) = fab_bind { l.fab_bind = Some(Taken::absorb(l.fab_bind.take(), at, got)); } else if !s.fab_shell_probe { l.fab_bind = None; }
         if let Some(got) = land { l.land = Some(Taken::absorb(l.land.take(), at, got)); }
         if let Some(got) = live { l.live = Some(Taken::absorb(l.live.take(), at, got)); }
@@ -1536,6 +1574,7 @@ fn git(repo: &Path, args: &[&str], timeout: Duration) -> Result<String, String> 
 pub fn git_settings_owed(repo: PathBuf) -> Read<SettingsOwed> {
     let held = Mutex::new(None::<(String, u64)>);
     source(move |s, _| {
+        if repo.as_os_str().is_empty() { return Err(NO_CHECKOUT_NAMED.into()); }
         let timeout = fleetd_infra::time::safe_duration_secs(s.fab_timeout_s.max(1.0));
         let main = match fleetd_infra::revlist_cache::resolve_ref_sha_no_spawn(&repo, "refs/remotes/origin/main") {
             Some(sha) => sha,
@@ -1562,9 +1601,12 @@ pub fn git_settings_owed(repo: PathBuf) -> Read<SettingsOwed> {
 /// the checkout the follower builds from): resolves `refs/remotes/origin/main` in-process via `revlist_cache` (zero
 /// `git rev-parse` spawns on loose/packed refs) and caches per `(release, main)` so unchanged passes run zero git
 /// subprocesses; moving `origin/main` invalidates cleanly.
-pub fn git_live(repo: PathBuf, release: String) -> Read<LiveLag> {
+/// `trial`: of a release on trial, the one live still names and since when.
+pub fn git_live(repo: PathBuf, release: String, trial: impl Fn(&str) -> Option<(String, f64)> + Send + Sync + 'static) -> Read<LiveLag> {
     let held: Mutex<Option<(String, u64, Option<f64>)>> = Mutex::new(None);
     Arc::new(move |s: &LayerSettings, _now: f64| {
+        // An empty path would read whatever repository this process happens to stand in.
+        if repo.as_os_str().is_empty() { return Err(NO_CHECKOUT_NAMED.into()); }
         let t = fleetd_infra::time::safe_duration_secs(s.fab_timeout_s.max(1.0));
         let main = match fleetd_infra::revlist_cache::resolve_ref_sha_no_spawn(&repo, "refs/remotes/origin/main") {
             Some(sha) => sha,
@@ -1577,6 +1619,7 @@ pub fn git_live(repo: PathBuf, release: String) -> Read<LiveLag> {
                     main,
                     behind: *behind,
                     since: *since,
+                    trial: trial(&release),
                     source: format!("git rev-list {}..origin/main in {}", release.chars().take(10).collect::<String>(), repo.display()),
                 });
             }
@@ -1592,7 +1635,7 @@ pub fn git_live(repo: PathBuf, release: String) -> Read<LiveLag> {
             git(&repo, &["log", "--first-parent", "--format=%ct", &range], t)?.lines().filter_map(|l| l.trim().parse::<f64>().ok()).reduce(f64::min)
         };
         *held.lock().unwrap_or_else(|e| e.into_inner()) = Some((main.clone(), behind, since));
-        Ok(LiveLag { release: release.clone(), main, behind, since,
+        Ok(LiveLag { release: release.clone(), main, behind, since, trial: trial(&release),
             source: format!("git rev-list {}..origin/main in {}", release.chars().take(10).collect::<String>(), repo.display()) })
     })
 }
@@ -1821,6 +1864,7 @@ pub fn git_lanes(repo: PathBuf) -> Read<Lanes> {
         })
     });
     Arc::new(move |s: &LayerSettings, now: f64| {
+        if repo.as_os_str().is_empty() { return Err(NO_CHECKOUT_NAMED.into()); }
         if s.lane_refs.is_empty() {
             return Err("stack.work.lane_refs names no ref prefix".into());
         }
@@ -1910,7 +1954,7 @@ mod tests {
         run_g(&["update-ref", "refs/remotes/origin/main", &m1]);
 
         let settings = LayerSettings::defaults();
-        let reader = git_live(dir.clone(), rel);
+        let reader = git_live(dir.clone(), rel, |_| None);
         let rp_before = LAYERS_REV_PARSE_CALLS.with(std::cell::Cell::get);
         let before = calls();
         let first = reader(&settings, 100.0).expect("first read");

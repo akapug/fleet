@@ -38,6 +38,7 @@ export const descriptor: RungDescriptor = {
     "fab.node",
     "setting:judge.protected_write_paths",
     "setting:judge.authorized_write_paths",
+    "setting:chat.join_temporary_roots",
     "setting:judge.staging_write_overrides",
     "setting:judge.node_host_writes",
     "setting:judge.hub_host_writes",
@@ -838,9 +839,50 @@ function couldBeProtected(host: Host, absolute: string, home: string): boolean {
   return false;
 }
 
+const SCRATCH_NEXT = " In a test, let the test program make the file in its own temporary repository.";
+/** The parts of a git folder that, as a link, make the repository another one's (`git-new-workdir`, a linked hooks folder). */
+const GIT_PARTS: readonly string[] = ["HEAD", "config", "objects", "refs", "hooks"];
+/** Config words that send git to another tree, hooks folder or config file. */
+const LEADS_AWAY = /hookspath|worktree|\[\s*include/i;
+/** Words of a command that name another repository to git, or that can put a link in place after this rule looked. */
+const REPOINTS = /\bGIT_(?:DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES)\b|--git-dir|--work-tree|\b(?:ln|link|mount)\b/;
+
+function scratchGitPath(host: Host, target: string, spelled: string, absolute: string, root: string): boolean {
+  const git = join(root, ".git");
+  if (!absolute.startsWith(git + "/") || normpath(spelled) !== absolute) return false;
+  if (target.split("/").includes("..") || /[$`*?[\]{}~\\]/.test(target)) return false;
+  const roots = words(setting(host, "chat.join_temporary_roots"), "chat.join_temporary_roots").map((r) => rstripSlash(r));
+  if (!roots.some((r) => r.startsWith("/") && root.startsWith(r + "/"))) return false;
+  if (stat(host, git, false).kind !== "dir") return false; // a `gitdir:` file, a link, or no repository yet
+  const parts = GIT_PARTS.map((name) => stat(host, join(git, name), false).kind);
+  if (parts.includes("symlink") || parts[0] !== "file" || parts[1] !== "file" || parts[2] !== "dir") return false;
+  const gitdir = host.fact("git.head", root).gitdir;
+  if (gitdir === null || realpath(host, gitdir) !== git || realpath(host, host.fact("git.common_dir", gitdir)) !== git) return false;
+  // Objects borrowed from another repository; ENOENT alone says there are none.
+  if (stat(host, join(git, "objects/info/alternates"), false).error !== "ENOENT") return false;
+  const config = readText(host, join(git, "config"));
+  if (config === null || LEADS_AWAY.test(config)) return false;
+  // A local clone shares its object files with the repository it came from as hard links: a write here is a write there.
+  const held = stat(host, absolute, false);
+  return held.exists ? held.kind === "dir" || (held.kind === "file" && held.nlink === 1) : held.error === "ENOENT";
+}
+
+/** Whether this shell command says plainly which paths it writes: read whole, its folder known, no word left for the shell
+ *  to expand, no wrapper, and nothing in the call that repoints git or makes a link. A mode or owner set on a folder
+ *  reaches files another repository shares by hard link, so chmod and chown say too little. A lock's removal keeps its
+ *  own rule (`staleGitLock`): a live git may hold it in a throwaway repository too. */
+function saysItsPaths(facts: Facts, read: ShellRead, command: ShellCommand): boolean {
+  if (read.unread !== null || read.moved_unseen === true || command.wrapped.length > 0) return false;
+  if (command.program === "chmod" || command.program === "chown") return false;
+  if (!command.cwds || command.cwds.length === 0 || REPOINTS.test(facts.command ?? "")) return false;
+  const named = command.redirects.map(([, to]) => to).concat(WRITERS.includes(command.program) || command.program === "sed" ? command.args : []);
+  return !named.some((w) => w.dynamic || w.glob || w.literal_prefix !== null);
+}
+
 /** `file_write.protected(path, cwd, environ, hub)`: a host path is never granted; a repository path only for its own repo;
- *  on the hub a system host pattern is `HUB_SYSTEM` while `judge.hub_host_writes` is allow; `HUB_KEPT` never opens. */
-function isProtected(host: Host, target: string, cwd: string | null, hub: boolean, followFinal = true): Verdict | null {
+ *  on the hub a system host pattern is `HUB_SYSTEM` while `judge.hub_host_writes` is allow; `HUB_KEPT` never opens. `plain`: the call says
+ *  outright which path it writes on this host, so a throwaway repository's own `.git` may pass (`scratchGitPath`). */
+function isProtected(host: Host, target: string, cwd: string | null, hub: boolean, followFinal = true, plain = false): Verdict | null {
   if (!target) return null;
   let said: string | null;
   if (CALL_MEMO !== null && CALL_MEMO.envHome !== undefined) {
@@ -907,9 +949,11 @@ function isProtected(host: Host, target: string, cwd: string | null, hub: boolea
     }
     const grant = authorized(host, relative, root, scope);
     if (grant.covers) continue;
+    const inGit = relFold.startsWith(".git/");
+    if (inGit && hub && plain && scratchGitPath(host, target, joined, absolute, root)) continue;
     return {
       kind: "refuse",
-      reason: "Protected write: " + path + ". " + grant.next,
+      reason: "Protected write: " + path + ". " + grant.next + (inGit ? SCRATCH_NEXT : ""),
       name: "protected-write",
     };
   }
@@ -2178,6 +2222,7 @@ function shellWrite(facts: Facts, host: Host, read: ShellRead, depth = 0, script
       if (source !== null) ahead.push(source.startsWith("/") ? source : join(base, source));
     }
     prefetchRealpaths(host, ahead);
+    const plain = depth === 0 && writes.length > 0 && saysItsPaths(facts, read, command);
     for (const [path, source, removal, noFollow, fromScript] of writes) {
       if (removal) {
         const why = staleGitLock(host, path, cwd);
@@ -2191,7 +2236,7 @@ function shellWrite(facts: Facts, host: Host, read: ShellRead, depth = 0, script
           };
         }
       }
-      const refused = isProtected(host, path, cwd, here, !noFollow);
+      const refused = isProtected(host, path, cwd, here, !noFollow, plain && !fromScript && !(removal && path.endsWith(".lock")));
       if (refused === HUB_SYSTEM) {
         hub.push(program || "a redirect");
       } else if (refused) {
@@ -2303,7 +2348,7 @@ function judgeFile(facts: Facts, host: Host): Verdict {
   if (!path) return ABSTAIN; // `_target` named nothing: the call writes nothing this rung reads.
   const cwd = facts.cwd;
   const tool = facts.tool ?? "";
-  const boundary = isProtected(host, path, cwd, true);
+  const boundary = isProtected(host, path, cwd, true, true, true);
   const system = boundary === HUB_SYSTEM;
   if (boundary && !system) return boundary;
   // `isProtected` resolved `cwd` (via payload or `caller.cwd`) or failed closed before getting here.

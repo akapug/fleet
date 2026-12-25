@@ -116,14 +116,15 @@ impl Way<'_> {
         })
     }
 
-    /// Whether the tests that took out what it brings back are still to be asked.
+    /// Whether the tests that took out what it brings back are still to be asked. A test the door has asked is dropped once
+    /// its window has passed with no red since, so a door that asked it forever goes out again.
     pub(super) fn owes_proof(&self) -> bool {
-        let proved = self.back.get().is_some_and(|all| all.iter().any(|b| !b.proved.is_empty()));
-        proved && self.door.limits.proof_again_ms > 0 && self.door.others.beside.is_some() && !self.proof_asked.load(Ordering::SeqCst)
+        !self.proofs().is_empty() && self.door.limits.proof_again_ms > 0 && self.door.others.beside.is_some() && !self.proof_asked.load(Ordering::SeqCst)
     }
 
     fn proofs(&self) -> BTreeSet<&TestId> {
-        self.back.get().into_iter().flatten().flat_map(|b| &b.proved).collect()
+        let (book, now, window) = (self.door.book(), self.door.now(), self.door.limits.proof_retire_ms);
+        self.back.get().into_iter().flatten().flat_map(|b| &b.proved).filter(|t| !book.proof_retired(t, now, window)).collect()
     }
 
     /// Those that only the word of a person laid on what it brings back.

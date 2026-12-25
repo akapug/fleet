@@ -483,14 +483,11 @@ function credentialSays(path: string | null): string {
 
 const PROVIDERS: readonly string[] = ["providers", "provider"];
 
-/** Programs that copy a file's bytes elsewhere without printing them: every operand but the last is a source, or all of them
- * when `-t` names the target. */
-const COPY_VERBS: readonly string[] = ["cp", "install", "rsync", "scp"];
+/** Programs that carry a file's bytes elsewhere without printing them: every operand but the last is a source, or all of
+ * them when a flag names the target. `mv` and `ln` take a whole folder with no flag at all, and `tar` archives whatever it
+ * is told: it is given every word, its `-f`/`-C` values and its operands alike. */
+const COPY_VERBS: readonly string[] = ["cp", "install", "rsync", "scp", "mv", "ln", "tar"];
 
-/** Whether a path names a provider's config file, `providers/NAME/config.json` under any directory, or with `whole` a folder
- * that carries them: `<fleet home>/_global/providers` or one `NAME` in it. The script arm refuses every config.json by its
- * name; an ordinary one stays readable here. A folder is told by its place, since a source tree has folders called providers
- * too; one above the store is not seen. A glob counts when its last word can spell the name. */
 function holdsProviderConfig(path: string, glob: boolean, whole: boolean): boolean {
   const [store, over, name] = ["", "", ...normpath(path).split("/")].slice(-3);
   const spells = (want: string): boolean => name === want || glob && fnmatch(want, name);
@@ -498,8 +495,41 @@ function holdsProviderConfig(path: string, glob: boolean, whole: boolean): boole
     whole && (store === "_global" && PROVIDERS.includes(over) || over === "_global" && PROVIDERS.some(spells));
 }
 
-/** A flag of a copy verb that makes it go down: cp -r, -R, -a; rsync -a, -r; scp -r. */
-const COPIES_DOWN = /^-[A-Za-z]*[rRaA][A-Za-z]*$|^--(recursive|archive)$/;
+const TARGET_DIR_VERBS: readonly string[] = ["cp", "mv", "ln", "install"];
+
+/** What ONE option word of a copy verb says, decoded once per word: whether it names a target directory by flag, so no
+ * operand may be dropped as the target, and whether the copy goes down into folders. Two passes lose one of the two: `-rt/tmp`
+ * is both the recursive bit and the target. In a short group the letters come first and `t` ends them, whatever follows
+ * (`-tout`, `-tdir`, `-t.`, `-t~/x`); a long flag counts by its GNU abbreviation of `--target-directory`. */
+function optionSays(name: string, text: string): { readonly target: boolean; readonly down: boolean } {
+  if (text.startsWith("--")) {
+    const flag = text.split("=")[0];
+    return { target: flag.length >= 3 && "--target-directory".startsWith(flag), down: flag === "--recursive" || flag === "--archive" };
+  }
+  let target = false;
+  let down = false;
+  if (text.startsWith("-")) {
+    const letters = text.slice(1);
+    for (let i = 0; i < letters.length; i++) {
+      if (TARGET_DIR_VERBS.includes(name) && letters[i] === "t") {
+        target = true;
+        break;
+      }
+      if ("rRAa".includes(letters[i])) down = true;
+    }
+  }
+  return { target, down };
+}
+
+/** Strip `tar`'s attached directory flags (`-CDIR`, `--directory=DIR` / `--dir=DIR`) to the path they name. */
+function tarWord(text: string): string {
+  if (text.startsWith("-C") && text.length > 2) return text.slice(2);
+  if (text.startsWith("--dir")) {
+    const eq = text.indexOf("=");
+    if (eq >= 5 && "--directory".startsWith(text.slice(0, eq))) return text.slice(eq + 1);
+  }
+  return text;
+}
 
 function isObject(value: Json): value is { readonly [key: string]: Json } {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -1052,10 +1082,17 @@ export function judge(facts: Facts, host: Host): Verdict {
       }
     }
     if (COPY_VERBS.includes(name)) {
-      const sources = c.args.filter((w) => !w.text.startsWith("-"));
-      if (!c.args.some((w) => w.text === "-t" || w.text.startsWith("--target-directory"))) sources.pop();
-      const down = c.args.some((w) => COPIES_DOWN.test(w.text));
-      if (sources.some((w) => holdsProviderConfig(join(cwd ?? "", w.text), w.glob, down))) return { kind: "refuse", reason: credentialSays("config.json") };
+      // tar archives what it is told: every word it carries is a thing it can carry out, flags and values alike.
+      const words: ShellReadWord[] = name === "tar" ? [...c.args] : c.args.filter((w) => !w.text.startsWith("-"));
+      let target = false;
+      let down = name === "tar" || name === "mv" || name === "ln";
+      for (const w of c.args) {
+        const said = optionSays(name, w.text);
+        target ||= said.target;
+        down ||= said.down;
+      }
+      if (name !== "tar" && !target) words.pop();
+      if (words.some((w) => holdsProviderConfig(join(cwd ?? "", name === "tar" ? tarWord(w.text) : w.text), w.glob, down))) return { kind: "refuse", reason: credentialSays("config.json") };
     }
     if (verbs.has(name)) {
       for (const value of verbFileArgs(c, homeDir)) {

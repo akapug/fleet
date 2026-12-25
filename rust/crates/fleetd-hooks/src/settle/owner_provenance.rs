@@ -252,8 +252,7 @@ pub(crate) fn hook_prompt(hook: &Object, prompt_text: &str, global: &Path, setti
             // Only whole lines are read: a window cut mid-line at its start (the tail) or its end (a record still being
             // written) drops that line. The whole lines are searched as text (core's substring search), never a byte-window
             // compare per offset: an 8 MiB tail with no record yet is the common case at hook time.
-            let begin = if truncated { raw.iter().position(|&b| b == b'\n').map_or(raw.len(), |p| p + 1) } else { 0 };
-            let end = if raw.ends_with(b"\n") { raw.len() } else { raw.iter().rposition(|&b| b == b'\n').map_or(begin, |p| p + 1).max(begin) };
+            let (begin, end) = crate::transcript_tail::complete_line_bounds(raw, truncated);
             let Ok(lines) = std::str::from_utf8(&raw[begin..end]) else { return HookPrompt::Unwritten };
             let mut found = None;
             for (at, _) in lines.match_indices(ident) {
@@ -335,13 +334,34 @@ pub(crate) struct StopTurn {
     after: Vec<Object>,
 }
 
+fn parse_stop_turn(session: &str, raw: &[u8], truncated: bool) -> Option<StopTurn> {
+    let (begin, end) = crate::transcript_tail::complete_line_bounds(raw, truncated);
+    let lines_str = std::str::from_utf8(&raw[begin..end]).ok()?;
+    let mut after: Vec<Object> = Vec::new();
+    for line in lines_str.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) {
+            if is_turn_opening_record(&obj, session) {
+                after.reverse();
+                return Some(StopTurn { session: session.to_owned(), open: obj, after });
+            }
+            after.push(obj);
+        }
+    }
+    None
+}
+
 impl StopTurn {
     /// None when the hook names no session or transcript, the tail does not read, or no opening record is in the window:
-    /// every reader takes that as UNKNOWN.
+    /// every reader takes that as UNKNOWN. Reuses any already-warm tail suffix first, then widens progressively
+    /// (`256 KiB -> 1 MiB -> 4 MiB -> limit`) so normal turns never read or pin 8 MiB on cold/trimmed transcripts.
     pub(crate) fn read(hook: &Object, settings: &Settings) -> Option<StopTurn> {
         let field = |k: &str| hook.get(k).and_then(Value::as_str);
         let session = field("session_id").filter(|s| !s.is_empty())?;
-        let path = field("transcript_path").filter(|p| !p.is_empty())?;
+        let path_str = field("transcript_path").filter(|p| !p.is_empty())?;
         let limit = settings
             .get("punt.prompt_tail_bytes")
             .or_else(|| crate::facts::catalog_default("punt.prompt_tail_bytes"))
@@ -350,32 +370,36 @@ impl StopTurn {
         if limit <= 0 {
             return None;
         }
-        let tail = crate::transcript_tail::read_tail(Path::new(path), limit as u64, settings).ok()?;
-        let (raw, truncated) = (tail.as_slice(), tail.truncated);
-        let begin = if truncated {
-            raw.iter().position(|&b| b == b'\n').map_or(raw.len(), |p| p + 1)
-        } else {
-            0
-        };
-        let end = if raw.ends_with(b"\n") {
-            raw.len()
-        } else {
-            raw.iter().rposition(|&b| b == b'\n').map_or(begin, |p| p + 1).max(begin)
-        };
-        let lines_str = std::str::from_utf8(&raw[begin..end]).ok()?;
-        let mut after: Vec<Object> = Vec::new();
-        for line in lines_str.lines().rev() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
+        let path = Path::new(path_str);
+        let limit_u64 = limit as u64;
+        let mut tried = 0u64;
+        if let Some(warm) = crate::transcript_tail::read_warm_suffix(path, settings) {
+            let full = warm.as_slice();
+            let take = full.len().min(limit_u64 as usize);
+            let skip = full.len() - take;
+            let raw = &full[skip..];
+            let truncated = warm.file_start.saturating_add(skip as u64) > 0;
+            if let Some(turn) = parse_stop_turn(session, raw, truncated) {
+                return Some(turn);
+            }
+            if !truncated || take as u64 >= limit_u64 {
+                return None;
+            }
+            tried = take as u64;
+        }
+        for step in [256 << 10, 1 << 20, 4 << 20, limit_u64] {
+            let want = step.min(limit_u64);
+            if want <= tried {
                 continue;
             }
-            if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) {
-                if is_turn_opening_record(&obj, session) {
-                    after.reverse();
-                    return Some(StopTurn { session: session.to_owned(), open: obj, after });
-                }
-                after.push(obj);
+            let tail = crate::transcript_tail::read_tail(path, want, settings).ok()?;
+            if let Some(turn) = parse_stop_turn(session, tail.as_slice(), tail.truncated) {
+                return Some(turn);
             }
+            if !tail.truncated || want >= limit_u64 {
+                return None;
+            }
+            tried = want;
         }
         None
     }
@@ -449,9 +473,17 @@ struct RelayRecord {
 }
 
 type Relays = (Vec<RelayRecord>, Vec<(String, f64)>);
-/// One pane send (panetyped.py `Ledger`): its at, its recipient, its digest (none when its text did not read), and its
-/// length in characters (none on a row that names none).
-type PaneSend = (f64, Option<String>, Option<String>, Option<usize>);
+/// One pane send (panetyped.py `Ledger`): its at, its recipient, its digest (none when its text did not read), its
+/// length in characters (none on a row that names none), and whether it was an argv start (`*/start`, which never sits
+/// unsent in an input box).
+#[derive(Clone)]
+struct PaneSend {
+    at: f64,
+    to: Option<String>,
+    digest: Option<String>,
+    chars: Option<usize>,
+    from_start: bool,
+}
 
 /// Maximum cached entries per ledger type so tests with many temp dirs never leak unbounded RAM.
 const LEDGER_CACHE_CAP: usize = 64;
@@ -667,7 +699,11 @@ fn parse_pane_lines(bytes: &[u8], out: &mut Vec<PaneSend>) -> Result<(), ()> {
             Some(PyJson::Int(n)) => n.parse().ok(),
             _ => None,
         };
-        out.push((at, to, digest, chars));
+        let from_start = row
+            .get("via")
+            .and_then(PyJson::as_str)
+            .is_some_and(|v| v.ends_with("/start"));
+        out.push(PaneSend { at, to, digest, chars, from_start });
     }
     Ok(())
 }
@@ -676,10 +712,10 @@ fn approx_sends_bytes(path: &Path, sends: &[PaneSend]) -> u64 {
     let base = path.as_os_str().len() as u64 + 128;
     let rows: u64 = sends
         .iter()
-        .map(|(_, to, d, _)| {
+        .map(|s| {
             64u64
-                + to.as_ref().map_or(0, |s| s.len() as u64)
-                + d.as_ref().map_or(0, |s| s.len() as u64)
+                + s.to.as_ref().map_or(0, |v| v.len() as u64)
+                + s.digest.as_ref().map_or(0, |v| v.len() as u64)
         })
         .sum();
     base.saturating_add(rows)
@@ -1018,6 +1054,7 @@ impl<'a> Ledgers<'a> {
     fn recipients(&self) -> &BTreeMap<String, String> {
         self.recipients.get_or_init(|| {
             let mut out = BTreeMap::new();
+            let mut prev_handles: Vec<(String, String)> = Vec::new();
             let dirs = |p: &Path| -> Vec<std::fs::DirEntry> {
                 let mut v: Vec<_> = std::fs::read_dir(p).map(|d| d.flatten().collect()).unwrap_or_default();
                 v.sort_by_key(std::fs::DirEntry::file_name);
@@ -1042,6 +1079,53 @@ impl<'a> Ledgers<'a> {
                     }
                 }
             }
+            // Live front seat records: `<global>/fleetd-front/seats/<seat>.json`.
+            let mut front_files: Vec<PathBuf> = std::fs::read_dir(self.global.join("fleetd-front/seats"))
+                .map(|d| d.flatten().map(|e| e.path()).collect())
+                .unwrap_or_default();
+            front_files.sort();
+            for path in front_files {
+                if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                let Ok(bytes) = read_regular(&path) else { continue };
+                let Ok(Value::Object(d)) = serde_json::from_slice::<Value>(&bytes) else { continue };
+                let session = text(&d, "session").map(str::to_owned);
+                let session_prev = text(&d, "session_prev").map(str::to_owned);
+                if let Some(sess) = session.as_ref() {
+                    out.insert(sess.clone(), sess.clone());
+                    for key in ["handle", "pane_key", "seat", "identity"] {
+                        if let Some(v) = text(&d, key) {
+                            out.insert(v.to_owned(), sess.clone());
+                        }
+                    }
+                    if let Some(h) = d
+                        .get("antigravity_launch")
+                        .and_then(Value::as_object)
+                        .and_then(|a| text(a, "handle"))
+                    {
+                        out.insert(h.to_owned(), sess.clone());
+                    }
+                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty()) {
+                        out.entry(stem.to_owned()).or_insert_with(|| sess.clone());
+                    }
+                }
+                if let Some(hp) = text(&d, "handle_prev").map(str::to_owned) {
+                    if let Some(prev_sess) = text(&d, "handle_prev_session")
+                        .map(str::to_owned)
+                        .or_else(|| session_prev.clone())
+                        .or(session)
+                    {
+                        prev_handles.push((hp, prev_sess));
+                    }
+                }
+                if let Some(ps) = session_prev {
+                    out.entry(ps.clone()).or_insert(ps);
+                }
+            }
+            for (hp, prev_sess) in prev_handles {
+                out.entry(hp).or_insert(prev_sess);
+            }
             out
         })
     }
@@ -1062,35 +1146,45 @@ impl<'a> Ledgers<'a> {
         self.fleet_typed(Some(&content), ts.as_ref(), session)
     }
 
+    /// Whether fleet's own send ledgers (`resumeturn.json`, `relaytexts.json`, `panetyped.jsonl`) explain the WHOLE
+    /// `words`: `Some(true)` yes, `Some(false)` no, `None` a ledger or window setting did not read.
+    fn whole_prompt_sent(&self, words: &str, epoch: Option<f64>, session: Option<&str>) -> Option<bool> {
+        let digests = [sha256_hex(words.as_bytes()), sha256_hex(folded(words).as_bytes())];
+        if self.typed_injections().ok()?.iter().any(|d| digests.contains(d)) {
+            return Some(true);
+        }
+        let relay_window = self.window(K_RELAY_WINDOW).ok()?;
+        let (records, _) = self.relays().ok()?;
+        let relayed = records.iter().filter(|r| !r.unextractable).any(|r| {
+            r.digest.as_deref().is_some_and(|d| digests.iter().any(|x| x == d))
+                && self.applies(r.to.as_deref(), session)
+                && near(epoch, r.at, relay_window)
+        });
+        if relayed {
+            return Some(true);
+        }
+        if self.sent(words, epoch, session).ok()? {
+            return Some(true);
+        }
+        Some(false)
+    }
+
     fn fleet_typed(&self, content: Option<&Value>, ts: Option<&Value>, session: Option<&str>) -> Option<bool> {
         let words = prompt_words(content)?;
         if machine_words(&words) || upkeep_prompt(&words, self.settings) {
             return Some(true);
         }
-        let digests = [sha256_hex(words.as_bytes()), sha256_hex(folded(&words).as_bytes())];
         let epoch = ts.and_then(Value::as_str).and_then(UtcTimestamp::parse_iso_utc).map(UtcTimestamp::as_unix_f64);
-        if self.typed_injections().ok()?.iter().any(|d| digests.contains(d)) {
+        if self.whole_prompt_sent(&words, epoch, session)? {
             return Some(true);
         }
         let relay_window = self.window(K_RELAY_WINDOW).ok()?;
         let (records, horizons) = self.relays().ok()?;
-        let near = |at: Option<f64>, span: f64| near(epoch, at, span);
-        let relayed = records.iter().filter(|r| !r.unextractable).any(|r| {
-            r.digest.as_deref().is_some_and(|d| digests.iter().any(|x| x == d))
-                && self.applies(r.to.as_deref(), session)
-                && near(r.at, relay_window)
-        });
-        if relayed {
-            return Some(true);
-        }
-        if self.sent(&words, epoch, session).ok()? {
-            return Some(true);
-        }
         let typed_window = self.window(K_TYPED_WINDOW).ok()?;
         let sends = self.pane_sends().ok()?;
         let reaches = |to: &Option<String>| self.applies(to.as_deref(), session);
         let blind = typed_window.min(relay_window);
-        if epoch.is_some() && sends.iter().any(|(at, to, d, _)| d.is_none() && near(Some(*at), blind) && reaches(to)) {
+        if epoch.is_some() && sends.iter().any(|s| s.digest.is_none() && near(epoch, Some(s.at), blind) && reaches(&s.to)) {
             self.blind.set(true);
             return None;
         }
@@ -1099,7 +1193,7 @@ impl<'a> Ledgers<'a> {
             || records.iter().any(|r| {
                 r.unextractable
                     && r.at.is_some()
-                    && near(r.at, relay_window)
+                    && near(epoch, r.at, relay_window)
                     && self.applies(r.to.as_deref(), session)
             });
         (!tomb).then_some(false)
@@ -1115,12 +1209,13 @@ impl<'a> Ledgers<'a> {
     fn sent(&self, words: &str, epoch: Option<f64>, session: Option<&str>) -> Result<bool, ()> {
         let window = self.window(K_TYPED_WINDOW)?;
         let anywhere = self.window(K_RELAY_WINDOW).unwrap_or(window).min(window);
-        let known = self.recipients();
         let forms = sent_forms(words);
-        Ok(self.pane_sends()?.iter().any(|(at, to, d, _)| {
-            let one_pane = to.as_deref().is_some_and(|to| known.contains_key(to));
-            d.as_ref().is_some_and(|d| forms.contains(d)) && near(epoch, Some(*at), if one_pane { window } else { anywhere })
-                && self.applies(to.as_deref(), session)
+        Ok(self.pane_sends()?.iter().any(|s| {
+            if !s.digest.as_ref().is_some_and(|d| forms.contains(d)) || !near(epoch, Some(s.at), window) {
+                return false;
+            }
+            let one_pane = s.to.as_deref().is_some_and(|to| self.recipients().contains_key(to));
+            near(epoch, Some(s.at), if one_pane { window } else { anywhere }) && self.applies(s.to.as_deref(), session)
         }))
     }
 
@@ -1134,21 +1229,32 @@ impl<'a> Ledgers<'a> {
 
     /// The digest of every pane send whose text read; empty when the record does not read.
     pub(crate) fn sent_digests(&self) -> BTreeSet<String> {
-        self.pane_sends().map_or_else(|_| BTreeSet::new(), |sends| sends.iter().filter_map(|(_, _, d, _)| d.clone()).collect())
+        self.pane_sends().map_or_else(|_| BTreeSet::new(), |sends| sends.iter().filter_map(|s| s.digest.clone()).collect())
     }
 
     fn after_typed(&self, words: &str, ts: Option<&Value>, session: Option<&str>) -> Option<String> {
         let window = self.window(K_TYPED_WINDOW).ok()?;
+        let anywhere = self.window(K_RELAY_WINDOW).unwrap_or(window).min(window);
         let epoch = ts.and_then(Value::as_str).and_then(UtcTimestamp::parse_iso_utc).map(UtcTimestamp::as_unix_f64);
+        if self.whole_prompt_sent(words, epoch, session) != Some(false) {
+            return None;
+        }
         let cuts: Vec<usize> = words.char_indices().map(|(i, _)| i).collect();
         let cut = self
             .pane_sends()
             .ok()?
             .iter()
-            .filter(|(at, to, _, _)| epoch.is_none_or(|ts| at - 1.0 <= ts && ts <= at + window) && self.applies(to.as_deref(), session))
-            .filter_map(|(_, _, digest, chars)| {
-                let cut = *cuts.get((*chars)?)?;
-                (cut > 0 && digest.as_deref() == Some(sha256_hex(folded(&words[..cut]).as_bytes()).as_str())).then_some(cut)
+            .filter(|s| {
+                if s.from_start {
+                    return false;
+                }
+                let one_pane = s.to.as_deref().is_some_and(|to| self.recipients().contains_key(to));
+                let span = if one_pane { window } else { anywhere };
+                near(epoch, Some(s.at), span) && self.applies(s.to.as_deref(), session)
+            })
+            .filter_map(|s| {
+                let cut = *cuts.get(s.chars?)?;
+                (cut > 0 && s.digest.as_deref() == Some(sha256_hex(folded(&words[..cut]).as_bytes()).as_str())).then_some(cut)
             })
             .max()?;
         let rest = words[cut..].trim_matches(py_space);
@@ -1268,6 +1374,9 @@ impl<'a> Ledgers<'a> {
             if self.provenance(Some(d)) == Provenance::Owner {
                 return row_of(d, None, self.settings);
             }
+            if self.unconfirmed.get() {
+                return None;
+            }
             return row_of(&self.owner_after_typed(d)?, None, self.settings);
         }
         // A message he typed while a turn ran, after a line fleet typed into the same box, is his from where the line ends.
@@ -1275,6 +1384,9 @@ impl<'a> Ledgers<'a> {
         let (d, ident) = match self.delivered_owner(d) {
             Some(ident) => (d, ident),
             None => {
+                if self.unconfirmed.get() {
+                    return None;
+                }
                 let att = d.get("attachment").and_then(Value::as_object)?;
                 let words = prompt_words(att.get("prompt"))?;
                 let at = att.get("timestamp").filter(|v| truthy(v)).or_else(|| d.get("timestamp"));

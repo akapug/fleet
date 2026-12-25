@@ -177,6 +177,10 @@ pub struct RestoreReport {
 pub struct RetentionReport {
     pub room: String, pub original_rows: usize, pub dropped_rows: usize,
     pub kept_rows: usize, pub cursors_remapped: usize, pub acks_pruned: usize,
+    /// Torn or undecodable lines from the cut prefix set aside whole in `torn_path`.
+    #[serde(default)] pub torn_quarantined: usize,
+    /// Sidecar file beside the room where quarantined torn lines were appended whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub torn_path: Option<String>,
 }
 
 /// One search hit returned by `SearchIndex`.

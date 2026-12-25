@@ -3,7 +3,7 @@ use crate::record::normalize_id;
 use crate::settings::{list, number, text};
 use fleetd_infra::fs::{self, open_no_follow};
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::OpenOptions;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
@@ -56,29 +56,38 @@ impl Knobs {
     }
 }
 
-/// Settled (racy-clean >= 2s old) regular memo files are stat-cached in `KEPT` by `(dev, ino, len, mode, mtime, ctime, max_bytes)`
-/// so unchanged ticks read 0 bytes while fresh writes, deletions, symlinks, oversize files, and corrupt JSON always
-/// invalidate or fail closed immediately. Staleness (`now - at < memo_s`) is evaluated dynamically on every call.
-pub fn session_from_memo(
+/// Outcome of reading one seat's `stopguard-slots-<seat>.json` memo at `now`.
+enum MemoState {
+    /// Valid v1 memo for `seat` inside `0..memo_s`; carries its `subagents` object if present.
+    Fresh(Option<Value>),
+    /// Valid v1 memo for `seat`, but `at` is missing or outside `0..memo_s`.
+    Stale(Option<f64>),
+    /// Memo file does not exist.
+    Absent,
+    /// Memo file exists and parsed, but does not match v1 or `seat`.
+    Mismatch,
+}
+
+fn memo_state(
     path: &Path,
     seat: &str,
     now: f64,
     memo_s: f64,
     max_bytes: u64,
-) -> Result<Option<Value>, String> {
+) -> Result<MemoState, String> {
     let eval = |seat_lower: Option<&str>, v_ok: bool, at: Option<f64>, subagents: Option<&Value>| {
         if seat_lower != Some(seat.to_lowercase().as_str()) || !v_ok {
-            return Ok(None);
+            return Ok(MemoState::Mismatch);
         }
         match at {
-            Some(at) if (0.0..memo_s).contains(&(now - at)) => Ok(subagents.cloned()),
-            _ => Ok(None),
+            Some(at) if (0.0..memo_s).contains(&(now - at)) => Ok(MemoState::Fresh(subagents.cloned())),
+            other => Ok(MemoState::Stale(other)),
         }
     };
     let before = match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             evict_memo(path);
-            return Ok(None);
+            return Ok(MemoState::Absent);
         }
         Ok(m) if m.is_file() => Some((Ident::of(&m), m.mode(), meta_settled(&m))),
         _ => {
@@ -95,7 +104,7 @@ pub fn session_from_memo(
         Ok(got) => got,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             evict_memo(path);
-            return Ok(None);
+            return Ok(MemoState::Absent);
         }
         Err(e) => {
             evict_memo(path);
@@ -133,6 +142,350 @@ pub fn session_from_memo(
         evict_memo(path);
     }
     eval(seat_lower.as_deref(), v_ok, at, subagents.as_ref())
+}
+
+/// Settled (racy-clean >= 2s old) regular memo files are stat-cached in `KEPT` by `(dev, ino, len, mode, mtime, ctime, max_bytes)`
+/// so unchanged ticks read 0 bytes while fresh writes, deletions, symlinks, oversize files, and corrupt JSON always
+/// invalidate or fail closed immediately. Staleness (`now - at < memo_s`) is evaluated dynamically on every call.
+pub fn session_from_memo(
+    path: &Path,
+    seat: &str,
+    now: f64,
+    memo_s: f64,
+    max_bytes: u64,
+) -> Result<Option<Value>, String> {
+    match memo_state(path, seat, now, memo_s, max_bytes)? {
+        MemoState::Fresh(subagents) => Ok(subagents),
+        MemoState::Stale(_) | MemoState::Absent | MemoState::Mismatch => Ok(None),
+    }
+}
+
+/// Trailer injected by fleet hooks beneath a subagent's brief listing unrelated historical commits.
+const FLEET_TRAILER: &str = "[fleet wrote the lines below, not your caller]";
+
+fn slots_memo_path(global: &Path, vals: &Map<String, Value>, seat: &str) -> PathBuf {
+    let dir = vals
+        .get("planner.slots_dir")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|p| {
+            let path = PathBuf::from(p);
+            if path.is_absolute() { path } else { global.join(path) }
+        })
+        .unwrap_or_else(|| global.join(".state"));
+    let safe: String = seat
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+        .collect();
+    dir.join(format!("stopguard-slots-{}.json", if safe.is_empty() { "seat" } else { &safe }))
+}
+
+/// Extract task row IDs (`task/N`) from the head of an AGY child transcript without reading past `max_bytes`.
+/// A long transcript is normal: only complete JSONL lines inside the leading `max_bytes` are inspected, and the
+/// rest of the file is never read. Returns `Err` when the file cannot be opened/read as a regular file (no-follow)
+/// or when its first line (or brief line after `SYSTEM_SDK` banners) cannot be read within `max_bytes`.
+fn agy_child_brief_rows(child_path: &Path, max_bytes: u64) -> Result<Vec<String>, String> {
+    let bytes = fs::read_head(child_path, max_bytes)
+        .map_err(|e| format!("agy subagent transcript {} did not read ({e})", child_path.display()))?;
+    let truncated = bytes.len() as u64 == max_bytes && !bytes.ends_with(b"\n");
+    let head_slice = if truncated {
+        let Some(nl) = bytes.iter().rposition(|&b| b == b'\n') else {
+            return Err(format!(
+                "agy subagent transcript {} first line did not read (exceeds {max_bytes}-byte bound)",
+                child_path.display()
+            ));
+        };
+        &bytes[..=nl]
+    } else {
+        &bytes[..]
+    };
+    let mut ids = Vec::new();
+    let mut first_line_seen = false;
+    let mut found_brief = false;
+    let mut seen_non_sdk = false;
+    let mut invalid_before_brief = false;
+    for raw_line in head_slice.split(|&b| b == b'\n') {
+        let trimmed = raw_line.trim_ascii();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parsed = fleetd_infra::json::decode::<Value>(trimmed);
+        if !first_line_seen {
+            first_line_seen = true;
+            if !matches!(parsed, Ok(Value::Object(_))) {
+                return Err(format!(
+                    "agy subagent transcript {} first line did not read (invalid JSON)",
+                    child_path.display()
+                ));
+            }
+        }
+        let Ok(Value::Object(rec)) = parsed else {
+            if !found_brief && !seen_non_sdk {
+                invalid_before_brief = true;
+            }
+            continue;
+        };
+        let kind = rec.get("type").and_then(Value::as_str).unwrap_or("");
+        let source = rec.get("source").and_then(Value::as_str).unwrap_or("");
+        let is_sdk = kind == "SYSTEM_MESSAGE" && source == "SYSTEM_SDK";
+        if !is_sdk {
+            seen_non_sdk = true;
+        }
+        let is_brief = kind == "USER_INPUT" || (kind == "SYSTEM_MESSAGE" && source != "SYSTEM_SDK");
+        if !is_brief {
+            continue;
+        }
+        found_brief = true;
+        let Some(content) = rec.get("content").and_then(Value::as_str) else { continue };
+        let caller_part = content.split(FLEET_TRAILER).next().unwrap_or(content);
+        for id in crate::custody::explicit_task_ids(caller_part) {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    if !first_line_seen {
+        return Err(format!(
+            "agy subagent transcript {} first line did not read (empty)",
+            child_path.display()
+        ));
+    }
+    if !found_brief && !seen_non_sdk && (truncated || invalid_before_brief) {
+        return Err(format!(
+            "agy subagent transcript {} brief line did not read within {max_bytes}-byte bound",
+            child_path.display()
+        ));
+    }
+    Ok(ids)
+}
+
+/// Extract task row IDs (`task/N`) from an AGY child's subagent descriptor
+/// (`<parent_dir>/.system_generated/subagents/<cid>.json`) via `subagentDescriptor.role` and `workspaceUris`.
+/// Holds ITS row alone when a child's transcript head or tail did not read, without blocking every row of the seat.
+fn agy_child_meta_rows(parent_dir: &Path, cid: &str) -> Vec<String> {
+    let meta = parent_dir
+        .join(".system_generated")
+        .join("subagents")
+        .join(format!("{cid}.json"));
+    let Ok((bytes, _)) = fs::read_no_follow(&meta, AGY_KILL_MAX_BYTES, false) else {
+        return Vec::new();
+    };
+    let Ok(doc) = fleetd_infra::json::decode::<Value>(&bytes) else {
+        return Vec::new();
+    };
+    let mut ids = Vec::new();
+    let mut push_all = |found: Vec<String>| {
+        for id in found {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    };
+    if let Some(role) = doc.pointer("/subagentDescriptor/role").and_then(Value::as_str) {
+        push_all(crate::custody::explicit_task_ids(role));
+    }
+    if let Some(uris) = doc.get("workspaceUris").and_then(Value::as_array) {
+        for uri in uris.iter().filter_map(Value::as_str) {
+            let trimmed = uri.trim_end_matches('/');
+            if let Some(base) = trimmed.rsplit('/').next().filter(|s| !s.is_empty()) {
+                push_all(crate::custody::lane_task_ids(base));
+            }
+        }
+    }
+    ids
+}
+
+/// Resolve `(records_dir, seats_root)` for reading a seat's register record under `global`.
+fn seat_records_dir(global: &Path, state_root: Option<&Path>, vals: &Map<String, Value>) -> (PathBuf, PathBuf) {
+    let seats_rel = vals
+        .get("planner.seats_dir")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("seats");
+    let seats_dir = global.join(seats_rel);
+    if let Some(front) = vals.get("planner.front_seats_dir").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        return (fleetd_bones::panehost::register_dir(global, front, seats_rel), seats_dir);
+    }
+    if let Some(sr) = state_root.map(|s| s.join("seats")).filter(|d| d.is_dir()) {
+        return (sr, seats_dir);
+    }
+    if let Some(sr) = vals
+        .get("seats.state_root")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| global.join(s).join("seats"))
+        .filter(|d| d.is_dir())
+    {
+        return (sr, seats_dir);
+    }
+    (fleetd_bones::panehost::register_dir(global, "fleetd-front/seats", seats_rel), seats_dir)
+}
+
+/// Whether a seat's harness writes `stopguard-slots-<seat>.json` memos (Claude seats and hook-bearing vendor CLIs whose hook events bind a session the lane census counts).
+fn seat_writes_slots_memo(rec: &Map<String, Value>) -> bool {
+    fleetd_seats::duty::claude_harness(rec)
+        || fleetd_seats::recipe::program_row(rec).is_some_and(|f| f.hooks.is_some() && f.hooks != Some("opencode-plugin"))
+}
+
+fn seat_process_holds_memo(
+    global: &Path,
+    state_root: Option<&Path>,
+    vals: &Map<String, Value>,
+    seat: &str,
+    stat: &dyn fleetd_seats::lifecycle::StatSource,
+    require_hooks: bool,
+) -> Result<Option<String>, String> {
+    let (records_dir, seats_dir) = seat_records_dir(global, state_root, vals);
+    let rec = fleetd_seats::record::Register::new(records_dir, seats_dir)
+        .with_global_dir(global)
+        .peek_map(seat)
+        .map_err(|e| format!("seat record for {seat} did not read ({e})"))?;
+    let Some(rec) = rec else {
+        return Ok(None);
+    };
+    if require_hooks && !seat_writes_slots_memo(&rec) {
+        return Ok(None);
+    }
+    if fleetd_seats::census::remote_node(&Value::Object(rec.clone())).is_some() {
+        return Ok(None);
+    }
+    let Some(pid) = rec
+        .get("session_pid")
+        .filter(|v| !v.is_boolean())
+        .and_then(Value::as_i64)
+        .filter(|p| *p > 0)
+    else {
+        return Ok(None);
+    };
+    let identity = rec.get("session_pid_identity").and_then(Value::as_str);
+    match fleetd_seats::lifecycle::alive(stat, pid, identity) {
+        Some(true) => Ok(Some(format!("pid {pid} alive"))),
+        Some(false) => Ok(None),
+        None => Ok(Some(format!("pid {pid} liveness unread"))),
+    }
+}
+
+pub fn living_in_app_helper_rows(
+    global: &Path,
+    seat: &str,
+    now: f64,
+    claude_census: Option<&fleetd_seats::helperdoor::SubagentCensus>,
+) -> Result<BTreeSet<String>, String> {
+    living_in_app_helper_rows_in(
+        global,
+        None,
+        seat,
+        now,
+        claude_census,
+        &fleetd_seats::lifecycle::RealStat::at(Path::new("/proc")),
+    )
+}
+
+pub(crate) fn living_in_app_helper_rows_in(
+    global: &Path,
+    state_root: Option<&Path>,
+    seat: &str,
+    now: f64,
+    claude_census: Option<&fleetd_seats::helperdoor::SubagentCensus>,
+    stat: &dyn fleetd_seats::lifecycle::StatSource,
+) -> Result<BTreeSet<String>, String> {
+    let vals = crate::resident::values_arc(global);
+    let memo_s = vals.get("stopguard.slots_memo_s").and_then(Value::as_f64).unwrap_or(300.0);
+    let max_bytes = vals.get("planner.slots_memo_max_bytes").and_then(Value::as_u64).unwrap_or(65536).max(1);
+    let memo = slots_memo_path(global, &vals, seat);
+    let session = match memo_state(&memo, seat, now, memo_s, max_bytes)? {
+        MemoState::Fresh(Some(session)) => session,
+        MemoState::Fresh(None) => return Ok(BTreeSet::new()),
+        MemoState::Stale(at) => {
+            if let Some(why) = seat_process_holds_memo(global, state_root, &vals, seat, stat, false)? {
+                let age = at.map(|t| format!(" ({:.0}s old, limit {memo_s:.0}s)", now - t)).unwrap_or_default();
+                return Err(format!("slots memo {} is stale{age} while {seat}'s process is live ({why})", memo.display()));
+            }
+            return Ok(BTreeSet::new());
+        }
+        MemoState::Absent => {
+            if let Some(why) = seat_process_holds_memo(global, state_root, &vals, seat, stat, true)? {
+                return Err(format!("slots memo {} is absent while {seat}'s process is live ({why})", memo.display()));
+            }
+            return Ok(BTreeSet::new());
+        }
+        MemoState::Mismatch => {
+            if let Some(why) = seat_process_holds_memo(global, state_root, &vals, seat, stat, false)? {
+                return Err(format!("slots memo {} does not match v1/{seat} while {seat}'s process is live ({why})", memo.display()));
+            }
+            return Ok(BTreeSet::new());
+        }
+    };
+    let tpath = session.get("transcript_path").and_then(Value::as_str).unwrap_or("");
+    if tpath.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let mut out = BTreeSet::new();
+    if is_agy(tpath) {
+        let k = Knobs::of(&vals)?;
+        let (rows, why) = agy(tpath, now, &k);
+        if let Some(why) = why {
+            return Err(why);
+        }
+        let parent_path = agy_transcript_of(tpath)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(tpath));
+        let parent_dir = parent_path
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent);
+        let head_cap = k.head_bytes.clamp(65_536, 131_072);
+        for row in rows {
+            match row.get("running").and_then(Value::as_bool) {
+                Some(false) => continue,
+                None | Some(true) => {
+                    let cid = row.get("id").and_then(Value::as_str);
+                    let mut found = row
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .and_then(|cpath| agy_child_brief_rows(Path::new(cpath), head_cap).ok())
+                        .unwrap_or_default();
+                    if found.is_empty() {
+                        if let (Some(pdir), Some(cid)) = (parent_dir, cid) {
+                            found = agy_child_meta_rows(pdir, cid);
+                        }
+                    }
+                    out.extend(found);
+                }
+            }
+        }
+        return Ok(out);
+    }
+    let Some(sess) = session_dir(&session) else {
+        return Ok(out);
+    };
+    let sub_dir = sess.join("subagents");
+    let reading = fleetd_seats::helperdoor::living(&[sub_dir], 0.0, claude_census);
+    if let Some(why) = reading.unknown() {
+        return Err(why);
+    }
+    for h in reading.helpers {
+        for text in [h.what.as_str(), h.brief.split(FLEET_TRAILER).next().unwrap_or(h.brief.as_str())] {
+            for id in crate::custody::explicit_task_ids(text) {
+                out.insert(id);
+            }
+        }
+        if let Some(lane) = h.lane.as_deref() {
+            for id in crate::custody::lane_task_ids(lane) {
+                out.insert(id);
+            }
+        }
+        if let Some(base) = h.folder.as_deref().and_then(|f| Path::new(f).file_name()).and_then(|n| n.to_str()) {
+            for id in crate::custody::lane_task_ids(base) {
+                out.insert(id);
+            }
+        }
+    }
+    Ok(out)
 }
 
 pub type Running<'a> = dyn Fn(&Value, f64) -> Result<BTreeMap<String, Option<bool>>, String> + 'a;

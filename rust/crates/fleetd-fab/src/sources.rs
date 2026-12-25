@@ -853,19 +853,19 @@ impl SourceStore {
             return Vec::new();
         }
         let mut cmd = Command::new(git_exe);
+        // Dates from the commit graph the roll-up writes (fleetd_infra::gitstore): `for-each-ref --sort` inflates every tip.
         cmd.arg("--git-dir").arg(bare).args([
-            "for-each-ref",
-            "--sort=-committerdate",
-            &format!("--count={SOURCE_HAVES_MAX}"),
-            "--format=%(objecttype) %(objectname)",
-            "refs/fab-tips",
-            "refs/fabd/tips",
+            "rev-list",
+            "--no-walk=sorted",
+            "--ignore-missing",
+            &format!("--max-count={SOURCE_HAVES_MAX}"),
+            "--glob=refs/fab-tips",
+            "--glob=refs/fabd/tips",
         ]);
         match run_git_bounded(&mut cmd, timeout) {
             Ok(out) if out.ok() => out
                 .out_text()
                 .lines()
-                .filter_map(|line| line.strip_prefix("commit "))
                 .filter(|id| matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit()))
                 .map(str::to_owned)
                 .collect(),
@@ -1585,6 +1585,12 @@ mod source_compact_tests {
         for tip in &tips {
             git(&bare, &["cat-file", "-e", &format!("{tip}^{{commit}}")]);
         }
+        assert_eq!(fs::read_dir(bare.join("refs/fab-tips")).map_or(0, |d| d.count()), 0, "a tip still lies in a file of its own");
+        assert!(bare.join("objects/info/commit-graphs").is_dir(), "no commit graph was written");
+        let mut held = SourceStore::held_tips(&bare, "git", SOURCE_GIT_TIMEOUT);
+        held.sort();
+        tips.sort();
+        assert_eq!(held, tips, "the haves name every packed tip");
         let _ = fs::remove_dir_all(&dir);
     }
 

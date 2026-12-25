@@ -619,6 +619,8 @@ pub struct SubagentGuide {
     pub lines: Vec<String>,
     pub additional_context: String,
     pub envelope: Value,
+    /// Rendered pinned always-on rule lines (when delivered), for once-per-context seen-state stamping.
+    pub pinned_text: Option<String>,
 }
 
 /// Render `SubagentStart` additionalContext envelope (`saguide.py:payload` + `pinned_lines`).
@@ -668,6 +670,7 @@ pub fn render_subagent_start(
 
     let mut lines = head;
     lines.extend(steers);
+    let mut pinned_text = None;
 
     if config.subagents_pinned_rules {
         if let Some(lane) = &req.pinned_lane {
@@ -681,7 +684,11 @@ pub fn render_subagent_start(
                     .min(char_allowance.saturating_sub(already));
             }
             let admitted = pinned_admission(lane, &[], &pin_cfg)?;
-            lines.extend(render_pinned(&admitted, &pin_cfg));
+            let rendered = render_pinned(&admitted, &pin_cfg);
+            if !rendered.is_empty() {
+                pinned_text = Some(rendered.join("\n"));
+                lines.extend(rendered);
+            }
         }
     }
 
@@ -705,6 +712,7 @@ pub fn render_subagent_start(
         lines,
         additional_context,
         envelope: Value::Object(root),
+        pinned_text,
     }))
 }
 

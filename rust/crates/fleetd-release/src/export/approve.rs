@@ -17,7 +17,7 @@ use fleetd_infra::json::{encode, replace_object_member, ReplaceMemberError, Valu
 use std::fmt;
 use std::fs;
 use std::io::{self, ErrorKind, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 /// CLI usage line for `fleetd export approve-spans`.
@@ -112,16 +112,8 @@ pub fn default_names_path(global: Option<&Path>) -> PathBuf {
     resolve_list_file(global, NAMES_FILE)
 }
 
-fn file_stamp(meta: &fs::Metadata) -> (u64, u64, u64, i64, i64, i64, i64) {
-    (
-        meta.dev(),
-        meta.ino(),
-        meta.size(),
-        meta.mtime(),
-        meta.mtime_nsec(),
-        meta.ctime(),
-        meta.ctime_nsec(),
-    )
+fn file_stamp(meta: &fs::Metadata) -> fleetd_infra::filecache::FileStamp {
+    fleetd_infra::filecache::FileStamp::from_meta(meta)
 }
 
 /// Set [`APPROVED_NAME_SPANS_KEY`] on `names_path` to `digest` (64 lowercase hex chars), preserving

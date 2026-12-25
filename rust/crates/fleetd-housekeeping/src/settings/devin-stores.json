@@ -1,0 +1,37 @@
+{
+  "keys": {
+    "devin.stores.idle_days": {
+      "type": "number",
+      "default": 7,
+      "min": 0.5,
+      "max": 365,
+      "doc": "Days a Devin session may sit unnamed — no hyphenated id word of it in any string of any seat record under the live records dir or the seat archive — before the gc loop's devin-stores step counts it dead. The count is read-only and deletes nothing."
+    },
+    "devin.stores.count_every_s": {
+      "type": "int",
+      "default": 86400,
+      "min": 3600,
+      "max": 604800,
+      "doc": "Seconds between devin-stores counts (fleetd-housekeeping devin_stores.rs): a scheduled pass inside the window reports the last count's numbers as of their stamp and recounts nothing; `fleet gc --step devin-stores` always recounts fresh. A day covers the store's growth between cleanings."
+    },
+    "devin.stores.alarm_gb": {
+      "type": "number",
+      "default": 10,
+      "min": 0.1,
+      "max": 10000,
+      "doc": "Decimal GB (sessions.db plus its -wal and -shm sidecars) at which a Devin store is past the bar and the devin-stores step's one line goes to the store's seat lead (fleetd-housekeeping devin_stores.rs)."
+    },
+    "devin.stores.dead_alarm": {
+      "type": "int",
+      "default": 8,
+      "min": 0,
+      "max": 100000,
+      "doc": "Dead conversations (unnamed by any seat record, idle devin.stores.idle_days or more) at which a Devin store is past the bar, with devin.stores.alarm_gb either-or (fleetd-housekeeping devin_stores.rs). 0 makes every dead conversation past the bar."
+    },
+    "devin.stores.notify": {
+      "type": "bool",
+      "default": true,
+      "doc": "On, a devin-stores count past the bar posts its one line to the store's seat lead through gcloop.room, once per episode (the mark clears when a count reads the store under the bar). Off, the count and `fleet gc --status` lines run and nothing is posted (fleetd-housekeeping devin_stores.rs)."
+    }
+  }
+}

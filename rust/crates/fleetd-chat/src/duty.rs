@@ -19,7 +19,7 @@ use std::sync::{Arc, OnceLock};
 
 /// The Duty 9 ops answered natively by [`ChatDuty`].
 /// `ledger/routes-duty1.jsonl` marks exactly these rows `"serve":"duty"`.
-pub const SERVED_OPS: [&str; 33] = [
+pub const SERVED_OPS: [&str; 32] = [
     "chat.ack",
     "chat.activity",
     "chat.caught_up",
@@ -52,7 +52,6 @@ pub const SERVED_OPS: [&str; 33] = [
     "meld.agreement",
     "meld.block",
     "meld.signer",
-    "room.relay",
 ];
 
 /// Duty 9 on the front's seam, serving the chat store at `chat_dir` with keys/journal under `global`.
@@ -258,9 +257,9 @@ impl ChatDuty {
         crate::pending::Pending { store: &self.store, settings: &self.settings }.open_asks(seat)
     }
 
-    /// Oldest unanswered Layer-7 A2A comms row timestamp (epoch seconds) per seat, or `Err(why)` on read fault.
-    pub fn oldest_comms_owed_at(&self, seats: &[String]) -> std::collections::BTreeMap<String, Result<Option<(f64, String)>, String>> {
-        crate::pending::Pending { store: &self.store, settings: &self.settings }.oldest_comms_owed_at(seats)
+    /// How many addressed rows each seat owes and its oldest one's time (epoch seconds) and id, or `Err(why)` on read fault.
+    pub fn comms_owed(&self, seats: &[String]) -> std::collections::BTreeMap<String, crate::inbox::CommsOwed> {
+        crate::pending::Pending { store: &self.store, settings: &self.settings }.comms_owed(seats)
     }
 
     /// The board's beacon reader (the census's light way): each seat's beacon verdict
@@ -345,10 +344,26 @@ impl Duty for ChatDuty {
         }
     }
 
-    /// A call that names a session, or confirms a ring one was offered, may settle rows for its seat: it is asked whether it
-    /// is the seat's own run (`store_for`).
+    /// A call that names a session, or confirms a ring one was offered, may settle rows for its seat: it is asked whether it is the seat's own run (`store_for`).
     fn caller_env(&self, request: &Map<String, Value>) -> &'static [&'static str] {
-        if ["session", "ring"].iter().any(|k| request.contains_key(*k)) { &[crate::delivery::OWN_CALL] } else { &[] }
+        const OWN_AND_HELPER: &[&str] = &[
+            crate::delivery::OWN_CALL,
+            crate::delivery::HELPER_CALL,
+            crate::delivery::HELPER_AGENT_ENV,
+        ];
+        const OWN_ONLY: &[&str] = &[crate::delivery::OWN_CALL];
+        const HELPER_ONLY: &[&str] = &[
+            crate::delivery::HELPER_CALL,
+            crate::delivery::HELPER_AGENT_ENV,
+        ];
+        let wants_own = ["session", "ring"].iter().any(|k| request.contains_key(*k));
+        let wants_helper = ["verb", "row"].iter().any(|k| request.contains_key(*k));
+        match (wants_own, wants_helper) {
+            (true, true) => OWN_AND_HELPER,
+            (true, false) => OWN_ONLY,
+            (false, true) => HELPER_ONLY,
+            (false, false) => &[],
+        }
     }
 
     fn call(&self, call: &Call<'_>) -> Result<Value, Refusal> {
@@ -389,7 +404,6 @@ impl Duty for ChatDuty {
             "meld.agreement" => self.op_meld_agreement(call),
             "meld.signer" => self.op_meld_signer(call),
             "machine.key.rotate" => self.op_machine_key_rotate(call),
-            "room.relay" => self.op_room_relay(call),
             _ => Err(Refusal::new("unsupported_operation")),
         }
     }

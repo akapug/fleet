@@ -125,7 +125,7 @@ mod tests {
         let oid = |n: u64| Oid::try_from(format!("{n:040x}")).unwrap();
         let place = |n: u64| Place { commit: oid(n + 100), tree: oid(n + 200), parent: oid(n + 99) };
         let test = TestId::try_from(["crate-a".to_string(), "suite".into(), "late_green".into()]).unwrap();
-        let land = |n: u64| Event::Landed(Landed { change: ChangeId(format!("c{n}")), author: "a".into(), place: place(n), touched: Touched::default(), chosen: vec![], asked_at_ms: n, waited: vec![], undoes: None });
+        let land = |n: u64| Event::Landed(Landed { change: ChangeId(format!("c{n}")), author: "a".into(), place: place(n), touched: Touched::default(), chosen: vec![], asked_at_ms: n, waited: vec![], undoes: None, unread: false });
         let listed = |n: u64, r: &str| Event::Listed { place: place(n), reads: vec![(test.clone(), Some(r.into()))], guards: vec![], gone: vec![] };
         let passed = |n: u64, r: &str, at: u64| Event::Answered(Proof { check: Check::Test(test.clone()), place: place(n), answer: Answer::Passed, inputs: Some(r.into()), runner: "box".into(), job: format!("j{n}"), started_ms: at, ended_ms: at, core_ms: 1 });
         let events = vec![

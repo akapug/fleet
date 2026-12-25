@@ -24,3 +24,5 @@ toml = "=0.8.23"
 fleetd-infra = { path = "../fleetd-infra", features = ["test-support"] }
 # The land-record fixture reader the work-gc tests bind (fleetd_tasks::workgc::land_doc_file_reader).
 fleetd-tasks = { path = "../fleetd-tasks", features = ["test-support"] }
+# The devin-stores tests build a synthetic sessions.db (devin_stores_step.rs).
+rusqlite = { version = "0.32", features = ["bundled"] }

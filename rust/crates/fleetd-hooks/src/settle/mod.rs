@@ -274,6 +274,7 @@ pub fn owns(effect: &ValidatedEffect) -> bool {
         || effect.op == crate::powercompact::RULES_FILE
         || effect.op == crate::answer_limit::HELD
         || effect.op == prompt::WHISPER_AFTER
+        || effect.op == prompt::SESSION_PINNED_AFTER
         || effect.op == saiddone::RECORD
         || effect.op == saiddone::SWALLOW
         || effect.op == "hubcost_trap"
@@ -348,6 +349,30 @@ pub fn rung_writes(env: &record::Env<'_>, s: &Settlement, key: Option<&str>) -> 
     } else if s.event == Event::PostCompact {
         prompt::postcompact_reset(env, s);
     }
+    if matches!(s.event, Event::PreCompact | Event::PostCompact)
+        && !s.denied
+        && !blocks(&s.action, s.exit)
+        && !s.payload.get("agent_id").is_some_and(truthy)
+    {
+        let harness = s
+            .payload
+            .get("family")
+            .or_else(|| s.payload.get("harness"))
+            .or_else(|| s.payload.get("_fleet_harness"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if harness.eq_ignore_ascii_case("devin") {
+            let session = s.payload.get("session_id").and_then(Value::as_str).unwrap_or("");
+            crate::powercompact::mark_devin_compact(
+                env.global_dir,
+                env.settings,
+                s.chat_name.as_deref(),
+                session,
+                s.event == Event::PostCompact,
+            );
+        }
+    }
     // A compaction's capture (crate::powercompact), once the answer has left; a carried fold settles by its response
     // ([`answered`]).
     for effect in s.after.iter().filter(|e| e.op == crate::powercompact::PRECOMPACT) {
@@ -367,6 +392,11 @@ pub fn rung_writes(env: &record::Env<'_>, s: &Settlement, key: Option<&str>) -> 
                 text("rules"),
                 generation,
             );
+        }
+    }
+    if !s.denied && !blocks(&s.action, s.exit) {
+        for effect in s.after.iter().filter(|e| e.op == prompt::SESSION_PINNED_AFTER) {
+            prompt::record_session_pinned(env, effect);
         }
     }
     if !matches!(s.event, Event::PostToolUse | Event::PostToolUseFailure) {

@@ -114,7 +114,18 @@ pub fn with_account(cmd: &str, accts: &[Account], target: &Account) -> Result<St
 /// One agy usage --json answer -> the bucket's reading (used % from remaining_fraction; the 5h bucket as the session).
 pub fn parse_usage(doc: &Value, bucket: &str) -> Result<Reading, String> {
     if doc["status"] != "SUCCESS" {
-        return Err(format!("agy usage answered {}", doc["status"].as_str().unwrap_or("no status")));
+        let status = doc["status"].as_str().unwrap_or("no status");
+        let detail = doc["error"]
+            .as_str()
+            .or_else(|| doc["error"]["message"].as_str())
+            .or_else(|| doc["message"].as_str())
+            .or_else(|| doc["command"]["error"].as_str())
+            .map(fleetd_seats::agy_signin::sanitize_refusal)
+            .filter(|s| !s.is_empty());
+        return Err(match detail {
+            Some(msg) => format!("agy usage answered {status}: {msg}"),
+            None => format!("agy usage answered {status}"),
+        });
     }
     let groups = doc["command"]["data"]["groups"].as_array().ok_or("agy usage named no groups")?;
     for buckets in groups.iter().filter_map(|g| g["buckets"].as_array()) {
@@ -246,12 +257,9 @@ impl Pass<'_> {
     }
 
     // An unreadable pane neither establishes a wall nor proves a previous one cleared.
-    fn wall_evidence(&self, seat: &str, rec: &Value) -> Result<Option<String>, String> {
-        let ep = &rec[fleetd_seats::lifecycle::PARK_FIELD];
-        if let (Some(id), Some(phase)) = (ep["id"].as_str(), ep["phase"].as_str()) {
-            if !fleetd_seats::lifecycle::PARK_TERMINAL.contains(&phase) {
-                return Ok(Some(format!("wall park {} {phase}", fleetd_seats::lifecycle::short_id(id))));
-            }
+    fn wall_evidence(&self, seat: &str, _rec: &Value) -> Result<Option<String>, String> {
+        if let Ok(Some((_, hold, id))) = fleetd_seats::walldoor::Door::new(&self.root).open_wall_at(seat, self.now) {
+            return Ok(Some(format!("wall door {} {hold}", fleetd_seats::lifecycle::short_id(&id))));
         }
         Ok(self.seams.pane_wall(seat)?.map(|banner| format!("its pane: {}", banner.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(160).collect::<String>())))
     }
@@ -359,8 +367,8 @@ impl Pass<'_> {
 
 /// The agy pass over every seat in autoswitch.agy_seats, under the Claude pass's lock.
 pub fn pass(p: &mut Pass) -> Vec<String> {
-    if p.s.get("autoswitch.agy_enabled").as_bool() == Some(false) {
-        return vec!["agy switch: off (autoswitch.agy_enabled)".into()];
+    if let Some(key) = p.s.meter_off("autoswitch.agy_enabled") {
+        return vec![format!("agy switch: off ({key})")];
     }
     // A listed name a rename has moved on judges the seat it is called now: the list outlives the rename.
     let renamed = fleetd_seats::record::current_names(&p.root);
@@ -369,7 +377,7 @@ pub fn pass(p: &mut Pass) -> Vec<String> {
     if seats.is_empty() {
         return vec![];
     }
-    if let Some((orca_cfg, force_orca)) = crate::agymeter::orca_config(&p.s, true) {
+    if let Some((orca_cfg, force_orca)) = crate::agymeter::orca_config(&p.s, fleetd_bones::panehost::orca_used(&p.root)) {
         let orca_exe = p.s.text("seats.orca_exe");
         let timeout = p.num("autoswitch.agy_usage_timeout_s");
         let bucket = p.s.text("autoswitch.agy_weekly_bucket");
@@ -1534,18 +1542,15 @@ fn take_recipe(p: &Pass, accts: &[Account], seat: &str, rec: &Value, to: &Side, 
             return Err(format!("switch to {} REFUSED: {}", to.name, no_conversation(session)));
         }
     }
-    let ep = &rec[fleetd_seats::lifecycle::PARK_FIELD];
-    if let (Some(id), Some(phase)) = (ep["id"].as_str(), ep["phase"].as_str()) {
-        if !fleetd_seats::lifecycle::PARK_TERMINAL.contains(&phase) {
-            let short = fleetd_seats::lifecycle::short_id(id);
-            lines.push(match p.seams.lift(seat, id, why) {
-                Ok(how) => {
-                    p.invalidate_pass_reads();
-                    format!("agy {seat}: wall park {short} lifted ({how})")
-                }
-                Err(e) => format!("agy {seat}: wall park {short} NOT lifted ({e})"),
-            });
-        }
+    if let Ok(Some((_, _, id))) = fleetd_seats::walldoor::Door::new(&p.root).open_wall_at(seat, p.now) {
+        let short = fleetd_seats::lifecycle::short_id(&id);
+        lines.push(match p.seams.lift(seat, &id, why) {
+            Ok(how) => {
+                p.invalidate_pass_reads();
+                format!("agy {seat}: wall park {short} lifted ({how})")
+            }
+            Err(e) => format!("agy {seat}: wall park {short} NOT lifted ({e})"),
+        });
     }
     let current = match p.seams.records().map(|r| r.into_iter().find(|(s, _)| s == seat)) {
         Ok(Some((_, c))) if c.get("error").is_none() => c,

@@ -1,10 +1,10 @@
 //! A room goes only when nothing in it can be lost. [`snapshot`] reads the room whole: it must be a linked worktree of
 //! this repository at a managed place, on no git operation, with no lock but the one its caller's lease names, a clean
 //! index and tree, no submodule, LFS or content filter, and no ignored file but a regenerable cache; every commit its
-//! private HEAD reflog and ORIG_HEAD name is a root, and every resolve-undo blob. A commit only FETCH_HEAD names is a root
+//! private HEAD reflog and ORIG_HEAD name is a root, and every resolve-undo blob; the trunk's own need no pin. A commit only FETCH_HEAD names is a root
 //! unless a branch or a remote's branch here points at it: a plain `git fetch` lists every branch the remote has, and
 //! those commits are the repository's, not the room's. Any answer that does not read keeps the room (UNKNOWN is never
-//! clean). [`retire`] then writes a durable intent beneath the state root, pins every root under `work.gc_rescue_namespace` in one ref transaction, reads the room again and checks the pins, lets the
+//! clean). [`retire`] then writes a durable intent beneath the state root, pins every root the trunk does not hold under `work.gc_rescue_namespace` in one ref transaction, reads the room again and checks the pins, lets the
 //! caller check its custody once more, removes the checkout with git's own unforced `worktree remove`, and writes the
 //! completion receipt. Branches, the common store and the pins stay; a room that fails any step is kept with the reason
 //! and the command that inspects it.
@@ -20,7 +20,7 @@ use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-pub(crate) const ADMIN_PLAIN: [&str; 3] = ["COMMIT_EDITMSG", "FETCH_HEAD", "MERGE_RR"];
+pub(crate) const ADMIN_PLAIN: [&str; 4] = ["COMMIT_EDITMSG", "FETCH_HEAD", "MERGE_RR", "FAB_REFUSAL_WHY"];
 pub(crate) const ADMIN_FIXED: [&str; 8] = ["HEAD", "index", "gitdir", "commondir", "logs", "ORIG_HEAD", "refs", "config.worktree"];
 /// Leftovers git never clears after a merge or a rebase that ended (the operation itself is board::OP_MARKERS):
 /// AUTO_MERGE names a tree and REBASE_HEAD a commit, so each is pinned at removal and neither keeps a room.
@@ -28,6 +28,26 @@ pub(crate) const ADMIN_FIXED: [&str; 8] = ["HEAD", "index", "gitdir", "commondir
 const ADMIN_PINNED: [&str; 3] = ["AUTO_MERGE", "REBASE_HEAD", "CLAUDE_BASE"];
 /// Those of [`ADMIN_PINNED`] that hold one commit id: each is a root of its room.
 pub(crate) const ADMIN_COMMITS: [&str; 2] = ["REBASE_HEAD", "CLAUDE_BASE"];
+/// Disposable per-worktree cache files written into a linked worktree's private admin dir by fleet tools
+/// (`fleetd-infra::twice`'s `twice-index-v<n>.bin` and its `StagedReplace` `.<pid>.<hex>.tmp` sibling).
+/// Removed automatically with the admin dir on `git worktree remove`.
+pub(crate) fn is_admin_cache(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("twice-index-v") else { return false };
+    let Some((ver, tail)) = rest.split_once(".bin") else { return false };
+    if ver.is_empty() || !ver.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    if tail.is_empty() {
+        return true;
+    }
+    // StagedReplace::create writes `<name>.<pid>.<32hex>.tmp`.
+    let Some(tmp) = tail.strip_prefix('.').and_then(|s| s.strip_suffix(".tmp")) else { return false };
+    let Some((pid, hex)) = tmp.split_once('.') else { return false };
+    !pid.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && !hex.is_empty()
+        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
 pub(crate) const STORE_LOCKS: [&str; 5] = ["index.lock", "HEAD.lock", "config.lock", "packed-refs.lock", "shallow.lock"];
 
 /// Whether `name` is one of Git's own `O_CREAT|O_EXCL` dot-locks in a worktree admin dir (Git holds no flock/fcntl on them,
@@ -395,7 +415,7 @@ fn phantom_admin(cx: &Cx, common: &Path, path: &Path) -> Result<PathBuf, Keep> {
 }
 
 /// Where intents and receipts go: `<state root>/<work.gc_intent_dir>/<sha256 of the common store>`.
-fn intent_dir(cx: &Cx, common: &Path) -> PathBuf {
+pub(crate) fn intent_dir(cx: &Cx, common: &Path) -> PathBuf {
     cx.state.join(&cx.st.retire.intent_dir).join(sha256_hex(common.as_os_str().as_encoded_bytes()))
 }
 
@@ -504,7 +524,7 @@ pub fn snapshot(cx: &Cx, root: &Path, path: &Path, want: &Want) -> Result<Snap, 
             Err(e) => return Err(io(e)),
         }
     }
-    let rules = admin_entries(&admin, lock.is_some(), want.lease_lock.map(|_| caps.output_bytes))?;
+    let rules = admin_entries(&admin, lock.is_some(), (!want.phantom).then_some(caps.output_bytes))?;
     for (dir, allowed) in [("refs", None), ("logs", Some("HEAD"))] {
         match std::fs::symlink_metadata(admin.join(dir)) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -543,51 +563,51 @@ pub fn snapshot(cx: &Cx, root: &Path, path: &Path, want: &Want) -> Result<Snap, 
     if current.head.as_deref() != Some(head.as_str()) || current.branch != branch {
         return unknown("native HEAD/branch identity changed while observing");
     }
-    let staged = text(&["ls-files", "-v", "--stage", "-z"])?;
-    let mut skipped = Vec::new();
-    let mut names = Vec::new();
-    for entry in nul_records(&staged, "index inventory")? {
-        let Some((flag, rest)) = entry.split_at_checked(2) else {
-            return unknown("unsupported index flag: assume-unchanged/skip-worktree or unmerged entry");
-        };
-        let (meta, name) = rest.split_once('\t').unwrap_or((rest, ""));
-        match flag {
-            "H " => {}
-            "S " if sparse => skipped.push(name.to_owned()),
-            _ => return unknown("unsupported index flag: assume-unchanged/skip-worktree or unmerged entry"),
+    let index_cap = caps.index_entry_cap.saturating_mul(8192);
+    let mut index_early = (!crate::git::has_git_bin_override() && head.len() == 40)
+        .then(|| read_small(&admin.join("index"), index_cap, false).ok())
+        .flatten();
+    let parsed_index = match index_early.as_deref() {
+        Some(raw) => parse_dirc_index(raw, sparse, caps.index_entry_cap)?,
+        None => None,
+    };
+    let (skipped, names, need_reuc) = match parsed_index {
+        Some(parsed) => (parsed.skipped, parsed.names, parsed.has_reuc),
+        None => {
+            let staged = text(&["ls-files", "-v", "--stage", "-z"])?;
+            let mut skipped = Vec::new();
+            let mut names = Vec::new();
+            for entry in nul_records(&staged, "index inventory")? {
+                let Some((flag, rest)) = entry.split_at_checked(2) else {
+                    return unknown("unsupported index flag: assume-unchanged/skip-worktree or unmerged entry");
+                };
+                let (meta, name) = rest.split_once('\t').unwrap_or((rest, ""));
+                match flag {
+                    "H " => {}
+                    "S " if sparse => skipped.push(name.to_owned()),
+                    _ => return unknown("unsupported index flag: assume-unchanged/skip-worktree or unmerged entry"),
+                }
+                let fields: Vec<&str> = meta.split(' ').collect();
+                if name.is_empty() || fields.len() != 3 || fields[2] != "0" {
+                    return unknown("unsupported or unmerged index record");
+                }
+                if fields[0] == "160000" {
+                    return nested("submodule/gitlink content is unsupported");
+                }
+                names.push(name.to_owned());
+            }
+            (skipped, names, true)
         }
-        let fields: Vec<&str> = meta.split(' ').collect();
-        if name.is_empty() || fields.len() != 3 || fields[2] != "0" {
-            return unknown("unsupported or unmerged index record");
-        }
-        if fields[0] == "160000" {
-            return nested("submodule/gitlink content is unsupported");
-        }
-        names.push(name.to_owned());
-    }
+    };
     if !skipped.is_empty() {
         sparse_paths(path, &skipped, &read)?;
     }
     if names.len() as u64 > caps.index_entry_cap {
         return unknown("index inventory allowance exhausted (work.proposal_index_entry_cap)");
     }
-    let undo = text(&["ls-files", "--resolve-undo", "-z"])?;
-    let (mut blob_roots, mut seen) = (BTreeSet::new(), BTreeSet::new());
-    for (n, entry) in nul_records(&undo, "resolve-undo inventory")?.into_iter().enumerate() {
-        if n as u64 >= caps.index_entry_cap {
-            return unknown("resolve-undo inventory allowance exhausted (work.proposal_index_entry_cap)");
-        }
-        let (meta, name) = entry.split_once('\t').unwrap_or((entry, ""));
-        let f: Vec<&str> = meta.split(' ').collect();
-        let fine = f.len() == 3 && ["100644", "100755", "120000"].contains(&f[0]) && oid(f[1], head.len())
-            && ["1", "2", "3"].contains(&f[2]) && !name.is_empty() && !name.starts_with('/') && clean_parts(name);
-        if !fine {
-            return unknown("unsupported resolve-undo mode, stage, oid or path");
-        }
-        if !seen.insert((name.to_owned(), f[2].to_owned())) {
-            return unknown("duplicate resolve-undo path/stage");
-        }
-        blob_roots.insert(f[1].to_owned());
+    let mut blob_roots = BTreeSet::new();
+    if need_reuc {
+        blob_roots = undo_blobs(&text(&["ls-files", "--resolve-undo", "-z"])?, head.len(), caps.index_entry_cap)?;
     }
     if !blob_roots.is_empty() {
         root_types(&blob_roots, "blob", &read)?;
@@ -658,8 +678,11 @@ pub fn snapshot(cx: &Cx, root: &Path, path: &Path, want: &Want) -> Result<Snap, 
         return unknown("worktree root inventory allowance exhausted");
     }
     root_types(&roots.union(&fetched).cloned().collect(), "commit", &read)?;
-    let index = read_small(&admin.join("index"), caps.index_entry_cap.saturating_mul(8192), false)
-        .map_err(|e| Keep::Unknown(format!("index: {}", crate::text::strerror(&e))))?;
+    let index = match index_early.take() {
+        Some(bytes) => bytes,
+        None => read_small(&admin.join("index"), index_cap, false)
+            .map_err(|e| Keep::Unknown(format!("index: {}", crate::text::strerror(&e))))?,
+    };
     let mut ids = Vec::new();
     for edge in [path.to_path_buf(), path.join(".git"), admin.clone(), common.clone()] {
         ids.push(if want.phantom && edge.starts_with(path) { None } else { identity(&edge)? });
@@ -707,7 +730,8 @@ fn keepsakes(cx: &Cx, path: &Path) -> Result<(), Keep> {
             return Err(Keep::Refused("ignored-keepsake", format!("ignored files are not in git; keepsake retained: {name}")));
         }
     }
-    Ok(())
+    // A fetched job output is ignored as a cache is, and this room's copy may be the only one.
+    crate::trash_release::outputs_in(cx.st, cx.state, path, path, &ignored).map(drop).map_err(|why| Keep::Refused("ignored-keepsake", why))
 }
 
 /// A room's private roots, the commits only its FETCH_HEAD names, and the raw HEAD reflog and ORIG_HEAD they were read from.
@@ -793,7 +817,7 @@ fn proc_locks_has_inode(ino: u64, ignore_flock: bool) -> bool {
     // The device is left out: btrfs reports another one here than stat does, and a wrong match only keeps the room.
     let inode = format!(":{ino}");
     // fail-open-allow: an unreadable lock table answers held, which keeps the room
-    std::fs::read_to_string("/proc/locks").map_or(true, |t| {
+    fleetd_infra::fs::lock_table(Path::new(fleetd_infra::fs::LOCK_TABLE)).map_or(true, |t| {
         t.lines().any(|l| {
             let mut cols = l.split_whitespace();
             let _idx = cols.next();
@@ -852,9 +876,142 @@ fn unheld(cx: &Cx, root: &Path, snap: &Snap) -> Result<Vec<String>, Keep> {
     if snap.fetched.is_empty() {
         return Ok(Vec::new());
     }
-    let held = cx.text(root, &["for-each-ref", "--format=%(objectname)", "refs/heads", "refs/remotes"])?;
+    let mut args: Vec<&str> = Vec::with_capacity(4 + snap.fetched.len().min(64) * 2);
+    args.extend(["for-each-ref", "--format=%(objectname)"]);
+    if snap.fetched.len() <= 64 {
+        for tip in &snap.fetched {
+            args.push("--points-at");
+            args.push(tip.as_str());
+        }
+    }
+    args.extend(["refs/heads", "refs/remotes"]);
+    let held = cx.text(root, &args)?;
     let held: BTreeSet<&str> = held.lines().collect();
     Ok(snap.fetched.iter().filter(|tip| !held.contains(tip.as_str())).cloned().collect())
+}
+
+/// The commits the removal must pin: the room's own roots and the fetched ones no branch holds, less every one the
+/// trunk already holds. A trunk that does not read here, or an answer that does not, pins them all.
+fn owed(cx: &Cx, root: &Path, snap: &Snap) -> Result<Vec<String>, Keep> {
+    let tips = [snap.roots.clone(), unheld(cx, root, snap)?].concat();
+    if tips.is_empty() {
+        return Ok(tips);
+    }
+    let trunk = crate::commitproof::trunk_reference(root, &snap.common, &cx.git, cx.st.board.git_file_bytes).ok();
+    let Some(trunk) = trunk.and_then(|short| crate::vcs::trunk_ref_full(&short)) else { return Ok(tips) };
+    let asked = tips.join("\n") + "\n";
+    let Ok(Some(off)) = cx.read(root, &["rev-list", "--stdin", "--not", &trunk], Some(asked.as_bytes()), false) else {
+        return Ok(tips);
+    };
+    let off: BTreeSet<&str> = off.split_whitespace().collect();
+    Ok(tips.into_iter().filter(|tip| off.contains(tip.as_str())).collect())
+}
+
+struct ParsedIndex {
+    names: Vec<String>,
+    skipped: Vec<String>,
+    has_reuc: bool,
+}
+
+/// Parse standard Git SHA-1 DIRC v2/v3 index bytes in-process so `snapshot` avoids spawning
+/// `git ls-files -v --stage -z` (and `--resolve-undo -z` when no `REUC` extension is present).
+/// Fails closed (`Ok(None)`) to `git ls-files` on v4, split-index/sparse-dir/unknown extensions,
+/// assume-valid, stage != 0, intent-to-add, non-UTF-8 paths, or any malformed bytes.
+fn parse_dirc_index(data: &[u8], sparse: bool, entry_cap: u64) -> Result<Option<ParsedIndex>, Keep> {
+    const HEADER_LEN: usize = 12;
+    const TRAILER_LEN: usize = 20;
+    if data.len() < HEADER_LEN + TRAILER_LEN || &data[..4] != b"DIRC" {
+        return Ok(None);
+    }
+    let version = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+    if !matches!(version, 2 | 3) {
+        return Ok(None);
+    }
+    let count = u32::from_be_bytes([data[8], data[9], data[10], data[11]]) as usize;
+    if count as u64 > entry_cap {
+        return Ok(None);
+    }
+    let body_end = data.len() - TRAILER_LEN;
+    let mut pos = HEADER_LEN;
+    let mut names = Vec::with_capacity(count);
+    let mut skipped = Vec::new();
+    for _ in 0..count {
+        if pos.saturating_add(62) > body_end {
+            return Ok(None);
+        }
+        let mode = u32::from_be_bytes([data[pos + 24], data[pos + 25], data[pos + 26], data[pos + 27]]);
+        let flags = u16::from_be_bytes([data[pos + 60], data[pos + 61]]);
+        if (flags & 0xb000) != 0 {
+            return Ok(None);
+        }
+        let extended = (flags & 0x4000) != 0;
+        let mut is_skip = false;
+        let hdr_len = if extended {
+            if version < 3 || pos.saturating_add(64) > body_end {
+                return Ok(None);
+            }
+            let ext_flags = u16::from_be_bytes([data[pos + 62], data[pos + 63]]);
+            if ext_flags == 0x4000 {
+                if !sparse {
+                    return Ok(None);
+                }
+                is_skip = true;
+            } else if ext_flags != 0 {
+                return Ok(None);
+            }
+            64usize
+        } else {
+            62usize
+        };
+        let path_start = pos + hdr_len;
+        let Some(rel_nul) = data[path_start..body_end].iter().position(|&b| b == 0) else {
+            return Ok(None);
+        };
+        if rel_nul == 0 {
+            return Ok(None);
+        }
+        let Ok(name) = std::str::from_utf8(&data[path_start..path_start + rel_nul]) else {
+            return Ok(None);
+        };
+        let entry_len = (hdr_len + rel_nul + 8) & !7;
+        if pos + entry_len > body_end || data[path_start + rel_nul..pos + entry_len].iter().any(|&b| b != 0) {
+            return Ok(None);
+        }
+        match mode {
+            0o100644 | 0o100755 | 0o120000 => {}
+            0o160000 => return nested("submodule/gitlink content is unsupported"),
+            _ => return Ok(None),
+        }
+        if is_skip {
+            skipped.push(name.to_owned());
+        }
+        names.push(name.to_owned());
+        pos += entry_len;
+    }
+    let mut has_reuc = false;
+    while pos < body_end {
+        if pos.saturating_add(8) > body_end {
+            return Ok(None);
+        }
+        let sig = &data[pos..pos + 4];
+        let ext_len = u32::from_be_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]]) as usize;
+        let Some(next) = pos.checked_add(8).and_then(|p| p.checked_add(ext_len)) else {
+            return Ok(None);
+        };
+        if next > body_end {
+            return Ok(None);
+        }
+        match sig {
+            b"REUC" => has_reuc = true,
+            b"TREE" | b"EOIE" | b"IEOT" | b"UNTR" | b"FSMN" | b"SDAT" => {}
+            _ => return Ok(None),
+        }
+        pos = next;
+    }
+    if pos != body_end {
+        return Ok(None);
+    }
+    Ok(Some(ParsedIndex { names, skipped, has_reuc }))
 }
 
 /// One raw HEAD reflog line's two ids (git omits the tab and message when the message is empty).
@@ -886,9 +1043,10 @@ fn admin_entries(admin: &Path, lease_locked: bool, sparse_limit: Option<u64>) ->
                 return Err(Keep::Refused("live-work", format!("a program holds its lock file {name}")));
             }
         } else if !(ADMIN_FIXED.contains(&name.as_str()) || ADMIN_PLAIN.contains(&name.as_str()) || ADMIN_PINNED.contains(&name.as_str())
+            || is_admin_cache(&name)
             || (lease_locked && name == "locked")) {
             return unknown(format!("unsupported per-worktree root/state or lock: {name}"));
-        } else if ADMIN_PLAIN.contains(&name.as_str()) || ADMIN_PINNED.contains(&name.as_str()) {
+        } else if ADMIN_PLAIN.contains(&name.as_str()) || ADMIN_PINNED.contains(&name.as_str()) || is_admin_cache(&name) {
             let meta = std::fs::symlink_metadata(entry.path()).map_err(io)?;
             if !meta.is_file() || meta.nlink() != 1 {
                 return unknown(format!("unsupported per-worktree {name} alias/type"));
@@ -990,6 +1148,49 @@ pub(crate) fn sparse_paths(path: &Path, skipped: &[String], read: &Reader) -> Re
         return unknown("skip-worktree path is included by the sparse-checkout rules");
     }
     Ok(())
+}
+
+/// The blobs `git ls-files --resolve-undo -z` names: the sides of the conflicts a room settled, which only its index may name.
+pub(crate) fn undo_blobs(undo: &str, len: usize, cap: u64) -> Result<BTreeSet<String>, Keep> {
+    let (mut blobs, mut seen) = (BTreeSet::new(), BTreeSet::new());
+    for (n, entry) in nul_records(undo, "resolve-undo inventory")?.into_iter().enumerate() {
+        if n as u64 >= cap {
+            return unknown("resolve-undo inventory allowance exhausted (work.proposal_index_entry_cap)");
+        }
+        let (meta, name) = entry.split_once('\t').unwrap_or((entry, ""));
+        let f: Vec<&str> = meta.split(' ').collect();
+        let fine = f.len() == 3 && ["100644", "100755", "120000"].contains(&f[0]) && oid(f[1], len)
+            && ["1", "2", "3"].contains(&f[2]) && !name.is_empty() && !name.starts_with('/') && clean_parts(name);
+        if !fine {
+            return unknown("unsupported resolve-undo mode, stage, oid or path");
+        }
+        if !seen.insert((name.to_owned(), f[2].to_owned())) {
+            return unknown("duplicate resolve-undo path/stage");
+        }
+        blobs.insert(f[1].to_owned());
+    }
+    Ok(blobs)
+}
+
+/// Asks one `git cat-file --batch` for the trunk's own `.gitignore`: the remote's head first, a local trunk where there is none.
+pub(crate) const TRUNK_IGNORES_ASK: &str = "refs/remotes/origin/HEAD:.gitignore\nrefs/remotes/origin/main:.gitignore\nrefs/remotes/origin/master:.gitignore\nrefs/heads/main:.gitignore\nrefs/heads/master:.gitignore\n";
+
+/// The answer to [`TRUNK_IGNORES_ASK`]: the file's id and its patterns as options of `git ls-files`. A folder keeps
+/// the ignore file of its own day, so a file the trunk ignores since then reads there as somebody's work. None when
+/// no trunk has the file or the answer does not read.
+pub(crate) fn trunk_ignores(answer: &str) -> Option<(String, Vec<String>)> {
+    let mut rest = answer;
+    loop {
+        let (header, after) = rest.split_once('\n')?;
+        let words: Vec<&str> = header.split(' ').collect();
+        let [id, "blob", size] = words[..] else {
+            rest = header.ends_with(" missing").then_some(after)?;
+            continue;
+        };
+        let rules = after.get(..size.parse().ok()?)?.lines().map(|l| if l.ends_with("\\ ") { l } else { l.trim_end_matches(' ') })
+            .filter(|l| !l.is_empty() && !l.starts_with('#')).map(|l| format!("--exclude={l}")).collect();
+        return Some((id.to_owned(), rules));
+    }
 }
 
 fn root_types(roots: &BTreeSet<String>, kind: &str, read: &Reader) -> Result<(), Keep> {
@@ -1178,7 +1379,7 @@ fn still(cx: &Cx, snap: &Snap) -> Result<(), Keep> {
     }
     let pids = occupants(&snap.path)?;
     if !pids.is_empty() {
-        return Err(Keep::Refused("live-work", format!("occupied: cwd of pid {}", pids.join(","))));
+        return Err(Keep::Refused("live-work", format!("occupied: in use by pid {}", pids.join(","))));
     }
     let head = small(&snap.admin.join("HEAD"), cx.st.retire.output_bytes)?.unwrap_or_default();
     let head = String::from_utf8_lossy(&head);
@@ -1225,7 +1426,7 @@ pub fn retire(
     let mut attempted = false;
     let mut run = || -> Result<Vec<String>, Keep> {
         let seen = before.insert(observe()?).clone();
-        let snap = before.insert(Snap { roots: [seen.roots.clone(), unheld(cx, root, &seen)?].concat(), ..seen.clone() }).clone();
+        let snap = before.insert(Snap { roots: owed(cx, root, &seen)?, ..seen.clone() }).clone();
         if (snap.roots.len() + snap.blob_roots.len() + snap.tree_roots.len()) as u64 > cx.st.retire.record_cap {
             return unknown("worktree root inventory allowance exhausted (work.proposal_record_cap)");
         }
@@ -1234,8 +1435,8 @@ pub fn retire(
         if observe()? != seen {
             return unknown("checkout identity, state or roots changed after local pins");
         }
-        if unheld(cx, root, &seen)?.iter().any(|tip| !snap.roots.contains(tip)) {
-            return unknown("a branch that held a fetched commit moved after local pins; release it again");
+        if owed(cx, root, &seen)?.iter().any(|tip| !snap.roots.contains(tip)) {
+            return unknown("the trunk or a branch that held one of its commits moved after local pins; release it again");
         }
         verify(cx, root, &snap)?;
         if extents(cx, &snap.path, &snap.admin, &snap.common, snap.phantom)? != snap.extents {
@@ -1259,7 +1460,7 @@ pub fn retire(
             let mut lines = vec![format!(
                 "parked {} — linked checkout retired; all branches/common objects kept; local roots: {}",
                 path.display(),
-                refs.join(", ")
+                if refs.is_empty() { "none, the trunk holds every commit it named".to_owned() } else { refs.join(", ") }
             )];
             let receipt = record(&snap, "completed", &refs);
             if let Err(e) = &receipt {
@@ -1280,14 +1481,15 @@ pub fn retire(
     }
 }
 
-/// The processes working in `path` by their cwd (one /proc pass, the board's census); Err is a census that did not read.
+/// The processes in `path`: those whose cwd sits in it, and those holding a file in it open (one /proc pass, the board's
+/// census); Err is a census that did not read.
 pub fn occupants(path: &Path) -> Result<Vec<String>, Keep> {
     let key = path.to_string_lossy().into_owned();
-    let (found, read) = crate::board::occupants(&[key.as_str()]);
-    if !read {
+    let census = crate::board::occupants(&[key.as_str()]);
+    if !census.read {
         return unknown("occupancy UNKNOWN (process census unreadable)");
     }
-    Ok(found.get(&key).cloned().unwrap_or_default())
+    Ok(census.pids(&key))
 }
 
 /// Whether this resident runs from inside `path`: removing it would pull the binary out from under the front. A path
@@ -1481,5 +1683,58 @@ mod hardening_w2_tests {
             let _ = std::fs::remove_dir_all(&base);
             assert!(got.as_ref().is_err_and(|k| k.why().contains("LFS attributes are unsupported")), "symlink info/attributes: {got:?}");
         }
+    }
+
+    /// danger: stuck: retire::snapshot spawns ls-files -v --stage -z and --resolve-undo -z twice per room despite already reading admin/index
+    #[test]
+    fn retire_snapshot_reads_dirc_index_in_process_without_spawning_ls_files() {
+        let st = Settings::from_values(&serde_json::Map::new()).unwrap();
+        let (base, repo, room, state) = make_linked_room("dirc-fast", None);
+        for i in 0..350 {
+            std::fs::write(room.join(format!("src_{i:03}_long_filename_padding.txt")), b"x\n").unwrap();
+        }
+        git_fixture(&room, &["add", "."]);
+        git_fixture(&room, &["commit", "-q", "-m", "many files"]);
+        let cx = Cx::new(&st, &state);
+        let want = Want { kind: kind(&repo, &room).unwrap(), phantom: false, lease_lock: None };
+        let before_execs = crate::git::thread_git_execs();
+        let got = snapshot(&cx, &repo, &room, &want);
+        let execs = crate::git::thread_git_execs() - before_execs;
+        // Also verify assume-unchanged still fails closed.
+        git_fixture(&room, &["update-index", "--assume-unchanged", "README.md"]);
+        let assumed = snapshot(&cx, &repo, &room, &want);
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(got.is_ok(), "clean room snapshot must succeed: {got:?}");
+        assert!(assumed.is_err_and(|k| k.why().contains("unsupported index flag")), "assume-unchanged must fail closed");
+        // Without ls-files -v --stage -z and ls-files --resolve-undo -z, snapshot runs <= 7 git calls (was 9).
+        assert!(execs <= 7, "DIRC v2/v3 index must avoid spawning ls-files -v --stage and --resolve-undo (ran {execs} git execs)");
+    }
+
+    /// danger: stuck: retire::unheld streams every branch and remote ref via for-each-ref instead of filtering --points-at
+    #[test]
+    fn retire_unheld_uses_points_at_instead_of_streaming_all_refs() {
+        let st = Settings::from_values(&serde_json::Map::new()).unwrap();
+        let (base, repo, room, state) = make_linked_room("unheld-points-at", None);
+        let head = String::from_utf8(std::process::Command::new("git").args(["-C", repo.to_str().unwrap(), "rev-parse", "HEAD"]).output().unwrap().stdout).unwrap().trim().to_owned();
+        std::fs::write(repo.join("README.md"), b"second\n").unwrap();
+        git_fixture(&repo, &["add", "README.md"]);
+        git_fixture(&repo, &["commit", "-q", "-m", "second"]);
+        let other = String::from_utf8(std::process::Command::new("git").args(["-C", repo.to_str().unwrap(), "rev-parse", "HEAD"]).output().unwrap().stdout).unwrap().trim().to_owned();
+        let mut packed = String::from("# pack-refs with: peeled fully-peeled sorted \n");
+        for i in 0..2000 {
+            packed.push_str(&format!("{other} refs/heads/bulk-{i:04}\n"));
+        }
+        std::fs::write(repo.join(".git/packed-refs"), packed.as_bytes()).unwrap();
+        let unheld_oid = "1".repeat(40);
+        let cx = Cx::new(&st, &state);
+        let want = Want { kind: kind(&repo, &room).unwrap(), phantom: false, lease_lock: None };
+        let mut snap = snapshot(&cx, &repo, &room, &want).unwrap();
+        snap.fetched = vec![head.clone(), unheld_oid.clone()];
+        let mark = fleetd_infra::proc::thread_read_mark();
+        let got = unheld(&cx, &repo, &snap);
+        let delta = fleetd_infra::proc::thread_read_delta(mark).unwrap_or(0);
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(got.unwrap(), vec![unheld_oid]);
+        assert!(delta < 8 * 1024, "unheld for 2 fetched OIDs must not stream all 2000 refs (< 8 KiB, got {delta} B)");
     }
 }

@@ -172,7 +172,7 @@ func TestAppendNeverWritesPastAFailedRotation(t *testing.T) {
 
 func TestAppendNamesTheCallersSeat(t *testing.T) {
 	root := t.TempDir()
-	t.Setenv("FLEET_CHAT_NAME", "gemini-demokc-2")
+	t.Setenv("FLEET_CHAT_NAME", "gemini-demoqc-2")
 	AppendDetail(sockIn(t, root), "PostToolUse", "hook_unavailable", "the hook queue is full")
 	for _, bad := range []string{"", ".", "..", "a/b"} {
 		t.Setenv("FLEET_CHAT_NAME", bad)
@@ -182,7 +182,7 @@ func TestAppendNamesTheCallersSeat(t *testing.T) {
 	if len(rows) != 5 {
 		t.Fatalf("want 5 rows, got %d: %v", len(rows), rows)
 	}
-	if rows[0]["seat"] != "gemini-demokc-2" {
+	if rows[0]["seat"] != "gemini-demoqc-2" {
 		t.Fatalf("the seat's miss names no seat: %v", rows[0])
 	}
 	for _, row := range rows[1:] {

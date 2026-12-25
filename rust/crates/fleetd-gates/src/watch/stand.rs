@@ -39,6 +39,8 @@ const DAY_S: f64 = 86_400.0;
 const QUIET_S: f64 = 600.0;
 /// Nobody hunts a red for this long: it is told.
 const RED_LIES_MS: u64 = 600_000;
+/// So many lines of a red check's job go with the telling of it.
+const TOLD_LINES: usize = 12;
 /// What the way out owes is read from the whole log, and this often.
 const OWES_MS: u64 = 600_000;
 
@@ -304,15 +306,23 @@ impl Stands {
             );
             let (still, mut reds) = (f.still(now), f.reds.open());
             reds.sort_by_key(|r| r.since_ms);
+            let check = f.lints.red().map(|r| {
+                let at = r.first.as_str().get(..12).unwrap_or_default();
+                (r.since_ms, format!("the check behind main of {name} is RED since {at}, in job {}", r.job))
+            });
+            let since = |at_ms: u64| format!("main RED since {} ({:.0} min)", clock_day_hm(Some(s(at_ms))), (now - s(at_ms)) / 60.0);
             let first = match reds.first() {
-                Some(red) => (0, format!("main RED since {} ({:.0} min): {} test(s) of {name}, main at {head}", clock_day_hm(Some(s(red.since_ms))), (now - s(red.since_ms)) / 60.0, reds.len())),
+                Some(red) => (0, format!("{}: {} test(s) of {name}, main at {head}", since(red.since_ms), reds.len())),
+                None if check.is_some() => check.as_ref().map(|(at_ms, said)| (0, format!("{}: no test of {name} is red, but {said}; main at {head}", since(*at_ms)))).unwrap_or_default(),
                 None if still.is_empty() => (2, format!("main green at {head}: no test of {name} is red{}", f.green_said(now))),
                 None => (1, format!("main UNKNOWN at {head}: the landing system of {name} stands still, so nothing tests it")),
             };
             let [red, unknown, covered] = f.day(now);
             let recent = f.reds.mended().iter().filter(|(_, to)| s(*to) >= now - DAY_S).count() + reds.len();
             let day = format!("over 24h: red {red} min in {recent} episode(s), unknown {unknown} min, covered {covered} of 1440 min");
-            let more = still.into_iter().chain(reds.iter().map(|r| red_line(r, now))).map(|l| format!("  {l}"));
+            // Beside red tests it has a line of its own.
+            let check = check.filter(|_| !reds.is_empty()).map(|(_, said)| said);
+            let more = still.into_iter().chain(reds.iter().map(|r| red_line(r, now))).chain(check).map(|l| format!("  {l}"));
             said.push((first, std::iter::once(day).chain(more).collect::<Vec<_>>()));
         }
         if said.is_empty() {
@@ -371,7 +381,9 @@ impl Stands {
         lines.extend(blind.map(|(name, _)| format!("UNKNOWN whether anybody pushed past the landing system of {name}: it stands still, see fleet q main {name}")));
         lines.extend(rows.iter().rev().take(20).map(|(_, r)| {
             let word = |k: &str| r[k].as_str().unwrap_or_default().to_owned();
-            format!("  {} {} {} by {}{}", clock_day_hm(Some(r["at"].as_f64().unwrap_or_default())), word("commit").get(..12).unwrap_or_default(), word("change"), word("author"),
+            // The project's name in front of the line: one list carries all projects, and a reader who cannot
+            // tell whose change it is looking at attributes work to the wrong project (the JSON row's "project").
+            format!("  {} {} {} {} by {}{}", word("project"), clock_day_hm(Some(r["at"].as_f64().unwrap_or_default())), word("commit").get(..12).unwrap_or_default(), word("change"), word("author"),
                 if r["out"].is_null() { "" } else { ", out again" })
         }));
         Ok(lines)
@@ -407,10 +419,25 @@ pub(super) struct Watch {
     told: HashMap<String, u64>,
     /// By project: the first head of the red lints that its authors were told of.
     lints: HashMap<String, String>,
+    /// What the job of a red check printed. None: it did not read.
+    log_of: JobLog,
     /// How many looks in a row the front could not sign, and the hour in which that was last told.
     unsigned: (u32, Option<u64>),
     /// By the commit of a refused change that nobody took up again: when its author was told. None: nothing more is owed.
     left: HashMap<Oid, Option<u64>>,
+}
+
+type JobLog = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+/// The end of what the job's command printed: where a check says what failed.
+fn failing_lines(log: &str) -> String {
+    let own: Vec<&str> = log.lines().filter(|l| !l.trim().is_empty() && !l.starts_with("fabd-node: ") && !l.starts_with("fab: ")).collect();
+    own[own.len().saturating_sub(TOLD_LINES)..].iter().map(|l| l.chars().take(220).collect::<String>()).collect::<Vec<_>>().join("\n")
+}
+
+fn job_log(from: &Path) -> JobLog {
+    let from = from.to_path_buf();
+    Arc::new(move |job| super::projectlands::fab_cli(&from, &["job", "log", job]))
 }
 
 /// The refused changes of one project that nobody took up again, each with when it was refused.
@@ -439,7 +466,7 @@ impl RedLints {
 
 impl Watch {
     fn new(held: &Held, binds: &Binds, conf: &Conf, room: Option<Arc<dyn RoomPost>>) -> Self {
-        Self { held: Arc::clone(held), binds: binds.clone(), conf: conf.clone(), room, told: HashMap::new(), lints: HashMap::new(), unsigned: (0, None), left: HashMap::new() }
+        Self { held: Arc::clone(held), binds: binds.clone(), conf: conf.clone(), room, told: HashMap::new(), lints: HashMap::new(), log_of: job_log(&binds.fleet_home), unsigned: (0, None), left: HashMap::new() }
     }
 
     fn round(&mut self, now: f64) -> Result<(), String> {
@@ -487,7 +514,7 @@ impl Watch {
     /// A refusal goes to its author.
     fn given_up(&mut self, changes: &mut Vec<(u64, Change, Refusal)>, now_ms: u64) {
         let of = |c: &Change| (branch_of(&c.id).to_owned(), c.tip.to_string());
-        let common = || crate::land::lander::common_gitdir(&super::resolve(&self.conf.now(), &self.binds).ok()?.repo);
+        let common = || crate::land::shared::common_gitdir(&super::resolve(&self.conf.now(), &self.binds).ok()?.repo);
         let Some(common) = (!changes.is_empty()).then(common).flatten() else { return };
         let mut rows: BTreeMap<(&str, &str), i64> = BTreeMap::new();
         for (_, c, _) in changes.iter() {
@@ -566,9 +593,10 @@ impl Watch {
             seats.dedup();
             let landed: Vec<String> = since.iter().map(|(change, author)| format!("{change} of {author}")).collect();
             let landed = if landed.is_empty() { "it has never passed here".to_owned() } else { format!("landed since it passed: {}", landed.join(", ")) };
-            let key = format!("land-lints/{project}/{first}");
+            let lines = (self.log_of)(&job).map_or_else(|| "(what it printed did not read)".to_owned(), |log| failing_lines(&log));
             let told = |seat: &str| {
-                let text = format!("[ACT] @{seat} the check behind main of {project} is red since {first}, on two boxes. {landed}. If it is yours, cure it in a landing of its own; nothing waits for it. fab job log {job}");
+                let key = format!("land-lints/{project}/{seat}/{first}");
+                let text = format!("[ACT] @{seat} the check behind main of {project} is red since {first}. {landed}. If it is yours, cure it in a landing of its own; nothing waits for it and nothing is taken out for it. fab job log {job}\n{lines}");
                 (self.binds.tell)(seat, &text, &key).is_ok()
             };
             // One that nobody of that name reads goes to the lead.
@@ -807,8 +835,96 @@ mod tests {
         let lands: Value = serde_json::from_str(&hold(&held).lands(&["--json".to_owned()], at(34)).unwrap()[0]).unwrap();
         assert_eq!((&lands["landed"], &lands["recovery"]["completed_episodes"], &lands["recovery"]["p50_min"]), (&json!(3), &json!(1), &json!(30.0)), "{lands}");
         assert_eq!(lands["recovery"]["judged_lands"], 3);
+        // Both surfaces of one fact say whose change each is: the JSON row carries the project, and the plain
+        // row names it in front, so a reader of one project's list never attributes a change to another's.
+        assert_eq!(lands["rows"][0]["project"], json!("toy"), "{lands}");
+        let plain = hold(&held).lands(&[], at(34)).unwrap();
+        let change = plain.iter().find(|l| l.contains("lane/a")).unwrap();
+        assert!(change.trim_start().starts_with("toy "), "every change line says whose it is: {change}");
         // Red from minute 3 to 33; from 3 to 25 nobody wrote a row either, which is no second count.
         assert_eq!(hold(&held).main_lines(&[], at(34)).unwrap()[1], "over 24h: red 30 min in 1 episode(s), unknown 0 min, covered 34 of 1440 min");
+    }
+
+    /// danger: reached-people: the lints failed on 34 heads in a row while `fleet q main` said green
+    #[test]
+    fn a_red_check_behind_main_is_said_red_with_its_job_and_told_once_with_its_lines() {
+        let home = Home::new("lints");
+        let held = Held::default();
+        let lints = |c: char, parent: char, answer: &str, job: &str, min: u64| {
+            let mut row = answered(c, parent, answer, min);
+            row.1["answered"]["check"] = json!("lints");
+            row.1["answered"]["job"] = json!(job);
+            row
+        };
+        home.log(1, &beats());
+        home.log(5, &[
+            landed("lane/a", 'a', 'e', 1), answered('a', 'e', "passed", 2), lints('a', 'e', "passed", "job_a", 2),
+            landed("lane/b", 'b', 'a', 3), answered('b', 'a', "passed", 4), lints('b', 'a', "failed", "job_b1", 4), lints('b', 'a', "failed", "job_b2", 5),
+        ]);
+        let told: Arc<Mutex<Vec<String>>> = Arc::default();
+        let sink = Arc::clone(&told);
+        let binds = Binds {
+            tell: Arc::new(move |_: &str, text: &str, key: &str| {
+                if key.starts_with("land-lints/") {
+                    hold(&sink).push(text.to_owned());
+                }
+                Ok(())
+            }),
+            ..binds_of(&home.0)
+        };
+        let mut watch = Watch::new(&held, &binds, &Conf::read(&|_| None), None);
+        watch.log_of = Arc::new(|job| Some(format!("fabd-node: noise\nsrc/x.rs:1:2: warning: unused in {job}\n")));
+        watch.round(at(6)).unwrap();
+        let first = hold(&held).main_lines(&[], at(6)).unwrap().remove(0);
+        assert!(first.starts_with("main RED since ") && first.contains("job_b2") && first.contains("since bbbbbbbbbbbb"), "{first}");
+
+        home.log(12, &[landed("lane/c", 'c', 'b', 7), answered('c', 'b', "passed", 8), lints('c', 'b', "failed", "job_c", 8)]);
+        watch.round(at(9)).unwrap();
+        let told = hold(&told);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains("src/x.rs:1:2: warning: unused in job_b2") && !told[0].contains("noise"), "{}", told[0]);
+    }
+
+    #[test]
+    fn tell_lints_keys_each_seat_dm_distinctly() {
+        let home = Home::new("lints-distinct-keys");
+        let held = Held::default();
+        let lints = |c: char, parent: char, answer: &str, job: &str, min: u64| {
+            let mut row = answered(c, parent, answer, min);
+            row.1["answered"]["check"] = json!("lints");
+            row.1["answered"]["job"] = json!(job);
+            row
+        };
+        let mut landed_home = landed("lane/b", 'b', 'a', 3);
+        landed_home.1["landed"]["author"] = json!("seat-beta");
+        let mut landed_land = landed("lane/c", 'c', 'b', 4);
+        landed_land.1["landed"]["author"] = json!("seat-alpha");
+        home.log(1, &beats());
+        home.log(5, &[
+            landed("lane/a", 'a', 'e', 1), answered('a', 'e', "passed", 2), lints('a', 'e', "passed", "job_a", 2),
+            landed_home, answered('b', 'a', "passed", 3),
+            landed_land, answered('c', 'b', "passed", 4), lints('c', 'b', "failed", "job_c1", 5), lints('c', 'b', "failed", "job_c2", 6),
+        ]);
+        let told: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+        let sink = Arc::clone(&told);
+        let binds = Binds {
+            tell: Arc::new(move |seat: &str, _text: &str, key: &str| {
+                if key.starts_with("land-lints/") {
+                    hold(&sink).push((seat.to_owned(), key.to_owned()));
+                }
+                Ok(())
+            }),
+            ..binds_of(&home.0)
+        };
+        let mut watch = Watch::new(&held, &binds, &Conf::read(&|_| None), None);
+        watch.log_of = Arc::new(|_| Some("src/x.rs:1:2: warning: unused\n".to_owned()));
+        watch.round(at(6)).unwrap();
+        let rows = hold(&told);
+        assert_eq!(rows.len(), 2, "both authors must be told: {rows:?}");
+        assert_ne!(
+            rows[0].1, rows[1].1,
+            "distinct DM seats must not share one operation key (collides keyed_id across DM lanes): {rows:?}"
+        );
     }
 
     /// danger: false-green: `fleet q main` says "green" of a head; it must say how many of the head's

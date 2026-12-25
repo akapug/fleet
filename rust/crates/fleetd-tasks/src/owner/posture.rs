@@ -423,7 +423,7 @@ impl Posture<'_> {
     }
 
     fn narration(&self, path: &Path, since: f64, until: f64) -> Option<usize> {
-        let mut file = open_unfollowed(path).ok()?;
+        let mut file = fleetd_infra::transcript::open_own(path).ok()?;
         let size = file.metadata().ok()?.len();
         let start = self.window_start(&mut file, size, since).ok()?;
         if size.saturating_sub(start) > self.st.census_max_scan_bytes {
@@ -943,22 +943,40 @@ fn open_unfollowed(path: &Path) -> io::Result<fs::File> {
 }
 
 fn transcripts(root: &Path) -> io::Result<Vec<PathBuf>> {
-    let mut out = Vec::new();
+    let mut top: std::collections::BTreeMap<String, PathBuf> = std::collections::BTreeMap::new();
+    let mut subdirs = Vec::new();
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         let kind = entry.file_type()?;
-        if kind.is_file() && entry.file_name().to_string_lossy().ends_with(".jsonl") {
-            out.push(entry.path());
+        if kind.is_file() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(stem) = fleetd_infra::transcript::stem(&name) {
+                let path = entry.path();
+                if !fleetd_infra::transcript::is_packed(&path) || !top.contains_key(stem) {
+                    top.insert(stem.to_owned(), path);
+                }
+            }
         } else if kind.is_dir() {
-            for sub in fs::read_dir(entry.path())? {
-                let sub = sub?;
-                if sub.file_type()?.is_file()
-                    && sub.file_name().to_string_lossy().ends_with(".jsonl")
-                {
-                    out.push(sub.path());
+            subdirs.push(entry.path());
+        }
+    }
+    let mut out: Vec<PathBuf> = top.into_values().collect();
+    for dir in subdirs {
+        let mut inner: std::collections::BTreeMap<String, PathBuf> = std::collections::BTreeMap::new();
+        for sub in fs::read_dir(dir)? {
+            let sub = sub?;
+            if !sub.file_type()?.is_file() {
+                continue;
+            }
+            let name = sub.file_name().to_string_lossy().into_owned();
+            if let Some(stem) = fleetd_infra::transcript::stem(&name) {
+                let path = sub.path();
+                if !fleetd_infra::transcript::is_packed(&path) || !inner.contains_key(stem) {
+                    inner.insert(stem.to_owned(), path);
                 }
             }
         }
+        out.extend(inner.into_values());
     }
     Ok(out)
 }
@@ -1114,6 +1132,43 @@ mod hardening_w3_tests {
         std::os::unix::fs::symlink(&real_note, notes_dir.join("note-001.md")).unwrap();
         assert!(posture.notes().is_empty());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_packed_transcript_is_scanned_by_quiet_line() {
+        use fleetd_infra::transcript::stored_frame;
+
+        let dir = std::env::temp_dir().join(format!("g5-posture-packed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let proj = dir.join("proj-a");
+        std::fs::create_dir_all(&proj).unwrap();
+        let st = Settings::from_values(&Map::new()).unwrap();
+        let posture = Posture { root: &dir, st: &st };
+
+        let row = serde_json::json!({
+            "type": "assistant",
+            "timestamp": "2026-11-30T00:53:20Z",
+            "message": {"content": [{"type": "text", "text": "line one\nline two"}]},
+        });
+        let plain = format!("{row}\n");
+        let packed = proj.join("sess-1.jsonl.zst");
+        std::fs::write(&packed, stored_frame(plain.as_bytes())).unwrap();
+
+        let listed = transcripts(&dir).unwrap();
+        assert_eq!(listed, vec![packed.clone()], "transcripts() must list packed .jsonl.zst: {listed:?}");
+        assert_eq!(posture.narration(&packed, 0.0, 2e9), Some(1), "narration() must count packed narrating block");
+
+        // When plain sibling also exists, transcripts() deduplicates to the plain path (open_own joins both).
+        let plain_path = proj.join("sess-1.jsonl");
+        std::fs::write(&plain_path, &plain).unwrap();
+        let deduped = transcripts(&dir).unwrap();
+        assert_eq!(deduped, vec![plain_path.clone()], "transcripts() must dedup plain over packed: {deduped:?}");
+
+        // Corrupt zst must return None (UNKNOWN).
+        std::fs::remove_file(&plain_path).unwrap();
+        std::fs::write(&packed, b"corrupt-zst").unwrap();
+        assert_eq!(posture.narration(&packed, 0.0, 2e9), None, "corrupt zst must return None");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -200,6 +200,9 @@ pub struct TokenSeat {
 pub struct TokensReading {
     pub seats: Vec<TokenSeat>,
     pub switch_last: Read<Option<f64>>,
+    /// Set where the settings and the account records read and say there is nothing to switch between: no account
+    /// pool and no held login, or `usage.meters` none. It rests the pass only while no seat lives.
+    pub nothing_to_switch: bool,
 }
 
 /// The account-switch pass's last run: mtime of `<global>/.state/<log_file>`. Absent is `Known(None)`; symlink or IO error is `Unread`.
@@ -262,8 +265,10 @@ fn judge_seat_tokens(s: &TokenSeat, set: &NeedsSettings, now: f64) -> Judged {
 pub fn tokens_row(r: &TokensReading, set: &NeedsSettings, now: f64) -> LayerRow {
     let mut judged: Vec<Judged> = r.seats.iter().map(|s| judge_seat_tokens(s, set, now)).collect();
     let stale_after = 2.0 * set.switch_every_s;
+    let rests = r.nothing_to_switch && r.seats.is_empty();
     judged.push(match &r.switch_last {
         Read::Unread(why) => Judged::Unmeasured(format!("account-switch pass {why}")),
+        Read::Known(None) if rests => Judged::Ok,
         Read::Known(None) => Judged::Unmeasured("account-switch pass: no run recorded".into()),
         Read::Known(Some(at)) if now - at > stale_after => {
             Judged::Broken(format!("account-switch pass last ran {} ago", span_words(now - at)))
@@ -275,7 +280,11 @@ pub fn tokens_row(r: &TokensReading, set: &NeedsSettings, now: f64) -> LayerRow 
         fmt_g(set.wall_route_grace_s),
         fmt_g(stale_after)
     );
-    let ok = format!("{} live seat(s) on pools with room or resting; switch pass fresh", r.seats.len());
+    let ok = if rests && r.switch_last == Read::Known(None) {
+        "none yet: no agent lives and there is no account to switch".to_owned()
+    } else {
+        format!("{} live seat(s) on pools with room or resting; switch pass fresh", r.seats.len())
+    };
     row("tokens", set.owner_of("tokens"), vec![item("seat pools", bar, judged, ok)], Some(now))
 }
 
@@ -286,8 +295,8 @@ pub fn tokens_row(r: &TokensReading, set: &NeedsSettings, now: f64) -> LayerRow 
 pub struct CommsSeat {
     pub seat: String,
     pub wake: Read<String>,
-    /// The oldest one's time and row id.
-    pub oldest_unanswered_at: Read<Option<(f64, String)>>,
+    /// How many addressed rows the seat owes, and the oldest one's time and row id.
+    pub owed: Read<Option<(i64, f64, String)>>,
     /// Whether the seat is taking a turn right now: the SAME word `fleet seat availability` prints, which is the one
     /// classifier's answer (`fleetd_seats::state::Facts::classify`, `WORKING` at `turn == TURN_MID`). A seat mid-turn
     /// is not deaf: its rows reach it at its next tool call, so a DEAF wake path says nothing is wrong while it works.
@@ -324,9 +333,15 @@ pub fn comms_row(seats: &[CommsSeat], set: &NeedsSettings, now: f64) -> LayerRow
             Read::Known(_) => Judged::Ok,
             Read::Unread(why) => Judged::Unmeasured(format!("{} wake path {why}", s.seat)),
         });
-        judged.push(match &s.oldest_unanswered_at {
-            Read::Known(Some((at, id))) if now - s.walled_until.map_or(*at, |until| at.max(until)) > set.unanswered_max_s => {
-                Judged::Broken(format!("{} owes an addressed row unanswered {} (row {id})", s.seat, span_words(now - at)))
+        judged.push(match &s.owed {
+            Read::Known(Some((n, at, id))) if now - s.walled_until.map_or(*at, |until| at.max(until)) > set.unanswered_max_s => {
+                Judged::Broken(format!(
+                    "{} owes {} addressed row{} unanswered, oldest {} (row {id})",
+                    s.seat,
+                    n,
+                    if *n == 1 { "" } else { "s" },
+                    span_words(now - at)
+                ))
             }
             Read::Known(_) => Judged::Ok,
             Read::Unread(why) => Judged::Unmeasured(format!("{} addressed rows {why}", s.seat)),

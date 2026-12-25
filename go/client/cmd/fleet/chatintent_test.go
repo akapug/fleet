@@ -90,6 +90,8 @@ func (f *dedupeFront) answer(request map[string]any) map[string]any {
 // A rerun of the same post keeps its row id, so it is stored once.
 func TestARerunOfAPostThatSaidNotStoredStoresItOnce(t *testing.T) {
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	t.Setenv("FLEET_CHAT_RETRY_PATIENCE_MS", "50")
+	t.Setenv("FLEET_CHAT_RETRY_BACKOFF_MS", "5")
 	front := &dedupeFront{lie: true}
 	sock := front.serve(t)
 	key := writeSeatKey(t)

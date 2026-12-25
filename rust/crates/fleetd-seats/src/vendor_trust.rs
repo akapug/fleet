@@ -139,7 +139,7 @@ pub fn ensure_agy_workspace(
 
 /// Bring the trust file at `path` to the text `change` answers ([`configwrite::update`]): the path when it was written.
 /// `what` names the entry in a refusal.
-// writes: ~/.gemini/antigravity-cli/settings.json, ~/.grok/trusted_folders.toml; asked fleet seat start
+// writes: ~/.gemini/antigravity-cli/settings.json, ~/.codex/config.toml, ~/.grok/trusted_folders.toml; asked fleet seat start
 fn save_trust(
     path: &Path, typ: &str, what: &str, backups: &Path, change: impl FnMut(&configwrite::Read) -> Result<Option<String>, Error>,
 ) -> Result<Option<PathBuf>, Error> {
@@ -305,13 +305,62 @@ pub fn ensure_grok_trust(
     })
 }
 
+/// Add `[projects."<worktree>"] trust_level = "trusted"` to codex's `config.toml` for THIS START
+/// so the Codex CLI does not block on its interactive folder-trust dialog. Preserves all unrelated
+/// TOML keys/comments through configwrite CAS + backup, and never overwrites an explicit non-trusted
+/// decision (such as `trust_level = "untrusted"`).
+pub fn ensure_codex_trust(
+    record: &serde_json::Map<String, serde_json::Value>,
+    home: &VendorHome<'_>,
+    start: &recipe::Start,
+) -> Result<Option<PathBuf>, Error> {
+    if vendor_cli(record).as_deref() != Some("codex") { return Ok(None); }
+    let (target, seat, recorded) = (launch_target(start)?, rstr(record, "seat").unwrap_or(""), rstr(record, "worktree"));
+    let recorded_real = recorded.filter(|r| Path::new(r).is_absolute() && !r.contains('\0')).map(|r| real_or(Path::new(r)));
+    if recorded_real.as_ref() != Some(&target) {
+        return Err(Error::refused(format!(
+            "{seat} launches in {}, which is not its recorded worktree {}; launch target mismatch, no trust was written",
+            target.display(), recorded.unwrap_or("<none>")
+        )));
+    }
+    if target.to_string_lossy().chars().any(|c| (c as u32) < 32) {
+        return Err(Error::refused(format!("{seat}: its checkout path holds a control character; codex's trust entry is not written")));
+    }
+    let (path, backups) = (trust_file(home, "codex")?, home.backups_dir()?);
+    save_trust(&path, "toml", "codex's trust entry", &backups, |got| {
+        let text = if got.exists { got.content.as_str() } else { "" };
+        let doc: toml::Table = toml::from_str(text)
+            .map_err(|e| Error::refused(format!("{} is not TOML ({e}); left unchanged", path.display())))?;
+        let projects = doc.get("projects").map(|v| {
+            v.as_table().ok_or_else(|| Error::refused(format!("{}: projects is not a table; left unchanged", path.display())))
+        }).transpose()?;
+        let folder_key = target.to_string_lossy().to_string();
+        if let Some(entry) = projects.and_then(|t| t.get(folder_key.as_str())) {
+            if entry.as_table().and_then(|t| t.get("trust_level")).and_then(|v| v.as_str()) == Some("trusted") {
+                return Ok(None);
+            }
+            return Err(Error::refused(format!(
+                "{}: codex's entry for {} is not trusted (explicitly untrusted, or a shape fleet does not read); left unchanged",
+                path.display(), target.display()
+            )));
+        }
+        let block = format!("[projects.{}]\ntrust_level = \"trusted\"\n", toml_key(&folder_key));
+        let content = if text.trim().is_empty() { block } else { format!("{}\n\n{block}", text.trim_end_matches('\n')) };
+        Ok(Some(content))
+    })
+}
+
 pub fn vendor_trust_at_launch(
     record: &serde_json::Map<String, serde_json::Value>,
     home: &VendorHome<'_>,
     start: &recipe::Start,
 ) -> Result<Option<PathBuf>, Error> {
     if rstr(record, "harness") != Some(recipe::VENDOR_CLI) { return Ok(None); }
-    ensure_grok_trust(record, home, start)
+    match vendor_cli(record).as_deref() {
+        Some("grok") => ensure_grok_trust(record, home, start),
+        Some("codex") => ensure_codex_trust(record, home, start),
+        _ => Ok(None),
+    }
 }
 
 fn is_seat_word(seat: &str) -> bool {

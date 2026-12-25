@@ -21,9 +21,6 @@ pub const QUIET_TTL_S: f64 = 30.0;
 /// Per-room `(dev, ino, size)` stamps captured before a boundary pass (`None` when a log's stat failed).
 pub type RoomStamps = BTreeMap<String, Option<(u64, u64, u64)>>;
 
-/// `boundary.RESTING_NOTE` is not said here (FLOORS): a resting seat stays the caller's deferral.
-pub const DEFER_REST: &str = "rest";
-
 /// `_MAX_SCANS`: how many (seat, session) scans the process keeps.
 const MAX_SCANS: usize = 512;
 
@@ -148,13 +145,12 @@ pub fn pass_on(
 ) -> Pass {
     let seen = seen_path(store, ask.seat);
     let quiet = |outcome| Pass { outcome, seen: seen.clone(), moves: Vec::new(), quiet_until: None };
-    if resting { return quiet(Outcome::Defer(DEFER_REST)); }
     if ask.sidechain { return quiet(Outcome::Quiet); }
     let Some(session) = ask.session.filter(|s| !s.is_empty()) else { return quiet(Outcome::Quiet); };
     let key: Key = (store.chat_dir.clone(), ask.seat.to_string(), session.to_string());
     if !claim(&key) { return quiet(Outcome::Quiet); }
     let settings = store.settings();
-    let (line, moves, quiet_until) = deliver(store, plane, watch, &settings, ask.seat, session, ask.primary, &key, stamps);
+    let (line, moves, quiet_until) = deliver(store, plane, watch, &settings, ask.seat, session, ask.primary, &key, resting, stamps);
     let moves: Vec<Value> = moves.into_iter().map(|m| m.to_value(ask.seat, session)).collect();
     if !moves.is_empty() { hold(key, &settings); }
     let quiet_until = (line.is_none() && moves.is_empty()).then_some(quiet_until).flatten();
@@ -185,9 +181,11 @@ pub fn spend(store: &ChatStore, moves: &[Value]) -> Result<(), String> {
 /// `boundary.deliver(seat, session, primary, after)`: at most one event. -> (its line, moves, optional quiet deadline).
 #[allow(clippy::too_many_arguments)]
 fn deliver(store: &ChatStore, plane: Option<&WakePlane>, watch: Option<&RoomWatch>, settings: &Settings,
-           seat: &str, session: &str, primary: &str, key: &Key, stamps: Option<&RoomStamps>)
+           seat: &str, session: &str, primary: &str, key: &Key, resting: bool, stamps: Option<&RoomStamps>)
            -> (Option<String>, Vec<Move>, Option<f64>) {
     let give_up = Instant::now() + fleetd_infra::time::safe_duration_secs(settings.int("chat.boundary_budget_ms").max(1) as f64 / 1000.0);
+    let restart_hold = crate::look::restarting(store, seat);
+    let hold = resting || restart_hold;
     let sc = delivery::seat_scope(store, seat);
     let names = deliverable::seat_names(seat, &sc);
     let mut tracked_cache: Option<bool> = None;
@@ -230,7 +228,7 @@ fn deliver(store: &ChatStore, plane: Option<&WakePlane>, watch: Option<&RoomWatc
                 }
             }
         }
-        if (probing || floor.is_some()) && owes(store, room, seat, session) {
+        if !hold && (probing || floor.is_some()) && owes(store, room, seat, session) {
             match recover_event(store, settings, room, seat, session, &sc, &names, floor) {
                 Recover::Said(line, event) => {
                     dirty_rooms.push(rk);
@@ -254,7 +252,7 @@ fn deliver(store: &ChatStore, plane: Option<&WakePlane>, watch: Option<&RoomWatc
             }
         }
         // A recovery answer above consumes its probe only on spend: a dropped move must retry.
-        if probing {
+        if !hold && probing {
             if let Some(scan) = scans().lock().unwrap_or_else(|e| e.into_inner()).get_mut(key) {
                 scan.probe.remove(&rk);
             }
@@ -272,7 +270,7 @@ fn deliver(store: &ChatStore, plane: Option<&WakePlane>, watch: Option<&RoomWatc
         // Backfill sets the read position, not whether a row is addressed to us. Probe
         // from the carried position, join or room start even for tracked seats. Only a
         // complete, empty read can skip the mint; let room_event repair partial cursors.
-        if probing && matches!(cursor::checked(store, room, seat, Some(session), false), (None, None))
+        if !hold && probing && matches!(cursor::checked(store, room, seat, Some(session), false), (None, None))
             && matches!(cursor::checked(store, room, seat, Some(session), true), (None, None))
         {
             let (rows, whole) = pending_rows(store, settings, room, seat, session, &sc, None, None);
@@ -281,7 +279,7 @@ fn deliver(store: &ChatStore, plane: Option<&WakePlane>, watch: Option<&RoomWatc
                 continue;
             }
         }
-        match room_event(store, settings, room, seat, session, &sc, &names, backfill, window_s) {
+        match room_event(store, settings, room, seat, session, &sc, &names, backfill, window_s, resting, restart_hold) {
             RoomCheck::Said(line, event) => {
                 dirty_rooms.push(rk);
                 // One wake can cover several rows. Recheck behind the unvisited rooms:
@@ -301,6 +299,11 @@ fn deliver(store: &ChatStore, plane: Option<&WakePlane>, watch: Option<&RoomWatc
                 ripens = Some(ripens.map_or(until, |r| r.min(until)));
                 held_rooms.insert(rk.clone());
                 dirty_rooms.push(rk);
+            }
+            RoomCheck::RestHeld => {
+                held_rooms.insert(rk.clone());
+                dirty_rooms.push(rk);
+                continue;
             }
             RoomCheck::Quiet => {
                 if let Some(Some(s)) = stamps.and_then(|st| st.get(&rk)) { newly_clean.push((rk, *s)); }
@@ -327,10 +330,15 @@ fn deliver(store: &ChatStore, plane: Option<&WakePlane>, watch: Option<&RoomWatc
             if !covered(&crate::store::dm_room(seat)) || !rooms.iter().all(|r| covered(&slug(r))) { return None; }
             if size > 0 {
                 if !st.keys().filter(|r| !r.starts_with(DM_PREFIX)).all(|r| covered(r)) { return None; }
-                scan.swept_once = true;
+                if !hold { scan.swept_once = true; }
             }
             let now = now_secs();
-            let until = ripens.map_or(now + QUIET_TTL_S, |r| (now + QUIET_TTL_S).min(r));
+            let mut until = ripens.map_or(now + QUIET_TTL_S, |r| (now + QUIET_TTL_S).min(r));
+            if resting {
+                if let Some(ru) = crate::look::rest_of(store, seat, now).1 {
+                    until = until.min(ru);
+                }
+            }
             (until > now).then_some(until)
         })
     } else {
@@ -693,6 +701,7 @@ fn recover_event(store: &ChatStore, settings: &Settings, room: &str, seat: &str,
         whole: kept_whole(&kept_ids, &complete),
         fresh: false,
         delivered: kept_ids,
+        done: BTreeSet::new(),
         recover: Some((owed.dev, owed.ino, to)),
     }))
 }
@@ -892,6 +901,7 @@ enum RoomCheck {
     Said(String, Move),
     Crossed(Move),
     Held(f64),
+    RestHeld,
     Quiet,
     Uncertain,
 }
@@ -902,18 +912,33 @@ enum RoomCheck {
 /// single `delivery::window` already read under the room lock instead of running a duplicate `pending_rows` pass.
 #[allow(clippy::too_many_arguments)]
 fn room_event(store: &ChatStore, settings: &Settings, room: &str, seat: &str, session: &str, sc: &Scope, names: &[String],
-              backfill: bool, window_s: i64) -> RoomCheck {
+              backfill: bool, window_s: i64, resting: bool, restart_hold: bool) -> RoomCheck {
+    let now = now_secs();
+    let hold = resting || restart_hold;
+    let rest_admits = |r: &Row| {
+        crate::needs_act::owner_message(r, settings)
+            || if restart_hold {
+                crate::look::direct_order(store, settings, seat, r, now)
+            } else {
+                crate::restroute::admits(store, settings, seat, r, now)
+            }
+    };
     let delivery_cur = cursor::checked(store, room, seat, Some(session), false).0;
     let wake_cur = cursor::checked(store, room, seat, Some(session), true).0;
     let cursorless = delivery_cur.is_none() || wake_cur.is_none();
     let mut wrote_cursor = false;
     if cursorless {
-        if window_s > 0 {
+        if hold {
+            let (rows, whole) = pending_rows(store, settings, room, seat, session, sc, None, None);
+            if !whole { return RoomCheck::Uncertain; }
+            if rows.is_empty() { return RoomCheck::Quiet; }
+            if !rows.iter().any(&rest_admits) { return RoomCheck::RestHeld; }
+        } else if window_s > 0 {
             if let Some(until) = held_back(store, settings, room, seat, session, sc, names, backfill) {
                 return RoomCheck::Held(until);
             }
         }
-        if delivery_cur.is_none() && wake_cur.is_none() && crate::wake::quiet_since_join(store, room, seat, Some(session), None) {
+        if !hold && delivery_cur.is_none() && wake_cur.is_none() && crate::wake::quiet_since_join(store, room, seat, Some(session), None) {
             return RoomCheck::Quiet;
         }
         let at_start = backfill || (delivery_cur.is_none() && crate::wake::born_after_join(store, room, seat));
@@ -940,20 +965,27 @@ fn room_event(store: &ChatStore, settings: &Settings, room: &str, seat: &str, se
     let mut last_end = got.base;
     let mut last_rid = got.ground.clone();
     let mut last_key = if got.anchor_unknown { Key2::Unknown } else { got.anchor.clone().map_or(Key2::Start, Key2::Row) };
+    let mut saw_held = false;
     let mut hit = None;
     for (i, (row, start, end)) in entries.iter().enumerate() {
         if reach.reaches(row.as_ref(), *start, *end) {
-            hit = Some(i);
-            break;
+            if !hold || row.as_ref().is_some_and(&rest_admits) {
+                hit = Some(i);
+                break;
+            }
+            saw_held = true;
+            continue;
         }
-        crossed.push((row.clone(), *start, *end));
-        last_end = *end;
-        last_rid = row_id(row.as_ref()).or(last_rid);
-        if let Some(r) = row {
-            last_key = Key2::Row(delivery::row_key(r));
+        if !saw_held {
+            crossed.push((row.clone(), *start, *end));
+            last_end = *end;
+            last_rid = row_id(row.as_ref()).or(last_rid);
+            if let Some(r) = row {
+                last_key = Key2::Row(delivery::row_key(r));
+            }
         }
     }
-    if !cursorless && window_s > 0 && !got.truncated {
+    if !hold && !cursorless && window_s > 0 && !got.truncated {
         let wake_past_eof = got.file_size.is_some_and(|s| {
             (wake_cur.get("dev").and_then(Value::as_u64), wake_cur.get("ino").and_then(Value::as_u64)) == (Some(dev), Some(ino))
                 && wake_cur.get("off").and_then(Value::as_u64).unwrap_or(0) > s
@@ -977,12 +1009,15 @@ fn room_event(store: &ChatStore, settings: &Settings, room: &str, seat: &str, se
             } else {
                 Vec::new()
             };
-            if let Some(until) = hold_until(settings, &pending, names, now_secs()) {
+            if let Some(until) = hold_until(settings, &pending, names, now) {
                 return RoomCheck::Held(until);
             }
         }
     }
     let Some(hit) = hit else {
+        if hold && (!got.truncated || saw_held) {
+            return if got.truncated { RoomCheck::Uncertain } else { RoomCheck::RestHeld };
+        }
         let active = truthy(delivery_cur.get("active")) || !entries.is_empty();
         return RoomCheck::Crossed(at.write(room, last_end, last_rid.as_deref(), &last_key, active, &crossed, got.skip.as_deref(), Vec::new()));
     };
@@ -992,41 +1027,48 @@ fn room_event(store: &ChatStore, settings: &Settings, room: &str, seat: &str, se
     let (mut last_i, mut cursor_end) = (hit, end);
     let mut cursor_rid = row_id(Some(&first));
     let mut cursor_key = Key2::Row(delivery::row_key(&first));
-    crossed.push((row.clone(), start, end));
     let react = truthy(first.get("react"));
-    if react {
-        for (j, (other, o_start, o_end)) in entries.iter().enumerate().skip(hit + 1) {
-            let yes = reach.reaches(other.as_ref(), *o_start, *o_end);
-            let o = other.as_ref();
-            if yes && (!o.is_some_and(|o| truthy(o.get("react"))) || !o.is_some_and(|o| same_target(&first, o))) {
-                break;
+    if !saw_held {
+        crossed.push((row.clone(), start, end));
+    }
+    if !hold {
+        if react {
+            for (j, (other, o_start, o_end)) in entries.iter().enumerate().skip(hit + 1) {
+                let yes = reach.reaches(other.as_ref(), *o_start, *o_end);
+                let o = other.as_ref();
+                if yes && (!o.is_some_and(|o| truthy(o.get("react"))) || !o.is_some_and(|o| same_target(&first, o))) {
+                    break;
+                }
+                crossed.push((other.clone(), *o_start, *o_end));
+                if yes {
+                    grouped.extend(other.clone());
+                }
+                last_i = j;
+                cursor_end = *o_end;
+                cursor_rid = row_id(o).or(cursor_rid);
+                if let Some(o) = o {
+                    cursor_key = Key2::Row(delivery::row_key(o));
+                }
             }
-            crossed.push((other.clone(), *o_start, *o_end));
-            if yes {
-                grouped.extend(other.clone());
-            }
-            last_i = j;
-            cursor_end = *o_end;
-            cursor_rid = row_id(o).or(cursor_rid);
-            if let Some(o) = o {
-                cursor_key = Key2::Row(delivery::row_key(o));
-            }
-        }
-    } else {
-        let picked = batch(settings, entries, hit, &reach, names);
-        if let Some(&last) = picked.last() {
-            crossed.extend(entries[hit + 1..=last].iter().cloned());
-            last_i = last;
-            grouped.extend(picked.iter().filter_map(|&j| entries[j].0.clone()));
-            cursor_end = entries[last].2;
-            let last_row = entries[last].0.as_ref();
-            cursor_rid = row_id(last_row).or(cursor_rid);
-            if let Some(r) = last_row {
-                cursor_key = Key2::Row(delivery::row_key(r));
+        } else {
+            let picked = batch(settings, entries, hit, &reach, names);
+            if let Some(&last) = picked.last() {
+                crossed.extend(entries[hit + 1..=last].iter().cloned());
+                last_i = last;
+                grouped.extend(picked.iter().filter_map(|&j| entries[j].0.clone()));
+                cursor_end = entries[last].2;
+                let last_row = entries[last].0.as_ref();
+                cursor_rid = row_id(last_row).or(cursor_rid);
+                if let Some(r) = last_row {
+                    cursor_key = Key2::Row(delivery::row_key(r));
+                }
             }
         }
     }
-    let waiting = entries[last_i + 1..].iter().filter(|(r, s, e)| reach.reaches(r.as_ref(), *s, *e)).count();
+    let waiting = entries[last_i + 1..]
+        .iter()
+        .filter(|(r, s, e)| reach.reaches(r.as_ref(), *s, *e) && (!hold || r.as_ref().is_some_and(&rest_admits)))
+        .count();
     let dm = room.starts_with(DM_PREFIX);
     let where_ = where_of(room);
     let mut whole = Vec::new();
@@ -1060,8 +1102,18 @@ fn room_event(store: &ChatStore, settings: &Settings, room: &str, seat: &str, se
         let read = if dm { " --dm".to_string() } else if room == "main" { String::new() } else { format!(" --room {room}") };
         line.push_str(&format!(" (+{waiting} waiting \u{2014} fleet chat read{read})"));
     }
-    let event = at.write(room, cursor_end, cursor_rid.as_deref(), &cursor_key, true, &crossed, None, delivered_ids);
-    let event = Move { whole, ..event };
+    let mut event = if saw_held {
+        // Non-admitted rows precede this admitted row: keep delivery_cur before them and mark this row in wake.done.
+        let active = truthy(delivery_cur.get("active")) || !entries.is_empty();
+        let mut mv = at.write(room, last_end, last_rid.as_deref(), &last_key, active, &crossed, None, delivered_ids);
+        let occ = cursor::occurrence(dev, ino, start);
+        mv.cleared.insert(occ.clone());
+        mv.done.insert(occ);
+        mv
+    } else {
+        at.write(room, cursor_end, cursor_rid.as_deref(), &cursor_key, true, &crossed, None, delivered_ids)
+    };
+    event.whole = whole;
     RoomCheck::Said(line, event)
 }
 
@@ -1124,6 +1176,7 @@ impl Stood<'_> {
             whole: Vec::new(),
             fresh: self.got.replaced,
             delivered,
+            done: BTreeSet::new(),
             recover: None,
         }
     }
@@ -1146,6 +1199,8 @@ struct Move {
     fresh: bool,
     /// Row ids actually rendered into the boundary note (empty for `RoomCheck::Crossed`).
     delivered: Vec<String>,
+    /// Occurrence tokens (`dev:ino:start`) delivered past an earlier held row without advancing `delivery_cur`.
+    done: BTreeSet<String>,
     /// A recovery's (dev, ino, floor): spent, it is kept in the session's scan and no cursor moves.
     recover: Option<(u64, u64, u64)>,
 }
@@ -1159,6 +1214,9 @@ impl Move {
         if !self.delivered.is_empty() {
             obj["delivered"] = json!(self.delivered);
         }
+        if !self.done.is_empty() {
+            obj["done"] = json!(self.done);
+        }
         if let Some((dev, ino, floor)) = self.recover {
             obj["recover"] = json!([dev, ino, floor]);
         }
@@ -1169,6 +1227,11 @@ impl Move {
         let text = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
         let delivered = v
             .get("delivered")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(|t| t.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        let done = v
+            .get("done")
             .and_then(Value::as_array)
             .map(|a| a.iter().filter_map(|t| t.as_str().map(str::to_string)).collect())
             .unwrap_or_default();
@@ -1186,6 +1249,7 @@ impl Move {
             },
             fresh: v.get("fresh")?.as_bool()?,
             delivered,
+            done,
             recover: match v.get("recover") {
                 None => None,
                 Some(r) => Some(serde_json::from_value(r.clone()).ok()?),
@@ -1217,7 +1281,7 @@ impl Move {
             }
         }
         let wake = cursor::checked(store, room, seat, session, true).0.unwrap_or_else(|| self.wake.clone());
-        let paired = pair(&wake, &self.target, &self.cleared, self.fresh);
+        let paired = pair(&wake, &self.target, &self.cleared, &self.done, self.fresh);
         cursor::commit(store, room, seat, session, Some(self.target.clone()), Some(paired))?;
         let target = Value::Object(self.target.clone());
         let behind = |beacon: bool| match cursor::checked(store, room, seat, None, beacon).0 {
@@ -1256,7 +1320,7 @@ impl Move {
 }
 
 /// `boundary._pair`: the wake cursor beside a delivery target. Hook-first aligns the wake when no hold remains.
-fn pair(wake: &Value, target: &Map<String, Value>, cleared: &BTreeSet<String>, fresh: bool) -> Map<String, Value> {
+fn pair(wake: &Value, target: &Map<String, Value>, cleared: &BTreeSet<String>, extra_done: &BTreeSet<String>, fresh: bool) -> Map<String, Value> {
     let int = |m: &Map<String, Value>, k: &str| m.get(k).and_then(Value::as_u64);
     let file = (int(target, "dev"), int(target, "ino"));
     let on_file = |t: &str| cursor::occurrence_parts(t).map(|(d, i, _)| (Some(d), Some(i)) == file);
@@ -1265,6 +1329,7 @@ fn pair(wake: &Value, target: &Map<String, Value>, cleared: &BTreeSet<String>, f
     };
     let held: BTreeSet<String> = tokens("held").into_iter().filter(|t| !cleared.contains(t)).collect();
     let mut done: BTreeSet<String> = tokens("done").into_iter().filter(|t| !fresh || on_file(t) != Some(true)).collect();
+    done.extend(extra_done.iter().cloned());
     let mut row = wake.as_object().cloned().unwrap_or_default();
     let ahead = fresh || (int(&row, "dev"), int(&row, "ino")) != file || int(target, "off").unwrap_or(0) > int(&row, "off").unwrap_or(0);
     if ahead && (fresh || held.is_empty()) {
@@ -1741,8 +1806,8 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// A subagent's boundary and a conversation with no chat session say nothing; a resting seat and a result that may
-    /// have shown rows stay the caller's.
+    /// A subagent's boundary, a conversation with no chat session, and a resting seat with only non-admitted peer rows
+    /// say nothing and move no cursor.
     #[test]
     fn the_boundaries_this_pass_does_not_answer() {
         let (root, store) = scratch("floors");
@@ -1751,7 +1816,9 @@ mod tests {
         assert_eq!(pass(&store, &side, false).outcome, Outcome::Quiet);
         let none = Ask { session: None, ..ask("ops") };
         assert_eq!(pass(&store, &none, false).outcome, Outcome::Quiet);
-        assert_eq!(pass(&store, &ask("ops"), true).outcome, Outcome::Defer(DEFER_REST));
+        let resting = pass(&store, &ask("ops"), true);
+        assert_eq!(resting.outcome, Outcome::Quiet);
+        assert!(resting.moves.is_empty());
         assert_eq!(pass(&store, &ask("ops"), false).seen, seen_path(&store, SEAT));
         let _ = fs::remove_dir_all(&root);
     }

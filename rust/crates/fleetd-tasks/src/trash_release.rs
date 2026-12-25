@@ -4,8 +4,9 @@
 //! only with a receipt written here, after work gc proves the room again as it lies in the trash:
 //!
 //! - the entry holds exactly `collect.json`, `worktree` and `admin`; the admin holds only what a finished linked
-//!   worktree leaves (`retire`'s set) plus `AUTO_MERGE` and `retire::ADMIN_COMMITS`, no per-worktree ref, no lock and no other state
-//!   but the rules of a sparse checkout, which must be in force;
+//!   worktree leaves (`retire`'s set) plus `AUTO_MERGE` and `retire::ADMIN_COMMITS`, no per-worktree ref and no other state
+//!   but the rules of a sparse checkout, which must be in force, and the lock of a lease that is proven ended
+//!   (`lease_ended`): work gc collects such a room with its lock, and no release takes it off a room that is gone;
 //! - its repository's common store reads, with no git lock in it;
 //! - every commit the room names (its HEAD, both sides of each private HEAD reflog line, ORIG_HEAD, `ADMIN_COMMITS`) is a commit there,
 //!   and AUTO_MERGE a tree;
@@ -28,9 +29,9 @@
 //! each checked output and its store copy under schema 2, so pre-change schema-1 receipts are re-proved and `verify` checks
 //! before reaping that fabd's store still holds the same bytes.
 //!
-//! A pass tries a bounded number of rooms. One it refuses is remembered with its reason (`REFUSED`) and stands back for
-//! `work.trash_release_retry_h`, or until its folders change; the rooms no pass tried yet go first, so refused rooms never
-//! use up the tries of those behind them.
+//! A pass runs for `work.trash_release_max_s`, then leaves the rest for the next. One room it refuses is remembered with its
+//! reason (`REFUSED`) and stands back for `work.trash_release_retry_h`, or until its folders change; the rooms no pass tried
+//! yet go first and those that hold a receipt last, so neither ever uses up the time of the rooms behind them.
 
 use crate::git::{Git, How};
 use crate::retire;
@@ -53,9 +54,11 @@ pub const SCHEMA: u64 = 2;
 /// The rescue namespace of a trashed room's pins.
 pub const PIN_NAMESPACE: &str = "refs/rescue/trash";
 /// The admin files whose bytes a receipt binds.
-const DIGESTED: [&str; 9] = ["HEAD", "ORIG_HEAD", "AUTO_MERGE", "index", "logs/HEAD", "REBASE_HEAD", "CLAUDE_BASE", "config.worktree", "info/sparse-checkout"];
+const DIGESTED: [&str; 10] = ["locked", "HEAD", "ORIG_HEAD", "AUTO_MERGE", "index", "logs/HEAD", "REBASE_HEAD", "CLAUDE_BASE", "config.worktree", "info/sparse-checkout"];
 /// The most bytes one admin file or collect.json may hold for the proof.
 const SMALL: u64 = 64 << 20;
+/// Counts the proof's rules: a room refused under older ones is tried at the next pass, not `work.trash_release_retry_h` later.
+const RULES: u32 = 4;
 /// A tick between the clock read and the proof, so a later change carries a later ctime.
 const READ_TICK: Duration = Duration::from_millis(20);
 
@@ -81,6 +84,8 @@ pub struct Proof {
     pub head: String,
     pub roots: BTreeSet<String>,
     pub trees: BTreeSet<String>,
+    /// The sides of the conflicts settled in the room, which its index names (resolve-undo).
+    pub blobs: BTreeSet<String>,
     pub ids: Vec<(u64, u64)>,
     pub digests: BTreeMap<String, String>,
     pub outputs: BTreeMap<String, String>,
@@ -93,13 +98,13 @@ impl Proof {
     }
 
     fn pins(&self) -> Vec<(String, String)> {
-        self.roots.iter().chain(&self.trees).map(|o| (format!("{}{o}", self.prefix()), o.clone())).collect()
+        self.roots.iter().chain(&self.trees).chain(&self.blobs).map(|o| (format!("{}{o}", self.prefix()), o.clone())).collect()
     }
 
     fn json(&self) -> Value {
         json!({"schema": SCHEMA, "entry": self.entry, "name": self.name, "room": self.room, "repo": self.repo,
                "collected_at": self.collected_at, "common": self.common, "head": self.head, "roots": self.roots,
-               "trees": self.trees, "ids": self.ids, "digests": self.digests, "outputs": self.outputs,
+               "trees": self.trees, "blobs": self.blobs, "ids": self.ids, "digests": self.digests, "outputs": self.outputs,
                "read_at_ns": self.read_at_ns as i64, "pins": self.prefix()})
     }
 
@@ -123,7 +128,7 @@ impl Proof {
         Some(Proof {
             entry: v["entry"].as_str()?.to_owned(), name: v["name"].as_str()?.to_owned(), room: v["room"].as_str()?.to_owned(),
             repo: v["repo"].as_str()?.to_owned(), collected_at: v["collected_at"].as_i64()?, common: v["common"].as_str()?.to_owned(),
-            head, roots, trees: set("trees")?, ids, digests, outputs,
+            head, roots, trees: set("trees")?, blobs: if v["blobs"].is_null() { BTreeSet::new() } else { set("blobs")? }, ids, digests, outputs,
             read_at_ns: v["read_at_ns"].as_i64().filter(|n| *n > 0)? as i128,
         })
     }
@@ -182,6 +187,27 @@ impl<'a> RoomGit<'a> {
         Ok(records)
     }
 
+    /// The files git ignores in the checkout, a folder of them as one; Err when a file lies there that neither the room's own
+    /// ignore rules nor the trunk's of today name.
+    fn ignored(&self, worktree: &Path) -> Result<String, String> {
+        const OTHERS: [&str; 3] = ["ls-files", "--others", "--exclude-standard"];
+        let mut trunk = Vec::new();
+        if !self.inventory(worktree, &[&OTHERS[..], &["-z"]].concat())?.is_empty() {
+            // The trunk is asked of the repository: a trashed admin's own way to its refs is broken.
+            let common = self.env[4].1;
+            let env = [self.env[0], self.env[1], ("GIT_DIR", common)];
+            let ran = self.git.call(Path::new(common), &["cat-file", "--batch"],
+                                    How { stdin: Some(retire::TRUNK_IGNORES_ASK.as_bytes()), raw: true, read: true, unset: &crate::vcs::SELECTION_ENV, env: &env });
+            trunk = ran.ok().then(|| retire::trunk_ignores(&ran.out)).flatten().map(|(_, rules)| rules).unwrap_or_default();
+            let named: Vec<&str> = OTHERS.into_iter().chain(["-z"]).chain(trunk.iter().map(String::as_str)).collect();
+            if !self.inventory(worktree, &named)?.is_empty() {
+                return Err("it holds untracked files".into());
+            }
+        }
+        let args: Vec<&str> = OTHERS.into_iter().chain(["--ignored", "--directory", "-z"]).chain(trunk.iter().map(String::as_str)).collect();
+        self.inventory(worktree, &args)
+    }
+
     fn quiet(&self, cwd: &Path, args: &[&str], what: &str) -> Result<(), String> {
         match self.call(cwd, args, None)? {
             (0, _) => Ok(()),
@@ -190,8 +216,59 @@ impl<'a> RoomGit<'a> {
     }
 }
 
+/// Whether the lock in a trashed room's admin is no obstacle. A claim locks its room `lease:<8 hex>` (work.rs) and
+/// only the release of that lease unlocks it, so a room whose lease ran out was collected with its lock. The lease
+/// has ended when both of its records say so: the lane's own record in the repository
+/// (`branch.lane/<room>.fabLeaseId`, which outlives the grant) names this very id with no end still to come, and
+/// the lease book, which drops a grant only once it ended, reads and carries no grant of it that still runs. A book
+/// that is absent, does not read or was never written, an id the lane's record does not name, and every other lock
+/// text keep the room.
+fn lease_ended(settings: &Settings, global: &Path, admin: &Path, room: &str, common: &str) -> Result<(), String> {
+    let lock = admin.join("locked");
+    let raw = match small(&lock)? {
+        None => return Ok(()),
+        Some(raw) if std::fs::symlink_metadata(&lock).is_ok_and(|md| md.is_file() && md.nlink() == 1) => raw,
+        Some(_) => return Err("its lock is not a plain file".into()),
+    };
+    let text = String::from_utf8_lossy(&raw);
+    let text = text.strip_suffix('\n').unwrap_or(&text);
+    let id = text.strip_prefix("lease:").filter(|id| retire::oid(id, 8)).ok_or_else(|| format!("it is locked, not by a lease: {text}"))?;
+    let live = |why: &str| Err(format!("its lease counts as live, {why}: {id}"));
+    let book = crate::custody::Book::open(global, settings);
+    if !std::fs::symlink_metadata(book.path()).is_ok_and(|md| md.is_file()) {
+        return live("the lease book is not there");
+    }
+    let grants = match book.read() {
+        Ok(g) if g.rows.contains_key(crate::custody::FENCE) => g,
+        Ok(_) => return live("the lease book was never written"),
+        Err(why) => return live(&why),
+    };
+    if grants.all_live().any(|(_, g)| g.get("lease").and_then(Value::as_str).is_some_and(|l| l.starts_with(id))) {
+        return live("the lease book carries it");
+    }
+    let lane = Path::new(room).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let config = Path::new(common).join("config").to_string_lossy().into_owned();
+    let record = |key: &str| -> Result<Option<String>, String> {
+        let ran = Git { timeout: settings.retire.git_timeout }.call(Path::new(common), &["config", "--file", &config, "--get-all", &format!("branch.lane/{lane}.{key}")],
+            How { read: true, unset: &crate::vcs::SELECTION_ENV, ..How::default() });
+        match ran.code {
+            0 => Ok(ran.out.lines().last().map(|l| l.trim().to_owned())),
+            1 => Ok(None),
+            _ => Err(format!("its lane's lease record does not read ({})", ran.err)),
+        }
+    };
+    if record("fabLeaseId")?.as_deref() != Some(id) {
+        return live("its lane's record does not name it");
+    }
+    match record("fabLeaseEnds")?.map(|at| crate::clock::parse_stamp(&at)) {
+        None => Ok(()),
+        Some(Some(at)) if at <= grants.now => Ok(()),
+        Some(_) => live("its recorded end has not passed"),
+    }
+}
+
 /// Prove one trashed room releasable, reading only; `read_at_ns` is the clock read before it. Err is why it keeps.
-pub fn prove(settings: &Settings, entry: &Path, read_at_ns: i128) -> Result<Proof, String> {
+pub fn prove(settings: &Settings, global: &Path, entry: &Path, read_at_ns: i128) -> Result<Proof, String> {
     let caps = &settings.retire;
     let real = std::fs::canonicalize(entry).map_err(|e| format!("{} cannot be resolved ({})", entry.display(), crate::text::strerror(&e)))?;
     let name = real.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -210,8 +287,15 @@ pub fn prove(settings: &Settings, entry: &Path, read_at_ns: i128) -> Result<Proo
     let known: BTreeSet<&str> = retire::ADMIN_PLAIN.iter().chain(retire::ADMIN_FIXED.iter()).chain(["AUTO_MERGE"].iter()).chain(retire::ADMIN_COMMITS.iter()).copied().collect();
     let held = names(&admin)?;
     let lean = held.contains("info");
-    if let Some(odd) = held.into_iter().find(|n| n != "info" && !known.contains(n.as_str())) {
+    if let Some(odd) = held.iter().find(|n| n.as_str() != "info" && n.as_str() != "locked" && !known.contains(n.as_str()) && !retire::is_admin_cache(n)) {
         return Err(format!("its admin holds per-worktree state no proof covers: {odd}"));
+    }
+    for name in held.iter().filter(|n| retire::is_admin_cache(n)) {
+        let md = std::fs::symlink_metadata(admin.join(name))
+            .map_err(|e| format!("its admin {name} cannot be read ({})", crate::text::strerror(&e)))?;
+        if !md.is_file() || md.nlink() != 1 {
+            return Err(format!("its admin {name} is not a plain file"));
+        }
     }
     if admin.join("refs").exists() && !tree_files(&admin.join("refs"))?.is_empty() {
         return Err("its admin holds per-worktree refs".into());
@@ -229,6 +313,7 @@ pub fn prove(settings: &Settings, entry: &Path, read_at_ns: i128) -> Result<Proo
     if let Some(lock) = retire::STORE_LOCKS.iter().find(|l| Path::new(&common).join(l).exists()) {
         return Err(format!("the common store has an active git lock ({lock})"));
     }
+    lease_ended(settings, global, &admin, &room, &common)?;
     // The commits the room names.
     let head_raw = String::from_utf8_lossy(&small(&admin.join("HEAD"))?.ok_or("its HEAD is gone")?).trim().to_owned();
     let log = small(&admin.join("logs/HEAD"))?.unwrap_or_default();
@@ -277,9 +362,15 @@ pub fn prove(settings: &Settings, entry: &Path, read_at_ns: i128) -> Result<Proo
     let trees: BTreeSet<String> = one_oid("AUTO_MERGE")?.into_iter().collect();
     let (a, c, w) = (admin.to_string_lossy().into_owned(), common.clone(), worktree.to_string_lossy().into_owned());
     let rg = RoomGit::new(caps.git_timeout, &a, &c, &w);
+    let undo = rg.inventory(&worktree, &["ls-files", "--resolve-undo", "-z"])?;
+    let blobs = retire::undo_blobs(&undo, len, caps.index_entry_cap).map_err(|k| k.why().to_owned())?;
+    if (roots.len() + trees.len() + blobs.len()) as u64 > caps.record_cap {
+        return Err("its root inventory passes work.proposal_record_cap".into());
+    }
     // Each is the object it must be in the common store.
-    let want: String = roots.iter().map(|o| format!("{o} commit\n")).chain(trees.iter().map(|o| format!("{o} tree\n"))).collect();
-    let ask: String = roots.iter().chain(&trees).map(|o| format!("{o}\n")).collect();
+    let want: String = roots.iter().map(|o| format!("{o} commit\n")).chain(trees.iter().map(|o| format!("{o} tree\n")))
+        .chain(blobs.iter().map(|o| format!("{o} blob\n"))).collect();
+    let ask: String = roots.iter().chain(&trees).chain(&blobs).map(|o| format!("{o}\n")).collect();
     let (_, typed) = rg.call(&worktree, &["cat-file", "--batch-check=%(objectname) %(objecttype)"], Some(ask.as_bytes()))?;
     let mut got: Vec<&str> = typed.lines().collect();
     let mut wanted: Vec<&str> = want.lines().collect();
@@ -304,7 +395,7 @@ pub fn prove(settings: &Settings, entry: &Path, read_at_ns: i128) -> Result<Proo
     rg.quiet(&worktree, &["diff-index", "--cached", "--quiet", "--no-ext-diff", "--ignore-submodules=none", &head, "--"], "its index differs from its HEAD")?;
     rg.quiet(&worktree, &["diff-files", "--quiet", "--no-ext-diff", "--ignore-submodules=none"], "its checkout differs from its index")?;
     // As in retire::snapshot, diff-files alone cannot see edits hidden by index flags.
-    // Only a path the room's own rules leave out may be skipped. No undo blobs are pinned here.
+    // Only a path the room's own rules leave out may be skipped.
     let mut skipped = Vec::new();
     let staged = rg.inventory(&worktree, &["ls-files", "-v", "--stage", "-z"])?;
     for record in staged.split_terminator('\0') {
@@ -323,14 +414,7 @@ pub fn prove(settings: &Settings, entry: &Path, read_at_ns: i128) -> Result<Proo
     if !skipped.is_empty() {
         retire::sparse_paths(&worktree, &skipped, &read).map_err(|k| k.why().to_owned())?;
     }
-    if !rg.inventory(&worktree, &["ls-files", "--resolve-undo", "-z"])?.is_empty() {
-        return Err("its index holds unpinned resolve-undo objects".into());
-    }
-    let untracked = rg.inventory(&worktree, &["ls-files", "--others", "--exclude-standard", "-z"])?;
-    if !untracked.is_empty() {
-        return Err("it holds untracked files".into());
-    }
-    let ignored = rg.inventory(&worktree, &["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"])?;
+    let ignored = rg.ignored(&worktree)?;
     for rec in ignored.split('\0').filter(|r| !r.is_empty()) {
         let parts: Vec<&str> = rec.trim_end_matches('/').split('/').collect();
         let cache = parts.iter().any(|p| caps.regenerable.iter().any(|c| c == p));
@@ -343,7 +427,7 @@ pub fn prove(settings: &Settings, entry: &Path, read_at_ns: i128) -> Result<Proo
     for f in DIGESTED {
         digests.insert(f.to_owned(), small(&admin.join(f))?.map(|b| sha256_hex(&b)).unwrap_or_default());
     }
-    Ok(Proof { entry: real.to_string_lossy().into_owned(), name, room, repo, collected_at, common, head, roots, trees, ids, digests, outputs: BTreeMap::new(), read_at_ns })
+    Ok(Proof { entry: real.to_string_lossy().into_owned(), name, room, repo, collected_at, common, head, roots, trees, blobs, ids, digests, outputs: BTreeMap::new(), read_at_ns })
 }
 
 /// Every file under `dir`, relative to it, links never followed.
@@ -399,7 +483,12 @@ fn outputs_held(settings: &Settings, global: &Path, p: &Proof) -> Result<BTreeMa
     let (admin, worktree) = (entry.join("admin").to_string_lossy().into_owned(), entry.join("worktree"));
     let at = worktree.to_string_lossy().into_owned();
     let rg = RoomGit::new(settings.retire.git_timeout, &admin, &p.common, &at);
-    let ignored = rg.inventory(&worktree, &["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"])?;
+    outputs_in(settings, global, entry, &worktree, &rg.ignored(&worktree)?)
+}
+
+/// [`outputs_held`] of the checkout at `worktree`, whose ignored files git named NUL by NUL; a copy that lies under `within`,
+/// which goes with it, proves nothing. A room removed without the trash is asked the same (`retire::snapshot`).
+pub(crate) fn outputs_in(settings: &Settings, global: &Path, within: &Path, worktree: &Path, ignored: &str) -> Result<BTreeMap<String, String>, String> {
     // One reading per folder: git names it whole, or, when it is not ignored as a folder, each thing in it.
     let folders: BTreeSet<PathBuf> = ignored.split_terminator('\0').filter_map(|rec| {
         let parts: Vec<&str> = rec.trim_end_matches('/').split('/').collect();
@@ -423,7 +512,7 @@ fn outputs_held(settings: &Settings, global: &Path, p: &Proof) -> Result<BTreeMa
                         Ok(true) => {
                             let real_copy = std::fs::canonicalize(&copy)
                                 .map_err(|e| format!("a fetched job output cannot be compared with fabd's store: {} ({e})", rel.display()))?;
-                            if !real_copy.starts_with(entry) {
+                            if !real_copy.starts_with(within) {
                                 let k = shown.to_str().ok_or_else(|| format!("a fetched job output path is not UTF-8: {}", shown.display()))?;
                                 let v = real_copy.to_str().ok_or_else(|| format!("a fabd store path is not UTF-8: {}", real_copy.display()))?;
                                 matched = Some((k.to_owned(), v.to_owned()));
@@ -513,12 +602,12 @@ fn pinned(timeout: Duration, p: &Proof) -> Result<(), String> {
 pub fn release(settings: &Settings, global: &Path, entry: &Path) -> Result<Proof, String> {
     let read_at_ns = wall_ns();
     std::thread::sleep(READ_TICK);
-    let mut p = prove(settings, entry, read_at_ns)?;
+    let mut p = prove(settings, global, entry, read_at_ns)?;
     let outputs = outputs_held(settings, global, &p)?;
     let timeout = settings.retire.git_timeout;
     pin(timeout, &p)?;
     pinned(timeout, &p)?;
-    let again = prove(settings, entry, read_at_ns)?;
+    let again = prove(settings, global, entry, read_at_ns)?;
     if again != p || outputs_held(settings, global, &again)? != outputs {
         return Err("it changed while its commits were pinned".into());
     }
@@ -593,12 +682,12 @@ struct Refusal {
     mark: String,
 }
 
-/// What a refused entry looked like: the (device, inode, change time) of it, its checkout and its admin.
+/// What a refused entry looked like, and to which rules: the (device, inode, change time) of it, its checkout and its admin.
 fn mark(entry: &Path) -> String {
-    [entry.to_path_buf(), entry.join("worktree"), entry.join("admin")].iter().map(|p| match std::fs::symlink_metadata(p) {
+    std::iter::once(RULES.to_string()).chain([entry.to_path_buf(), entry.join("worktree"), entry.join("admin")].iter().map(|p| match std::fs::symlink_metadata(p) {
         Ok(md) => format!("{}:{}:{}.{}", md.dev(), md.ino(), md.ctime(), md.ctime_nsec()),
         Err(e) => crate::text::strerror(&e),
-    }).collect::<Vec<_>>().join(" ")
+    })).collect::<Vec<_>>().join(" ")
 }
 
 /// The reasons and how many rooms carry each, most first. What follows a colon or a bracket is one room's own.
@@ -612,11 +701,14 @@ fn reasons<'a>(whys: impl Iterator<Item = &'a str>) -> String {
     if counts.is_empty() { String::new() } else { format!(" ({})", counts.iter().map(|(why, n)| format!("{n}: {why}")).collect::<Vec<_>>().join("; ")) }
 }
 
-/// Release up to `cap` trashed rooms in work gc's trash (the configured one and every per-mount trash it registered) that
-/// hold no valid receipt yet: those no pass tried first, oldest first, then those refused longest ago. A room refused less
-/// than `work.trash_release_retry_h` ago that has not changed since is passed over and uses up no try. A dry pass (`live`
-/// false) proves and names, writing no pin, no receipt and no refusal. The last line says what the pass did.
-pub fn pass(settings: &Settings, global: &Path, live: bool, cap: usize, now_s: i64) -> Released {
+/// Release trashed rooms in work gc's trash (the configured one and every per-mount trash it registered) that hold no valid
+/// receipt yet, for `work.trash_release_max_s`: those no pass tried first, oldest first, then those refused longest ago, and
+/// last a look at those with a receipt, which waits for the reap. The clock is asked before each room, never inside one, and
+/// at least one is looked at. A room refused less than `work.trash_release_retry_h` ago that has not changed since is passed
+/// over. A dry pass (`live` false) proves and names, writing no pin, no receipt and no refusal. The last line says what the
+/// pass did.
+pub fn pass(settings: &Settings, global: &Path, live: bool, now_s: i64) -> Released {
+    let (started, max_s) = (std::time::Instant::now(), settings.trash_release_max_s);
     let mut out = Released::default();
     let trash = match crate::workgc::trash_root(&settings.gc_trash_dir) {
         Ok(t) => t,
@@ -645,21 +737,21 @@ pub fn pass(settings: &Settings, global: &Path, live: bool, cap: usize, now_s: i
     refused.retain(|entry, _| here.contains(entry));
     let retry_s = (settings.trash_release_retry_h * 3600.0) as i64;
     let mut waiting = Vec::new();
-    let mut due: Vec<(i64, String, PathBuf)> = Vec::new();
+    let mut due: Vec<(bool, i64, String, PathBuf)> = Vec::new();
     for entry in entries {
         let k = key(&entry);
         match refused.get(&k) {
             Some(r) if (0..retry_s).contains(&now_s.saturating_sub(r.at)) && r.mark == mark(&entry) => waiting.push(r.why.clone()),
-            r => due.push((r.map_or(0, |r| r.at), k, entry)),
+            r => due.push((receipt_path(global, &k).exists(), r.map_or(0, |r| r.at), k, entry)),
         }
     }
-    due.sort_by_key(|(at, _, _)| *at);
+    due.sort_by_key(|(receipt, at, _, _)| (*receipt, *at));
     let timeout = settings.retire.git_timeout;
     let (mut tried, mut left) = (0usize, 0usize);
     let mut whys = Vec::new();
-    for (_, k, entry) in due {
-        if tried >= cap {
-            left += 1;
+    for (n, (receipt, _, k, entry)) in due.into_iter().enumerate() {
+        if n > 0 && started.elapsed().as_secs_f64() >= max_s {
+            left += usize::from(!receipt);
             continue;
         }
         if verify(global, &entry, timeout).is_ok() {
@@ -670,7 +762,7 @@ pub fn pass(settings: &Settings, global: &Path, live: bool, cap: usize, now_s: i
         let got = if live {
             release(settings, global, &entry)
         } else {
-            prove(settings, &entry, wall_ns()).and_then(|mut p| {
+            prove(settings, global, &entry, wall_ns()).and_then(|mut p| {
                 p.outputs = outputs_held(settings, global, &p)?;
                 Ok(p)
             })
@@ -678,7 +770,7 @@ pub fn pass(settings: &Settings, global: &Path, live: bool, cap: usize, now_s: i
         match got {
             Ok(p) => {
                 out.lines.push(format!("trash-release: {} {} ({} pinned under {})", if live { "RELEASED" } else { "[DRY] would release" },
-                                       entry.display(), p.roots.len() + p.trees.len(), p.prefix()));
+                                       entry.display(), p.roots.len() + p.trees.len() + p.blobs.len(), p.prefix()));
                 out.released.push(entry.to_string_lossy().into_owned());
                 refused.remove(&k);
             }
@@ -697,9 +789,9 @@ pub fn pass(settings: &Settings, global: &Path, live: bool, cap: usize, now_s: i
     if live && (tried > 0 || book.exists()) {
         remember(&book, &refused, &mut out);
     }
-    out.lines.push(format!("trash-release: tried {tried}, {} {}, refused {}{}; {} refused earlier wait for their next try{}; {left} not looked at yet",
+    out.lines.push(format!("trash-release: tried {tried}, {} {}, refused {}{}; {} refused earlier wait for their next try{}; {left} not looked at yet; took {:.0} s of {max_s}",
                            if live { "released" } else { "would release" }, out.released.len(), out.kept, reasons(whys.iter().map(String::as_str)),
-                           waiting.len(), reasons(waiting.iter().map(String::as_str))));
+                           waiting.len(), reasons(waiting.iter().map(String::as_str)), started.elapsed().as_secs_f64()));
     out
 }
 
@@ -749,7 +841,7 @@ mod tests {
     #[test]
     fn a_malformed_or_incomplete_pin_set_is_no_receipt() {
         for (key, bad) in [("roots", json!(["a".repeat(40), "zz"])), ("roots", json!(["a".repeat(40), 7])), ("roots", json!(["a".repeat(40), "B".repeat(40)])),
-                           ("trees", json!(["c".repeat(39)])), ("trees", json!("c".repeat(40))), ("roots", json!([]))] {
+                           ("blobs", json!(["c".repeat(39)])), ("blobs", json!("c".repeat(40))), ("trees", json!(["c".repeat(39)])), ("trees", json!("c".repeat(40))), ("roots", json!([]))] {
             let mut v = receipt();
             v[key] = bad.clone();
             assert!(Proof::from_json(&v).is_none(), "{key} = {bad} must not read as a receipt");
@@ -763,5 +855,24 @@ mod tests {
         assert!(Proof::from_json(&v).is_none(), "a HEAD outside the pinned roots must not read as a receipt");
         v["head"] = json!("not an id");
         assert!(Proof::from_json(&v).is_none());
+    }
+
+    /// danger: refusal: without this guard, an overly broad admin-cache predicate could skip unknown per-worktree state during retirement or trash release
+    #[test]
+    fn admin_cache_matches_twice_index_and_staged_tmp_only() {
+        assert!(retire::is_admin_cache("twice-index-v1.bin"));
+        assert!(retire::is_admin_cache("twice-index-v2.bin"));
+        assert!(retire::is_admin_cache("twice-index-v2.bin.12345.0123456789abcdef0123456789abcdef.tmp"));
+        for bad in [
+            "twice-index-v.bin",
+            "twice-index-v2.bin.keep",
+            "twice-index-v2.bin.tmp",
+            "twice-index-v2.bin.12345.zzzz.tmp",
+            "twice-index-v2.bin.abc.0123.tmp",
+            "twice-index-v2.bin.lock",
+            "other.bin",
+        ] {
+            assert!(!retire::is_admin_cache(bad), "{bad} must not match admin cache");
+        }
     }
 }

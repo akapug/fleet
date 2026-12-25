@@ -3,7 +3,8 @@ table.act :is(td,th){padding:4px 5px;white-space:nowrap;vertical-align:middle}
 .act th{font-size:var(--t-xs);vertical-align:bottom}
 .act th i{display:block;margin:0 0 3px auto}
 table.act td:first-child{width:1%}
-.sheet td[data-l=Subject]{width:42%}
+/* A name breaks at its hyphens only, never between two letters. */
+table.act td:first-child code{overflow-wrap:break-word}.sheet td[data-l=Subject]{width:42%}
 .sheet td[data-l=When]{white-space:nowrap}
 .num{text-align:right;font-variant-numeric:tabular-nums}
 .none{color:var(--mut);opacity:.6}
@@ -14,6 +15,7 @@ table.act td:first-child{width:1%}
 .readings tbody{columns:24rem;column-gap:28px}
 .readings tr{display:block;break-inside:avoid;padding:4px 0;border-bottom:1px solid var(--line)}
 .readings :is(th,td){display:block;border:0;padding:0;font-size:var(--t-xs);line-height:1.4;overflow-wrap:anywhere}
-@media (min-width:761px){#seats .legend{display:none}}
+@media (min-width:961px){#seats .legend{display:none}}
+@media (max-width:960px){.act th[title]{font-size:0}table.act td:first-child{white-space:normal}}
 @media (min-width:1200px){.pair{grid-template-columns:1fr 1fr}}
-@media (max-width:760px){table.act{display:table}.act tr{display:table-row}.act :is(th,td){display:table-cell;width:auto}.act :is(th,td):nth-child(n+5){display:none}table.act td:first-child{white-space:normal;overflow-wrap:normal;width:auto}.sheet td[data-l]{display:inline-block;width:auto;padding:0 12px 2px 0}.sheet td:is([data-l=Subject],[data-l=Why],[data-l=What]){display:block}.sheet .readings td{display:block}.readings td::before{content:none}}
+@media (max-width:760px){table.act{display:table}.act tr{display:table-row}.act :is(th,td){display:table-cell;width:auto}table.act td:first-child{white-space:normal;overflow-wrap:normal;width:auto}.sheet td[data-l]{display:inline-block;width:auto;padding:0 12px 2px 0}.sheet td:is([data-l=Subject],[data-l=Why],[data-l=What]){display:block}.sheet .readings td{display:block}.readings td::before{content:none}}

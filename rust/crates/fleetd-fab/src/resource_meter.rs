@@ -1,5 +1,6 @@
 
 use crate::store::JobRecord;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -102,7 +103,7 @@ impl LiveMeter {
 }
 
 /// One finished run as the meter keeps it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MeterRun {
     pub project: String, pub repo: String, pub kind: String, pub family: Option<String>, pub label: String,
     pub executor: String, pub node: String, pub job: String,
@@ -209,12 +210,45 @@ fn fold_changed(doc: &mut Value, run: &MeterRun, runs_kept: usize, max_rows: usi
     true
 }
 
-/// Read the meter file at `path`, fold `run` in, and write it back whole (write-then-rename at `mode`).
+/// Runs end on many attempt threads at once: one read-fold-write at a time, or a fold reads the file another is about to
+/// replace and drops that run.
+static WRITER: Mutex<()> = Mutex::new(());
+
+/// The runs that ended since the meter file was last written, one line each, beside it.
+fn runs_path(path: &Path) -> PathBuf { path.with_extension("runs.jsonl") }
+
+/// The runs file is folded in once it is this fraction of the meter file. So a run costs about `1 + FOLD_SHARE`
+/// times its own line, however many rows the file keeps.
+const FOLD_SHARE: u64 = 16;
+
+/// Keep one finished run: a line in the runs file, or, when that file is long enough for it, a fold of all of them into the
+/// meter file. A small or missing meter file is written at every run. A meter file the fold must leave as it is refuses the
+/// run (Err, which the caller logs naming the file), so the runs file never grows past its share.
 pub fn learn(path: &Path, run: &MeterRun, runs_kept: usize, max_rows: usize, mode: u32) -> Result<(), String> {
-    // Runs end on many attempt threads at once: one read-fold-write at a time, or a fold reads the file another is about to
-    // replace and drops that run.
-    static WRITER: Mutex<()> = Mutex::new(());
     let _one = WRITER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let size = |p: &Path| std::fs::symlink_metadata(p).map_or(0, |m| m.len());
+    let mut line = serde_json::to_string(run).map_err(|e| e.to_string())?;
+    let runs = runs_path(path);
+    if (size(&runs) + line.len() as u64).saturating_mul(FOLD_SHARE) >= size(path) {
+        return fold_file(path, Some(run), runs_kept, max_rows, mode);
+    }
+    // The line break goes first: a line cut short by a crash spoils only itself.
+    line.insert(0, '\n');
+    let mut options = std::fs::OpenOptions::new();
+    options.append(true).create(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, mode);
+    options.open(&runs).and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes())).map_err(|e| format!("{}: {e}", runs.display()))
+}
+
+/// Fold the runs still in the runs file into the meter file, for a reader of the meter file (engine boot_book).
+pub fn settle(path: &Path, runs_kept: usize, max_rows: usize, mode: u32) -> Result<(), String> {
+    let _one = WRITER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if runs_path(path).exists() { fold_file(path, None, runs_kept, max_rows, mode) } else { Ok(()) }
+}
+
+/// Read the meter file at `path`, fold in the runs file and `run`, and write it back whole (write-then-rename at `mode`).
+fn fold_file(path: &Path, run: Option<&MeterRun>, runs_kept: usize, max_rows: usize, mode: u32) -> Result<(), String> {
     let (mut doc, missing) = match fleetd_infra::fs::read_regular(path) {
         Ok(raw) => (serde_json::from_slice::<Value>(&raw).map_err(|e| format!("unparsable, left as it is: {e}"))?, false),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Value::Object(Map::new()), true),
@@ -227,13 +261,26 @@ pub fn learn(path: &Path, run: &MeterRun, runs_kept: usize, max_rows: usize, mod
     if !known {
         return Err(format!("not a v 1 meter document (v {}), left as it is", doc.get("v").map_or_else(|| "none".to_owned(), Value::to_string)));
     }
-    let changed = fold_changed(&mut doc, run, runs_kept, max_rows);
-    if !changed && !missing {
-        return Ok(());
+    let runs = runs_path(path);
+    let waiting = match fleetd_infra::fs::read_regular(&runs) {
+        Ok(raw) => Some(raw),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("{}: {e}", runs.display())),
+    };
+    let mut changed = missing;
+    for line in waiting.as_deref().unwrap_or_default().split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+        match serde_json::from_slice::<MeterRun>(line) {
+            Ok(run) => changed |= fold_changed(&mut doc, &run, runs_kept, max_rows),
+            Err(e) => eprintln!("fabd: resource meter: a line of {} is dropped: {e}", runs.display()),
+        }
     }
-    let bytes = serde_json::to_vec(&doc).map_err(|e| e.to_string())?;
-    fleetd_infra::fs::replace_atomic(path, &bytes, fleetd_infra::fs::ReplaceOptions { mode })
-        .map_err(|e| format!("{e:?}"))
+    if let Some(run) = run { changed |= fold_changed(&mut doc, run, runs_kept, max_rows); }
+    if changed {
+        let bytes = serde_json::to_vec(&doc).map_err(|e| e.to_string())?;
+        fleetd_infra::fs::replace_atomic(path, &bytes, fleetd_infra::fs::ReplaceOptions { mode }).map_err(|e| format!("{e:?}"))?;
+    }
+    if waiting.is_some() { std::fs::remove_file(&runs).map_err(|e| format!("{}: {e}", runs.display()))?; }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -368,6 +415,35 @@ mod tests {
         fold(&mut doc, &run("j5", "node-b", 60.0), 3, 1);
         assert_eq!(doc["rows"].as_object().unwrap().len(), 1, "the rows that learned last stay");
         assert!(doc["rows"].as_object().unwrap().keys().next().unwrap().contains("node-b"));
+    }
+
+    /// danger: lost-data: the runs that wait, at a crash between the fold and the removal or by a line cut short.
+    #[test]
+    fn runs_wait_in_their_file_and_a_fold_keeps_each_once() {
+        let dir = std::env::temp_dir().join(format!("fleetd-meter-runs-{}-{}", std::process::id(), crate::now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(DEFAULT_METER_FILE);
+        let runs = runs_path(&path);
+        std::fs::write(&path, json!({ "v": 1, "rows": {}, "witness": "x".repeat(100_000) }).to_string()).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        for i in 0..5 { learn(&path, &run(&format!("j{i}"), "node-a", f64::from(i)), 9, 512, 0o600).unwrap(); }
+        assert_eq!(std::fs::read(&path).unwrap(), before, "five runs wait");
+        let waiting = std::fs::read(&runs).unwrap();
+        std::fs::write(&runs, [&waiting[..], b"\n{\"project\":"].concat()).unwrap();
+        let jobs = || -> Vec<String> {
+            let doc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            doc.pointer("/rows").unwrap().as_object().unwrap().values().flat_map(|r| r["samples"].as_array().unwrap().clone())
+                .map(|s| s["job"].as_str().unwrap().to_owned()).collect()
+        };
+        settle(&path, 9, 512, 0o600).unwrap();
+        assert_eq!(jobs(), ["j0", "j1", "j2", "j3", "j4"]);
+        assert!(!runs.exists());
+        std::fs::write(&runs, &waiting).unwrap();
+        settle(&path, 9, 512, 0o600).unwrap();
+        assert_eq!(jobs().len(), 5, "folded again after a crash, each run once");
+        for i in 5..40 { learn(&path, &run(&format!("j{i}"), "node-a", f64::from(i)), 99, 512, 0o600).unwrap(); }
+        assert!(jobs().len() > 5 && std::fs::metadata(&runs).unwrap().len() < 100_000 / FOLD_SHARE, "the runs file is folded at its share");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

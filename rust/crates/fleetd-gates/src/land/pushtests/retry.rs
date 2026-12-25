@@ -1,5 +1,5 @@
 
-use super::super::lander::{common_gitdir, realpath, train_root};
+use super::super::shared::{common_gitdir, realpath, train_root};
 use super::super::traintickets::{self, TicketSettings};
 use super::{git, homes, job, repogate, select, Push, RungSettings, Said, Unit};
 use crate::gate_reuse::PINNED_GIT;
@@ -80,19 +80,6 @@ pub struct StoredVerdict {
     pub trunk_ref: String,
     pub entry: String,
     pub policy: String,
-}
-
-/// Write an authenticated v1 NOTARY receipt to the project's shared verdict store and carry its
-/// `(base, head)` commits into the project's store repo. Signed with `<fab_home>/_global/push-verdict.key`
-/// and the canonical `fleetd_infra::notary_receipt::sign_mac` format so
-/// `fleetd_infra::notary_receipt::read` (`fleet notary SHA`, `/landed`, `/signing`) verify the same file.
-pub fn keep_verdict(
-    root: &Path,
-    fleet_home: &Path,
-    fab_home: &Path,
-    v: &StoredVerdict,
-) -> Result<PathBuf, String> {
-    keep_verdict_with_parts(root, fleet_home, fab_home, v, None)
 }
 
 /// Write an authenticated v1 NOTARY receipt, optionally attaching a MAC-covered additive `"parts"`

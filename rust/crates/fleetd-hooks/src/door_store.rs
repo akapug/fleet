@@ -515,7 +515,8 @@ impl DoorStoreCache {
         }
     }
 
-    pub fn cached_scope(&self, scope: &Path) -> Option<Arc<ScopeSnapshot>> {
+    #[cfg(test)]
+    fn cached_scope(&self, scope: &Path) -> Option<Arc<ScopeSnapshot>> {
         if !self.watching(scope) {
             return None;
         }

@@ -7,6 +7,7 @@
 use crate::engine::JobEngine;
 use crate::event_ledger::{append_checked, AppendOptions};
 use crate::node_lifecycle::{MAINT_HOLD_PREFIX, POWER_HOLD_PREFIX};
+use crate::programs::Programs;
 use crate::store::{AttemptRecord, BookingState, JobRecord, JobState, NodeBooking, NodeHold, NodeRecord, NodeStatus, StoreSnapshot};
 use crate::FabError;
 use fleetd_infra::crypto::{hex_encode, random_bytes, sha256_hex};
@@ -30,11 +31,17 @@ pub const IDLE_WARNED_KEY: &str = "idle_warned";
 pub const YIELDED_KEY: &str = "yielded";
 /// Who made a booking (`extra`): the caller of `fab book ... set`, which differs from the holder under `--holder`.
 pub const BOOKED_BY_KEY: &str = "booked_by";
+/// `placement_health.runaway_min_s`'s shipped default: ten minutes, under which a submitter still watches the job itself.
+const DEFAULT_RUNAWAY_MIN_S: u64 = 600;
+/// A running job's notice that it is far past its family's time (`extra`): when, whom it told, its words and its delivery
+/// state, as `IDLE_WARNED_KEY`'s. A job that has one is never judged again.
+pub const SLOW_TOLD_KEY: &str = "slow_told";
 /// `booking.ci_backlog_yield_s`'s shipped default: a booking yields once fab work it could make room for has queued this long.
 pub const DEFAULT_CI_BACKLOG_YIELD_S: u64 = 300;
 /// `booking.ci_backlog_check_s`'s shipped default: how often the backlog is read between full sweeps.
 pub const DEFAULT_CI_BACKLOG_CHECK_S: u64 = 60;
 const CI_BACKLOG_SENSOR: &str = "ci_backlog_yield";
+const RUNAWAY_SENSOR: &str = "runaway";
 /// `booking.ci_backlog_new`'s values; `yield` is the shipped default.
 pub const CI_BACKLOG_NEW_YIELD: &str = "yield";
 pub const CI_BACKLOG_NEW_ASK: &str = "ask";
@@ -43,6 +50,9 @@ pub const CI_BACKLOG_NEW_ASK: &str = "ask";
 pub const CI_BACKLOG_ASK_KEY: &str = "ci_backlog_ask";
 const P90_QUANTILE: f64 = 0.9;
 
+/// A running job to its programs, the wall nine of ten of their finished runs kept within (ms), and how many those are.
+type UsualWalls = BTreeMap<String, Option<(String, u64, usize)>>;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PlacementHealthConfig {
@@ -50,6 +60,8 @@ pub struct PlacementHealthConfig {
     /// Under this load past fab's own jobs a held node's holder counts as doing nothing on it (hold_has_backing).
     pub idle_fast_max_load_pct: f64,
     pub threads_over_pct: f64, pub runaway_p90_mult: f64, pub runaway_min_samples: usize,
+    /// `placement_health.runaway_min_s`: a job is never called past its family's time before it ran this long.
+    pub runaway_min_s: u64,
     pub duplicate_enabled: bool, pub stuck_enabled: bool,
     pub hold_without_work_enabled: bool, pub hold_without_work_grace_s: u64, pub hold_without_work_warn_s: u64,
     /// `booking.ci_backlog_yield_*`: a live booking yields its cores and memory once fab work has queued past the window.
@@ -70,7 +82,7 @@ impl Default for PlacementHealthConfig {
         Self {
             enabled: true, interval_s: 3600, cure_enabled: true,
             idle_fast_max_load_pct: 10.0,
-            threads_over_pct: 100.0, runaway_p90_mult: 2.0, runaway_min_samples: 3,
+            threads_over_pct: 100.0, runaway_p90_mult: 2.0, runaway_min_samples: 3, runaway_min_s: DEFAULT_RUNAWAY_MIN_S,
             duplicate_enabled: true, stuck_enabled: true,
             hold_without_work_enabled: true, hold_without_work_grace_s: 300,
             hold_without_work_warn_s: DEFAULT_HOLD_WITHOUT_WORK_WARN_S,
@@ -105,6 +117,7 @@ pub fn apply_policy_entry(cfg: &mut PlacementHealthConfig, k: &str, v: &Value) -
         "placement_health.idle_fast_max_load_pct" => cfg.idle_fast_max_load_pct = parse_f64_bound(k, v, 0.0, 100.0)?,
         "placement_health.threads_over_pct" => cfg.threads_over_pct = parse_f64_bound(k, v, 0.0, 1_000.0)?,
         "placement_health.runaway_p90_mult" => cfg.runaway_p90_mult = parse_f64_bound(k, v, 0.0, 100.0)?,
+        "placement_health.runaway_min_s" => cfg.runaway_min_s = parse_u64_bound(k, v, 0, 86_400)?,
         "placement_health.runaway_min_samples" => cfg.runaway_min_samples = parse_u64_bound(k, v, 1, 1_000)? as usize,
         "placement_health.duplicate_enabled" => cfg.duplicate_enabled = parse_bool(k, v)?,
         "placement_health.stuck_enabled" => cfg.stuck_enabled = parse_bool(k, v)?,
@@ -136,16 +149,19 @@ pub fn live_key(k: &str) -> bool { k.starts_with("placement_health.") || k.start
 #[derive(Debug, Clone)]
 pub struct PlacementHealthState {
     last_scheduled_ms: u64, last_backlog_ms: u64, active_latches: BTreeSet<String>,
+    /// What the work of each long-running job usually takes (usual_walls).
+    usual: UsualWalls,
 }
 
-/// What one sweep reads: every check (the scheduled and the asked-for sweep), or only the CI backlog, which runs between
-/// full sweeps every `booking.ci_backlog_check_s` so a booking yields within minutes, not at the next hourly sweep.
+/// What one sweep reads: every check (the scheduled and the asked-for sweep), or only the CI backlog and the jobs past
+/// their time, which run between full sweeps every `booking.ci_backlog_check_s`: a booking yields and a submitter hears
+/// within minutes, not at the next hourly sweep.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SweepScope { Full, Backlog }
 
 impl PlacementHealthState {
     pub fn new(now_ms: u64) -> Self {
-        Self { last_scheduled_ms: now_ms, last_backlog_ms: now_ms, active_latches: BTreeSet::new() }
+        Self { last_scheduled_ms: now_ms, last_backlog_ms: now_ms, active_latches: BTreeSet::new(), usual: BTreeMap::new() }
     }
     pub(crate) fn is_due(&self, now_ms: u64, cfg: &PlacementHealthConfig) -> bool {
         cfg.enabled && cfg.interval_s > 0 && now_ms.saturating_sub(self.last_scheduled_ms) >= cfg.interval_s.saturating_mul(1000)
@@ -173,6 +189,7 @@ enum CureAction {
     ReleaseBooking { host: String, book_id: String },
     WarnBooking { host: String, book_id: String, warning: Value },
     YieldBooking { host: String, book_id: String, why: String, to: Vec<String> },
+    TellSubmitter { job_id: String, told: Value },
     MarkStuckUnknown { job_id: String, attempt_id: Option<String> },
 }
 
@@ -211,28 +228,10 @@ fn node_load_pct(node: &NodeRecord) -> Option<f64> {
         .or_else(|| node.measured_idle_pct.filter(|i| i.is_finite()).map(|i| (100.0 - i).clamp(0.0, 100.0)))
 }
 
-fn basename(word: &str) -> &str { word.rsplit('/').next().unwrap_or(word) }
-fn is_env_assign(w: &str) -> bool {
-    w.split_once('=').is_some_and(|(k, _)| !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
-}
-
-fn command_class(job: &JobRecord) -> String {
-    if let Some(cls) = job.extra.get("command_class").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
-        return cls.trim().to_owned();
-    }
-    let mut parts = job.command.iter().map(String::as_str).peekable();
-    if parts.peek().is_some_and(|w| basename(w) == "env") { parts.next(); }
-    while parts.peek().is_some_and(|w| is_env_assign(w)) { parts.next(); }
-    let Some(prog) = parts.next().map(basename) else { return "unknown".to_owned(); };
-    if matches!(prog, "cargo" | "git" | "go" | "fab" | "fleet" | "npm" | "pytest") {
-        if let Some(sub) = parts.find(|w| !w.starts_with('-')) { return format!("{prog}:{sub}"); }
-    } else if matches!(prog, "python" | "python3") {
-        let rest: Vec<&str> = parts.collect();
-        if let Some(module) = rest.iter().position(|w| *w == "-m").and_then(|pos| rest.get(pos + 1)) {
-            return format!("{prog}:{module}");
-        }
-    }
-    prog.to_owned()
+/// What a job is judged beside: its project and repo, and every program its line runs (crate::programs), not its shell.
+fn work_of(job: &JobRecord) -> Option<(&str, &str, String)> {
+    let line = Programs::of(&job.command).whole().or_else(|| crate::programs::family(&job.command))?;
+    Some((job.project.as_str(), job.repo.as_str(), line))
 }
 
 fn job_tree_key(job: &JobRecord) -> String {
@@ -314,38 +313,76 @@ fn check_threads_over(snap: &StoreSnapshot, cfg: &PlacementHealthConfig, out: &m
     }
 }
 
-/// Each command class's p90 wall over the jobs that succeeded, with how many it is of: (ms, samples).
-fn class_p90s(snap: &StoreSnapshot, cfg: &PlacementHealthConfig) -> BTreeMap<String, (u64, usize)> {
-    if cfg.runaway_p90_mult <= 0.0 { return BTreeMap::new(); }
-    let mut class_walls: BTreeMap<String, Vec<u64>> = BTreeMap::new();
-    for job in snap.jobs.values().filter(|j| j.state == JobState::Succeeded) {
-        let wall_ms = current_attempt(snap, job).and_then(|a| a.finished_ms.map(|f| f.saturating_sub(a.started_ms)))
-            .or_else(|| job.finished_ms.map(|f| f.saturating_sub(job.created_ms))).filter(|&w| w > 0);
-        if let Some(w) = wall_ms { class_walls.entry(command_class(job)).or_default().push(w); }
-    }
-    class_walls.into_iter().filter_map(|(cls, mut walls)| {
-        if walls.len() < cfg.runaway_min_samples { return None; }
-        walls.sort_unstable();
-        let idx = ((walls.len() as f64 * P90_QUANTILE).ceil() as usize).saturating_sub(1).min(walls.len() - 1);
-        Some((cls, (walls[idx].max(1), walls.len())))
-    }).collect()
+/// How long a job has run in its present attempt.
+fn elapsed_ms(snap: &StoreSnapshot, job: &JobRecord, now_ms: u64) -> u64 {
+    now_ms.saturating_sub(current_attempt(snap, job).map_or(job.created_ms, |a| a.started_ms))
 }
 
-fn check_runaway(snap: &StoreSnapshot, cfg: &PlacementHealthConfig, class_p90: &BTreeMap<String, (u64, usize)>, now_ms: u64, out: &mut Vec<Candidate>) {
-    if cfg.runaway_p90_mult <= 0.0 { return; }
-    for job in snap.jobs.values().filter(|j| j.state == JobState::Running) {
-        let cls = command_class(job);
-        let Some(&(p90_ms, samples)) = class_p90.get(&cls) else { continue; };
-        let elapsed_ms = now_ms.saturating_sub(current_attempt(snap, job).map_or(job.created_ms, |a| a.started_ms));
-        if elapsed_ms as f64 > p90_ms as f64 * cfg.runaway_p90_mult {
-            out.push(Candidate::new(
-                "runaway", job.job_id.clone(),
-                format!("job {} ({cls}) elapsed {}ms exceeds {:.1}x class p90 ({}ms over {} samples)", job.job_id, elapsed_ms, cfg.runaway_p90_mult, p90_ms, samples),
-                json!({ "job_id": job.job_id, "host": job.assigned_host, "command_class": cls, "elapsed_ms": elapsed_ms, "p90_ms": p90_ms, "samples": samples, "multiplier": cfg.runaway_p90_mult }),
-                CureAction::None,
-            ));
-        }
+/// What nine of ten finished runs of each long-running job's own work took, and of how many runs; None with fewer than
+/// `runaway_min_samples`. Read once a job, when it first passes `runaway_min_s`: `known` has those read. `live` is the
+/// sweep's copy, which holds no finished job; `all` is the store itself.
+fn usual_walls(live: &StoreSnapshot, all: &StoreSnapshot, cfg: &PlacementHealthConfig, known: &UsualWalls, now_ms: u64) -> UsualWalls {
+    if cfg.runaway_p90_mult <= 0.0 { return BTreeMap::new(); }
+    let long: Vec<&JobRecord> = live.jobs.values()
+        .filter(|j| j.state == JobState::Running && !j.extra.contains_key(SLOW_TOLD_KEY) && elapsed_ms(live, j, now_ms) >= cfg.runaway_min_s.saturating_mul(1000)).collect();
+    let unread: Vec<_> = long.iter().filter(|j| !known.contains_key(&j.job_id)).filter_map(|j| Some((j.job_id.clone(), work_of(j)?))).collect();
+    let mut out: UsualWalls = long.iter().filter_map(|j| Some((j.job_id.clone(), known.get(&j.job_id)?.clone()))).collect();
+    if unread.is_empty() { return out; }
+    let mut walls: BTreeMap<_, Vec<u64>> = unread.iter().map(|(_, work)| (work.clone(), Vec::new())).collect();
+    let repos: BTreeSet<(&str, &str)> = unread.iter().map(|(_, (project, repo, _))| (*project, *repo)).collect();
+    for job in all.jobs.values().filter(|j| j.state == JobState::Succeeded && repos.contains(&(j.project.as_str(), j.repo.as_str()))) {
+        let wall_ms = current_attempt(all, job).and_then(|a| a.finished_ms.map(|f| f.saturating_sub(a.started_ms)))
+            .or_else(|| job.finished_ms.map(|f| f.saturating_sub(job.created_ms))).filter(|&w| w > 0);
+        if let Some((runs, w)) = work_of(job).and_then(|work| walls.get_mut(&work)).zip(wall_ms) { runs.push(w); }
     }
+    walls.values_mut().for_each(|runs| runs.sort_unstable());
+    out.extend(unread.into_iter().map(|(id, work)| {
+        let runs = &walls[&work];
+        let idx = ((runs.len() as f64 * P90_QUANTILE).ceil() as usize).saturating_sub(1);
+        let usual = runs.get(idx).filter(|_| runs.len() >= cfg.runaway_min_samples).map(|p90| (work.2.clone(), (*p90).max(1), runs.len()));
+        (id, usual)
+    }));
+    out
+}
+
+/// A running job past `runaway_p90_mult` times what nine of ten finished runs of its own work took. Judged by that alone:
+/// work that waits by nature (on another machine, a card, a clock) took as long before. Told to its submitter once, with
+/// what fab knows of it, and never stopped.
+fn check_runaway(snap: &StoreSnapshot, cfg: &PlacementHealthConfig, engine: &JobEngine, usual: &UsualWalls, now_ms: u64, out: &mut Vec<Candidate>) {
+    for (job, (family, p90_ms, runs)) in usual.iter().filter_map(|(id, usual)| Some((snap.jobs.get(id)?, usual.as_ref()?))) {
+        let elapsed_ms = elapsed_ms(snap, job, now_ms);
+        if elapsed_ms as f64 <= *p90_ms as f64 * cfg.runaway_p90_mult { continue; }
+        let to: Vec<&str> = job.extra.get("serves").and_then(|s| s.get("seat")).and_then(Value::as_str).filter(|s| crate::route_read::is_fabd_atom(s)).into_iter().collect();
+        let told = json!({ "at": now_ms / 1000, "to": to, "text": slow_words(engine, job, family, (elapsed_ms, *p90_ms, *runs)),
+            "notice": if to.is_empty() { "no seat named" } else { "pending" } });
+        out.push(Candidate::new(
+            RUNAWAY_SENSOR, job.job_id.clone(),
+            format!("job {} ({family}) elapsed {elapsed_ms}ms exceeds {:.1}x its family's p90 ({p90_ms}ms over {runs} runs)", job.job_id, cfg.runaway_p90_mult),
+            json!({ "job_id": job.job_id, "host": job.assigned_host, "family": family, "elapsed_ms": elapsed_ms, "p90_ms": p90_ms, "samples": runs, "multiplier": cfg.runaway_p90_mult }),
+            CureAction::TellSubmitter { job_id: job.job_id.clone(), told },
+        ));
+    }
+}
+
+/// What a submitter is told of a job past its time: facts fab read, and no cause it did not.
+fn slow_words(engine: &JobEngine, job: &JobRecord, family: &str, (elapsed_ms, p90_ms, runs): (u64, u64, usize)) -> String {
+    let span = |ms: u64| if ms < 600_000 { format!("{} s", ms.div_ceil(1000)) } else { format!("{} min", ms / 60_000) };
+    let used = match engine.busy_of(&job.job_id) {
+        Some(cores) if cores >= 0.9 * f64::from(job.allocated_cores) => format!("uses {cores:.2} of its {} cores, all it holds", job.allocated_cores),
+        Some(cores) => format!("uses {cores:.2} of its {} cores", job.allocated_cores),
+        None => format!("holds {} cores, its use not read", job.allocated_cores),
+    };
+    let log = crate::job_log::source(engine.config_ref(), job).1.filter(|p| p.exists()).map(|p| crate::engine::read_log_tail(&p.to_string_lossy(), 8192));
+    let last = log.as_ref().and_then(|raw| String::from_utf8_lossy(raw).lines().rev().map(str::trim).find(|l| !l.is_empty()).map(|l| l.chars().take(200).collect::<String>()));
+    let to_file = crate::programs::output_file(&job.command);
+    let log = match (log.is_some(), last, to_file) {
+        (_, Some(line), file) => format!("The last line of its log: {line:?}{}", file.map_or(String::new(), |f| format!(" (its script also sends output to a file, {f})"))),
+        (true, None, Some(file)) => format!("Its log is empty: your script sends its output to a file ({file}), where fab cannot show it"),
+        (true, None, None) => "Its log is empty".to_owned(),
+        (false, _, _) => "Its log is not read here".to_owned(),
+    };
+    format!("fab job {} ({family}) has run {} on {}, where 9 of 10 of its {runs} finished runs took at most {}. It {used} (asked {} to {}). {log}. fab does not stop it: `fab job top {}` shows what its processes do now.",
+        job.job_id, span(elapsed_ms), job.assigned_host.as_deref().unwrap_or("its node"), span(p90_ms), job.min_cores, job.max_cores, job.job_id)
 }
 
 type DupGroupKey = (String, String, String, Vec<String>);
@@ -548,6 +585,15 @@ fn execute_cure(engine: &JobEngine, action: &CureAction, now_ms: u64, details: &
             engine.ring_dispatch();
             (true, Some("yielded_booking".to_owned()))
         }
+        CureAction::TellSubmitter { job_id, told } => {
+            // The notice rides the job: engine::booking_notice delivers it, never under this sweep's store lock.
+            let told = commit_store_cure(engine, |s| {
+                let Some(job) = s.jobs.get_mut(job_id).filter(|j| j.state == JobState::Running && !j.extra.contains_key(SLOW_TOLD_KEY)) else { return false; };
+                job.extra.insert(SLOW_TOLD_KEY.to_owned(), told.clone());
+                true
+            });
+            (false, told.then(|| "told_submitter".to_owned()))
+        }
         CureAction::ReleaseGameHold(host) => {
             if commit_store_cure(engine, |s| s.node_holds.get(host).is_some_and(is_game_mode_hold) && crate::node_drain::end(s, host, is_game_mode_hold, now_ms).is_some()) {
                 engine.ring_dispatch();
@@ -589,14 +635,17 @@ fn emit_finding_rows(data_dir: &Path, f: &PlacementHealthFinding, now_ms: u64) -
 pub(crate) fn run_sweep(engine: &JobEngine, now_ms: u64) -> Result<PlacementHealthReport, FabError> { run_scoped(engine, now_ms, SweepScope::Full) }
 
 fn run_scoped(engine: &JobEngine, now_ms: u64, scope: SweepScope) -> Result<PlacementHealthReport, FabError> {
-    let (snap, cfg, in_flight, p90s) = {
+    let mut known = lock_or(engine.placement_health_state(), "placement_health")?.usual.clone();
+    // Work with too few finished runs may have enough by now: read again at each full sweep, not at those between.
+    if scope == SweepScope::Full { known.retain(|_, usual| usual.is_some()); }
+    let (snap, cfg, in_flight, usual) = {
         let guard = lock_or(engine.store_ref(), "store")?;
         let snap = guard.snapshot().live_work();
         let cfg = effective_config(&engine.config_ref().placement_health, &snap.settings);
         // The one check that reads finished jobs takes its walls from them here; the sweep's copy holds the live work only.
-        let p90s = if cfg.enabled && scope == SweepScope::Full { class_p90s(guard.snapshot(), &cfg) } else { BTreeMap::new() };
+        let usual = if cfg.enabled { usual_walls(&snap, guard.snapshot(), &cfg, &known, now_ms) } else { BTreeMap::new() };
         let in_flight = engine.attempts_in_flight().lock().map(|s| s.clone()).unwrap_or_default();
-        (snap, cfg, in_flight, p90s)
+        (snap, cfg, in_flight, usual)
     };
     if !cfg.enabled {
         return Ok(PlacementHealthReport { enabled: false, checked_at_ms: now_ms, findings: Vec::new(), active_latches: Vec::new(), events_emitted: 0, owner_rows_emitted: 0, cures_applied: 0 });
@@ -606,16 +655,17 @@ fn run_scoped(engine: &JobEngine, now_ms: u64, scope: SweepScope) -> Result<Plac
         let mut st = lock_or(engine.placement_health_state(), "placement_health")?;
         if scope == SweepScope::Full {
             check_threads_over(&snap, &cfg, &mut candidates);
-            check_runaway(&snap, &cfg, &p90s, now_ms, &mut candidates);
             check_duplicate(&snap, &cfg, &mut candidates);
             check_stuck(&snap, &cfg, engine, &in_flight, &mut candidates);
             check_hold_without_work(&snap, &cfg, now_ms, &mut candidates, &mut rearm);
         }
         check_ci_backlog(&snap, &cfg, engine, now_ms, &mut candidates);
+        check_runaway(&snap, &cfg, engine, &usual, now_ms, &mut candidates);
+        st.usual = usual;
         let current_causes: BTreeSet<String> = candidates.iter().map(|c| c.cause.clone()).collect();
-        // A backlog-only sweep judges only its own latches; the others wait for the next full sweep.
-        let backlog_prefix = format!("placement_health:{CI_BACKLOG_SENSOR}:");
-        st.active_latches.retain(|c| current_causes.contains(c) || (scope == SweepScope::Backlog && !c.starts_with(&backlog_prefix)));
+        // A sweep between full ones judges the backlog and the jobs past their time; other latches wait for the next full one.
+        let judged = [CI_BACKLOG_SENSOR, RUNAWAY_SENSOR].map(|s| format!("placement_health:{s}:"));
+        st.active_latches.retain(|c| current_causes.contains(c) || (scope == SweepScope::Backlog && !judged.iter().any(|p| c.starts_with(p))));
         let fresh: Vec<Candidate> = candidates.into_iter().filter(|c| st.active_latches.insert(c.cause.clone())).collect();
         (fresh, st.active_latches.iter().cloned().collect::<Vec<_>>())
     };

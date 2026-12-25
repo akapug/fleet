@@ -31,6 +31,7 @@ mod capacity_page;
 mod owner_forms;
 mod press;
 mod seat_refusal;
+mod veto;
 mod work_page;
 pub(crate) mod estate_readers;
 pub(crate) mod ops_readings;
@@ -40,6 +41,7 @@ pub mod health;
 pub mod health_page;
 pub(crate) mod home_work;
 pub(crate) mod map_page;
+pub(crate) mod home_path;
 pub mod http;
 pub mod listen;
 pub mod land_share;
@@ -76,7 +78,6 @@ pub(crate) mod signed;
 pub mod push;
 pub mod tls;
 pub(crate) mod voice_front;
-pub(crate) mod console_board_g9;
 
 pub use engine_lands::seat_lands;
 pub use backing::{
@@ -136,6 +137,16 @@ pub type BoardReader = std::sync::Arc<dyn Fn(&str) -> Result<serde_json::Value, 
 /// The verbs this duty answers.
 pub const VERBS: [&str; 3] = ["q goal", "q board", "q dead-parts"];
 
+/// Whether the settings read and name no checkout for `release.follow.repo`.
+fn no_checkout_named(global: &std::path::Path) -> bool {
+    let text = match fleetd_infra::fs::read_no_follow(&global.join("settings.json"), 1 << 20, false) {
+        Ok((bytes, _)) => bytes,
+        Err(_) => return matches!(std::fs::symlink_metadata(global.join("settings.json")), Err(e) if e.kind() == std::io::ErrorKind::NotFound),
+    };
+    serde_json::from_slice::<serde_json::Value>(&text)
+        .is_ok_and(|doc| doc.is_object() && doc.get("release.follow.repo").is_none_or(|v| v == ""))
+}
+
 impl ConsoleDuty {
     pub fn new(global: &std::path::Path, state_root: &std::path::Path, chat_dir: &std::path::Path) -> Self {
         Self {
@@ -176,6 +187,11 @@ impl ConsoleDuty {
         let path = self.decisions.global_dir().join("dead-parts.json");
         let bytes = match fleetd_infra::fs::read_no_follow(&path, 1 << 20, false) {
             Ok((b, _)) => b,
+            // Only a check behind main of a named checkout writes it: with none named and no file, there is no count to
+            // be had yet. With one named, or settings that do not read, the absence is told.
+            Err(_) if matches!(std::fs::symlink_metadata(&path), Err(gone) if gone.kind() == std::io::ErrorKind::NotFound) && no_checkout_named(self.decisions.global_dir()) => {
+                return fleetd_infra::duty::CliAnswer::out(0, vec![serde_json::json!({"none": "no checkout is named, so no check has counted unused code"}).to_string()]);
+            }
             Err(e) => return fleetd_infra::duty::CliAnswer::refuse(1, format!("fleet q dead-parts: {} did not read ({e}), so no count was measured", path.display())),
         };
         let doc: serde_json::Value = match serde_json::from_slice(&bytes) {
@@ -270,4 +286,29 @@ impl fleetd_infra::duty::Duty for ConsoleDuty {
 /// The classifier of a duty whose verbs only read: no call writes.
 fn read_only(_request: &serde_json::Map<String, serde_json::Value>) -> bool {
     false
+}
+
+#[cfg(test)]
+mod dead_parts_none_tests {
+    use super::*;
+
+    /// danger: false-green: a missing count is "none yet" only where no checkout is named; a count that is gone with one
+    /// named, or a file that does not read, still refuses.
+    #[test]
+    fn a_missing_count_is_none_only_with_no_checkout_named() {
+        let dir = std::env::temp_dir().join(format!("fleetd-deadparts-none-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let duty = ConsoleDuty::new(&dir, &dir, &dir);
+        let rc = || duty.dead_parts_answer(&["--json"]);
+        assert_eq!(rc().rc, 0, "nothing set");
+        std::fs::write(dir.join("settings.json"), r#"{"release.follow.repo":"/srv/x"}"#).unwrap();
+        assert_eq!(rc().rc, 1, "a checkout is named");
+        std::fs::write(dir.join("settings.json"), "{").unwrap();
+        assert_eq!(rc().rc, 1, "settings do not read");
+        std::fs::remove_file(dir.join("settings.json")).unwrap();
+        std::fs::write(dir.join("dead-parts.json"), "{").unwrap();
+        assert_eq!(rc().rc, 1, "a torn count");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

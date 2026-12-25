@@ -37,7 +37,7 @@ fn settings_file_cache() -> &'static Mutex<Vec<CachedSettingsDoc>> {
     file_cache(&SETTINGS_FILE_CACHE, ["housekeeping.settings.file_cache", "fleetd-housekeeping/src/settings.rs:SETTINGS_FILE_CACHE", "stat-keyed settings.json cache for housekeeping Settings::load"], SETTINGS_FILE_CACHE_CAP)
 }
 
-const CATALOGS: [&str; 10] = [
+const CATALOGS: [&str; 11] = [
     include_str!("settings/gc.json"),
     include_str!("settings/incidents.json"),
     include_str!("settings/vitals.json"),
@@ -48,6 +48,7 @@ const CATALOGS: [&str; 10] = [
     include_str!("settings/seat-archive.json"),
     include_str!("settings/disk-fill.json"),
     include_str!("settings/ledger-verify.json"),
+    include_str!("settings/devin-stores.json"),
 ];
 
 fn catalog() -> &'static Map<String, Value> {

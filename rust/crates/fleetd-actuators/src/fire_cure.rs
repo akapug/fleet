@@ -105,7 +105,8 @@ const PROOF_S: u64 = 140;
 /// The least a request is sent for.
 const LOOK_S: u64 = 30;
 const LAST_S: u64 = 90;
-/// The last ask.
+/// The last ask. The looks a cure has.
+const LOOKS: usize = 2;
 const NO_LOOK: &str = "\n\nNo look is left. From what you saw, answer now with the diff, or with NO: and the cause you found, naming the file and line.";
 /// How long a proof may run: past its answer's time nobody waits for it.
 const REDS_WALL_MIN: u64 = ANSWER_S / 60;
@@ -577,6 +578,10 @@ pub struct Context {
     pub files: Vec<String>,
     /// Every file the lane changed.
     pub changed: Vec<String>,
+    /// The same, the likeliest cause of the red first.
+    pub near: Vec<String>,
+    /// The places the reds name, as looks.
+    pub places: Vec<String>,
     pub log_read: bool,
 }
 
@@ -595,11 +600,23 @@ Never weaken, skip or delete a test or an assertion, never add a lint allowance,
 allow-list or its baseline to silence it. Leave Cargo.lock out of a diff that changes a Cargo.toml: cargo writes it. A Fab job reruns the reds on the tip plus your patch, \
 and only a green run is offered.";
 
+/// The form of an answer that asks for a look: the last ask does not offer it.
+const LOOK_FORM: &str = "2) A look at the repository at the tip: one line need_files: [\"path\", \"path:120-260\", \"grep:words@folder\"] with at most \
+four looks (a file, a range of its lines, or the lines git grep finds for a basic regular expression), and you are asked again with what they show. \
+Look as often as the cure needs: never answer NO because something was not shown, look at it. ";
+
+/// The system words of an ask.
+fn system(last: bool) -> String {
+    if last { SYSTEM.replace(LOOK_FORM, "").replace("one of three forms", "one of two forms").replace("3) A line", "2) A line") } else { SYSTEM.to_owned() }
+}
+
 /// Build the request's prompt for one red (2 to 5 thousand tokens): the red, the failing job's failure lines, the
 /// lane's diff nearest the red first, the files the red names around the named lines, and the red test's source.
 pub fn build_context(red: &LandRed, repo: &Path, log: Option<&str>) -> Context {
     let mut ctx = Context::default();
-    let base = if red.base.is_empty() { "origin/main" } else { red.base.as_str() };
+    // Where the change that brought the red is known, main before it: its last green can be unknown, or many changes back.
+    let before = Some(&red.guilty).filter(|g| !g.is_empty()).and_then(|g| git(repo, &["rev-parse", "--verify", &format!("{g}^1")], &[]).ok());
+    let base = before.as_deref().map(str::trim).unwrap_or(if red.base.is_empty() { "origin/main" } else { &red.base });
     let mb = git(repo, &["merge-base", base, &red.tip], &[]).map(|s| s.trim().to_owned()).unwrap_or_default();
     ctx.merge_base = mb.clone();
     let changed: Vec<String> = if mb.is_empty() {
@@ -617,6 +634,7 @@ pub fn build_context(red: &LandRed, repo: &Path, log: Option<&str>) -> Context {
     let named = named_paths(&ids, &said.join("\n"), &changed, &at_tip);
     ctx.files = named.iter().map(|(p, _)| p.clone()).collect();
     ctx.changed = changed.clone();
+    ctx.places = named.iter().take(WINDOWS).map(|(p, line)| line.map_or_else(|| p.clone(), |l| format!("{p}:{l}"))).collect();
     ctx.log_read = log.is_some();
     let unknown = |s: &str| if s.is_empty() { "unknown".to_owned() } else { s.to_owned() };
 
@@ -686,6 +704,7 @@ pub fn build_context(red: &LandRed, repo: &Path, log: Option<&str>) -> Context {
         let near = ctx.files.first().and_then(|f| f.strip_prefix("rust/crates/")).and_then(|r| r.split('/').next());
         let manifest = near.and_then(|c| git(repo, &["show", &format!("{}:rust/crates/{c}/Cargo.toml", red.tip)], &[]).ok());
         let files = nearest(&changed, &ctx.files, &manifest.unwrap_or_default());
+        ctx.near = files.clone();
         let room = CONTEXT_CHARS.saturating_sub(SYSTEM.len() + p.len() + tests.len() + windows.len()).max(DIFF_CHARS);
         p.push_str(&format!("The lane's diff, nearest the red first:\n{}\n", lane_diff(repo, &mb, &red.tip, &files, room)));
     }
@@ -723,7 +742,10 @@ fn need_files(text: &str) -> Vec<String> {
         let body = rest.split(FENCE).next().unwrap_or_default();
         return body.lines().flat_map(|l| l.split(", ")).map(|l| l.trim().trim_matches(['"', ',', '`'])).filter(|l| !l.is_empty()).map(str::to_owned).collect();
     }
-    let Some(list) = text.split_once("need_files").map(|(_, rest)| rest.trim_start_matches(':').trim_start()).filter(|r| r.starts_with('[')) else { return Vec::new() };
+    let Some(list) = text.split_once("need_files").map(|(_, rest)| rest.trim_start_matches(':').trim_start()).filter(|r| r.starts_with('[')) else {
+        let words = text.lines().find_map(|l| l.trim_start().strip_prefix("need_files:")).unwrap_or_default();
+        return words.split_whitespace().map(|w| w.trim_matches(['"', ',', '`', '(', ')', ';', '.'])).filter(|w| w.contains('/') && w.contains('.')).map(str::to_owned).collect();
+    };
     let read = |list: &str| serde_json::Deserializer::from_str(list).into_iter::<Vec<String>>().next()?.ok();
     // fail-open-allow: a list that does not read asks for nothing, so the no stands as it was said.
     read(list).or_else(|| read(&list.replace('\\', "\\\\").replace("\\\\\"", "\\\""))).unwrap_or_default()
@@ -917,7 +939,9 @@ pub fn weakens_a_test(patch: &str) -> Option<String> {
         }
         if let Some(removed) = line.strip_prefix('-').filter(|_| !kept.contains(&at)) {
             let compact: String = removed.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-            if let Some(w) = ASSERTION_WORDS.iter().find(|w| removed.contains(*w)).or_else(|| ASSERTION_ATTRS.iter().find(|w| compact.contains(*w))) {
+            // A Go program's own error carries the letters of a test's: "fmt.Errorf(".
+            let words = removed.replace("fmt.Errorf(", "");
+            if let Some(w) = ASSERTION_WORDS.iter().find(|w| words.contains(*w)).or_else(|| ASSERTION_ATTRS.iter().find(|w| compact.contains(*w))) {
                 return Some(format!("the patch removes a line carrying {w:?} in {path}: {}", removed.trim()));
             }
         }
@@ -988,7 +1012,7 @@ pub fn read_first(patch: &str, at_tip: &dyn Fn(&str) -> Option<String>) -> Optio
 /// What a told patch says of its reading: the family that wrote it never is the one that reads it.
 pub(crate) fn reading(first: Option<&str>) -> String {
     match first {
-        Some(why) => format!("\nREAD FIRST: before this lands, a seat of another family than Qwen reads it, because {why}."),
+        Some(why) => format!("\nREAD FIRST: land it with `fleet land enter --read-first`, so a seat of another family than Qwen reads it before it lands, because {why}."),
         None => "\nIt changes the program only: land it first; a seat of another family than Qwen reads it within the hour.".to_owned(),
     }
 }
@@ -1177,8 +1201,8 @@ fn admit(home: &FireHome, id: &str, cfg: &FireConfig, arm: &str, prompt: &str, l
 const EFFORTS: [&str; 2] = ["low", "none"];
 
 /// The step: the request on the bridge's stdin, its JSON answer read back.
-fn step(bridge: &Path, url: &str, arm: &str, prompt: &str, (most, within): (u64, u64), effort: &str, id: &str) -> Result<Value, String> {
-    let request = json!({"url": url, "model": arm, "system": SYSTEM, "prompt": prompt, "max_tokens": most, "effort": effort, "timeout_s": within.min(240)});
+fn step(bridge: &Path, url: &str, arm: &str, (system, prompt): (&str, &str), (most, within): (u64, u64), effort: &str, id: &str) -> Result<Value, String> {
+    let request = json!({"url": url, "model": arm, "system": system, "prompt": prompt, "max_tokens": most, "effort": effort, "timeout_s": within.min(240)});
     let mut env = BTreeMap::new();
     env.insert(crate::fire_store::TRAJ_ENV.to_string(), id.to_string());
     let StepAnswer { answer, failure } = crate::fire::run_step(bridge, &request.to_string(), &env);
@@ -1190,8 +1214,17 @@ fn step(bridge: &Path, url: &str, arm: &str, prompt: &str, (most, within): (u64,
         .map_err(|_| format!("no answer: {} wrote no JSON line ({})", bridge.display(), answer.chars().take(200).collect::<String>()))
 }
 
-/// About five thousand tokens, what one round of looks may add to the request.
-const LOOK_CHARS: usize = 16_000;
+/// About twelve thousand tokens, what one round of looks may add to the request. At 16,000 a range of 170 lines came back as 85,
+/// and the next look asked for the other half.
+const LOOK_CHARS: usize = 40_000;
+
+/// What git grep finds for a look's words at the tip. "a|b" means either one to who writes it, and a basic expression finds nothing for it.
+fn grep_at(repo: &Path, tip: &str, words: &str, folder: &str) -> String {
+    let find = |kind: &str, words: &str| git(repo, &["grep", "-n", "-I", kind, "-e", words, tip, "--", folder], &[]).unwrap_or_default();
+    let either = words.replace("\\|", "").contains('|');
+    let found = if either { find("-E", words) } else { find("-G", words) };
+    if either && found.is_empty() { find("-G", &words.replace('|', "\\|")) } else { found }
+}
 
 /// The lines `from..=to` of a file, numbered, whole lines while they fit in `most`, with where they stand in the file.
 fn lines_of(text: &str, from: usize, to: usize, most: usize) -> String {
@@ -1220,7 +1253,7 @@ fn looks(repo: &Path, tip: &str, ctx: &Context, asked: &[&String]) -> String {
         if let Some(rest) = ask.strip_prefix("grep:") {
             let (words, folder) = rest.rsplit_once('@').filter(|(w, f)| !w.is_empty() && f.chars().all(is_path_char)).unwrap_or((rest, "."));
             let folder = if folder.is_empty() { "." } else { folder };
-            let found = git(repo, &["grep", "-n", "-I", "-e", words, tip, "--", folder], &[]).unwrap_or_default();
+            let found = grep_at(repo, tip, words, folder);
             let found: String = found.lines().filter_map(|l| l.split_once(':')).map(|(_, l)| l.chars().take(240).collect::<String>() + "\n").collect();
             let found = if found.is_empty() { "nothing\n".to_owned() } else { cap(&found, share) };
             out.push_str(&format!("--- {ask} ---\n{found}\n"));
@@ -1248,9 +1281,9 @@ fn looks(repo: &Path, tip: &str, ctx: &Context, asked: &[&String]) -> String {
         let Ok(text) = git(repo, &["show", &format!("{tip}:{path}")], &[]) else { continue };
         let mut ends = at.unwrap_or_default().split('-').filter_map(|n| n.trim().parse::<usize>().ok());
         let shown = match (ends.next(), ends.next()) {
+            _ if text.len() + 8 * text.lines().count() <= share => lines_of(&text, 1, usize::MAX, share),
             (Some(from), Some(to)) => lines_of(&text, from, to, share),
             (Some(line), None) => window_in(&text, Some(line), 200, share),
-            _ if text.len() + 8 * text.lines().count() <= share => lines_of(&text, 1, usize::MAX, share),
             // A file too long to show whole: around the lane's first change in it, else its top.
             _ => {
                 let diff = git(repo, &["diff", "-U0", &ctx.merge_base, tip, "--", &path], &[]).unwrap_or_default();
@@ -1435,6 +1468,8 @@ pub fn cure(red: &LandRed, id: &str, env: &CureEnv<'_>) -> Verdict {
     let mut effort = 0;
     let mut refused = false;
     let mut last = false;
+    let mut looked = 0;
+    let mut given = false;
     if let Some((asked, at)) = kept("held.txt").zip(resume) {
         prompt = asked;
         (round, effort) = (at["round"].as_u64().unwrap_or(1) as usize, at["effort"].as_u64().unwrap_or(0) as usize);
@@ -1461,7 +1496,7 @@ pub fn cure(red: &LandRed, id: &str, env: &CureEnv<'_>) -> Verdict {
             let why = first.unwrap_or_else(|| "a restart cut it".into());
             return Verdict::No(format!("no patch in the time this cure has. Its last word: {why}"));
         }
-        let answered = match step(&bridge, &env.url, &env.arm, &prompt, (most, within.max(10)), EFFORTS[effort_now], id) {
+        let answered = match step(&bridge, &env.url, &env.arm, (&system(last), &prompt), (most, within.max(10)), EFFORTS[effort_now], id) {
             Ok(a) => a,
             Err(why) => {
                 note(home, id, "step", json!({"failure": why}));
@@ -1520,7 +1555,10 @@ pub fn cure(red: &LandRed, id: &str, env: &CureEnv<'_>) -> Verdict {
             }
             Answer::No(why, need) => {
                 let fresh: Vec<&String> = need.iter().filter(|n| !seen.contains(n)).take(4).collect();
-                if last || fresh.is_empty() || left(PROOF_S) < LAST_S + LOOK_S {
+                // The files the last ask still names are given, once, while there is time to read them.
+                let give = last && !given && !fresh.is_empty() && left(PROOF_S) >= LAST_S + LOOK_S;
+                given |= give;
+                if !give && (last || fresh.is_empty() || left(PROOF_S) < LAST_S + LOOK_S) {
                     // Asking for a look is no answer to an author: with no look left it says what it has, once.
                     if need.is_empty() || last || left(PROOF_S) < LOOK_S {
                         return Verdict::No(format!("the model says no: {why}"));
@@ -1532,7 +1570,19 @@ pub fn cure(red: &LandRed, id: &str, env: &CureEnv<'_>) -> Verdict {
                     continue;
                 }
                 let shown = looks(&repo, &red.tip, &ctx, &fresh);
-                prompt.push_str(&format!("\n\nYou asked to look at {}. At the tip:\n{shown}Answer with the diff, another need_files: line, or NO: and the reason.", fresh.iter().map(|f| f.as_str()).collect::<Vec<_>>().join(", ")));
+                looked += 1;
+                last |= looked >= LOOKS;
+                prompt.push_str(&format!("\n\nYou asked to look at {}. At the tip:\n{shown}", fresh.iter().map(|f| f.as_str()).collect::<Vec<_>>().join(", ")));
+                if give {
+                    prompt.push_str(NO_LOOK);
+                } else if last {
+                    // What nearly every cure needs, asked for or not: where the red is, and what the change did.
+                    let own = looks(&repo, &red.tip, &ctx, &ctx.places.iter().collect::<Vec<_>>());
+                    let did = lane_diff(&repo, &ctx.merge_base, &red.tip, &ctx.near, LOOK_CHARS);
+                    prompt.push_str(&format!("The places the reds name:\n{own}The change, nearest the red first:\n{did}{NO_LOOK}"));
+                } else {
+                    prompt.push_str("Answer with the diff, another need_files: line, or NO: and the reason.");
+                }
                 round += 1;
                 let _ = crate::atomic_write(&files.join(format!("context-{round}.txt")), prompt.as_bytes(), true);
                 note(home, id, "look", json!({"asked": fresh, "chars": prompt.len() + SYSTEM.len()}));

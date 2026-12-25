@@ -145,6 +145,13 @@ impl LookSettings {
                 .as_f64()
                 .expect("checked as a count"),
                 call_cores_pct: num("stack.hub.call_cores_pct")?,
+                children_cpu_window_s: num("stack.hub.children_cpu_window_s")?,
+                children_cpu_bars: words("stack.hub.children_cpu_bars")?
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|w| w.split_once('='))
+                    .filter_map(|(pat, v)| v.trim().parse::<f64>().ok().map(|n| (pat.trim().to_owned(), n)))
+                    .collect(),
             },
             pane_slices: words("box_weight.pane_slices")?.unwrap_or_default(),
             weight: get("box_weight.weight")?.as_u64().unwrap_or_default(),
@@ -328,8 +335,36 @@ fn kb(proc: &Path, pid: u32, leaf: &str, key: &str) -> Option<u64> {
 }
 
 fn start_ticks_of(proc: &Path, pid: u32) -> Option<u64> {
+    stat_fields_of(proc, pid).map(|f| f.0)
+}
+
+/// `(start ticks, utime+stime ticks)` of one process from the ONE `/proc/<pid>/stat` read: field 22 beside fields 14 and 15.
+fn stat_fields_of(proc: &Path, pid: u32) -> Option<(u64, Option<u64>)> {
     let raw = text(&proc.join(pid.to_string()).join("stat"))?;
-    raw.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()
+    let fields = raw.rsplit_once(')')?.1.split_whitespace().collect::<Vec<_>>();
+    let tick = |nth: usize| fields.get(nth).and_then(|v| v.parse::<u64>().ok());
+    let start = tick(19)?;
+    let cpu = match (tick(11), tick(12)) {
+        (Some(u), Some(s)) => Some(u.saturating_add(s)),
+        _ => None,
+    };
+    Some((start, cpu))
+}
+
+/// The script one process runs: argv[1] of `/proc/<pid>/cmdline` when the process is given a path, else its own program.
+fn script_of(proc: &Path, pid: u32) -> String {
+    let raw = text(&proc.join(pid.to_string()).join("cmdline")).unwrap_or_default();
+    let argv: Vec<&str> = raw.split('\0').filter(|a| !a.is_empty()).collect();
+    let base = |p: &str| {
+        std::path::Path::new(p)
+            .file_name()
+            .map_or_else(|| p.to_owned(), |n| n.to_string_lossy().into_owned())
+    };
+    argv.get(1)
+        .filter(|p| p.starts_with('/'))
+        .map(|p| base(p))
+        .or_else(|| argv.first().map(|p| base(p)))
+        .unwrap_or_else(|| format!("pid-{pid}"))
 }
 
 pub(crate) fn sample_uptime(proc: &Path) -> Option<f64> {
@@ -382,6 +417,7 @@ pub fn sample_residents(
                     wchar: None,
                     procs: Some(BTreeMap::new()),
                     proc_io: Some(BTreeMap::new()),
+                    proc_cpu: Some(BTreeMap::new()),
                 },
             );
             continue;
@@ -392,6 +428,7 @@ pub fn sample_residents(
         let identity = identities(proc, &ps);
         let mut procs = BTreeMap::new();
         let mut proc_io = BTreeMap::new();
+        let mut proc_cpu = BTreeMap::new();
         let mut rchar = Vec::with_capacity(ps.len());
         let mut wchar = Vec::with_capacity(ps.len());
         let mut rss = Vec::with_capacity(ps.len());
@@ -413,9 +450,14 @@ pub fn sample_residents(
             rss.push(vmrss);
             smaps.push(smaps_rss);
             if let Some(start) = before {
-                if start_ticks_of(proc, p) == Some(start) {
+                let seen = stat_fields_of(proc, p);
+                if seen.map(|f| f.0) == Some(start) {
                     procs.insert((p, start), (vmrss, smaps_rss));
                     proc_io.insert((p, start), (rc, wc));
+                    // The process that takes this look is the front itself, never one of its own children.
+                    if p != std::process::id() {
+                        proc_cpu.insert((p, start), (script_of(proc, p), seen.and_then(|f| f.1)));
+                    }
                 }
             }
         }
@@ -430,6 +472,7 @@ pub fn sample_residents(
                 wchar: sum(&wchar, stable),
                 procs: Some(procs),
                 proc_io: Some(proc_io),
+                proc_cpu: Some(proc_cpu),
             },
         );
     }
@@ -1103,14 +1146,13 @@ pub struct FrontRead {
     pub guard_facts_over: Option<Arc<dyn Fn() -> Vec<hub::GuardFactOver> + Send + Sync>>,
 }
 
-type SettingsStamp = (u64, u64, u64, i64, i64, i64, i64);
+type SettingsStamp = fleetd_infra::filecache::FileStamp;
 
 fn settings_file_stamp(path: &Path) -> Option<SettingsStamp> {
-    use std::os::unix::fs::MetadataExt;
     std::fs::metadata(path)
         .ok()
         .filter(|m| m.is_file())
-        .map(|m| (m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()))
+        .map(|m| fleetd_infra::filecache::FileStamp::from_meta(&m))
 }
 
 /// Stat-keyed cache of parsed `<state_root>/settings.json` values so unchanged `stack-hub` looks skip
@@ -1125,8 +1167,7 @@ impl SettingsCache {
         let path = state_root.join("settings.json");
         match std::fs::metadata(&path) {
             Ok(m) if m.is_file() => {
-                use std::os::unix::fs::MetadataExt;
-                let stamp = (m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec());
+                let stamp = fleetd_infra::filecache::FileStamp::from_meta(&m);
                 if let Some((_, values)) = self.entry.as_ref().filter(|(s, _)| *s == stamp) {
                     return LookSettings::read(values);
                 }

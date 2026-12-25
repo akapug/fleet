@@ -47,7 +47,7 @@ const GATE_LINE_MAX: u64 = 64;
 
 /// The most a front that handed its socket over spends past its drain before it exits (closing the store, ending its
 /// children): what is left then ends with the process.
-pub const EXIT_TAIL: Duration = Duration::from_secs(2);
+pub const EXIT_TAIL: Duration = fleetd_infra::proc::EXIT_TAIL;
 
 /// How long a reload waits for admitted identity mutations (including multi-step rollbacks) and
 /// active identity-store operations to finish before sending `go`: idle reloads finish in under a
@@ -625,32 +625,14 @@ struct Previous {
     args: Vec<String>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct ExeMetaKey {
-    dev: u64,
-    ino: u64,
-    len: u64,
-    mtime: i64,
-    mtime_nsec: i64,
-    ctime: i64,
-    ctime_nsec: i64,
-}
+type ExeMetaKey = fleetd_infra::filecache::FileStamp;
 
 fn exe_meta_key(path: &Path) -> std::io::Result<Option<ExeMetaKey>> {
-    use std::os::unix::fs::MetadataExt;
     let meta = std::fs::metadata(path)?;
     if !meta.is_file() {
         return Ok(None);
     }
-    Ok(Some(ExeMetaKey {
-        dev: meta.dev(),
-        ino: meta.ino(),
-        len: meta.len(),
-        mtime: meta.mtime(),
-        mtime_nsec: meta.mtime_nsec(),
-        ctime: meta.ctime(),
-        ctime_nsec: meta.ctime_nsec(),
-    }))
+    Ok(Some(fleetd_infra::filecache::FileStamp::from_meta(&meta)))
 }
 
 fn exe_sha256_cache_path(uid: u32, key: ExeMetaKey) -> PathBuf {

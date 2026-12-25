@@ -537,7 +537,7 @@ pub(super) struct TasksFold {
     pub(super) reads: AtomicU64,
 }
 
-pub(super) fn task_val_str(v: Option<&TaskValue>) -> String {
+pub(super) fn task_val_str(v: Option<&JsonValue>) -> String {
     match v {
         None | Some(JsonValue::Null) => String::new(),
         Some(JsonValue::String(s)) => s.clone(),
@@ -698,6 +698,14 @@ pub(super) struct CommitKey {
     pub(super) subject_low: String,
     pub(super) project: Option<String>,
     pub(super) path: String,
+}
+
+impl CommitKey {
+    /// The bytes of its own text.
+    pub(super) fn text_bytes(&self) -> usize {
+        [&self.name, &self.sha, &self.subject, &self.subject_low, &self.path].map(String::capacity).iter().sum::<usize>()
+            + self.project.as_ref().map_or(0, String::capacity)
+    }
 }
 
 #[derive(Clone, PartialEq)]

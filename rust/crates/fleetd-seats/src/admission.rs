@@ -64,6 +64,8 @@ fn lapsed(rec: &Map<String, Value>, limit: f64) -> bool {
 pub fn fleet_held(global: &Path) -> Option<bool> {
     match snapshot(&global.join("fleet_drain")) {
         Ok(None) => Some(false),
+        // A soft phase, standing or called off, has rested nobody: the fleet goes on working.
+        Ok(Some(rec)) if matches!(rec.get("phase").and_then(Value::as_str), Some(crate::fleetdrain::SOFT | crate::fleetdrain::CALLED_OFF)) => Some(false),
         Ok(Some(rec)) => Some(!resolved(&rec) && !lapsed(&rec, held_lapse_s(global))),
         Err(_) => None,
     }

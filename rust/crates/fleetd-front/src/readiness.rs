@@ -571,6 +571,8 @@ mod tests {
             switches: 0,
             readiness: vec![],
             live: vec![],
+            off: 0,
+            judged: fleetd_store::settings::off_census::Judged::BuildsFleet,
             overdue: vec![],
             source: String::new(),
             tree: String::new(),

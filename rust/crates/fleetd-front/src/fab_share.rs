@@ -29,6 +29,10 @@ use fleetd_infra::json::{py_str as py, truthy_opt as truthy};
 use fleetd_infra::time::age_m_hm;
 use crate::fab_alarm::{cut as head, expanduser, fleet_cli, hostname, SystemHost};
 use fleetd_fab::sqlite_store::CURRENT_SPEC_KEY as FAB_SPEC_KEY;
+
+pub(crate) fn record_spec_key() -> &'static str {
+    FAB_SPEC_KEY
+}
 use fleetd_store::settings::catalog::Catalog;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags};

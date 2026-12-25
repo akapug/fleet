@@ -553,7 +553,7 @@ fn probe(fh: &mut File, offset: u64) -> Option<String> {
 }
 
 /// Bounded LRU stat-keyed cache of parsed `<session>.owners.json` files.
-const OWNERS_FILE_CACHE_CAP: usize = 64;
+const OWNERS_FILE_CACHE_CAP: usize = 256;
 /// Maximum distance behind a saved `.owners.json` offset that `capture` will scan to prove
 /// `[line_cut..saved_offset]` contains zero owner words before falling back to a full scan.
 const MAX_BACKTRACK_BYTES: u64 = 16 << 20;
@@ -583,7 +583,7 @@ pub(super) fn census() -> Vec<Reading> {
     let base = Reading::new(
         "hooks.powercompact.owners_files",
         "powercompact/owners.rs:OWNERS_FILE_CACHE",
-        "OWNERS_FILE_CACHE_CAP (64) stat-keyed parsed owners.json caches",
+        "OWNERS_FILE_CACHE_CAP (256) stat-keyed parsed owners.json caches",
     )
     .bound(OWNERS_FILE_CACHE_CAP);
     match OWNERS_FILE_CACHE.get() {
@@ -688,7 +688,7 @@ fn resume(cache: &Path, path: &str, meta: &fs::Metadata, fh: &mut File) -> Optio
     let doc = load_owners_doc(cache)?;
     if doc.v != Some(OWNERS_V)
         || doc.path.as_deref() != Some(path)
-        || !matches!(doc.family.as_deref(), Some("claude" | "agy"))
+        || !matches!(doc.family.as_deref(), Some("claude" | "agy" | "devin"))
         || doc.dev != Some(meta.dev())
         || doc.ino != Some(meta.ino())
     {
@@ -705,7 +705,7 @@ fn save(cache: &Path, path: &str, meta: &fs::Metadata, session: &str, offset: u6
     let doc_family = rows
         .iter()
         .find_map(|r| r.get("family").and_then(Value::as_str))
-        .filter(|f| matches!(*f, "claude" | "agy"))
+        .filter(|f| matches!(*f, "claude" | "agy" | "devin"))
         .unwrap_or("claude");
     let doc = json!({"v": OWNERS_V, "path": path, "dev": meta.dev(), "ino": meta.ino(), "family": doc_family, "sid": session,
                      "offset": offset, "probe": digest, "rows": rows});
@@ -868,6 +868,156 @@ pub fn capture(global_dir: &Path, transcript: &str, position: Option<(u64, u64, 
     drop(fh);
     let cursor = json!({"offset": offset, "dev": dev, "ino": ino, "anchor": sha256_hex(&anchor)});
     Snapshot { cut, cursor: Some(cursor), words: newest_first(&rows) }
+}
+
+/// Maximum size of a Devin ATIF-v1.7 JSON transcript read for owner words (16 MiB).
+const DEVIN_ATIF_MAX_BYTES: u64 = 16 << 20;
+
+fn normalize_utc_stamp(ts: &str) -> String {
+    let trimmed = ts.trim();
+    trimmed
+        .strip_suffix("+00:00")
+        .map_or_else(|| trimmed.to_owned(), |prefix| format!("{prefix}Z"))
+}
+
+fn is_devin_internal_prompt(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    trimmed.starts_with("Conversation to summarize:")
+        || trimmed.starts_with("Now summarize the conversation above")
+        || trimmed.starts_with("You have 1 orchestration message.")
+        || (trimmed.starts_with("You have ") && trimmed.contains(" orchestration message"))
+}
+
+fn qualify_devin_word(
+    reader: &OwnerReader,
+    session: &str,
+    id: String,
+    ts: String,
+    text: String,
+) -> Option<OwnerWord> {
+    if text.trim().is_empty() || machine_words(&text) || is_devin_internal_prompt(&text) {
+        return None;
+    }
+    if reader.fleet_typed(&text) != Some(false) || reader.sent(&text, &ts, Some(session)) {
+        return None;
+    }
+    Some(OwnerWord {
+        is_correction: is_correction(&text),
+        id,
+        ts,
+        text,
+        family: "devin".into(),
+        reply: Reply::Unread { why: "devin replies are not read".into() },
+    })
+}
+
+/// Read provenance-qualified owner words from a Devin ATIF-v1.7 JSON transcript (`<data>/devin/cli/transcripts/<sid>.json`)
+/// and/or its sibling `sessions.db`, merging with any previously saved `<session>.owners.json` rows so words from before a
+/// compaction survive Devin's atomic rewrite of the ATIF JSON file. Returns newest first.
+pub(crate) fn capture_devin(
+    global_dir: &Path,
+    transcript: Option<&str>,
+    store: Option<&Path>,
+    session: &str,
+    reader: &OwnerReader,
+) -> Vec<OwnerWord> {
+    if session.is_empty() || !reader.readable() {
+        return Vec::new();
+    }
+    let cache = owners_path(global_dir, session);
+    let saved_doc = load_owners_doc(&cache);
+    let had_cache = saved_doc.as_ref().is_some_and(|d| d.v == Some(OWNERS_V) && d.family.as_deref() == Some("devin"));
+    let mut merged: Vec<OwnerWord> = if had_cache {
+        saved_doc
+            .as_ref()
+            .and_then(|d| d.rows.as_ref())
+            .into_iter()
+            .flatten()
+            .filter(|r| !typed_by_a_program(r))
+            .filter_map(OwnerWord::of_row)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let before_len = merged.len();
+
+    if let Some(path) = transcript.filter(|p| !p.is_empty()) {
+        if let Ok(raw) = fleetd_infra::filecache::read_bounded(Path::new(path), DEVIN_ATIF_MAX_BYTES) {
+            if let Ok(Value::Object(doc)) = fleetd_infra::json::decode::<Value>(&raw) {
+                if let Some(steps) = doc.get("steps").and_then(Value::as_array) {
+                    for step in steps {
+                        let Some(obj) = step.as_object() else { continue };
+                        if obj.get("source").and_then(Value::as_str) != Some("user") {
+                            continue;
+                        }
+                        let tel_source = obj
+                            .get("extra")
+                            .and_then(Value::as_object)
+                            .and_then(|e| e.get("telemetry"))
+                            .and_then(Value::as_object)
+                            .and_then(|t| t.get("source"))
+                            .and_then(Value::as_str);
+                        if tel_source != Some("user") {
+                            continue;
+                        }
+                        let Some(text) = extract_text(obj.get("message")) else { continue };
+                        let id = obj
+                            .get("step_id")
+                            .filter(|v| !v.is_boolean())
+                            .and_then(|v| v.as_i64().map(|n| format!("step-{n}")).or_else(|| v.as_u64().map(|n| format!("step-{n}"))))
+                            .unwrap_or_default();
+                        let ts = obj
+                            .get("timestamp")
+                            .and_then(Value::as_str)
+                            .map(normalize_utc_stamp)
+                            .unwrap_or_default();
+                        if let Some(word) = qualify_devin_word(reader, session, id, ts, text) {
+                            merged.push(word);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let sibling_db = transcript
+        .filter(|p| !p.is_empty())
+        .and_then(|p| Path::new(p).parent())
+        .filter(|dir| dir.file_name().and_then(|n| n.to_str()) == Some("transcripts"))
+        .and_then(|dir| dir.parent())
+        .map(|root| root.join("sessions.db"))
+        .filter(|p| p.is_file());
+    let db_path = store.filter(|p| p.is_file()).or(sibling_db.as_deref());
+    if let Some(db) = db_path {
+        if let Ok(msgs) = fleetd_seats::devinstore::session_user_messages(db, session) {
+            for (node_id, ts, text) in msgs {
+                if let Some(word) = qualify_devin_word(reader, session, format!("node-{node_id}"), normalize_utc_stamp(&ts), text) {
+                    merged.push(word);
+                }
+            }
+        }
+    }
+
+    let mut unique = distinct(merged);
+    unique.sort_by_cached_key(|w| {
+        fleetd_infra::time::UtcTimestamp::parse_rfc3339(&w.ts)
+            .or_else(|| fleetd_infra::time::UtcTimestamp::parse_iso_utc(&w.ts))
+            .map_or(0i64, |t| (t.as_unix_f64() * 1000.0) as i64)
+    });
+    let rows: Vec<Value> = unique.iter().map(OwnerWord::to_json).collect();
+    if rows.len() != before_len || (!had_cache && !rows.is_empty()) {
+        let doc = json!({
+            "v": OWNERS_V,
+            "path": transcript.unwrap_or(""),
+            "family": "devin",
+            "sid": session,
+            "rows": rows,
+        });
+        let serialized = fleetd_infra::pyjson::dumps_value(&doc, None, true) + "\n";
+        let _ = write_text(&cache, &serialized);
+        owners_cache_evict(&cache);
+    }
+    newest_first(&rows)
 }
 
 #[cfg(test)]

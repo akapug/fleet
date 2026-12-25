@@ -235,7 +235,7 @@ mod tests {
         let say = |e: Event| log.append(1, e).unwrap();
         for n in 1..=6 {
             let touched = Touched::default();
-            say(Event::Landed(Landed { change: ChangeId(format!("c{n}")), author: "ann".into(), place: place(n), touched, chosen: vec![], asked_at_ms: 0, waited: vec![], undoes: None }));
+            say(Event::Landed(Landed { change: ChangeId(format!("c{n}")), author: "ann".into(), place: place(n), touched, chosen: vec![], asked_at_ms: 0, waited: vec![], undoes: None, unread: false }));
         }
         say(Event::Listed { place: place(6), reads: vec![(test.clone(), None)], guards: vec![], gone: vec![] });
         let words = |p: &Proof| {
@@ -291,7 +291,7 @@ mod tests {
         let say = |e: Event| log.append(1, e).unwrap();
         for n in 1..=3 {
             let touched = Touched::default();
-            say(Event::Landed(Landed { change: ChangeId(format!("c{n}")), author: "ann".into(), place: place(n), touched, chosen: vec![], asked_at_ms: 0, waited: vec![], undoes: None }));
+            say(Event::Landed(Landed { change: ChangeId(format!("c{n}")), author: "ann".into(), place: place(n), touched, chosen: vec![], asked_at_ms: 0, waited: vec![], undoes: None, unread: false }));
         }
         say(Event::Listed { place: place(3), reads: vec![(test.clone(), None)], guards: vec![], gone: vec![] });
         let red = |n: u64| {

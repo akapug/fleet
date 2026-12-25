@@ -233,14 +233,24 @@ pub fn precompact_in(
     if let Some(root) = state_root {
         knobs = knobs.with_state_root(root);
     }
+    let is_devin = environ
+        .get("FLEET_AGENT_HARNESS")
+        .is_some_and(|h| h.trim().eq_ignore_ascii_case("devin"))
+        || seat
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|s| fleetd_seats::carryoptin::record_of(state_root, global_dir, s))
+            .is_some_and(|rec| {
+                rec.get("cli").and_then(Value::as_str).is_some_and(|c| c.eq_ignore_ascii_case("devin"))
+                    || rec.get("family").and_then(Value::as_str).is_some_and(|f| f.eq_ignore_ascii_case("devin"))
+            });
     let (at, attempt, position) = (now(), random_hex16(), transcript_position(transcript));
-    let power = agent.is_none() && knobs.enabled(environ, seat);
+    let power = agent.is_none() && (knobs.enabled(environ, seat) || (is_devin && knobs.enabled_for_devin(environ, seat)));
     let (obligations, workers, cuts) = if power {
         let chars = carry_int(settings, "carry.commitment_chars", 420, 80, 4_000) as usize;
         let max_n = carry_int(settings, "carry.commitments_max", 8, 0, 40) as usize;
         let win_s = carry_int(settings, "carry.window_s", 21_600, 600, 604_800);
         (
-            open_obligations_bounded(transcript, knobs.handoff_tail_bytes(), chars, max_n, win_s, at),
+            if is_devin { Vec::new() } else { open_obligations_bounded(transcript, knobs.handoff_tail_bytes(), chars, max_n, win_s, at) },
             live_workers(global_dir, session),
             crate::aftlog::cuts_for(global_dir, session, crate::aftlog::CARRY_CUTS),
         )
@@ -264,8 +274,9 @@ pub fn precompact_in(
             recent_tail: &[], tail_window_s: 0, transcript_path: transcript, recent_tail_fault: "", cuts: &cuts,
         }, &instructions, DEFAULT_STEERING_MAX_BYTES)
     });
+    let family = if is_devin { "devin" } else { "claude" };
     let effect = ValidatedEffect::from_value(&json!({"op": PRECOMPACT, "args": {"capture": {
-        "session": session, "seat": seat, "trigger": text("trigger"), "agent": agent, "transcript": transcript, "at": at,
+        "session": session, "seat": seat, "family": family, "trigger": text("trigger"), "agent": agent, "transcript": transcript, "at": at,
         "attempt": attempt, "position": position.map(|(len, ino, dev)| json!([len, ino, dev])), "power": power,
         "obligations": obligations, "workers": workers, "cuts": cuts,
     }}})).ok();
@@ -299,6 +310,37 @@ pub fn settle_precompact(global_dir: &Path, settings: &BTreeMap<String, Value>, 
     let knobs = Knobs::new(global_dir, settings);
     let transcript = text("transcript");
     let reader = OwnerReader::new(global_dir);
+    let family = cap.get("family").and_then(Value::as_str).unwrap_or("claude");
+    if family == "devin" {
+        let store = seat
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|s| fleetd_seats::carryoptin::record_of(None, global_dir, s))
+            .and_then(|rec| fleetd_seats::devinstore::store_of(&rec));
+        let own = owners::capture_devin(
+            global_dir,
+            (!transcript.is_empty()).then_some(transcript),
+            store.as_deref(),
+            session,
+            &reader,
+        );
+        let cut = position.map_or(0, |p| p.0);
+        let epoch = fleetd_infra::pyjson::float_repr(at);
+        let witness = witness_sha(session, &epoch, text("attempt"), cut);
+        let withdrawn = condense::active_withdrawals(global_dir, settings, session, None);
+        let heard = super::lineage::across_sessions(global_dir, settings, seat, session, own, now());
+        let words = condense::substitute_withdrawn_owner_words(&heard.words, &withdrawn);
+        let captured_at = now();
+        let relayed = collect_relayed_directives(global_dir, settings, seat, captured_at, &withdrawn);
+        let manifest = json!({
+            "v": 1, "family": "devin", "session_id": session, "seat": seat.unwrap_or(""), "compact_epoch": epoch,
+            "carry_attempt": text("attempt"), "trigger": if text("trigger").is_empty() { "auto" } else { text("trigger") },
+            "transcript_path": transcript, "transcript_size": cut, "witness_sha": witness,
+            "captured_at": captured_at, "owner_words": words.iter().map(OwnerWord::to_json).collect::<Vec<_>>(),
+            "relayed_directives": relayed,
+        });
+        write_pyjson_line(&manifest_path(global_dir, session), &manifest, Some(2));
+        return recorded;
+    }
     let snap = owners::capture(global_dir, transcript, position, session, &reader);
     let epoch = fleetd_infra::pyjson::float_repr(at);
     let witness = witness_sha(session, &epoch, text("attempt"), snap.cut);
@@ -319,15 +361,7 @@ pub fn settle_precompact(global_dir: &Path, settings: &BTreeMap<String, Value>, 
     let words = condense::substitute_withdrawn_owner_words(&heard.words, &withdrawn);
     let tail = condense::substitute_withdrawn_tail(&raw_tail, &withdrawn);
     let captured_at = now();
-    let relayed: Vec<Value> = seat.filter(|s| !s.is_empty()).map_or_else(Vec::new, |recipient| {
-        let mut relayed = crate::facts::ownerwords::relayed_directives(global_dir, settings, captured_at, recipient);
-        let p = store_dir(global_dir).join(format!("relays.{}.json", super::safe_name(recipient)));
-        let Ok(bytes) = read_regular(&p) else { return relayed };
-        let Ok(Value::Array(items)) = fleetd_infra::json::decode::<Value>(&bytes) else { return relayed };
-        relayed.extend(items.into_iter().filter(|it| it.get("kind").and_then(Value::as_str) == Some("relayed_reminder") && it.get("recipient").and_then(Value::as_str) == Some(recipient)));
-        relayed
-    });
-    let relayed = condense::substitute_withdrawn_relayed(&relayed, &withdrawn);
+    let relayed = collect_relayed_directives(global_dir, settings, seat, captured_at, &withdrawn);
     let mut manifest = json!({
         "v": 1, "family": "claude", "session_id": session, "seat": seat.unwrap_or(""), "compact_epoch": epoch,
         "carry_attempt": text("attempt"), "trigger": if text("trigger").is_empty() { "auto" } else { text("trigger") },
@@ -903,6 +937,7 @@ pub fn fold_carry(
         _ => String::new(),
     };
     let best_at = fleetd_seats::best::pointer(&best);
+    let skills = super::skills::carry_line(global_dir, settings, transcript);
     // His grants and standing rules (`head`, [`standing_head`]) head this answer, unless the plugin's message of this
     // compaction holds an owner word: the carry file it typed from opens with the head and its words stand under it, so the
     // head went in whole. A message with none of them (no file, no room, a cut before the first word) proves nothing.
@@ -981,7 +1016,8 @@ pub fn fold_carry(
         let sample_len = render_rows(ROWS_CARRY_MAX_BYTES).len();
         if sample_len == 0 { 0 } else { (sample_len + 2).min((room / 4).min(1024)) }
     };
-    let reserve = part(&recovery) + part(&rules_at) + part(best_at) + rows_reserve + part(head) + if delegated.is_some() { DELEGATED_POINTER_RESERVE } else { 0 };
+    let skills_reserve = if room == 0 || part(&skills).saturating_mul(4) <= room { part(&skills) } else { 0 };
+    let reserve = part(&recovery) + part(&rules_at) + part(best_at) + skills_reserve + rows_reserve + part(head) + if delegated.is_some() { DELEGATED_POINTER_RESERVE } else { 0 };
     let room_left = |used: usize| (room != 0).then(|| room as i64 - used as i64);
     let delegated_in = |proj: &mut Option<super::delegated::Projection>, used: usize| {
         delegated_within(delegated.clone(), room_left(used), |budget| {
@@ -1013,7 +1049,7 @@ pub fn fold_carry(
             _ => render::incomplete_banner(reason, session),
         };
         let score = fold(epoch, witness, None, &b, None, "incomplete", reason);
-        let mut body = join_blocks([head, b.as_str(), best.as_str(), rules.as_str(), recovery.as_str()]);
+        let mut body = join_blocks([head, b.as_str(), best.as_str(), skills.as_str(), rules.as_str(), recovery.as_str()]);
         fit_rows_tail(&mut body, if delegated.is_some() { DELEGATED_POINTER_RESERVE } else { 0 });
         if let Some(del) = delegated_in(proj, body.len()) { body = format!("{body}\n\n{del}"); }
         Some(FoldCarry { text: body, consume: None, score, incident: None, rules_file: rules_file(&super::in_turns(&practices.inline, page)) })
@@ -1056,6 +1092,7 @@ pub fn fold_carry(
             let pointer = fit(&recovery, &mut available);
             let stub = fit(&rules_at, &mut available);
             let best_stub = fit(best_at, &mut available);
+            let skills_here = fit(&skills, &mut available);
             let del_reserve = if delegated.is_some() { DELEGATED_POINTER_RESERVE as i64 } else { 0 };
             let rows_block = if !has_rows {
                 String::new()
@@ -1096,7 +1133,7 @@ pub fn fold_carry(
                 crate::sessionstart::say_page(global_dir, session, &epoch);
             }
             let first_turn = if inline_page.is_empty() { super::in_turns(&first_turn, page) } else { first_turn };
-            let text = join_blocks([text.as_str(), best_here.as_str(), rows_block.as_str(), del.as_str(), restored.as_str(), pointer.as_str(), inline_page.as_str()]);
+            let text = join_blocks([text.as_str(), best_here.as_str(), skills_here.as_str(), rows_block.as_str(), del.as_str(), restored.as_str(), pointer.as_str(), inline_page.as_str()]);
             let incident = (reason != "wrong-generation")
                 .then(|| {
                     super::incident::effect(&super::incident::ExpectedCustody {
@@ -1119,7 +1156,7 @@ pub fn fold_carry(
             // The same fold asked again: its first answer carried and scored it; this start still answers its own rules
         // restore and recovery pointer and the head where the plugin did not carry it.
         Attach::Deduped => {
-            let mut body = join_blocks([head, best.as_str(), rules.as_str(), recovery.as_str()]);
+            let mut body = join_blocks([head, best.as_str(), skills.as_str(), rules.as_str(), recovery.as_str()]);
             fit_rows_tail(&mut body, 0);
             Some(FoldCarry {
                 text: body,
@@ -1429,14 +1466,297 @@ pub fn settle_consume(global_dir: &Path, effect: &ValidatedEffect) {
     let keep = seen.len().saturating_sub(32);
     write_pyjson_line(&path, &json!({"seen": &seen[keep..], "last_at": now()}), None);
     if let (Some(_), Some(holder)) = (held, text("holder")) { unreserve(global_dir, session, key, holder); }
+    if key.starts_with("devin:") {
+        let pending = devin_pending_path(global_dir, session);
+        if read_doc(&pending).get("key").and_then(Value::as_str) == Some(key) {
+            let _ = fs::remove_file(&pending);
+        }
+    }
+}
+
+fn devin_pending_path(global_dir: &Path, session: &str) -> PathBuf {
+    store_dir(global_dir).join(format!("{}.devin-pending.json", safe_name(session)))
+}
+
+fn devin_carry_allowed(global_dir: &Path, settings: &BTreeMap<String, Value>, seat: Option<&str>) -> bool {
+    let off = live_settings_doc(global_dir)
+        .and_then(|v| v.get(ENABLED_SETTING).and_then(Value::as_bool))
+        .or_else(|| settings.get(ENABLED_SETTING).and_then(Value::as_bool));
+    if off == Some(false) {
+        return false;
+    }
+    let Some(seat) = seat.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let optin = load_optin(global_dir);
+    fleetd_seats::carryoptin::entry_override(fleetd_seats::carryoptin::entry_for(&optin, seat)) != Some(false)
+}
+
+/// Record a Devin main-agent compaction boundary (`devin:PreCompact` / `devin:PostCompact`) so the
+/// next post-compaction hook call carries the owner's words and standing grants once per fold.
+/// `post_compact = false` (`PreCompact`) defers tool-call delivery until `PostCompact` confirms the
+/// summary replaced context (avoiding premature consumption on mid-turn tool calls while still
+/// serving a direct `UserPromptSubmit` if `PostCompact` does not fire).
+pub(crate) fn mark_devin_compact(
+    global_dir: &Path,
+    settings: &BTreeMap<String, Value>,
+    seat: Option<&str>,
+    session: &str,
+    post_compact: bool,
+) {
+    if session.is_empty() || !devin_carry_allowed(global_dir, settings, seat) {
+        return;
+    }
+    let _lock = carry_lock(global_dir, session);
+    let path = devin_pending_path(global_dir, session);
+    if post_compact {
+        let mut existing = read_doc(&path);
+        if existing.get("session").and_then(Value::as_str) == Some(session)
+            && existing.get("key").and_then(Value::as_str).is_some_and(|k| k.starts_with("devin:"))
+        {
+            existing.insert("ready_on_tool".into(), Value::Bool(true));
+            if let Some(s) = seat.map(str::trim).filter(|s| !s.is_empty()) {
+                existing.insert("seat".into(), Value::String(s.to_owned()));
+            }
+            write_pyjson_line(&path, &Value::Object(existing), None);
+            return;
+        }
+    }
+    let at = now();
+    let epoch = fleetd_infra::pyjson::float_repr(at);
+    let attempt = random_hex16();
+    let key = format!("devin:{epoch}:{attempt}");
+    let doc = json!({
+        "v": 1,
+        "session": session,
+        "seat": seat.map(str::trim).unwrap_or(""),
+        "epoch": epoch,
+        "attempt": attempt,
+        "key": key,
+        "ready_on_tool": post_compact,
+        "at": at,
+    });
+    write_pyjson_line(&path, &doc, None);
+}
+
+/// Deliver a Devin main-agent post-compaction carry (standing grants/rules, provenance-qualified owner
+/// words from ATIF-v1.7 JSON, `sessions.db`, `<session>.owners.json`, and `owner-words.jsonl` for this
+/// session and seat lineage, relayed directives, best-ever, skills pointer, and orchestrator line) once
+/// per compaction generation on the first post-compaction `devin:PostToolUse` (once `PostCompact` marked
+/// `ready_on_tool`) or `devin:UserPromptSubmit`.
+pub(crate) fn devin_compact_carry(
+    global_dir: &Path,
+    state_root: Option<&Path>,
+    settings: &BTreeMap<String, Value>,
+    payload: &Map<String, Value>,
+    seat: Option<&str>,
+    on_tool: bool,
+) -> Option<(String, ValidatedEffect)> {
+    if ["agent_id", "agentId", "isSidechain"].iter().any(|k| payload.get(*k).is_some_and(truthy)) {
+        return None;
+    }
+    let session = payload
+        .get("session_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
+    let pending_path = devin_pending_path(global_dir, session);
+    let pending = read_regular(&pending_path)
+        .ok()
+        .and_then(|b| fleetd_infra::json::decode::<Value>(&b).ok())
+        .and_then(|v| v.as_object().cloned())?;
+    if pending.get("session").and_then(Value::as_str) != Some(session) {
+        return None;
+    }
+    if on_tool && pending.get("ready_on_tool").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let seat_from_pending = pending
+        .get("seat")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let effective_seat = seat.map(str::trim).filter(|s| !s.is_empty()).or(seat_from_pending);
+    if !devin_carry_allowed(global_dir, settings, effective_seat) {
+        return None;
+    }
+    let key = pending.get("key").and_then(Value::as_str).filter(|s| !s.is_empty())?;
+    let epoch = pending.get("epoch").and_then(Value::as_str).unwrap_or("devin");
+    let attempt = pending.get("attempt").and_then(Value::as_str).unwrap_or("0");
+    let holder = random_hex16();
+    let now_s = now();
+    if !reserve(global_dir, session, key, key, &[], &holder, now_s) {
+        return None;
+    }
+    let existing_manifest = read_doc(&manifest_path(global_dir, session));
+    let transcript = payload
+        .get("transcript_path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            existing_manifest
+                .get("transcript_path")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        });
+    let devin_db = effective_seat
+        .and_then(|s| fleetd_seats::carryoptin::record_of(state_root, global_dir, s))
+        .and_then(|rec| fleetd_seats::devinstore::store_of(&rec));
+    let reader = OwnerReader::new(global_dir);
+    let mut own = owners::capture_devin(global_dir, transcript, devin_db.as_deref(), session, &reader);
+    own.extend(super::lineage::session_words(global_dir, settings, session, now_s));
+    let mut own = owners::distinct(own);
+    own.sort_by_cached_key(|w| {
+        std::cmp::Reverse(
+            fleetd_infra::time::UtcTimestamp::parse_rfc3339(&w.ts)
+                .or_else(|| fleetd_infra::time::UtcTimestamp::parse_iso_utc(&w.ts))
+                .map_or(0i64, |t| (t.as_unix_f64() * 1000.0) as i64),
+        )
+    });
+    let heard = super::lineage::across_sessions(global_dir, settings, effective_seat, session, own, now_s);
+    let withdrawn = condense::active_withdrawals(global_dir, settings, session, None);
+    let words = condense::substitute_withdrawn_owner_words(&heard.words, &withdrawn);
+    let relayed = collect_relayed_directives(global_dir, settings, effective_seat, now_s, &withdrawn);
+    let head = standing_head(global_dir, state_root, settings, effective_seat);
+    let mut knobs = Knobs::new(global_dir, settings);
+    if let Some(root) = state_root {
+        knobs = knobs.with_state_root(root);
+    }
+    let cap = knobs.inline_max_bytes(effective_seat);
+    let overflow = overflow_path(global_dir, session, epoch, attempt);
+    let witness = witness_sha(session, epoch, attempt, words.len() as u64);
+    let seat_str = effective_seat.unwrap_or("");
+    let manifest = json!({
+        "v": 1,
+        "family": "devin",
+        "session_id": session,
+        "seat": seat_str,
+        "compact_epoch": epoch,
+        "carry_attempt": attempt,
+        "trigger": "auto",
+        "transcript_path": transcript.unwrap_or(""),
+        "transcript_size": words.len() as u64,
+        "witness_sha": witness,
+        "captured_at": now_s,
+        "owner_words": words.iter().map(OwnerWord::to_json).collect::<Vec<_>>(),
+        "relayed_directives": relayed,
+    });
+    write_pyjson_line(&manifest_path(global_dir, session), &manifest, Some(2));
+    let mut shown = words;
+    replies::newest_only(&mut shown, knobs.reply_marks());
+    let witness_field = format!("compact={epoch}");
+    let relayed_text = format_relayed_section(&relayed);
+    let what = effective_seat.and_then(|s| crate::sessionstart::orchestrator_line(global_dir, settings, s));
+    let best = effective_seat.map_or_else(String::new, |s| best_ever(global_dir, state_root, settings, s));
+    let skills = super::skills::carry_line_with_used(global_dir, settings, "", &[]);
+    let under = join_blocks([
+        relayed_text.as_str(),
+        best.as_str(),
+        skills.as_str(),
+        what.as_deref().unwrap_or(""),
+    ]);
+    let head_reserve = if head.is_empty() { 0 } else { head.len() + 2 };
+    let body_cap = if cap == 0 { 0 } else { cap.saturating_sub(head_reserve).max(1) };
+    let mut body = fit_inline_block(
+        session,
+        &witness_field,
+        &witness,
+        &shown,
+        Some(under.as_str()).filter(|u| !u.is_empty()),
+        body_cap,
+        &overflow,
+    );
+    let need_best_at = !best.is_empty() && !body.contains(&best);
+    let need_skills = !skills.is_empty()
+        && !body.contains(&skills)
+        && (body_cap == 0 || (skills.len() + 2).saturating_mul(4) <= body_cap);
+    if need_best_at || need_skills {
+        let best_at = if need_best_at { fleetd_seats::best::pointer(&best) } else { "" };
+        let tail = join_blocks([if need_skills { skills.as_str() } else { "" }, best_at]);
+        let room = if body_cap == 0 { 0 } else { body_cap.saturating_sub(tail.len() + 2).max(1) };
+        let fallback_under = join_blocks([
+            relayed_text.as_str(),
+            if !need_best_at { best.as_str() } else { "" },
+            if !need_skills { skills.as_str() } else { "" },
+            what.as_deref().unwrap_or(""),
+        ]);
+        let inner = fit_inline_block(
+            session,
+            &witness_field,
+            &witness,
+            &shown,
+            Some(fallback_under.as_str()).filter(|u| !u.is_empty()),
+            room,
+            &overflow,
+        );
+        if need_best_at || body_cap == 0 || inner.len() + 2 + tail.len() <= body_cap {
+            body = format!("{inner}\n\n{tail}");
+        }
+    }
+    let block = join_blocks([head.as_str(), body.as_str()]);
+    if !seat_str.is_empty() {
+        let _ = super::incident::record_compaction_incident(
+            global_dir,
+            &super::incident::ExpectedCustody {
+                session,
+                epoch,
+                attempt,
+                witness_sha: &witness,
+                seat: seat_str,
+            },
+        );
+    }
+    let consume = ValidatedEffect::from_value(&json!({
+        "op": CONSUME,
+        "args": { "session": session, "key": key, "holder": holder },
+    }))
+    .ok()?;
+    Some((block, consume))
 }
 
 /// Header tag of an AGY post-`CHECKPOINT` power-compaction owner-words carry.
 pub const AGY_CARRY_TAG: &str = "[fleet compaction carry]";
 
-fn render_agy_carry(
+fn collect_relayed_directives(
+    global_dir: &Path,
+    settings: &BTreeMap<String, Value>,
+    seat: Option<&str>,
+    captured_at: f64,
+    withdrawn: &BTreeMap<String, super::condense::Withdrawal>,
+) -> Vec<Value> {
+    let relayed: Vec<Value> = seat.filter(|s| !s.is_empty()).map_or_else(Vec::new, |recipient| {
+        let mut relayed = crate::facts::ownerwords::relayed_directives(global_dir, settings, captured_at, recipient);
+        let p = store_dir(global_dir).join(format!("relays.{}.json", super::safe_name(recipient)));
+        let Ok(bytes) = read_regular(&p) else { return relayed };
+        let Ok(Value::Array(items)) = fleetd_infra::json::decode::<Value>(&bytes) else { return relayed };
+        relayed.extend(items.into_iter().filter(|it| {
+            it.get("kind").and_then(Value::as_str) == Some("relayed_reminder")
+                && it.get("recipient").and_then(Value::as_str) == Some(recipient)
+        }));
+        relayed
+    });
+    condense::substitute_withdrawn_relayed(&relayed, withdrawn)
+}
+
+fn format_relayed_section(relayed: &[Value]) -> String {
+    let mut lines = Vec::new();
+    for item in relayed {
+        let Some(text) = item.get("source_text").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let by = item.get("authenticated_sender").and_then(Value::as_str).unwrap_or("peer");
+        let at = item.get("relayed_at").and_then(Value::as_str).unwrap_or("");
+        lines.push(format!("  - [relayed by {by} {at}] {text}"));
+    }
+    if lines.is_empty() {
+        String::new()
+    } else {
+        format!("RELAYED OWNER DIRECTIVES (secondary; not direct owner authority):\n{}", lines.join("\n"))
+    }
+}
+
+fn render_inline_carry(
     session: &str,
-    step_index: i64,
+    witness_field: &str,
     witness: &str,
     words: &[OwnerWord],
     cap: usize,
@@ -1450,7 +1770,7 @@ fn render_agy_carry(
         render::KEEP_IN_REPLY
     );
     let witness_short: String = witness.chars().take(12).collect();
-    let witness_line = format!("WITNESS: session={session} checkpoint=step-{step_index} sha={witness_short}");
+    let witness_line = format!("WITNESS: session={session} {witness_field} sha={witness_short}");
     let entries: Vec<String> = words.iter().map(render::owner_entry).collect();
     let mut full = vec![tag.to_string()];
     if entries.is_empty() {
@@ -1514,10 +1834,16 @@ fn render_agy_carry(
     pointer[..end].to_string()
 }
 
-/// The agy carry with `what` the seat is under it, all within `cap`: his words take the room first, then `what`, then the reply
-/// marks. A `what` that would push out one of his words goes to the carry file the block names instead.
-fn agy_block(session: &str, step_index: i64, witness: &str, words: &[OwnerWord], what: Option<&str>, cap: usize, overflow: &Path) -> String {
-    let render = |cap: usize| render_agy_carry(session, step_index, witness, words, cap, overflow);
+fn fit_inline_block(
+    session: &str,
+    witness_field: &str,
+    witness: &str,
+    words: &[OwnerWord],
+    what: Option<&str>,
+    cap: usize,
+    overflow: &Path,
+) -> String {
+    let render = |cap: usize| render_inline_carry(session, witness_field, witness, words, cap, overflow);
     let held = |block: &str| words.iter().filter(|w| block.contains(&format!("  - [{} {}]", w.id, w.ts))).count();
     let block = render(cap);
     let Some(what) = what else { return block };
@@ -1534,6 +1860,17 @@ fn agy_block(session: &str, step_index: i64, witness: &str, words: &[OwnerWord],
         write_text(overflow, &format!("{}\n\n{what}", String::from_utf8_lossy(&full)));
     }
     block
+}
+
+/// The agy carry with `what` the seat is under it, all within `cap`: his words take the room first, then `what`, then the reply
+/// marks. A `what` that would push out one of his words goes to the carry file the block names instead.
+#[cfg(test)]
+fn render_agy_carry(session: &str, step_index: i64, witness: &str, words: &[OwnerWord], cap: usize, overflow: &Path) -> String {
+    render_inline_carry(session, &format!("checkpoint=step-{step_index}"), witness, words, cap, overflow)
+}
+
+fn agy_block(session: &str, step_index: i64, witness: &str, words: &[OwnerWord], what: Option<&str>, cap: usize, overflow: &Path) -> String {
+    fit_inline_block(session, &format!("checkpoint=step-{step_index}"), witness, words, what, cap, overflow)
 }
 
 /// Deliver an AGY post-`CHECKPOINT` power-compaction owner-words carry once per `(session, step_index)`.
@@ -1636,16 +1973,44 @@ pub(crate) fn agy_checkpoint_carry(
     let overflow = overflow_path(global_dir, session, &epoch, &attempt);
     let mut shown = words;
     replies::newest_only(&mut shown, knobs.reply_marks());
-    // agy starts no session after a checkpoint, so what the seat is rides its carry, under what it measured as its best.
     let what = seat.and_then(|s| crate::sessionstart::orchestrator_line(global_dir, settings, s));
     let best = if seat_str.is_empty() { String::new() } else { best_ever(global_dir, state_root, settings, seat_str) };
-    let under = [best.as_str(), what.as_deref().unwrap_or("")].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n");
+    let skills = super::skills::carry_line_agy(global_dir, settings, &transcript, step_index);
+    let under = [best.as_str(), skills.as_str(), what.as_deref().unwrap_or("")].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n");
     let mut block = agy_block(session, step_index, &witness, &shown, Some(under.as_str()).filter(|u| !u.is_empty()), cap, &overflow);
-    // No room for the list beside his words: the line that names it stands there.
-    if !best.is_empty() && !block.contains(&best) {
-        let best_at = fleetd_seats::best::pointer(&best);
-        let room = cap.saturating_sub(best_at.len() + 2).max(1);
-        block = format!("{}\n\n{best_at}", agy_block(session, step_index, &witness, &shown, what.as_deref(), room, &overflow));
+    let need_best_at = !best.is_empty() && !block.contains(&best);
+    let need_skills = !skills.is_empty()
+        && !block.contains(&skills)
+        && (cap == 0 || (skills.len() + 2).saturating_mul(4) <= cap);
+    if need_best_at || need_skills {
+        let best_at = if need_best_at { fleetd_seats::best::pointer(&best) } else { "" };
+        let tail = [if need_skills { skills.as_str() } else { "" }, best_at]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let room = if cap == 0 { 0 } else { cap.saturating_sub(tail.len() + 2).max(1) };
+        let fallback_under = [
+            if !need_best_at { best.as_str() } else { "" },
+            if !need_skills { skills.as_str() } else { "" },
+            what.as_deref().unwrap_or(""),
+        ]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+        let inner = agy_block(
+            session,
+            step_index,
+            &witness,
+            &shown,
+            Some(fallback_under.as_str()).filter(|u| !u.is_empty()),
+            room,
+            &overflow,
+        );
+        if need_best_at || cap == 0 || inner.len() + 2 + tail.len() <= cap {
+            block = format!("{inner}\n\n{tail}");
+        }
     }
     seen.push(json!(key));
     let keep = seen.len().saturating_sub(32);
@@ -1905,6 +2270,99 @@ mod hardening_w3_tests {
         assert_eq!(shrunk.len(), 1);
         assert_eq!(shrunk[0].get("id").and_then(Value::as_str), Some("a-fresh"));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // danger: lost-data: agy checkpoint carry silently drops SKILLS when owner words fill inline_max_bytes
+    #[test]
+    fn agy_checkpoint_carry_keeps_skills_pointer_when_owner_words_fill_inline_cap() {
+        let dir = fresh_dir("agy-skills-cap");
+        fs::create_dir_all(dir.join(".state/powercompact")).unwrap();
+        fs::create_dir_all(dir.join("skills-hub/rust")).unwrap();
+        fs::create_dir_all(dir.join("skills-hub/learn")).unwrap();
+        fs::create_dir_all(dir.join("skills-hub/meld")).unwrap();
+        fs::write(dir.join("skills-hub/rust/SKILL.md"), "# rust").unwrap();
+        fs::write(dir.join("skills-hub/learn/SKILL.md"), "# learn").unwrap();
+        fs::write(dir.join("skills-hub/meld/SKILL.md"), "# meld").unwrap();
+
+        let tx = dir.join("transcript.jsonl");
+        let mut lines = Vec::new();
+        for step in 0..14_i64 {
+            let body = format!("owner directive {step:02}: {}", "keep every detail verbatim ".repeat(8));
+            lines.push(
+                json!({
+                    "step_index": step,
+                    "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT",
+                    "status": "DONE",
+                    "created_at": format!("2026-12-25T02:00:{step:02}Z"),
+                    "content": format!("<USER_REQUEST>\n{body}\n</USER_REQUEST>"),
+                })
+                .to_string(),
+            );
+        }
+        let rust_skill = dir.join("skills-hub/rust/SKILL.md");
+        lines.push(
+            json!({
+                "step_index": 14,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-25T02:13:00Z",
+                "tool_calls": [{
+                    "name": "read_file",
+                    "args": {"Path": rust_skill.display().to_string()}
+                }],
+            })
+            .to_string(),
+        );
+        lines.push(
+            json!({
+                "step_index": 15,
+                "source": "SYSTEM",
+                "type": "CHECKPOINT",
+                "status": "DONE",
+                "created_at": "2026-12-25T02:14:06Z",
+                "content": "# Resuming from a compaction",
+            })
+            .to_string(),
+        );
+        fs::write(&tx, format!("{}\n", lines.join("\n"))).unwrap();
+
+        let cap = 2600_usize;
+        let mut settings = BTreeMap::new();
+        settings.insert("powercompact.enabled".into(), json!(true));
+        settings.insert("powercompact.seats".into(), json!(["fleet-demobc"]));
+        settings.insert("compaction.powercompact_inline_max_bytes".into(), json!(cap));
+        settings.insert("skills.front".into(), json!(["learn", "meld"]));
+
+        let payload: Map<String, Value> = serde_json::from_value(json!({
+            "conversationId": "e7bcf37d-cap-test",
+            "transcriptPath": tx.display().to_string(),
+        }))
+        .unwrap();
+        let checkpoint = Some(crate::adapters::AgyTranscriptCheckpoint::Read {
+            latest_checkpoint: Some(15),
+            latest_step: Some(15),
+            earliest_step: Some(0),
+            truncated: false,
+        });
+        let mut environ = BTreeMap::new();
+        environ.insert("FLEET_POWER_COMPACT".into(), "1".into());
+        let block = agy_checkpoint_carry(&dir, None, &settings, &environ, &payload, Some("fleet-demobc"), checkpoint, 0)
+            .expect("agy_checkpoint_carry must return a carry block");
+        assert!(block.len() <= cap, "block exceeded cap {cap}: {} bytes\n{block}", block.len());
+        assert!(block.contains("WITNESS: session=e7bcf37d-cap-test checkpoint=step-15"), "missing WITNESS:\n{block}");
+        assert!(
+            block.contains("SKILLS (reload if needed): used before compaction: rust; standing: learn, meld"),
+            "agy carry must keep inline SKILLS pointer even when owner words overflow inline_max_bytes:\n{block}"
+        );
+        let overflow_full = fs::read_to_string(overflow_path(&dir, "e7bcf37d-cap-test", "agy-step-15", "agy:15"))
+            .expect("overflow file must hold all displaced owner words verbatim");
+        assert!(
+            overflow_full.contains("owner directive 00:") && overflow_full.contains("owner directive 13:"),
+            "overflow file must preserve every owner word verbatim"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

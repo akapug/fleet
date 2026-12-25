@@ -24,7 +24,7 @@ Memory numbers below are **proportional set size (PSS)**—real physical RAM per
 
 ### Measuring memory honestly (PSS, not summed RSS)
 
-Electron apps (Orca) and Chromium browsers share memory pages across many processes. Summing `RSS` across processes counts those shared pages once per process—often 2× to 2.5× higher than real physical RAM use. Fleet measures **proportional set size (PSS)** from `/proc/<pid>/smaps_rollup` on Linux, which divides each shared page evenly across the processes that map it.
+Electron apps (Orca) and Chromium browsers share memory pages across many processes. Summing `RSS` across processes counts those shared pages once per process, often several times the real use. Fleet measures **proportional set size (PSS)** from `/proc/<pid>/smaps_rollup` on Linux, which divides each shared page evenly across the processes that map it.
 
 On a 24 GB Linux laptop connected as a thin client to an always-on box, a read-only PSS breakdown separates what is Fleet's from everything else:
 
@@ -40,7 +40,7 @@ On the always-on box, `fleetd`, `fabd`, and any model proxies carry the server w
 
 Use this when everything lives on one Linux or macOS machine.
 
-1. Follow the [Quickstart](../README.md#quickstart) or [install guide](install.md) on your laptop to install Fleet, start `fleetd`, register a project, and run `fab init-local`.
+1. Follow the [Quickstart](../README.md#quickstart) on your laptop to install Fleet, start `fleetd`, register a project, and run `fab init-local`.
 2. Open the local console at `http://fleet-HOST.localhost:7433/` (using the exact address `fleetd` printed when it started). To sign in locally for writes, run `fleet door` and open the link it prints.
 3. Choose your window host before spawning agents:
 
@@ -59,7 +59,7 @@ fleet settings set seats.pane_host tmux --because "I use tmux"
 
 Attach to an agent with `tmux attach -t seat-demo-claude` and detach with Ctrl-b then d.
 
-4. Add and start an agent as in [section 5 of the install guide](install.md#5-add-an-agent), then check `fleet seat list`.
+4. Add and start an agent as in [section 3 of the install guide](install.md#3-add-an-agent), then check `fleet seat list`.
 
 **Staying within RAM on a 16–24 GB laptop:** prefer `tmux` or `herdr` if an Electron IDE plus a heavy browser pushes you into swap, and keep concurrent active agents small on a single machine.
 
@@ -86,7 +86,7 @@ fleet settings set seats.pane_host herdr --because "I use herdr on the box"
 fleet settings set seats.pane_host tmux --because "I use tmux on the box"
 ```
 
-3. Add and start an agent on the box as in [section 5 of the install guide](install.md#5-add-an-agent) (for example, `demo-claude`).
+3. Add and start an agent on the box as in [section 3 of the install guide](install.md#3-add-an-agent) (for example, `demo-claude`).
 4. Confirm your seats and Fab nodes on the box:
 
 ```sh

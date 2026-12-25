@@ -57,6 +57,8 @@ struct CachedHeads {
     /// ([`behind::Tally::whole`]): the record `fleet land heads --whole-green` reads.
     rounds: BTreeMap<Oid, bool>,
     lifecycle: Vec<Entry>,
+    /// The answers that said red: with `lifecycle`, the rows a red is told from.
+    failed: Vec<Entry>,
     unread: Vec<Entry>,
     pace: crate::pace::PaceState,
 }
@@ -93,6 +95,7 @@ impl Default for CachedHeads {
             seen: HashSet::new(),
             rounds: BTreeMap::new(),
             lifecycle: Vec::new(),
+            failed: Vec::new(),
             unread: Vec::new(),
             pace: crate::pace::PaceState::default(),
         }
@@ -135,10 +138,15 @@ impl CachedHeads {
         ) {
             self.lifecycle.push(entry.clone());
         }
-        if matches!(
-            entry.event,
-            Event::Reading { .. } | Event::ReadingOver { .. } | Event::ReadAfter { .. } | Event::Read { .. } | Event::Landed(_)
-        ) {
+        if matches!(&entry.event, Event::Answered(Proof { answer: Answer::Failed, .. })) {
+            self.failed.push(entry.clone());
+        }
+        let is_unread = match &entry.event {
+            Event::Reading { .. } | Event::ReadingOver { .. } | Event::ReadAfter { .. } | Event::Read { .. } | Event::Landed(_) => true,
+            Event::Beat { did, .. } => crate::words::no(did).is_some(),
+            _ => false,
+        };
+        if is_unread {
             self.unread.push(entry.clone());
         }
         if let Some(id) = entry.event.answers() {
@@ -472,6 +480,33 @@ pub fn with_lifecycle<T>(log: &Path, strict: bool, f: impl FnOnce(&[Entry]) -> T
             Ok(f(&state.lifecycle))
         },
     )?
+}
+
+/// The reds of a log, and the rows they are told from.
+pub struct Told {
+    pub open: Vec<OpenRed>,
+    /// What [`with_lifecycle`] gives, with the failed answers among it, in the log's order.
+    pub rows: Vec<Entry>,
+    /// The number of the next entry: the same one as before says that nothing new is there.
+    pub next_seq: u64,
+    /// What to say of the rows of a newer engine that were passed over.
+    pub strange: Option<String>,
+}
+
+/// Whoever tells the reds of a log takes them from the one reading the process keeps ([`heads_cache`]). None where the next
+/// entry is still `seen`.
+pub fn told(log: &Path, seen: Option<u64>) -> Result<Option<Told>, Fault> {
+    heads_cache().read(
+        log,
+        |file, read_to, state| scan_delta(log, file, read_to, state),
+        |state| {
+            (seen != Some(state.next_seq)).then(|| {
+                let mut rows: Vec<Entry> = state.lifecycle.iter().chain(&state.failed).cloned().collect();
+                rows.sort_by_key(|e| e.seq);
+                Told { open: state.reds.open(), rows, next_seq: state.next_seq, strange: log::say(&state.passed) }
+            })
+        },
+    )
 }
 
 /// Reads unread-book entries (`Reading`, `ReadingOver`, `ReadAfter`, `Read`, `Landed`) from `log`
@@ -892,6 +927,7 @@ mod tests {
                 asked_at_ms: at_ms - 500,
                 waited: Vec::new(),
                 undoes: None,
+                unread: false,
             }));
             writeln!(f, "{}", serde_json::to_string(&e).unwrap()).unwrap();
         };
@@ -994,7 +1030,7 @@ mod tests {
             let mut f = std::fs::File::create(&log_path).unwrap();
             let seed = [
                 Entry::new(1, 1000, Event::Listed { place: place(c1, c0), reads: vec![(t1.clone(), Some("d1".into())), (t2.clone(), Some("d2".into()))], guards: vec![], gone: vec![] }),
-                Entry::new(2, 1001, Event::Landed(Landed { change: ChangeId("lane/legacy".into()), author: "a".into(), place: place(c1, c0), touched: Touched::default(), chosen: vec![t1.clone()], asked_at_ms: 900, waited: vec![], undoes: None })),
+                Entry::new(2, 1001, Event::Landed(Landed { change: ChangeId("lane/legacy".into()), author: "a".into(), place: place(c1, c0), touched: Touched::default(), chosen: vec![t1.clone()], asked_at_ms: 900, waited: vec![], undoes: None, unread: false })),
                 Entry::new(3, 1002, Event::Answered(Proof { check: Check::Test(t1.clone()), place: place(c1, c0), answer: Answer::Passed, inputs: Some("d1".into()), runner: "box".into(), job: "j1".into(), started_ms: 1001, ended_ms: 1002, core_ms: 10 })),
             ];
             for e in &seed {
@@ -1008,7 +1044,7 @@ mod tests {
             log.append_all(
                 2000,
                 vec![
-                    Event::Landed(Landed { change: ChangeId("lane/compact".into()), author: "b".into(), place: place(c2, c1), touched: Touched::default(), chosen: vec![t1.clone(), t2.clone()], asked_at_ms: 1900, waited: vec![], undoes: None }),
+                    Event::Landed(Landed { change: ChangeId("lane/compact".into()), author: "b".into(), place: place(c2, c1), touched: Touched::default(), chosen: vec![t1.clone(), t2.clone()], asked_at_ms: 1900, waited: vec![], undoes: None, unread: false }),
                     Event::PassedBatch(PassedBatch {
                         place: place(c2, c1),
                         runner: "box".into(),
@@ -1086,6 +1122,7 @@ mod tests {
             asked_at_ms: 0,
             waited: vec![],
             undoes: None,
+            unread: false,
         };
         let suspects = vec![
             suspect("lane/one", 1, "rust/crates/fleetd-land/src/one.rs"),
@@ -1134,6 +1171,7 @@ mod tests {
                 asked_at_ms: at - 1,
                 waited: vec![],
                 undoes: None,
+                unread: false,
             }))
         };
         let beat = |seq: u64, at: u64, did: String| {
@@ -1221,6 +1259,8 @@ mod tests {
                 through: None,
                 message: None,
                 because: None,
+                request: None,
+                read_first: false,
             }));
             let landed = Entry::new(2, now_ms + 1000, Event::Landed(Landed {
                 change: ChangeId("lane/shared-one".into()),
@@ -1231,6 +1271,7 @@ mod tests {
                 asked_at_ms: now_ms,
                 waited: vec![],
                 undoes: None,
+                unread: false,
             }));
             writeln!(f, "{}", serde_json::to_string(&ask).unwrap()).unwrap();
             writeln!(f, "{}", serde_json::to_string(&landed).unwrap()).unwrap();

@@ -2,13 +2,14 @@
 //! from what the project has: the registered checkout's remote, branch and hooks, and its own test command (land.gate_cmd).
 //! Merging, checking again when main moved, the swap, the log and the undo are fleetd-land's, as for every project.
 
-use super::lander::repogate::{self, Policy};
+use super::repogate::{self, Policy};
 use super::{git, next};
+use crate::commitguard::{git::{show, Repo}, secret};
 use fleetd_infra::json::truthy_opt;
 use fleetd_land::desk::{self, Desk};
-use fleetd_land::kinds::{Answer, Entered, Fault, Place, Project, Proof, Readers};
+use fleetd_land::kinds::{Answer, Check, Entered, Fault, Oid, Place, Project, Proof, Readers};
 use fleetd_land::right::{self, Entry, Facts};
-use fleetd_land::seams::{Ask, Run};
+use fleetd_land::seams::{Ask, For, Run};
 use fleetd_store::registry_read::{to_json, Registry};
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -18,10 +19,13 @@ use std::time::Duration;
 
 /// The first word of the one check of such a project: it is no job of fab but the command of this setting.
 const GATE: &str = fleetd_land::words::OWN_COMMAND;
+/// The look for keys is no command of the project: this process looks ([ByGate::keys]).
+const KEYS: &str = "fleet's own look for keys";
 /// What finds a broken build before the tests are asked, and what somebody of another family looks at first, each KIND=PATTERN.
 /// `fleet projects add` finds and writes all three.
 const QUICK: &str = "land.quick_cmd";
 const RISKY: &str = "land.risky_paths";
+const DANGERS_MODE: &str = "land.dangers_mode";
 const FETCH: Duration = Duration::from_secs(300);
 const NO_HOOK: &str = "no-pre-push";
 
@@ -142,6 +146,11 @@ fn families(name: &str, facts: &Facts) -> Result<BTreeSet<String>, Fault> {
     Ok(seats_of(name, false, facts)?.into_iter().map(|(_, family)| family).collect())
 }
 
+/// Whether nobody of a second model family is there to read a change first.
+pub(super) fn lone(name: &str, facts: &Facts) -> Result<bool, Fault> {
+    Ok(families(name, facts)?.len() < 2)
+}
+
 /// The seats that this project lets read a change of it.
 pub(super) fn may_read(project: &Project, facts: &Facts) -> Result<Vec<(String, String)>, Fault> {
     seats_of(&project.name, project.readers == Readers::Team, facts)
@@ -161,29 +170,36 @@ pub(super) fn project(name: &str, entry: &Entry, fleet_home: &Path, facts: &Fact
         return Err(Fault(format!("{}: its hooks are not known: {}. Next: git -C {0} rev-parse --git-path hooks", root.display(), ran.said(200))));
     }
     let hooks = PathBuf::from(ran.out.trim());
-    let mut dangers = json!({});
-    if families(name, facts)?.len() > 1 {
-        let mut guard: Vec<String> = gate.tools.iter().flat_map(|tool| [tool.clone(), format!("{tool}/**")]).collect();
-        guard.extend(hooks.strip_prefix(root).ok().filter(|own| !own.starts_with(".git")).map(|own| format!("{}/**", own.display())));
-        dangers = json!({"guard": guard, "one_way_migration": ["migrations/**", "**/migrations/**"]});
-        for word in own(root, fleet_home, facts.fab_home, RISKY).map_err(Fault)?.as_array().into_iter().flatten() {
-            let Some((kind, path)) = word.as_str().and_then(|w| w.split_once('=')) else {
-                return Err(Fault(format!("project {name}: {RISKY} holds {word}, which is no KIND=PATTERN. Next: fab settings set {RISKY} --drop {word} --project {name} --because TEXT")));
-            };
-            match dangers[kind].as_array_mut() {
-                Some(paths) => paths.push(json!(path)),
-                None => dangers[kind] = json!([path]),
-            }
+    // Held for a second family, or where there is none for a person's yes (yes.rs).
+    let mut guard: Vec<String> = gate.tools.iter().flat_map(|tool| [tool.clone(), format!("{tool}/**")]).collect();
+    guard.extend(hooks.strip_prefix(root).ok().filter(|own| !own.starts_with(".git")).map(|own| format!("{}/**", own.display())));
+    // What it names passes the look for keys.
+    guard.push(secret::ADMIT_FILE.into());
+    let mut dangers = json!({"guard": guard, "one_way_migration": ["migrations/**", "**/migrations/**"]});
+    for word in own(root, fleet_home, facts.fab_home, RISKY).map_err(Fault)?.as_array().into_iter().flatten() {
+        let Some((kind, path)) = word.as_str().and_then(|w| w.split_once('=')) else {
+            return Err(Fault(format!("project {name}: {RISKY} holds {word}, which is no KIND=PATTERN. Next: fab settings set {RISKY} --drop {word} --project {name} --because TEXT")));
+        };
+        match dangers[kind].as_array_mut() {
+            Some(paths) => paths.push(json!(path)),
+            None => dangers[kind] = json!([path]),
         }
     }
     // Git passes over a hook that is not there, and so does this; one that is there and does not run is refused by the push.
     let guard = if hooks.join("pre-push").symlink_metadata().is_ok() { hooks } else { no_hook(fleet_home)? };
-    let row = json!({"name": name, "url": entry.url, "trunk": entry.branch, "secrets": [], "types": [GATE, gate.command, asks], "test": [], "parts": [],
-        "dangers": dangers, "door_core_ms": 0, "chosen_core_ms": 0, "guard": guard, "joined": "door"});
+    let dangers_mode = own(root, fleet_home, facts.fab_home, DANGERS_MODE)
+        .map_err(Fault)?
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("flag")
+        .to_owned();
+    let row = json!({"name": name, "url": entry.url, "trunk": entry.branch, "secrets": [KEYS], "types": [GATE, gate.command, asks], "test": [], "parts": [],
+        "dangers": dangers, "dangers_mode": dangers_mode, "door_core_ms": 0, "chosen_core_ms": 0, "guard": guard, "joined": "door"});
     serde_json::from_value(row).map_err(|e| Fault(format!("project {name}: {e}")))
 }
 
-/// The hooks folder of a project that has no pre-push of its own. The answer says each time that nothing looked.
+/// The hooks folder of a project that has no pre-push of its own.
 fn no_hook(fleet_home: &Path) -> Result<PathBuf, Fault> {
     let dir = fleet_home.join(desk::DIR).join(NO_HOOK);
     let hook = dir.join("pre-push");
@@ -208,7 +224,48 @@ pub(super) struct ByGate {
     pub url: String,
 }
 
+/// What the look for keys said of this commit.
+pub(super) fn looked(store: &Path, commit: &Oid) -> PathBuf {
+    store.with_extension("gate").join(format!("{commit}.keys.txt"))
+}
+
 impl ByGate {
+    /// The look for keys in all that the commits of a change add. What goes out of main adds nothing that main has not had.
+    fn keys(&self, ask: &Ask) -> Proof {
+        let began = next::proof(ask, Answer::Passed);
+        let looked = if ask.why == For::Out { Ok((true, String::new())) } else { self.look(&ask.place) };
+        let (answer, said) = match looked {
+            Ok((true, said)) => (Answer::Passed, said),
+            Ok((false, said)) => (Answer::Failed, said),
+            Err(why) => (Answer::NotAnswered(format!("the look for keys did not end: {why}")), why),
+        };
+        let kept = looked_at(&self.store, &ask.place.commit, &said);
+        Proof { answer, runner: KEYS.into(), job: kept.unwrap_or_default(), ended_ms: next::proof(ask, Answer::Passed).ended_ms, ..began }
+    }
+
+    /// Whether nothing was found, and the lines that say so or name each place. The text that was found is in none of them.
+    fn look(&self, place: &Place) -> Result<(bool, String), String> {
+        let there = git::run(&self.root, &["cat-file", "-e", &format!("{}^{{commit}}", place.commit)], FETCH, &[]).ok();
+        let repo = Repo::at(if there { &self.root } else { &self.store });
+        let set = super::shared::override_doc(&self.fab_home);
+        // As every other reader of the setting: a list that does not read is the shipped one.
+        let shapes = set.get(fleetd_infra::regex::SECRET_PATTERNS_KEY).and_then(|v| fleetd_infra::regex::secret_patterns(v.as_str()?).ok()).unwrap_or_else(fleetd_infra::regex::secret_patterns_default); // fail-open-allow: the shipped shapes still look
+        let (found, notes) = secret::look(&repo, place.parent.as_str(), place.commit.as_str(), &shapes)?;
+        let at = |a: &secret::Added| format!("{} line {} looks like a key ({}), in commit {}", show(&a.path), a.line, a.label, &a.commit[..12]);
+        let (let_in, keys): (Vec<_>, Vec<_>) = found.iter().partition(|a| a.admitted.is_some());
+        let notes = notes.into_iter().map(|n| format!("  {n}"));
+        if !keys.is_empty() {
+            return Ok((false, keys.into_iter().map(|a| format!("  {}; its line id is {}", at(a), a.id)).chain(notes).collect::<Vec<_>>().join("\n")));
+        }
+        let mut said = vec![format!("looked for keys in every line it adds ({} shapes) and found none", shapes.len())];
+        if !let_in.is_empty() {
+            said = vec![format!("looked for keys in every line it adds ({} shapes) and found only what {} lets through:", shapes.len(), secret::ADMIT_FILE)];
+            said.extend(let_in.into_iter().filter_map(|a| Some(format!("  {}; line {} there says: {}", at(a), a.admitted.as_ref()?.0, show(a.admitted.as_ref()?.1.as_bytes())))));
+        }
+        said.extend(notes);
+        Ok((true, said.join("\n")))
+    }
+
     fn gate(&self, place: &Place) -> Result<String, repogate::No> {
         let commit = place.commit.as_str();
         // The command may name the commit to fab, which sends it from the project's checkout.
@@ -236,6 +293,15 @@ impl ByGate {
     }
 }
 
+/// Keeps the words of a look, and names their file.
+fn looked_at(store: &Path, commit: &Oid, said: &str) -> Option<String> {
+    let at = looked(store, commit);
+    // fail-open-allow: the answer stands without its words, and is then said without a place
+    std::fs::create_dir_all(at.parent()?).ok()?;
+    std::fs::write(&at, said).ok()?;
+    Some(at.display().to_string())
+}
+
 /// The words without the name of the part that said them first.
 fn plain(said: &str) -> &str {
     let said = said.strip_prefix("[fab push-tests] ").unwrap_or(said);
@@ -244,7 +310,22 @@ fn plain(said: &str) -> &str {
 
 impl Run for ByGate {
     fn run(&self, asks: &[Ask]) -> Vec<Proof> {
-        asks.iter().map(|ask| self.one(ask)).collect()
+        // A commit with a key in it is sent nowhere, so its tests wait for that look; it stands first in what is asked.
+        let mut held = None;
+        let one = |ask: &Ask| match &held {
+            Some(why) => next::proof(ask, Answer::NotAnswered(String::clone(why))),
+            None if ask.check == Check::Secrets => {
+                let looked = self.keys(ask);
+                held = match &looked.answer {
+                    Answer::Passed => None,
+                    Answer::Failed => Some("a key was found first".into()),
+                    Answer::NotAnswered(why) => Some(why.clone()),
+                };
+                looked
+            }
+            None => self.one(ask),
+        };
+        asks.iter().map(one).collect()
     }
     fn one_place(&self) -> bool {
         true
@@ -274,18 +355,8 @@ pub(super) fn said(project: &Project, entered: &Entered, trusted_paths: bool, mu
             }
         }
         Entered::Landed(l) => {
-            if project.guard.as_ref().is_some_and(|g| g.ends_with(NO_HOOK)) {
-                lines.push("this project has no pre-push hook, so nothing looked for secrets in what was pushed".into());
-            }
             if !trusted_paths && asks == Asks::Tests {
-                if project.dangers.is_empty() {
-                    lines.push("no land.gate_trusted_paths is set, so this lane's own copies of the test files ran".into());
-                } else {
-                    lines.push("no land.gate_trusted_paths is set, so this lane's own copies of the test files ran and edits to test files were not held for a reader".into());
-                }
-            }
-            if project.dangers.is_empty() {
-                lines.push(format!("nobody was asked to read it: the seat records of {name}'s team show no second model family"));
+                lines.push("no land.gate_trusted_paths is set, so this lane's own copies of the test files ran and edits to test files were not held for a reader".into());
             }
             let before = match asks {
                 Asks::Tests => "its test command was green before it went in",

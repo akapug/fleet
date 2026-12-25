@@ -56,6 +56,51 @@ pub fn valid_time(value: &serde_json::Value) -> bool {
     number.is_finite() && epoch_ts(number).is_some()
 }
 
+
+/// What a seat record's `test` mark says: what the test is for, and the epoch it ends at.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TestMark {
+    /// `test.for` — what the test is for; None when the mark names none.
+    pub for_what: Option<String>,
+    /// The epoch (UTC seconds) the test ends at.
+    pub until: f64,
+}
+
+/// The test mark a record carries, read the way `seat_card::test_end` reads it: `test` an object
+/// naming `for` and an end (`until`, `end_date` or `expires_at`, an epoch number or ISO-8601 UTC
+/// text), or `test: true` with the end at the top level's `end_date`/`expires_at`. None when the
+/// record is no test seat.
+pub fn test_mark(record: &serde_json::Map<String, serde_json::Value>) -> Option<TestMark> {
+    let end = |v: Option<&serde_json::Value>| -> Option<f64> {
+        match v? {
+            serde_json::Value::Number(n) => n.as_f64().filter(|e| e.is_finite() && epoch_ts(*e).is_some()),
+            serde_json::Value::String(s) => fleetd_infra::time::parse_ts_epoch(s),
+            _ => None,
+        }
+    };
+    match record.get("test") {
+        Some(serde_json::Value::Object(t)) => {
+            let until = ["until", "end_date", "expires_at"].into_iter().find_map(|k| end(t.get(k)))?;
+            let for_what = t.get("for").and_then(serde_json::Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+            Some(TestMark { for_what, until })
+        }
+        Some(serde_json::Value::Bool(true)) => {
+            let until = ["end_date", "expires_at"].into_iter().find_map(|k| end(record.get(k)))?;
+            Some(TestMark { for_what: None, until })
+        }
+        _ => None,
+    }
+}
+
+/// The `test` value `fleet seat start --test` writes: the end as the epoch number `test_end` reads,
+/// `for` only when the start named what the test is for.
+pub fn test_mark_value(for_what: Option<&str>, until: f64) -> serde_json::Value {
+    let mut t = serde_json::Map::new();
+    if let Some(f) = for_what.map(str::trim).filter(|f| !f.is_empty()) { t.insert("for".into(), serde_json::Value::from(f)); }
+    t.insert("until".into(), serde_json::Value::from(until));
+    serde_json::Value::Object(t)
+}
+
 // -------------------------------------------------------------------------------------------------
 // JSON map helpers — the register speaks Python dicts, so this module speaks `serde_json::Map`
 // -------------------------------------------------------------------------------------------------
@@ -161,6 +206,37 @@ pub const PANE_KEY: &str = "pane_key";
 /// The record field that remembers which group of its window the seat's tab was in, and whether a hand put it there
 /// (`duty/tiergroup.rs`).
 pub const TAB_GROUP: &str = "tab_group";
+pub const CHATS_TO_TRAINING_FIELD: &str = "chats_to_training";
+
+/// Why a seat whose record marks `chats_to_training` may not take another project's row; `None` when the record does
+/// not mark chats going to training (`false`, `null`, empty string, or absent).
+pub fn chats_to_training_why_map(map: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    match map.get(CHATS_TO_TRAINING_FIELD) {
+        Some(serde_json::Value::Bool(true)) => Some("chats go to training".to_owned()),
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| format!("chats go to training ({trimmed})"))
+        }
+        Some(serde_json::Value::Object(obj)) => {
+            if obj.get("enabled") == Some(&serde_json::Value::Bool(false)) {
+                return None;
+            }
+            let detail = ["reason", "why", "because"]
+                .into_iter()
+                .find_map(|k| obj.get(k).and_then(serde_json::Value::as_str).map(str::trim).filter(|s| !s.is_empty()));
+            Some(match detail {
+                Some(d) => format!("chats go to training ({d})"),
+                None => "chats go to training".to_owned(),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// [`chats_to_training_why_map`] over a raw JSON [`serde_json::Value`] record.
+pub fn chats_to_training_why(record: &serde_json::Value) -> Option<String> {
+    record.as_object().and_then(chats_to_training_why_map)
+}
 
 /// True iff `s` is a canonical 40-character lowercase hex git commit SHA.
 pub fn is_release_commit(s: &str) -> bool {
@@ -474,10 +550,6 @@ pub fn custody_path(chat_dir: &Path, seat: &str) -> PathBuf {
 
 fn safe_seat(seat: &str) -> bool {
     valid_name(seat) && !matches!(seat, "." | "..")
-}
-
-pub fn custody_held(seat: &str) -> bool {
-    HELD.with(|held| held.borrow().contains(seat))
 }
 
 /// Refuse-fast, never wait: a lifecycle decision and a state write both retry above; neither may
@@ -937,28 +1009,42 @@ impl Register {
         }
         map.remove("source");
         map.remove("error");
-        self.keep_session_prev(seat, map);
+        self.keep_prev(seat, map);
         map.insert("v".into(), RECORD_VERSION.into());
         map.insert("seat".into(), seat.into());
         map.insert("updated".into(), now_epoch().into());
         write_json_object(&self.own_path(seat), map)
     }
 
-    /// THE SESSION A CHANGE REPLACED: a write that changes or drops the record's `session` keeps the one it had as
-    /// `session_prev` (and when, `session_prev_at`), and a write that keeps the session keeps the last one recorded. A
-    /// relaunch onto a fresh conversation or an account switch otherwise left nothing naming the conversation the seat
-    /// had worked in, and `fleet seat fold <seat> --from-session` (foldcarry.rs) carries from it. A record that does
-    /// not read adds nothing.
-    fn keep_session_prev(&self, seat: &str, map: &mut Map) {
+    /// THE SESSION AND PANE HANDLE A CHANGE REPLACED: a write that changes or drops the record's `session` keeps the one it had as `session_prev` (and when, `session_prev_at`), and a write that keeps the session keeps the last one recorded.
+    fn keep_prev(&self, seat: &str, map: &mut Map) {
         let Ok(Some(own)) = read_json_file(&self.own_path(seat)) else { return };
-        let session = |m: &Map| m.get("session").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
-        match session(&own) {
-            Some(old) if session(map).as_deref() != Some(old.as_str()) => {
+        let word = |m: &Map, k: &str| m.get(k).and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+        match word(&own, "session") {
+            Some(old) if word(map, "session").as_deref() != Some(old.as_str()) => {
                 map.insert("session_prev".into(), old.into());
                 map.insert("session_prev_at".into(), now_epoch().into());
             }
             _ => {
                 for key in ["session_prev", "session_prev_at"] {
+                    if let (false, Some(kept)) = (map.contains_key(key), own.get(key)) {
+                        map.insert(key.into(), kept.clone());
+                    }
+                }
+            }
+        }
+        match word(&own, "handle") {
+            Some(old) if word(map, "handle").as_deref() != Some(old.as_str()) => {
+                map.insert("handle_prev".into(), old.into());
+                map.insert("handle_prev_at".into(), now_epoch().into());
+                if let Some(sess) = word(&own, "session") {
+                    map.insert("handle_prev_session".into(), sess.into());
+                } else {
+                    map.remove("handle_prev_session");
+                }
+            }
+            _ => {
+                for key in ["handle_prev", "handle_prev_at", "handle_prev_session"] {
                     if let (false, Some(kept)) = (map.contains_key(key), own.get(key)) {
                         map.insert(key.into(), kept.clone());
                     }
@@ -2207,17 +2293,6 @@ impl<'a> RenameRecordSide<'a> {
         if map_str(&moved, "title") == Some(self.old.as_str()) {
             moved.insert("title".into(), self.new.clone().into());
         }
-        // The wall episode is bound to the seat BY NAME (`binding.seat`, which `lifecycle::episode` holds to the record's
-        // own `seat`): it moves with the name, re-hashed, or custody reads UNKNOWN under the new name. Re-bound here, over
-        // the bytes this step moves, never over the plan's earlier read.
-        let park = crate::lifecycle::rebind_episode(&moved, "seat", &self.new)
-            .map_err(|why| Error::refused(format!("{}'s wall episode cannot follow the rename: {why}", self.old)))?;
-        let park_said = park.as_ref().map(|held| {
-            format!("; its {} wall episode re-bound to {}", map_str(held, "phase").unwrap_or(""), self.new)
-        });
-        if let Some(held) = park {
-            moved.insert(crate::lifecycle::PARK_FIELD.into(), serde_json::Value::Object(held));
-        }
         // Resolve the folder before writing: an unreadable index is not an absent folder.
         let mark = self.register.try_index()?.get(&self.old)
             .map(|(_, dir)| Path::new(dir).join(RENAMED_MARK));
@@ -2259,7 +2334,7 @@ impl<'a> RenameRecordSide<'a> {
             };
         }
         Ok(StepDone {
-            said: format!("record: {} -> {}{}", src.display(), dst.display(), park_said.unwrap_or_default()),
+            said: format!("record: {} -> {}", src.display(), dst.display()),
             undo: Some(Box::new(move || {
                 make_private_dir(src.parent().unwrap_or(Path::new(".")))?;
                 fleetd_infra::fs::replace_atomic(&src, &raw, fleetd_infra::fs::ReplaceOptions { mode: 0o600 })
@@ -2670,5 +2745,78 @@ mod model_family_tests {
         ] {
             assert_eq!(model_family(model, &words).as_deref(), family, "{model}");
         }
+    }
+}
+
+#[cfg(test)]
+mod test_mark_tests {
+    use super::*;
+
+    #[test]
+    fn test_mark_reads_the_start_flag_shape_and_the_hand_marked_one() {
+        let rec = serde_json::json!({"test": {"for": "stand-in for task/24738", "until": 1767225600.0}});
+        let mark = test_mark(rec.as_object().unwrap()).expect("object mark reads");
+        assert_eq!(mark.for_what.as_deref(), Some("stand-in for task/24738"));
+        assert_eq!(mark.until, 1767225600.0);
+
+        let spelled = serde_json::json!({"test": {"until": "2026-01-01T00:00:00Z"}});
+        assert_eq!(test_mark(spelled.as_object().unwrap()).map(|m| m.until), Some(1767225600.0));
+
+        let hand = serde_json::json!({"test": true, "end_date": 1767225600.0});
+        let mark = test_mark(hand.as_object().unwrap()).expect("bool mark reads the top-level end");
+        assert_eq!(mark.until, 1767225600.0);
+        assert_eq!(mark.for_what, None);
+
+        for rec in [
+            serde_json::json!({}),
+            serde_json::json!({"test": false}),
+            serde_json::json!({"test": {"for": "no end"}}),
+            serde_json::json!({"test": true}),
+            serde_json::json!({"test": {"until": "not a date"}}),
+        ] {
+            assert_eq!(test_mark(rec.as_object().unwrap()), None, "{rec}");
+        }
+    }
+
+    /// The value `--test` writes round-trips through `test_mark`, with `for` only when one was given.
+    #[test]
+    fn test_mark_value_round_trips() {
+        let v = test_mark_value(Some(" a probe "), 1767225600.0);
+        let mark = test_mark(serde_json::json!({"test": v}).as_object().unwrap()).expect("written mark reads");
+        assert_eq!(mark.for_what.as_deref(), Some("a probe"));
+        assert_eq!(mark.until, 1767225600.0);
+
+        let v = test_mark_value(None, 1767225600.0);
+        assert!(v.get("for").is_none(), "no for_what writes no for: {v}");
+        assert_eq!(test_mark(serde_json::json!({"test": v}).as_object().unwrap()).map(|m| m.until), Some(1767225600.0));
+    }
+
+    #[test]
+    fn write_map_keeps_handle_prev_and_session_across_relaunch() {
+        let dir = std::env::temp_dir().join(format!("g5-record-handle-prev-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let reg = Register::new(dir.join("records"), dir.join("seats"));
+        let mut initial = serde_json::json!({"session": "sess-old", "handle": "term_old"}).as_object().unwrap().clone();
+        reg.write_map("seat-a", &mut initial).unwrap();
+        let saved = reg.peek_map("seat-a").unwrap().unwrap();
+        assert!(saved.get("handle_prev").is_none());
+
+        // Relaunch onto a new pane and new session.
+        let mut relaunched = serde_json::json!({"session": "sess-new", "handle": "term_new"}).as_object().unwrap().clone();
+        reg.write_map("seat-a", &mut relaunched).unwrap();
+        let saved = reg.peek_map("seat-a").unwrap().unwrap();
+        assert_eq!(saved.get("handle").and_then(serde_json::Value::as_str), Some("term_new"));
+        assert_eq!(saved.get("handle_prev").and_then(serde_json::Value::as_str), Some("term_old"));
+        assert_eq!(saved.get("handle_prev_session").and_then(serde_json::Value::as_str), Some("sess-old"));
+        assert_eq!(saved.get("session_prev").and_then(serde_json::Value::as_str), Some("sess-old"));
+
+        // A later write that keeps the same handle preserves handle_prev and handle_prev_session.
+        let mut touch = serde_json::json!({"session": "sess-new", "handle": "term_new", "note": "ok"}).as_object().unwrap().clone();
+        reg.write_map("seat-a", &mut touch).unwrap();
+        let saved = reg.peek_map("seat-a").unwrap().unwrap();
+        assert_eq!(saved.get("handle_prev").and_then(serde_json::Value::as_str), Some("term_old"));
+        assert_eq!(saved.get("handle_prev_session").and_then(serde_json::Value::as_str), Some("sess-old"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

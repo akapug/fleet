@@ -132,8 +132,8 @@ pub(super) fn bound_lane(root: &Path, where_: &Path) -> Result<(PathBuf, Vec<Pat
     let unavailable = || state("UNKNOWN: canonical land checkout unavailable");
     let lane = std::fs::canonicalize(where_).map_err(|_| auth_denied())?;
     let root = std::fs::canonicalize(root).map_err(|_| unavailable())?;
-    let top = super::lander::checkout_root(&lane).ok_or_else(auth_denied)?;
-    let scoped = super::lander::common_gitdir(&root)
+    let top = super::shared::checkout_root(&lane).ok_or_else(auth_denied)?;
+    let scoped = super::shared::common_gitdir(&root)
         .and_then(|dir| std::fs::canonicalize(dir).ok()).filter(|dir| dir.is_dir()).ok_or_else(unavailable)?;
     // Ask bounded Git, with repository selection scrubbed, how it will discover this untrusted worktree.
     use std::os::unix::ffi::OsStrExt;
@@ -262,7 +262,7 @@ fn admission_target(root: PathBuf, ticket: &Map<String, Value>) -> Result<PathBu
     let declared = ["fab.trunkref", "fab.trunkremote", "fleet.trunkref", "fleet.trunkremote"].iter()
         .any(|k| { let r = super::git::run(&root, &["config", "--local", "--get-all", k], GIT_TIMEOUT, &[]); r.ok() && !r.out.trim().is_empty() });
     let expected_branch = if declared {
-        let (exp_remote, exp_branch) = super::lander::trunk_of(&root).map_err(|_| state("land ticket remote does not match the canonical trunk remote"))?;
+        let (exp_remote, exp_branch) = super::shared::trunk_of(&root).map_err(|_| state("land ticket remote does not match the canonical trunk remote"))?;
         need(remote == exp_remote, "land ticket remote does not match the canonical trunk remote")?;
         exp_branch
     } else {
@@ -433,8 +433,8 @@ fn observed(root: &Path, fleet_home: &Path, push: &Value, caller: &Value, domain
     let common = PathBuf::from(cdir.out.trim());
     need(branch == trunk_branch(&common, remote)? && super::git::run(root, &["remote", "get-url", "--", remote], GIT_TIMEOUT, &[]).ok(), "intent does not name a configured remote's canonical trunk")?;
     if tip != current {
-        let owner = super::lander::train_root(root, fleet_home);
-        let counter_common = super::lander::common_gitdir(&owner)
+        let owner = super::shared::train_root(root, fleet_home);
+        let counter_common = super::shared::common_gitdir(&owner)
             .ok_or_else(|| state("UNKNOWN: canonical push counter unavailable"))?;
         let counter_path = counter_common.join("fleet-push-reuse.jsonl");
         let lost = match read_no_follow(&counter_path, COUNTER_TAIL_BYTES as u64, true) {
@@ -626,7 +626,7 @@ pub(super) fn dispatch(fleet_home: &Path, fab_home: &Path, op: &str, req: &Map<S
                     let row: Value = serde_json::from_str(prev["result"]["row_json"].as_str().unwrap_or("{}")).map_err(io_err)?;
                     return Ok(json!({"row": row, "receipt": prev}));
                 }
-                let ledger = super::lander::state_dir_path(fab_home, fleet_home, &root).join("lands.jsonl");
+                let ledger = super::shared::state_dir_path(fab_home, fleet_home, &root).join("lands.jsonl");
                 let row = append_land_row(
                     &ledger,
                     &row_cand,
@@ -953,7 +953,7 @@ mod audit14_crypto_teeth {
         let err = dispatch(&fleet, &fab, "land.settle", &req, &caller, Some(&resolve), &roster).unwrap_err();
         assert_eq!(err.reason, "AUTH_DENIED", "revocation after the precheck must refuse before append: {err:?}");
         assert!(roster.auth_calls.load(Ordering::SeqCst) >= 3, "settle must recheck revocation inside the pre-append gate");
-        let ledger = super::super::lander::state_dir_path(&fab, &fleet, &canon).join("lands.jsonl");
+        let ledger = super::super::shared::state_dir_path(&fab, &fleet, &canon).join("lands.jsonl");
         assert!(!ledger.exists(), "refused settlement must not create lands.jsonl");
         let _ = std::fs::remove_dir_all(&dir);
     }

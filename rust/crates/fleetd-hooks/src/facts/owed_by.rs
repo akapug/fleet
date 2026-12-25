@@ -9,7 +9,7 @@ use std::sync::{Mutex, OnceLock};
 #[path = "../../../../testsupport/wait.rs"]
 mod testwait;
 
-use fleetd_chat::pending::{epoch as chat_epoch, Pending, ProjectionCache};
+use fleetd_chat::pending::{epoch as chat_epoch, Pending};
 use fleetd_chat::store::ChatStore;
 use fleetd_infra::time::ago_words;
 use serde_json::Value;
@@ -87,11 +87,6 @@ type OwedCache = Mutex<HashMap<(PathBuf, String), (f64, OwedBy)>>;
 fn cache() -> &'static OwedCache {
     static CACHE: OnceLock<OwedCache> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn projection() -> &'static ProjectionCache {
-    static CACHE: OnceLock<ProjectionCache> = OnceLock::new();
-    CACHE.get_or_init(ProjectionCache::new)
 }
 
 /// The `[fleet state]` count: delegates to [`owed_by`] so neither a cold start nor an expired
@@ -198,11 +193,9 @@ pub(crate) fn read_uncached(
 ) -> OwedBy {
     let store = ChatStore::new(chat_dir, global_dir);
     let chat_settings = fleetd_chat::settings::Settings::new(global_dir);
-    let shown = Pending { store: &store, settings: &chat_settings }.pending_cached(projection(), seat, None, Some(now));
-    let asks = shown
-        .items
-        .iter()
-        .filter(|it| it.owed)
+    let asks = Pending { store: &store, settings: &chat_settings }
+        .owed_asks(seat, now)
+        .into_iter()
         .map(|it| {
             let id: String = it.id.chars().take(8).collect();
             let waited = chat_epoch(it.ts.as_ref()).map(|t| format!(" {}", ago_words(now as i64 - t))).unwrap_or_default();

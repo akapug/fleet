@@ -76,8 +76,8 @@ fn unknown_arg_err(product: &Product, sub: &str, arg: &str) -> (i64, Vec<String>
     tuple_err(2, format!("{} settings {sub}: unknown arg '{arg}' ({})", product.name, product.usage))
 }
 
-fn unknown_key_err(product: &Product, sub: &str, key: &str) -> (i64, Vec<String>, Vec<String>) {
-    tuple_err(1, format!("{} settings {sub}: {}", product.name, unknown_key_detail(product, key)))
+fn unknown_key_err(product: &Product, sub: &str, key: &str, project: Option<&str>) -> (i64, Vec<String>, Vec<String>) {
+    tuple_err(1, format!("{} settings {sub}: {}", product.name, unknown_key_detail(product, key, project)))
 }
 
 fn refused_out(product: &Product, sub: &str, why: &str) -> CliWriteOutcome {
@@ -88,8 +88,21 @@ fn refused_out(product: &Product, sub: &str, why: &str) -> CliWriteOutcome {
     }
 }
 
-fn unknown_key_detail(product: &Product, key: &str) -> String {
-    format!("{key} is not a settings key ({})", product.not_a_key(key))
+fn unknown_key_detail(product: &Product, key: &str, project: Option<&str>) -> String {
+    let mut detail = format!("{key} is not a settings key ({})", product.not_a_key(key));
+    // A dead key — the file holds it and no catalog of this release knows it — is refused like any unknown key, but
+    // the refusal names the verb that ends it.
+    if product.holds_dead_key(key, project) {
+        let where_s = match project {
+            Some(p) => format!("project {p}'s override"),
+            None => format!("{}'s host override", product.name),
+        };
+        detail.push_str(&format!(
+            "; it sits in {where_s} unread — `{} settings revert {key} --because TEXT` ends it",
+            product.name
+        ));
+    }
+    detail
 }
 
 fn unknown_arg_in(tail: &[String]) -> Option<&str> {
@@ -190,7 +203,7 @@ fn run_get(product: &Product, tail: &[String], project: Option<&str>) -> (i64, V
         return (0, lines, vec![]);
     };
     let Some((v, src)) = product.lookup(key, project) else {
-        return unknown_key_err(product, "get", key);
+        return unknown_key_err(product, "get", key, project);
     };
     let canon = product.cat.resolve_key(key).unwrap_or(key);
     let mut lines = vec![format!("{canon} = {} ({})", val::repr_py(&v), product.source_said(canon, project, &src))];
@@ -285,7 +298,7 @@ fn run_explain(product: &Product, tail: &[String]) -> (i64, Vec<String>, Vec<Str
     let host = hostbinding::Host::live();
     match product.explain_lines(key, &host) {
         Some(lines) => (0, lines, vec![]),
-        None => unknown_key_err(product, "explain", key),
+        None => unknown_key_err(product, "explain", key, None),
     }
 }
 
@@ -553,7 +566,7 @@ fn run_set(
             return wrote_err(2, format!("{} settings set: --add and --drop each name one word, never an empty one", product.name));
         }
         let Some(canon) = product.cat.resolve_key(key) else {
-            return refused_out(product, "set", &unknown_key_detail(product, key));
+            return refused_out(product, "set", &unknown_key_detail(product, key, project));
         };
         // A bare NAME dropped from subagent_cap.by_family takes out NAME's word, whatever its count (scoped writers too).
         if let ([], [name]) = (parsed.add.as_slice(), parsed.drop.as_slice()) {
@@ -566,7 +579,7 @@ fn run_set(
                 return with_swings(
                     product,
                     canon,
-                    finish_write(product, "set", product.set_key(BY_FAMILY, Value::Array(vec![]), who, &opts, admit)),
+                    finish_write(product, "set", product.set_key(BY_FAMILY, Value::Array(vec![]), who, &opts, admit), project),
                 );
             }
         }
@@ -576,7 +589,7 @@ fn run_set(
         return with_swings(
             product,
             canon,
-            finish_write(product, "set", product.set_key(canon, Value::Array(vec![]), who, &opts, admit)),
+            finish_write(product, "set", product.set_key(canon, Value::Array(vec![]), who, &opts, admit), project),
         );
     }
 
@@ -589,7 +602,7 @@ fn run_set(
     };
 
     let Some(canon) = product.cat.resolve_key(key) else {
-        return refused_out(product, "set", &unknown_key_detail(product, key));
+        return refused_out(product, "set", &unknown_key_detail(product, key, project));
     };
 
     let entry = product.cat.entry(canon).unwrap();
@@ -607,7 +620,7 @@ fn run_set(
         }
         other => other,
     };
-    with_swings(product, canon, finish_write(product, "set", res))
+    with_swings(product, canon, finish_write(product, "set", res, project))
 }
 
 fn with_swings(product: &Product, key: &str, outcome: CliWriteOutcome) -> CliWriteOutcome {
@@ -655,17 +668,18 @@ fn run_revert(
         product,
         "revert",
         product.revert_keys(keys, parsed.all, who, &opts, admit),
+        project,
     )
 }
 
-fn finish_write(product: &Product, sub: &str, res: WriteResult) -> CliWriteOutcome {
+fn finish_write(product: &Product, sub: &str, res: WriteResult, project: Option<&str>) -> CliWriteOutcome {
     match res {
         WriteResult::Wrote { rc, out, err, .. } => CliWriteOutcome::Wrote { rc, out, err },
         WriteResult::Unchanged(line) => CliWriteOutcome::Unchanged(line),
         WriteResult::Refused(why) => refused_out(product, sub, &why),
         WriteResult::VersionConflict => refused_out(product, sub, "version conflict"),
         WriteResult::AdmitDenied(why) => CliWriteOutcome::AdmitDenied(why),
-        WriteResult::UnknownKey(k) => refused_out(product, sub, &unknown_key_detail(product, &k)),
+        WriteResult::UnknownKey(k) => refused_out(product, sub, &unknown_key_detail(product, &k, project)),
     }
 }
 

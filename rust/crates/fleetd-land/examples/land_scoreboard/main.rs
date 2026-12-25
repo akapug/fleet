@@ -1346,6 +1346,8 @@ fn write_change(s: &Settings, toy: &Toy, p: &Plan, i: usize, desk: &Desk, writer
         through: None,
         message: None,
         because: None,
+        request: None,
+        read_first: false,
     };
     Some((base, change))
 }
@@ -1537,7 +1539,7 @@ fn run_in(s: &Settings, engine: &dyn Engine, rate: &str, over: Option<&Path>) ->
     };
     // The log begins with the seed on main and every test green there.
     let first = Place { commit: oid(&seed), tree: oid(&git(&toy.repo, &["rev-parse", &format!("{seed}^{{tree}}")])), parent: oid(&seed) };
-    let landed = Landed { change: ChangeId("seed".into()), author: "toy".into(), place: first.clone(), touched: Touched::default(), chosen: vec![], asked_at_ms: 0, waited: vec![], undoes: None };
+    let landed = Landed { change: ChangeId("seed".into()), author: "toy".into(), place: first.clone(), touched: Touched::default(), chosen: vec![], asked_at_ms: 0, waited: vec![], undoes: None, unread: false };
     if left.is_none() {
         toy.append(0, Event::Landed(landed)).expect("the log takes the seed");
     }
@@ -1556,8 +1558,10 @@ fn run_in(s: &Settings, engine: &dyn Engine, rate: &str, over: Option<&Path>) ->
         test: vec!["acted".into(), "{part}".into(), "{program}".into(), "{name}".into()],
         proof: "ok {name}".into(),
         tests: vec!["acted".into()],
+        tests_parts: vec![],
         parts: vec!["git".into(), "show".into(), "{commit}:tests/parts".into()],
         dangers: [(Danger::Guard, vec![GUARDED.to_string().try_into().expect("a path pattern")])].into(),
+        dangers_mode: Default::default(),
         joins: Default::default(),
         publish_after: Default::default(),
         joined: serde_json::from_value(s.0["joined"].clone()).unwrap_or_default(),
@@ -1567,6 +1571,7 @@ fn run_in(s: &Settings, engine: &dyn Engine, rate: &str, over: Option<&Path>) ->
         tests_behind: Default::default(),
         judge: vec![],
         person: None,
+        requests: None,
         job: Vec::new(),
         jobs: Default::default(),
         guard: None,

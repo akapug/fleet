@@ -15,6 +15,7 @@ use crate::clocks::Clocks;
 use crate::joined::Builds;
 use crate::kinds::{Answer, Check, Fault, Landed, Oid, Place, Proof, TestId};
 use crate::log::{Ended, Entry, Event, LandedRef, Log};
+use crate::words;
 use crate::seams::{Ask, For, Listed, Red, Shop, Time};
 use crate::watch::Busy;
 use serde::Deserialize;
@@ -76,21 +77,26 @@ pub struct Round {
     pub skipped: usize,
     /// How many tests it asked, a second look at a red not counted, and how many of them were answered.
     pub ended: Option<Ended>,
-    /// So many were asked and not one was answered, and why. Nothing is written of them one by one.
+    /// NO VERDICT: so many were asked, not one was answered, and why. Nothing is written of them one by one.
     pub silent: Option<(usize, String)>,
+    /// The tests this round asked and got no answer of, in the order asked.
+    pub no_answer: Vec<TestId>,
+    /// Those whose job said nothing of them for the second round in a row: told like a red, once.
+    pub twice: Option<words::NoAnswer>,
 }
 
 impl fmt::Display for Round {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some((n, why)) = &self.silent {
-            return write!(f, "{SILENT}: asked {n}, answered 0 at {}: {why}", self.head.as_ref().map_or("none", |h| h.place.commit.as_str()));
+            return write!(f, "{SILENT}: {n} tests without an answer at {}: {why}", self.head.as_ref().map_or("none", |h| h.place.commit.as_str()));
         }
         let count = |a: fn(&Answer) -> bool| self.proofs.iter().filter(|p| a(&p.answer)).count();
         let core_ms: u64 = self.proofs.iter().map(|p| p.core_ms).sum();
         let head = self.head.as_ref().map_or("none", |h| h.place.commit.as_str());
         let (green, red, none) = (count(|a| *a == Answer::Passed), count(|a| *a == Answer::Failed), count(|a| matches!(a, Answer::NotAnswered(_)) && !a.is_skipped()));
         write!(f, "head {head}: {green} passed, {red} failed, {none} not answered in {} core s; {} due, {} late, {} red", core_ms / 1000, self.due, self.late.len(), self.reds.len())?;
-        if self.skipped > 0 { write!(f, ", {} skipped by themselves", self.skipped) } else { Ok(()) }
+        if self.skipped > 0 { write!(f, ", {} skipped by themselves", self.skipped)? }
+        if self.no_answer.is_empty() { Ok(()) } else { write!(f, "{NO_ANSWER_FROM}{}", words::first_tests(&self.no_answer[..self.no_answer.len().min(words::NAMED_TESTS)], self.no_answer.len())) }
     }
 }
 
@@ -122,6 +128,7 @@ impl Tally {
 /// else a beat may say — still asking, no round, no answer — is not a tally.
 pub fn tally(did: &str) -> Option<Tally> {
     let rest = did.strip_prefix("head ")?;
+    let rest = rest.split_once(NO_ANSWER_FROM).map_or(rest, |(counts, _)| counts);
     let (head, counts) = rest.split_once(": ")?;
     let head = Oid::try_from(head.to_owned()).ok()?;
     let (asked, end) = counts.split_once("; ")?;
@@ -215,14 +222,18 @@ struct State {
     listed: Option<Oid>,
     /// The head of the last listing in the log, whoever made it.
     was_listed: Option<Oid>,
+    /// By test: in how many rounds in a row that asked it its job said nothing of it.
+    missed: HashMap<TestId, u32>,
 }
 
 /// The name in its beats.
 pub const PART: &str = "behind";
 /// How the beat of a round begins that got no answer at all.
 pub const SILENT: &str = "NO ANSWER";
+/// Where a round's beat begins to name the tests it got no answer of.
+pub const NO_ANSWER_FROM: &str = "; no answer from ";
 /// The beat of a project whose tests are its own, and what `fleet land heads` says of it.
-pub const OWN: &str = "tests: the project's own";
+pub const OWN: &str = "its tests are not run here: this project runs them itself after each landing";
 /// How the beat of a round begins that could not be done.
 pub const NO_ROUND: &str = "no round";
 /// From so many tests on, none answered is a fault of the place and not of the tests.
@@ -693,6 +704,105 @@ impl<S: Shop> Standing<S> {
             return Ok(Round::default());
         }
         let head = (*s.landed[at].1).clone();
+        let place = &head.place;
+        let answered = |p: &Proof| !matches!(p.answer, Answer::NotAnswered(_)) || p.answer.is_skipped();
+        let test_of = |check: &Check| if let Check::Test(t) = check { Some(t.clone()) } else { None };
+        let until = time.now_ms().saturating_add(conf.round_ms);
+        let mut part_proofs: Vec<Proof> = Vec::new();
+        let mut answered_in_parts: HashSet<TestId> = HashSet::new();
+        let mut used_parts = false;
+        if s.listed.as_ref() != Some(&head.place.commit) {
+            struct PartState {
+                proofs: Vec<Proof>,
+                seen: HashSet<TestId>,
+                fault: Option<Fault>,
+                seen_here: HashMap<TestId, (u32, u32)>,
+            }
+            let part_done = Mutex::new(PartState { proofs: Vec::new(), seen: HashSet::new(), fault: None, seen_here: HashMap::new() });
+            let part_so_far = || {
+                let st = part_done.lock().unwrap_or_else(PoisonError::into_inner);
+                format!("listing and asking {} in parts, {} answered so far", head.place.commit, st.proofs.len())
+            };
+            let said_parts = |some: Vec<Proof>| {
+                let mut again = Vec::new();
+                // One that is out for a second look is asked when it is back, as below: an answer on this head would take the word from that look.
+                let looked_at = self.looks.held().tests.clone();
+                let (keep, faulted) = {
+                    let mut st = part_done.lock().unwrap_or_else(PoisonError::into_inner);
+                    let mut fresh = Vec::new();
+                    for p in some {
+                        if !answered(&p) {
+                            continue;
+                        }
+                        if let Some(t) = test_of(&p.check) {
+                            if looked_at.contains(&t) || !st.seen.insert(t) {
+                                continue;
+                            }
+                        }
+                        fresh.push(p);
+                    }
+                    if st.fault.is_none() && !fresh.is_empty() {
+                        st.fault = log.append_all(time.now_ms(), fresh.iter().cloned().map(Event::Answered).collect()).err();
+                        if st.fault.is_none() && conf.reruns > 0 && time.now_ms() < until {
+                            for p in &fresh {
+                                if p.place.commit != place.commit {
+                                    continue;
+                                }
+                                let Some(test) = test_of(&p.check) else { continue };
+                                let entry = st.seen_here.entry(test.clone()).or_insert((0, 0));
+                                match p.answer {
+                                    Answer::Passed => entry.0 += 1,
+                                    Answer::Failed => entry.1 += 1,
+                                    Answer::NotAnswered(_) => {}
+                                }
+                                if p.answer == Answer::Failed && entry.0 == 0 && (1..=conf.reruns).contains(&entry.1) {
+                                    again.push((test, p.runner.clone()));
+                                }
+                            }
+                        }
+                        st.proofs.extend(fresh);
+                    }
+                    (st.fault.is_none() && time.now_ms() < until, st.fault.is_some())
+                };
+                if faulted {
+                    self.looks.close();
+                }
+                self.looks.push(place, again);
+                keep
+            };
+            let ran = self.at(n, log, time, part_so_far, || self.shop.round_parts(&head.place, conf.wall_ms, &said_parts));
+            let PartState { proofs: p_proofs, seen: p_seen, fault: p_fault, .. } = part_done.into_inner().unwrap_or_else(PoisonError::into_inner);
+            p_fault.map_or(Ok(()), Err)?;
+            part_proofs = p_proofs;
+            answered_in_parts = p_seen;
+            match ran {
+                None => {}
+                Some(Err(Fault(why))) => {
+                    log.append(
+                        time.now_ms(),
+                        Event::Beat {
+                            part: PART.into(),
+                            round: n,
+                            did: format!("parts listing incomplete on {} ({why}); falling back to list then ask", head.place.commit),
+                            ended: None,
+                        },
+                    )?;
+                }
+                Some(Ok(raw_listing)) => {
+                    let mut seen_listed: HashSet<TestId> = HashSet::with_capacity(raw_listing.len());
+                    let listing: Vec<Listed> = raw_listing.into_iter().filter(|l| seen_listed.insert(l.test.clone())).collect();
+                    let new = |l: &&Listed| s.clocks.reads(&l.test) != Some(&l.reads);
+                    let reads: Vec<_> = listing.iter().filter(new).map(|l| (l.test.clone(), l.reads.clone())).collect();
+                    let guards = listing.iter().filter(|l| s.clocks.guards(&l.test) != l.danger).map(|l| (l.test.clone(), l.danger)).collect();
+                    let here: HashSet<&TestId> = listing.iter().map(|l| &l.test).collect();
+                    let mut gone: Vec<TestId> = s.clocks.listed().filter(|t| !here.contains(*t)).cloned().collect();
+                    gone.sort();
+                    log.append(time.now_ms(), Event::Listed { place: head.place.clone(), reads, guards, gone })?;
+                    s.list(&head, listing, conf, time.now_ms());
+                    used_parts = true;
+                }
+            }
+        }
         if s.listed.as_ref() != Some(&head.place.commit) {
             let listing = self.at(n, log, time, || format!("building and listing {}", head.place.commit), || Shop::list(&self.shop, &head.place))?;
             let new = |l: &&Listed| s.clocks.reads(&l.test) != Some(&l.reads);
@@ -702,12 +812,16 @@ impl<S: Shop> Standing<S> {
             let mut gone: Vec<TestId> = s.clocks.listed().filter(|t| !here.contains(*t)).cloned().collect();
             gone.sort();
             log.append(time.now_ms(), Event::Listed { place: head.place.clone(), reads, guards, gone })?;
-            s.catch_up(log, conf.reruns)?;
+            // The clocks stay as they were before what the parts answered: who hears of this round tells its new reds by them.
+            if answered_in_parts.is_empty() {
+                s.catch_up(log, conf.reruns)?;
+            }
             s.list(&head, listing, conf, time.now_ms());
         }
+        // Parts that came to no listing took none of the time of the old way.
+        let until = if used_parts { until } else { time.now_ms().saturating_add(conf.round_ms) };
         s.expire(conf, time.now_ms());
         s.doubt(conf.reruns, time.now_ms());
-        let place = &head.place;
         let mut room = u64::from(conf.cores).saturating_mul(conf.round_ms);
         let mut asks = Vec::new();
         // One that is out for a second look is asked again when it is back: an answer on a newer head would make that look say
@@ -717,7 +831,7 @@ impl<S: Shop> Standing<S> {
             if room == 0 {
                 break;
             }
-            if out.contains(&test) {
+            if out.contains(&test) || answered_in_parts.contains(&test) {
                 continue;
             }
             room = room.saturating_sub(cost);
@@ -727,7 +841,6 @@ impl<S: Shop> Standing<S> {
         // than was counted on, the round ends all the same and the rest is asked on the newest head then.
         // While a multi-test round runs, any streamed red still in doubt is looked at again on another box beside it, so a real
         // red is confirmed and reported before the remaining tests finish, while a flake passes and stops nothing.
-        let until = time.now_ms().saturating_add(conf.round_ms);
         let concurrent_confirm = asks.len() > 1 && conf.reruns > 0;
         let seen_here: HashMap<TestId, (u32, u32)> = if concurrent_confirm {
             asks.iter()
@@ -747,8 +860,7 @@ impl<S: Shop> Standing<S> {
             seen_here: HashMap<TestId, (u32, u32)>,
         }
         let done = Mutex::new(EachState { proofs: Vec::new(), fault: None, wrote: 0, seen_here });
-        let answered = |p: &Proof| !matches!(p.answer, Answer::NotAnswered(_)) || p.answer.is_skipped();
-        if !asks.is_empty() {
+        if !asks.is_empty() && (!used_parts || time.now_ms() < until) {
             let so_far = || {
                 let done = done.lock().unwrap_or_else(PoisonError::into_inner);
                 format!("asking {} tests on {}, {} answered so far", asks.len(), place.commit, done.proofs.iter().filter(|p| answered(p)).count())
@@ -798,14 +910,39 @@ impl<S: Shop> Standing<S> {
                 self.shop.each(&asks, &said);
             });
         }
-        let EachState { mut proofs, fault, wrote, .. } = done.into_inner().unwrap_or_else(PoisonError::into_inner);
+        let EachState { proofs: each_proofs, fault, wrote, .. } = done.into_inner().unwrap_or_else(PoisonError::into_inner);
         fault.map_or(Ok(()), Err)?;
-        if proofs.len() < SILENT_FROM {
-            log.append_all(time.now_ms(), proofs.iter().skip(wrote).cloned().map(Event::Answered).collect())?;
-        } else if let Some(Proof { answer: Answer::NotAnswered(why), .. }) = proofs.first().filter(|_| wrote == 0) {
+        let mut proofs = part_proofs;
+        let part_wrote = proofs.len();
+        proofs.extend(each_proofs);
+        let total_wrote = part_wrote + wrote;
+        // NO VERDICT is a red, not a silence: a round that answered none of what it asked says so with the number of
+        // tests without an answer, whether or not some of its answers reached the log before the run was cut.
+        let answered_n = proofs.iter().filter(|p| answered(p)).count();
+        let no_verdict = proofs.len() >= SILENT_FROM && answered_n == 0;
+        if !no_verdict {
+            log.append_all(time.now_ms(), proofs.iter().skip(total_wrote).cloned().map(Event::Answered).collect())?;
+        } else if let Some(Proof { answer: Answer::NotAnswered(why), .. }) = proofs.first() {
             return Ok(Round { ended: Some(Ended { asked: asks.len(), answered: 0 }), silent: Some((proofs.len(), why.clone())), due: s.due.len(), head: Some(head), ..Round::default() });
         }
-        let ended = (!asks.is_empty()).then(|| Ended { asked: asks.len(), answered: proofs.iter().filter(|p| answered(p)).count() });
+        let asked_n = answered_in_parts.len() + asks.len();
+        let ended = (asked_n > 0).then(|| Ended { asked: asked_n, answered: proofs.iter().filter(|p| answered(p)).count() });
+        let heard: HashSet<TestId> = proofs.iter().filter(|p| answered(p)).filter_map(|p| test_of(&p.check)).collect();
+        let no_answer: Vec<TestId> = asks.iter().filter_map(|a| test_of(&a.check)).filter(|t| !heard.contains(t)).collect();
+        for t in &heard {
+            s.missed.remove(t);
+        }
+        // Only a job that ran has last words: a test the round had no time for has none, and counts for nothing here.
+        let said_nothing: BTreeMap<TestId, &Proof> = proofs.iter().filter_map(|p| Some((test_of(&p.check).filter(|t| !heard.contains(t))?, p))).collect();
+        let mut again = Vec::new();
+        for (test, proof) in said_nothing {
+            let rounds = s.missed.entry(test.clone()).or_default();
+            *rounds += 1;
+            if *rounds == 2 {
+                again.push((test, proof));
+            }
+        }
+        let twice = again.first().map(|(_, p)| words::no_answer_of(again.iter().map(|(t, _)| t), again.len(), p));
         on_each(&s.clocks, &head, &proofs);
         // The reds once more, on the side. Who does not wait gets their answers in a later round.
         let until = time.now_ms().saturating_add(conf.round_ms);
@@ -830,7 +967,7 @@ impl<S: Shop> Standing<S> {
         s.settle(&head, &proofs, conf);
         let now_ms = time.now_ms();
         let late = s.open(&place.commit).map(|(t, d)| Late { test: t.clone(), age_ms: now_ms.saturating_sub(d.since_ms) }).filter(|l| l.age_ms > conf.longest_age_ms).collect();
-        Ok(Round { proofs, reds: s.reds(), late, due: s.open(&place.commit).count(), skipped: s.due.keys().filter(|t| s.skips(t)).count(), head: Some(head), ended, silent: None })
+        Ok(Round { proofs, reds: s.reds(), late, due: s.open(&place.commit).count(), skipped: s.due.keys().filter(|t| s.skips(t)).count(), head: Some(head), ended, silent: None, no_answer, twice })
     }
 }
 
@@ -958,6 +1095,7 @@ mod tests {
                 asked_at_ms: seq * 10,
                 waited: vec![],
                 undoes,
+                unread: false,
             }),
         )
     }
@@ -1079,6 +1217,7 @@ mod tests {
             asked_at_ms: 1,
             waited: vec![],
             undoes: None,
+            unread: false,
         };
         // A round that left tests out is no whole word.
         let round = Round { head: Some(head.clone()), due: 2, skipped: 1, ..Round::default() };
@@ -1101,7 +1240,7 @@ mod tests {
         assert_eq!(tally(&Round::default().to_string()), None);
         assert_eq!(tally("still asking 3 of 9"), None);
         assert_eq!(tally("no round: main is not built yet"), None);
-        assert_eq!(tally("NO ANSWER: asked 9, answered 0 at 0000000000000000000000000000000000000001: the door said no"), None);
+        assert_eq!(tally("NO ANSWER: 9 tests without an answer at 0000000000000000000000000000000000000001: the door said no"), None);
         assert_eq!(tally("head nothex: 0 passed, 0 failed, 0 not answered in 0 core s; 0 due, 0 late, 0 red"), None);
     }
 
@@ -1120,5 +1259,465 @@ mod tests {
         let (before, after) = (due(long.clone()), due(long.kept()));
         assert_eq!(after.len(), all, "all wait, named or not");
         assert_eq!(after[..crate::kinds::NAMED_CHOSEN], before[..crate::kinds::NAMED_CHOSEN]);
+    }
+
+    #[derive(Default)]
+    struct MemLog(Mutex<Vec<Entry>>);
+
+    impl Log for MemLog {
+        fn append(&self, at_ms: u64, event: Event) -> Result<u64, Fault> {
+            let mut rows = self.0.lock().unwrap();
+            let seq = rows.len() as u64 + 1;
+            rows.push(Entry::new(seq, at_ms, event));
+            Ok(seq)
+        }
+        fn after(&self, seq: u64, limit: usize) -> Result<Vec<Entry>, Fault> {
+            let rows = self.0.lock().unwrap();
+            Ok(rows.iter().filter(|e| e.seq > seq).take(limit).cloned().collect())
+        }
+    }
+
+    struct FixedClock(u64);
+    impl Time for FixedClock {
+        fn now_ms(&self) -> u64 {
+            self.0
+        }
+    }
+
+    fn parts_conf() -> Conf {
+        Conf {
+            cores: 4,
+            round_ms: 60_000,
+            longest_age_ms: 300_000,
+            keep_ms: 600_000,
+            guard_ms: 600_000,
+            reruns: 1,
+            wall_ms: 60_000,
+            guess_core_ms: 100,
+            danger_weight: 4,
+            beat_ms: 10_000,
+        }
+    }
+
+    fn seed_head(log: &MemLog, n: usize) -> Place {
+        let Event::Landed(l) = landed_entry(n as u64, n, None).event.clone() else { unreachable!() };
+        let place = l.place.clone();
+        log.append((n as u64) * 10, Event::Landed(l)).unwrap();
+        log.append(
+            (n as u64) * 10 + 1,
+            Event::Answered(Proof {
+                check: Check::Types(BTreeSet::new()),
+                place: place.clone(),
+                answer: Answer::Passed,
+                inputs: None,
+                runner: "box-a".into(),
+                job: format!("build-{n}"),
+                started_ms: 1,
+                ended_ms: 2,
+                core_ms: 10,
+            }),
+        )
+        .unwrap();
+        place
+    }
+
+    fn test_proof(test: &TestId, place: &Place, answer: Answer, reads: &str, runner: &str) -> Proof {
+        Proof {
+            check: Check::Test(test.clone()),
+            place: place.clone(),
+            answer,
+            inputs: Some(reads.into()),
+            runner: runner.into(),
+            job: format!("job-{runner}"),
+            started_ms: 900,
+            ended_ms: 1000,
+            core_ms: 50,
+        }
+    }
+
+    type PartsOutcome = Result<(Vec<Listed>, Vec<Proof>), Fault>;
+
+    struct PartsShop {
+        parts_result: Mutex<Option<PartsOutcome>>,
+        fallback_list: Mutex<Vec<Listed>>,
+        list_calls: AtomicU64,
+        each_asked: Mutex<Vec<TestId>>,
+        confirm_answer: Answer,
+    }
+
+    impl crate::seams::Run for PartsShop {
+        fn run(&self, asks: &[Ask]) -> Vec<Proof> {
+            asks.iter()
+                .map(|a| Proof {
+                    check: a.check.clone(),
+                    place: a.place.clone(),
+                    answer: self.confirm_answer.clone(),
+                    inputs: Some("r1".into()),
+                    runner: "box-b".into(),
+                    job: "job-confirm".into(),
+                    started_ms: 950,
+                    ended_ms: 1000,
+                    core_ms: 50,
+                })
+                .collect()
+        }
+    }
+
+    impl Shop for PartsShop {
+        fn list(&self, _place: &Place) -> Result<Vec<Listed>, Fault> {
+            self.list_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.fallback_list.lock().unwrap().clone())
+        }
+        fn each(&self, asks: &[Ask], said: &(dyn Fn(Vec<Proof>) -> bool + Sync)) {
+            let mut asked = self.each_asked.lock().unwrap();
+            let mut out = Vec::new();
+            for a in asks {
+                if let Check::Test(t) = &a.check {
+                    asked.push(t.clone());
+                    out.push(test_proof(t, &a.place, Answer::Passed, "r1", "box-fallback"));
+                }
+            }
+            drop(asked);
+            said(out);
+        }
+        fn round_parts(&self, _place: &Place, _wall_ms: u64, said: &(dyn Fn(Vec<Proof>) -> bool + Sync)) -> Option<Result<Vec<Listed>, Fault>> {
+            match self.parts_result.lock().unwrap().take()? {
+                Ok((listed, proofs)) => {
+                    if !proofs.is_empty() {
+                        said(proofs);
+                    }
+                    Some(Ok(listed))
+                }
+                Err(why) => Some(Err(why)),
+            }
+        }
+    }
+
+    /// danger: false-green: a part dying before its whole-line must never write a partial listing; the round must say so and fall back to list then ask
+    #[test]
+    fn part_dying_before_whole_line_makes_no_listing_and_falls_back_to_list_then_ask() {
+        let log = MemLog::default();
+        seed_head(&log, 1);
+        let listed = vec![
+            Listed { test: test_id(1), reads: Some("r1".into()), danger: false },
+            Listed { test: test_id(2), reads: Some("r1".into()), danger: false },
+        ];
+        let shop = PartsShop {
+            parts_result: Mutex::new(Some(Err(Fault("part 1 ended before its whole listing".into())))),
+            fallback_list: Mutex::new(listed),
+            list_calls: AtomicU64::new(0),
+            each_asked: Mutex::default(),
+            confirm_answer: Answer::Passed,
+        };
+        let standing = Standing::new(parts_conf(), &shop);
+        let round = standing.round(&log, &FixedClock(1000)).unwrap();
+
+        assert_eq!(shop.list_calls.load(Ordering::SeqCst), 1, "must fall back to Shop::list");
+        assert_eq!(shop.each_asked.lock().unwrap().len(), 2, "fallback must ask both tests via Shop::each");
+        assert_eq!(round.due, 0);
+        let rows = log.after(0, usize::MAX).unwrap();
+        let listed_rows: Vec<_> = rows.iter().filter(|e| matches!(e.event, Event::Listed { .. })).collect();
+        assert_eq!(listed_rows.len(), 1, "only the complete fallback listing may be written");
+        let fell_back = rows.iter().any(|e| matches!(&e.event, Event::Beat { did, .. } if did.contains("falling back") && did.contains("whole listing")));
+        assert!(fell_back, "log beat must say it fell back to list then ask: {rows:#?}");
+    }
+
+    /// danger: lost-data: a test listed by a part that gave no answer must be asked again, never silently dropped
+    #[test]
+    fn listed_test_without_answer_in_parts_round_is_asked_again() {
+        let log = MemLog::default();
+        let p1 = seed_head(&log, 1);
+        let (t1, t2) = (test_id(1), test_id(2));
+        let listed = vec![
+            Listed { test: t1.clone(), reads: Some("r1".into()), danger: false },
+            Listed { test: t2.clone(), reads: Some("r1".into()), danger: false },
+        ];
+        let shop = PartsShop {
+            parts_result: Mutex::new(Some(Ok((listed, vec![test_proof(&t1, &p1, Answer::Passed, "r1", "box-a")])))),
+            fallback_list: Mutex::default(),
+            list_calls: AtomicU64::new(0),
+            each_asked: Mutex::default(),
+            confirm_answer: Answer::Passed,
+        };
+        let standing = Standing::new(parts_conf(), &shop);
+        let round = standing.round(&log, &FixedClock(1000)).unwrap();
+
+        assert_eq!(shop.list_calls.load(Ordering::SeqCst), 0, "whole listing succeeded; Shop::list must not run");
+        assert_eq!(*shop.each_asked.lock().unwrap(), vec![t2], "only the unanswered test must be asked again");
+        assert_eq!(round.due, 0);
+    }
+
+    /// danger: false-green: a test that disappeared from every part must be told as gone in Event::Listed, never forgotten in silence
+    #[test]
+    fn test_absent_from_all_parts_is_told_as_gone_in_listed_event() {
+        let log = MemLog::default();
+        let p1 = seed_head(&log, 1);
+        let (t1, t2, t_gone) = (test_id(1), test_id(2), test_id(3));
+        let shop = PartsShop {
+            parts_result: Mutex::new(Some(Ok((
+                vec![
+                    Listed { test: t1.clone(), reads: Some("r1".into()), danger: false },
+                    Listed { test: t2.clone(), reads: Some("r1".into()), danger: false },
+                    Listed { test: t_gone.clone(), reads: Some("r1".into()), danger: false },
+                ],
+                vec![
+                    test_proof(&t1, &p1, Answer::Passed, "r1", "box-a"),
+                    test_proof(&t2, &p1, Answer::Passed, "r1", "box-a"),
+                    test_proof(&t_gone, &p1, Answer::Passed, "r1", "box-a"),
+                ],
+            )))),
+            fallback_list: Mutex::default(),
+            list_calls: AtomicU64::new(0),
+            each_asked: Mutex::default(),
+            confirm_answer: Answer::Passed,
+        };
+        let standing = Standing::new(parts_conf(), &shop);
+        standing.round(&log, &FixedClock(1000)).unwrap();
+
+        let p2 = seed_head(&log, 2);
+        *shop.parts_result.lock().unwrap() = Some(Ok((
+            vec![
+                Listed { test: t1.clone(), reads: Some("r2".into()), danger: false },
+                Listed { test: t2.clone(), reads: Some("r2".into()), danger: false },
+            ],
+            vec![
+                test_proof(&t1, &p2, Answer::Passed, "r2", "box-a"),
+                test_proof(&t2, &p2, Answer::Passed, "r2", "box-a"),
+            ],
+        )));
+        standing.round(&log, &FixedClock(2000)).unwrap();
+
+        let rows = log.after(0, usize::MAX).unwrap();
+        let gone = rows.iter().rev().find_map(|e| match &e.event {
+            Event::Listed { place, gone, .. } if *place == p2 => Some(gone.clone()),
+            _ => None,
+        });
+        assert_eq!(gone, Some(vec![t_gone]), "absent test must be told in Event::Listed::gone");
+    }
+
+    /// danger: false-green: the same test appearing in two parts must be counted once in both listing and answers
+    #[test]
+    fn same_test_in_two_parts_is_counted_once() {
+        let log = MemLog::default();
+        let p1 = seed_head(&log, 1);
+        let (t_dup, t_a, t_b) = (test_id(1), test_id(2), test_id(3));
+        let shop = PartsShop {
+            parts_result: Mutex::new(Some(Ok((
+                vec![
+                    Listed { test: t_dup.clone(), reads: Some("r1".into()), danger: false },
+                    Listed { test: t_a.clone(), reads: Some("r1".into()), danger: false },
+                    Listed { test: t_dup.clone(), reads: Some("r1".into()), danger: false },
+                    Listed { test: t_b.clone(), reads: Some("r1".into()), danger: false },
+                ],
+                vec![
+                    test_proof(&t_dup, &p1, Answer::Failed, "r1", "box-a"),
+                    test_proof(&t_a, &p1, Answer::Passed, "r1", "box-a"),
+                    test_proof(&t_dup, &p1, Answer::Failed, "r1", "box-b"),
+                    test_proof(&t_b, &p1, Answer::Passed, "r1", "box-b"),
+                ],
+            )))),
+            fallback_list: Mutex::default(),
+            list_calls: AtomicU64::new(0),
+            each_asked: Mutex::default(),
+            // Second look passes -> if duplicate part failures were counted twice, it would confirm red instead of unsteady!
+            confirm_answer: Answer::Passed,
+        };
+        let standing = Standing::new(parts_conf(), &shop);
+        let round = standing.round(&log, &FixedClock(1000)).unwrap();
+
+        let rows = log.after(0, usize::MAX).unwrap();
+        let listed_n = rows.iter().find_map(|e| match &e.event {
+            Event::Listed { reads, .. } => Some(reads.len()),
+            _ => None,
+        });
+        assert_eq!(listed_n, Some(3), "duplicate test across parts must be listed once");
+        let dup_fails = rows
+            .iter()
+            .filter(|e| matches!(&e.event, Event::Answered(p) if p.check == Check::Test(t_dup.clone()) && p.answer == Answer::Failed))
+            .count();
+        assert_eq!(dup_fails, 1, "duplicate failure across parts must be counted once");
+        assert!(round.reds.is_empty(), "single failure + passing second look must be unsteady, not a confirmed red");
+    }
+
+    /// One part answered `told` and another then died: the listing of the old way has both tests, and the second job answers nothing.
+    struct CutParts {
+        told: Vec<Proof>,
+        list: Vec<Listed>,
+    }
+
+    impl crate::seams::Run for CutParts {
+        fn run(&self, asks: &[Ask]) -> Vec<Proof> {
+            asks.iter()
+                .map(|a| {
+                    let Check::Test(t) = &a.check else { unreachable!() };
+                    test_proof(t, &a.place, Answer::NotAnswered("the box went away".into()), "r1", "box-b")
+                })
+                .collect()
+        }
+    }
+
+    impl Shop for CutParts {
+        fn list(&self, _place: &Place) -> Result<Vec<Listed>, Fault> {
+            Ok(self.list.clone())
+        }
+        fn round_parts(&self, _place: &Place, _wall_ms: u64, said: &(dyn Fn(Vec<Proof>) -> bool + Sync)) -> Option<Result<Vec<Listed>, Fault>> {
+            said(self.told.clone());
+            Some(Err(Fault("a part ended before its whole listing".into())))
+        }
+    }
+
+    /// danger: false-green: answers of a part that lived must not stand in for the tests the old way asked and got nothing of, nor hide its reds as known ones
+    #[test]
+    fn answers_of_a_part_beside_a_dead_one_hide_no_unanswered_test_and_no_new_red() {
+        let log = MemLog::default();
+        let p1 = seed_head(&log, 1);
+        let (t1, t2) = (test_id(1), test_id(2));
+        let listed = |t: &TestId| Listed { test: t.clone(), reads: Some("r1".into()), danger: false };
+        let shop = CutParts { told: vec![test_proof(&t1, &p1, Answer::Failed, "r1", "box-a")], list: vec![listed(&t1), listed(&t2)] };
+        let standing = Standing::new(parts_conf(), &shop);
+        let mut known_red = None;
+        let round = standing.pass(&log, &FixedClock(1000), |before, _, _| known_red = Some(before.red(&t1).is_some())).unwrap();
+        let ended = round.ended.unwrap();
+        assert_eq!((ended.asked, ended.answered), (2, 1), "one of two tests has no answer, and the round says so");
+        assert_eq!(known_red, Some(false), "the clocks from before the round do not hold its own reds");
+    }
+
+    /// danger: false-green: a red that waits for its second look on the head before is not asked on a newer one, or that look says nothing and it never counts
+    #[test]
+    fn a_part_answers_nothing_for_a_test_that_is_out_for_a_second_look() {
+        let log = MemLog::default();
+        let p1 = seed_head(&log, 1);
+        let (t1, t2) = (test_id(1), test_id(2));
+        let listed = |t: &TestId| Listed { test: t.clone(), reads: Some("r1".into()), danger: false };
+        let shop = PartsShop {
+            parts_result: Mutex::new(Some(Ok((
+                vec![listed(&t1), listed(&t2)],
+                vec![test_proof(&t1, &p1, Answer::Failed, "r1", "box-a"), test_proof(&t2, &p1, Answer::Passed, "r1", "box-a")],
+            )))),
+            fallback_list: Mutex::default(),
+            list_calls: AtomicU64::new(0),
+            each_asked: Mutex::default(),
+            confirm_answer: Answer::Passed,
+        };
+        let standing = Standing::new(parts_conf(), &shop);
+        standing.looks.held().tests.insert(t1.clone());
+        let round = standing.pass(&log, &FixedClock(1000), |_, _, _| {}).unwrap();
+        let rows = log.after(0, usize::MAX).unwrap();
+        let told = |t: &TestId| {
+            rows.iter().any(|e| match &e.event {
+                Event::Answered(p) => p.check == Check::Test(t.clone()),
+                Event::PassedBatch(b) => b.tests.iter().any(|i| i.test == *t),
+                _ => false,
+            })
+        };
+        assert!(!told(&t1), "the look that is out has the word");
+        assert!(told(&t2));
+        assert_eq!(round.due, 1, "it stays due on this head");
+    }
+
+    /// danger: reached-people: a red from part "source" must be asked a second time alone on another box before anyone hears it, then name the author
+    #[test]
+    fn source_part_red_is_confirmed_once_alone_before_naming_author() {
+        struct ConfirmRecorder {
+            parts: Mutex<Option<PartsOutcome>>,
+            confirm_answer: Answer,
+            confirm_calls: Mutex<Vec<(Vec<TestId>, BTreeSet<String>)>>,
+        }
+        impl crate::seams::Run for ConfirmRecorder {
+            fn run(&self, asks: &[Ask]) -> Vec<Proof> {
+                self.run_but(asks, &BTreeSet::new())
+            }
+            fn run_but(&self, asks: &[Ask], not_on: &BTreeSet<String>) -> Vec<Proof> {
+                let tests: Vec<TestId> = asks
+                    .iter()
+                    .filter_map(|a| match &a.check {
+                        Check::Test(t) => Some(t.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                self.confirm_calls.lock().unwrap().push((tests, not_on.clone()));
+                asks.iter()
+                    .map(|a| Proof {
+                        check: a.check.clone(),
+                        place: a.place.clone(),
+                        answer: self.confirm_answer.clone(),
+                        inputs: Some("r1".into()),
+                        runner: "box-b".into(),
+                        job: "job-confirm".into(),
+                        started_ms: 950,
+                        ended_ms: 1000,
+                        core_ms: 50,
+                    })
+                    .collect()
+            }
+        }
+        impl Shop for ConfirmRecorder {
+            fn list(&self, _place: &Place) -> Result<Vec<Listed>, Fault> {
+                unreachable!("source part listed cleanly")
+            }
+            fn round_parts(&self, _place: &Place, _wall_ms: u64, said: &(dyn Fn(Vec<Proof>) -> bool + Sync)) -> Option<Result<Vec<Listed>, Fault>> {
+                match self.parts.lock().unwrap().take()? {
+                    Ok((listed, proofs)) => {
+                        said(proofs);
+                        Some(Ok(listed))
+                    }
+                    Err(why) => Some(Err(why)),
+                }
+            }
+        }
+
+        let source_test = TestId::try_from(["fleetd-source-checks".to_owned(), "suite".to_owned(), "one_copy::no_reader_takes_the_native_task_record_alone_unsaid".to_owned()]).unwrap();
+        let clean_test = TestId::try_from(["checks".to_owned(), "(root)".to_owned(), "TestReachCallersMoveRatchet".to_owned()]).unwrap();
+
+        let log_flake = MemLog::default();
+        let p1 = seed_head(&log_flake, 1);
+        let shop_flake = ConfirmRecorder {
+            parts: Mutex::new(Some(Ok((
+                vec![
+                    Listed { test: source_test.clone(), reads: Some("r1".into()), danger: false },
+                    Listed { test: clean_test.clone(), reads: Some("r1".into()), danger: false },
+                ],
+                vec![
+                    test_proof(&source_test, &p1, Answer::Failed, "r1", "box-a"),
+                    test_proof(&clean_test, &p1, Answer::Passed, "r1", "box-a"),
+                ],
+            )))),
+            confirm_answer: Answer::Passed,
+            confirm_calls: Mutex::default(),
+        };
+        let standing_flake = Standing::new(parts_conf(), &shop_flake);
+        let round_flake = standing_flake.round(&log_flake, &FixedClock(1000)).unwrap();
+        assert!(round_flake.reds.is_empty(), "flake passing its second look must not produce a confirmed red");
+        let calls_flake = shop_flake.confirm_calls.lock().unwrap();
+        assert_eq!(calls_flake.len(), 1, "red must be asked a second time once: {calls_flake:?}");
+        assert_eq!(calls_flake[0].0, vec![source_test.clone()], "only the red test is re-asked alone");
+        assert!(calls_flake[0].1.contains("box-a"), "second look must avoid first runner box-a: {calls_flake:?}");
+
+        let log_real = MemLog::default();
+        let p1_real = seed_head(&log_real, 1);
+        let shop_real = ConfirmRecorder {
+            parts: Mutex::new(Some(Ok((
+                vec![
+                    Listed { test: source_test.clone(), reads: Some("r1".into()), danger: false },
+                    Listed { test: clean_test.clone(), reads: Some("r1".into()), danger: false },
+                ],
+                vec![
+                    test_proof(&source_test, &p1_real, Answer::Failed, "r1", "box-a"),
+                    test_proof(&clean_test, &p1_real, Answer::Passed, "r1", "box-a"),
+                ],
+            )))),
+            confirm_answer: Answer::Failed,
+            confirm_calls: Mutex::default(),
+        };
+        let standing_real = Standing::new(parts_conf(), &shop_real);
+        let round_real = standing_real.round(&log_real, &FixedClock(1000)).unwrap();
+        assert_eq!(round_real.reds.len(), 1, "confirmed Class A fault must produce one red: {:?}", round_real.reds);
+        assert_eq!(round_real.reds[0].test, source_test);
+        assert_eq!(round_real.reds[0].between.len(), 1);
+        assert_eq!(round_real.reds[0].between[0].author, "ann", "confirmed red must identify the landing author");
+        let calls_real = shop_real.confirm_calls.lock().unwrap();
+        assert_eq!(calls_real.len(), 1);
+        assert_eq!(calls_real[0].0, vec![source_test]);
+        assert!(calls_real[0].1.contains("box-a"));
     }
 }

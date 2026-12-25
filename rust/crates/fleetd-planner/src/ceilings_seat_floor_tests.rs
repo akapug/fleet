@@ -9,7 +9,7 @@ fn seat(name: &str, cap: i64) -> Seat<'_> {
 
 fn codex(mode: &str, lanes: i64) -> BTreeMap<String, Mode> {
     let pool = crate::pools::from_room(&json!({"name": "codex pool", "family": "codex", "scope": "shared", "left_pct": 0}), NOW).unwrap();
-    let mut modes = modes::modes(&[pool], &[], Ok(&BTreeMap::new()), &BTreeMap::new(), &Settings::empty(), NOW);
+    let mut modes = modes::modes(std::path::Path::new(""), &[pool], &[], Ok(&BTreeMap::new()), &BTreeMap::new(), &Settings::empty(), NOW);
     let row = modes.get_mut("codex").unwrap();
     row.mode = mode.into();
     row.window_lanes = Some(lanes);

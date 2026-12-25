@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -262,18 +262,6 @@ pub fn row_fingerprint(row: &ChatRow) -> Result<String> {
     Ok(blake2b_hex(&canon, 8))
 }
 
-/// The byte offset each row begins at: the start of the file, then each byte after a `\n`. `starts[n]` is where the `n`th
-/// row begins, and `starts[rows]` is the file's size, so a cut of the first `k` rows names `starts[k]` as its install point.
-pub fn line_starts(bytes: &[u8]) -> Vec<u64> {
-    let mut out = vec![0u64];
-    for (i, b) in bytes.iter().enumerate() {
-        if *b == b'\n' {
-            out.push(i as u64 + 1);
-        }
-    }
-    out
-}
-
 fn is_rfc3339_header_prefix(s: &str) -> bool {
     // Matches `YYYY-MM-DDTHH:MM:SSZ [room] ...`
     let b = s.as_bytes();
@@ -297,7 +285,7 @@ fn is_rfc3339_ts(s: &str) -> bool {
     b.len() == 20 && b[4] == b'-' && b[7] == b'-' && b[10] == b'T' && b[13] == b':' && b[16] == b':' && b[19] == b'Z'
 }
 
-fn is_jend_line(s: &str) -> Option<&str> {
+pub(crate) fn is_jend_line(s: &str) -> Option<&str> {
     let rest = s.strip_prefix(JEND)?;
     if rest.len() == 16
         && rest
@@ -310,7 +298,7 @@ fn is_jend_line(s: &str) -> Option<&str> {
     }
 }
 
-fn is_gap_line(s: &str) -> bool {
+pub(crate) fn is_gap_line(s: &str) -> bool {
     s.starts_with("# ") && s.contains(JGAP_NOTE)
 }
 
@@ -403,9 +391,212 @@ pub fn load_flush_marks(store: &ChatStore) -> Result<BTreeMap<String, FlushMark>
         .map_err(|e| ChatError::FlushFault(format!("marks malformed: {e}")))
 }
 
-fn save_flush_marks(store: &ChatStore, marks: &BTreeMap<String, FlushMark>) -> Result<()> {
+pub(crate) fn save_flush_marks(store: &ChatStore, marks: &BTreeMap<String, FlushMark>) -> Result<()> {
     fs::create_dir_all(store.journal_dir())?;
     atomic_write(&marks_path(store), &serde_json::to_vec(marks)?)
+}
+
+/// Whether an unsettled journal flush intent (`FLUSH_PENDING_FILE`) is present.
+/// Fails closed on any stat error other than `NotFound`.
+pub(crate) fn has_pending_flush(store: &ChatStore) -> Result<bool> {
+    match fs::symlink_metadata(pending_path(store)) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Parsed room contents with exact byte spans of valid JSONL rows and any torn/undecodable lines.
+pub(crate) struct ParsedRoom {
+    pub(crate) rows: Vec<ChatRow>,
+    pub(crate) row_spans: Vec<(u64, u64, bool)>,
+    pub(crate) corrupt_spans: Vec<(u64, u64)>,
+}
+
+/// Parse `original_bytes` into valid `ChatRow`s with exact byte spans `(start, end, terminated)`
+/// and any non-blank torn/undecodable line spans `(start, end)`.
+pub(crate) fn parse_room_spans(original_bytes: &[u8]) -> ParsedRoom {
+    let mut rows: Vec<ChatRow> = Vec::new();
+    let mut row_spans: Vec<(u64, u64, bool)> = Vec::new();
+    let mut corrupt_spans: Vec<(u64, u64)> = Vec::new();
+    let mut offset: u64 = 0;
+    for chunk in original_bytes.split_inclusive(|&b| b == b'\n') {
+        let start = offset;
+        let end = start + chunk.len() as u64;
+        offset = end;
+        let terminated = chunk.ends_with(b"\n");
+        let raw = chunk.strip_suffix(b"\n").unwrap_or(chunk);
+        if raw.iter().all(|b| b.is_ascii_whitespace()) {
+            continue;
+        }
+        match std::str::from_utf8(raw)
+            .ok()
+            .and_then(|text| serde_json::from_str::<ChatRow>(text).ok())
+        {
+            Some(row) => {
+                rows.push(row);
+                row_spans.push((start, end, terminated));
+            }
+            None => corrupt_spans.push((start, end)),
+        }
+    }
+    ParsedRoom {
+        rows,
+        row_spans,
+        corrupt_spans,
+    }
+}
+
+/// Durable sidecar path on disk beside the journal (`<journal_dir>/torn/<slug>.torn`, or
+/// `<journal_dir>/torn/dm/<rest>.torn` for `dm-*` lanes) where torn/undecodable lines removed by
+/// retention are preserved whole across tmpfs reboots.
+pub fn torn_path(store: &ChatStore, room: &str) -> PathBuf {
+    let key = slug(room);
+    let base = store.journal_dir().join("torn");
+    if let Some(rest) = key.strip_prefix(DM_PREFIX) {
+        base.join("dm").join(format!("{rest}.torn"))
+    } else {
+        base.join(format!("{key}.torn"))
+    }
+}
+
+fn check_no_symlink_dir(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => Err(ChatError::FlushFault(format!(
+            "torn quarantine directory must not be a symlink: {}",
+            path.display()
+        ))),
+        Ok(m) if !m.file_type().is_dir() => Err(ChatError::FlushFault(format!(
+            "torn quarantine directory is not a directory: {}",
+            path.display()
+        ))),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Durably append each raw torn/undecodable line in `spans` whole to `torn_file` (mode `0o600`,
+/// no symlink follow, fsynced + parent dir synced) BEFORE the trimmed room file is installed.
+/// Idempotent across retries: lines already present in `torn_file` are not duplicated.
+fn quarantine_torn_lines(
+    store: &ChatStore,
+    torn_file: &Path,
+    original_bytes: &[u8],
+    spans: &[(u64, u64)],
+) -> Result<usize> {
+    if spans.is_empty() {
+        return Ok(0);
+    }
+    let torn_root = store.journal_dir().join("torn");
+    check_no_symlink_dir(&torn_root)?;
+    if let Some(parent) = torn_file.parent() {
+        if parent != torn_root {
+            check_no_symlink_dir(parent)?;
+        }
+        fs::create_dir_all(parent)?;
+    }
+    let existing = match fleetd_infra::fs::read_regular(torn_file) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e.into()),
+    };
+    let mut existing_counts: std::collections::HashMap<&[u8], usize> = std::collections::HashMap::new();
+    for line in existing.split_inclusive(|&b| b == b'\n') {
+        if !line.is_empty() {
+            *existing_counts.entry(line).or_insert(0) += 1;
+        }
+    }
+    let mut payload = Vec::new();
+    for &(start, end) in spans {
+        let slice = &original_bytes[start as usize..end as usize];
+        let mut owned;
+        let normalized: &[u8] = if slice.ends_with(b"\n") {
+            slice
+        } else {
+            owned = Vec::with_capacity(slice.len() + 1);
+            owned.extend_from_slice(slice);
+            owned.push(b'\n');
+            &owned
+        };
+        if let Some(count) = existing_counts.get_mut(normalized).filter(|c| **c > 0) {
+            *count -= 1;
+            continue;
+        }
+        payload.extend_from_slice(normalized);
+    }
+    if !payload.is_empty() {
+        let mut opts = OpenOptions::new();
+        opts.create(true).append(true).mode(0o600);
+        let mut fh = fleetd_infra::fs::open_no_follow(torn_file, &mut opts, false)?;
+        if !fh.metadata()?.is_file() {
+            return Err(ChatError::FlushFault(format!(
+                "torn quarantine path is not a regular file: {}",
+                torn_file.display()
+            )));
+        }
+        fh.write_all(&payload)?;
+        fh.sync_all()?;
+        if let Some(parent) = torn_file.parent() {
+            let _ = fleetd_infra::fs::sync_dir(parent);
+        }
+    }
+    Ok(spans.len())
+}
+
+/// Rebase `.chat-flush.json` and update/seed `FLUSH_CLEAN` after a room cut installed `new` at `path`.
+pub(crate) struct CutMarkRebase<'a> {
+    pub(crate) resolved: &'a str,
+    pub(crate) path: &'a Path,
+    pub(crate) new: DevIno,
+    pub(crate) kept: &'a [ChatRow],
+    pub(crate) new_mark_n: usize,
+    pub(crate) has_corrupt_tail: bool,
+    pub(crate) mark_tail_span: Option<RowSpan>,
+    pub(crate) mark_end_offset: u64,
+}
+
+pub(crate) fn rebase_flush_mark_after_cut(
+    store: &ChatStore,
+    marks: &mut BTreeMap<String, FlushMark>,
+    cut: CutMarkRebase<'_>,
+) -> Result<()> {
+    let new_mark = if cut.new_mark_n > 0 {
+        let new_tail = row_fingerprint(&cut.kept[cut.new_mark_n - 1])?;
+        let fm = FlushMark {
+            n: cut.new_mark_n,
+            tail: Some(new_tail),
+            extra: BTreeMap::new(),
+        };
+        marks.insert(cut.resolved.to_string(), fm.clone());
+        Some(fm)
+    } else {
+        marks.remove(cut.resolved);
+        None
+    };
+    if let Err(e) = save_flush_marks(store, marks) {
+        flush_clean().lock().unwrap_or_else(|e| e.into_inner()).remove(cut.path);
+        return Err(e);
+    }
+    if let (Some(fm), false, Some(tail_span)) = (new_mark, cut.has_corrupt_tail, cut.mark_tail_span) {
+        let settled = (cut.new_mark_n == cut.kept.len())
+            .then(|| settled_seed_stamp(statkey::settled(cut.path), cut.new, cut.mark_end_offset, true))
+            .flatten();
+        flush_clean().lock().unwrap_or_else(|e| e.into_inner()).insert(
+            cut.path.to_path_buf(),
+            CleanRoom {
+                settled_stamp: settled,
+                dev_ino: cut.new,
+                mark: fm,
+                tail_span: Some(tail_span),
+                end_offset: cut.mark_end_offset,
+            },
+            FLUSH_CLEAN_MAX,
+        );
+    } else {
+        flush_clean().lock().unwrap_or_else(|e| e.into_inner()).remove(cut.path);
+    }
+    Ok(())
 }
 
 /// One flush's intent: the journal bytes it is about to append (file, offset, length, digest) and the marks they advance.
@@ -746,14 +937,14 @@ fn flush_until(store: &ChatStore, date_override: Option<&str>, room: Option<&str
                 format!("torn rows: {}", checked.torn_lines)
             };
             quarantined.insert(
-                room,
+                room.clone(),
                 format!(
-                    "{fault} \u{2014} room read is not trustworthy, so the flush cursor stays put (rows kept in RAM, repairable)"
+                    "{fault} \u{2014} the room's good rows are journaled; the bad lines stay in RAM until the room window sets them aside"
                 ),
             );
-            stranded_rows += checked.rows.len().saturating_sub(prev_n);
-            continue;
         }
+        // A mark counts good rows, so rows past a bad line are journaled too: refused whole, every later post stood in RAM alone.
+        let whole = checked.undecodable_lines == 0 && checked.torn_lines == 0;
         let rows = checked.rows;
         if rows.is_empty() {
             rooms_ok += 1;
@@ -773,7 +964,7 @@ fn flush_until(store: &ChatStore, date_override: Option<&str>, room: Option<&str
                     updates.insert(room.clone(), m.clone());
                     marks.insert(room, m);
                 }
-                if let (Some(di), Some(fm)) = (dev_ino, final_mark) {
+                if let (true, Some(di), Some(fm)) = (whole, dev_ino, final_mark) {
                     let clean = CleanRoom {
                         settled_stamp: settled_stamp.filter(|s| s.2 == end_offset),
                         dev_ino: di,
@@ -925,7 +1116,7 @@ pub fn serve_log_flush(store: &ChatStore, args: &[String]) -> CliAnswer {
     }
 }
 
-fn parse_header_line(line: &str) -> Option<(String, String, String)> {
+pub(crate) fn parse_header_line(line: &str) -> Option<(String, String, String)> {
     if !is_rfc3339_header_prefix(line) {
         return None;
     }
@@ -941,7 +1132,7 @@ fn is_event_id(id: &str) -> bool {
     id.len() == 12 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn strip_journal_tail(text: &str) -> (&str, Option<String>) {
+pub(crate) fn strip_journal_tail(text: &str) -> (&str, Option<String>) {
     let mut s = text;
     let mut event_id: Option<String> = None;
     loop {
@@ -1166,17 +1357,27 @@ pub fn write_refusal_against(store: &ChatStore, live_global: &Path, live_bus: &P
     ))
 }
 
-fn flush_state_lock(store: &ChatStore) -> Result<fleetd_infra::fs::LockGuard> {
+/// Bounded acquisition of the flush-state lock (`chat.flush_state_lock`, beside `.chat-flush.json`).
+/// Global lock order across `fleetd-chat`: `flush_state_lock` < `room_lock` < `cursor::lock_room`.
+pub(crate) fn flush_state_lock_until(
+    store: &ChatStore,
+    deadline: std::time::Instant,
+) -> Result<fleetd_infra::fs::LockGuard> {
     let settings = store.settings();
     let mut name = settings.text("chat.flush_state_lock");
     if name.is_empty() || name.contains('/') {
         name = ".chat-flush.lock".into();
     }
     fs::create_dir_all(store.journal_dir())?;
-    let wait = fleetd_infra::time::safe_duration_secs(settings.number("chat.shared_lock_wait_s").max(0.0));
     let poll = std::time::Duration::from_millis(settings.int("chat.lock_poll_ms").max(1) as u64);
-    fleetd_infra::fs::LockGuard::exclusive_until(&store.journal_dir().join(&name), std::time::Instant::now() + wait, poll)
+    fleetd_infra::fs::LockGuard::exclusive_until(&store.journal_dir().join(&name), deadline, poll)
         .map_err(|e| ChatError::FlushFault(format!("flush-state lock {name} unavailable: {e}")))
+}
+
+fn flush_state_lock(store: &ChatStore) -> Result<fleetd_infra::fs::LockGuard> {
+    let settings = store.settings();
+    let wait = fleetd_infra::time::safe_duration_secs(settings.number("chat.shared_lock_wait_s").max(0.0));
+    flush_state_lock_until(store, std::time::Instant::now() + wait)
 }
 
 /// The journal file's day (`chat-YYYY-MM-DD.log`) as days since the epoch, else None.
@@ -1626,6 +1827,19 @@ struct RowHomeEntry {
     first_kept_ts: Option<String>,
 }
 
+/// Only seed `CleanRoom::settled_stamp` when every kept row is already flushed and the settled stat
+/// still points at the newly installed `(dev, ino)` with exact size `mark_end_offset`.
+fn settled_seed_stamp(
+    settled: Option<Stamp>,
+    new_dev_ino: DevIno,
+    mark_end_offset: u64,
+    all_kept_flushed: bool,
+) -> Option<Stamp> {
+    all_kept_flushed
+        .then(|| settled.filter(|s| (s.0, s.1) == new_dev_ino && s.2 == mark_end_offset))
+        .flatten()
+}
+
 /// RAM window retention: trims only the journal-proven prefix of `room`, records
 /// `rowhome`, remaps seat cursors, prunes acks for dropped rows, and updates
 /// `.chat-flush.json`.
@@ -1665,24 +1879,26 @@ fn window_retention_with(
     // Serialize the pending check and the room/mark rebase with the whole flush. Without this
     // guard a flush can publish a new intent after the check, using the pre-cut room offsets.
     let _flush_lock = flush_state_lock(store)?;
-    match fs::symlink_metadata(pending_path(store)) {
-        Ok(_) => return Err(ChatError::FlushFault(format!(
+    if has_pending_flush(store)? {
+        return Err(ChatError::FlushFault(format!(
             "cannot rotate {resolved}: a journal flush is unsettled ({FLUSH_PENDING_FILE})"
-        ))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
+        )));
     }
+    // The posters' own lock, from the read to the install: a row appended between the two would go to the file the rename
+    // replaces and stand nowhere. Room lock, then cursor lock: `restore_journal`'s and redact's order.
+    let _append_lock = store.room_lock(&resolved)?;
     let _room_lock = crate::cursor::lock_room(store, &resolved)?;
     let path = store.room_path(&resolved);
     let (original_bytes, _, old_st) = fleetd_infra::fs::read_no_follow_meta(&path, u64::MAX, false)?;
     let old = (old_st.dev(), old_st.ino());
-    // Parse rows directly from `original_bytes` instead of reading the room file a second time.
-    let rows: Vec<ChatRow> = original_bytes
-        .split(|&b| b == b'\n')
-        .filter(|raw| !raw.iter().all(|b| b.is_ascii_whitespace()))
-        .filter_map(|raw| std::str::from_utf8(raw).ok())
-        .filter_map(|text| serde_json::from_str::<ChatRow>(text).ok())
-        .collect();
+    // Parse rows with their exact byte spans in `original_bytes`, tracking any torn or
+    // undecodable lines separately so blank/torn lines never shift the cut byte or cursor
+    // remapping, torn lines inside `[0..cut_byte)` are set aside whole beside the room before
+    // install, and raw bytes past `cut_byte` (including any torn line past `mark.n`) stay verbatim.
+    let parsed = parse_room_spans(&original_bytes);
+    let rows = parsed.rows;
+    let row_spans = parsed.row_spans;
+    let corrupt_spans = parsed.corrupt_spans;
     let original_rows = rows.len();
 
     let mut marks = load_flush_marks(store)?;
@@ -1708,11 +1924,11 @@ fn window_retention_with(
     let want_drop = want_drop_fn(&rows).min(original_rows);
     // Never cut past the journal-proven prefix `mark.n`.
     let dropped_rows = want_drop.min(mark.n);
-    let starts = line_starts(&original_bytes);
-    let cut_byte = starts
-        .get(dropped_rows)
-        .copied()
-        .unwrap_or(original_bytes.len() as u64);
+    let cut_byte = if dropped_rows == 0 {
+        0
+    } else {
+        row_spans[dropped_rows - 1].1
+    };
     let min_drop = store.settings().usize("chat.room_window_min_drop_bytes") as u64;
     if dropped_rows == 0 || cut_byte < min_drop {
         return Ok(RetentionReport {
@@ -1722,8 +1938,25 @@ fn window_retention_with(
             kept_rows: original_rows,
             cursors_remapped: 0,
             acks_pruned: 0,
+            torn_quarantined: 0,
+            torn_path: None,
         });
     }
+
+    let to_quarantine: Vec<(u64, u64)> = corrupt_spans
+        .iter()
+        .copied()
+        .filter(|&(start, _)| start < cut_byte)
+        .collect();
+    let has_corrupt_tail = corrupt_spans.iter().any(|&(start, _)| start >= cut_byte);
+
+    // 0. Quarantine any torn/undecodable lines in the dropped prefix whole into
+    //    `<journal_dir>/torn/<room>.torn` on disk (fsynced, mode 0o600, no symlink follow,
+    //    idempotent on retry) BEFORE touching rowhome or installing the trim, so a crash,
+    //    tmpfs reboot, or symlink refusal loses zero bytes.
+    let torn_file = torn_path(store, &resolved);
+    let torn_quarantined = quarantine_torn_lines(store, &torn_file, &original_bytes, &to_quarantine)?;
+    let quarantined_path = (torn_quarantined > 0).then(|| torn_file.display().to_string());
 
     let dropped_ids: BTreeSet<String> = rows[..dropped_rows]
         .iter()
@@ -1758,13 +1991,21 @@ fn window_retention_with(
         .collect();
     let _ = crate::rotate::remember_rowhome_refs(store, &resolved, &cut_refs);
 
-    // 2. Write the kept rows to a sibling and stage the install, so the cursors and the replace commit together.
-    let mut out = Vec::new();
-    for row in kept {
-        out.extend_from_slice(&serde_json::to_vec(row)?);
-        out.push(b'\n');
-    }
-    let retained_starts: Vec<u64> = starts.iter().copied().skip(dropped_rows).collect();
+    // 2. Write the verbatim kept tail `&original_bytes[cut_byte..]` to a sibling and stage the
+    //    install, so cursors remap by exact `-cut_byte` and any bytes past the mark stay intact.
+    let new_mark_n = mark.n.saturating_sub(dropped_rows);
+    let (mark_tail_span, mark_end_offset) = if new_mark_n > 0 {
+        let (tail_start, tail_end, tail_terminated) = row_spans[mark.n - 1];
+        let new_start = tail_start - cut_byte;
+        let new_end = tail_end - cut_byte;
+        (tail_terminated.then_some((new_start, new_end - new_start)), new_end)
+    } else {
+        (None, 0)
+    };
+    let retained_starts: Vec<u64> = row_spans[dropped_rows..]
+        .iter()
+        .map(|&(start, _, _)| start)
+        .collect();
     let next = path.with_extension(format!("rotation.{}.next", std::process::id()));
     let _ = fs::remove_file(&next);
     {
@@ -1772,15 +2013,16 @@ fn window_retention_with(
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
         let mut fh = fleetd_infra::fs::open_no_follow(&next, &mut opts, false)?;
-        fh.write_all(&out)?;
+        fh.write_all(&original_bytes[cut_byte as usize..])?;
         fh.sync_all()?;
     }
     let new_st = fs::metadata(&next)?;
     let new = (new_st.dev(), new_st.ino());
     let dir = path.parent().map(|p| p.to_path_buf());
     let next_for_install = next.clone();
+    let path_for_install = path.clone();
     let install = move || -> std::io::Result<()> {
-        fs::rename(&next_for_install, &path)?;
+        fs::rename(&next_for_install, &path_for_install)?;
         if let Some(dir) = dir.as_deref() {
             let _ = fleetd_infra::fs::sync_dir(dir);
         }
@@ -1809,22 +2051,22 @@ fn window_retention_with(
     // 4. Prune acks referencing dropped row IDs. A trim that fails keeps every record; the cut stands.
     let acks_pruned = crate::pending::trim_acks(store, &resolved, &dropped_ids).unwrap_or(0);
 
-    // 5. Update flush mark to match remaining flushed prefix.
-    let new_mark_n = mark.n.saturating_sub(dropped_rows);
-    if new_mark_n > 0 {
-        let new_tail = row_fingerprint(&kept[new_mark_n - 1])?;
-        marks.insert(
-            resolved.clone(),
-            FlushMark {
-                n: new_mark_n,
-                tail: Some(new_tail),
-                extra: BTreeMap::new(),
-            },
-        );
-    } else {
-        marks.remove(&resolved);
-    }
-    save_flush_marks(store, &marks)?;
+    // 5. Update flush mark to match remaining flushed prefix and seed FLUSH_CLEAN so the next
+    //    `log_flush` uses O(delta) `try_incremental_read` instead of re-reading the kept room whole.
+    rebase_flush_mark_after_cut(
+        store,
+        &mut marks,
+        CutMarkRebase {
+            resolved: &resolved,
+            path: &path,
+            new,
+            kept,
+            new_mark_n,
+            has_corrupt_tail,
+            mark_tail_span,
+            mark_end_offset,
+        },
+    )?;
 
     Ok(RetentionReport {
         room: resolved,
@@ -1833,6 +2075,236 @@ fn window_retention_with(
         kept_rows: kept.len(),
         cursors_remapped,
         acks_pruned,
+        torn_quarantined,
+        torn_path: quarantined_path,
+    })
+}
+
+/// Set aside all torn/undecodable lines in `room` whole into `<journal_dir>/torn/...` (disk-durable,
+/// mode `0o600`, no symlinks, fsynced, idempotent) and rewrite `room` keeping every valid row
+/// byte-for-byte verbatim, remapping cursors via per-line [`crate::rotate::Offsets`], moving
+/// delivery receipts if present, and rebasing `.chat-flush.json` + seeding `FLUSH_CLEAN`.
+///
+/// Used by `flushwatch::Pass` so rooms that are never window-cut (under `chat.room_size_cap_bytes`,
+/// standing rooms, `chat.room_window_s <= 0`, or rooms whose tear sits in the kept/in-window
+/// region) clear their tear on the pass instead of staying degraded and re-reading whole every 180 s.
+pub fn quarantine_room_torn_lines(store: &ChatStore, room: &str) -> Result<RetentionReport> {
+    let resolved = store.resolve_dm_target(room)?;
+    if let Some(why) = write_refusal(store) {
+        return Err(ChatError::FlushFault(why));
+    }
+    // Strict global lock order: `flush_state_lock` < `room_lock` < `cursor::lock_room`.
+    let _flush_lock = flush_state_lock(store)?;
+    if has_pending_flush(store)? {
+        return Err(ChatError::FlushFault(format!(
+            "cannot quarantine torn lines in {resolved}: a journal flush is unsettled ({FLUSH_PENDING_FILE})"
+        )));
+    }
+    let _append_lock = store.room_lock(&resolved)?;
+    let _room_lock = crate::cursor::lock_room(store, &resolved)?;
+    let path = store.room_path(&resolved);
+    let (original_bytes, _, old_st) = fleetd_infra::fs::read_no_follow_meta(&path, u64::MAX, false)?;
+    let old = (old_st.dev(), old_st.ino());
+    let parsed = parse_room_spans(&original_bytes);
+    let rows = parsed.rows;
+    let row_spans = parsed.row_spans;
+    let corrupt_spans = parsed.corrupt_spans;
+    let original_rows = rows.len();
+
+    if corrupt_spans.is_empty() {
+        return Ok(RetentionReport {
+            room: resolved,
+            original_rows,
+            dropped_rows: 0,
+            kept_rows: original_rows,
+            cursors_remapped: 0,
+            acks_pruned: 0,
+            torn_quarantined: 0,
+            torn_path: None,
+        });
+    }
+
+    let mut marks = load_flush_marks(store)?;
+    let new_mark_n = if rows.is_empty() {
+        0
+    } else {
+        let Some(mark) = marks.get(&resolved).cloned() else {
+            return Err(ChatError::FlushFault(format!(
+                "cannot quarantine torn lines in {resolved}: no journal flush mark in {FLUSH_MARKS_FILE}"
+            )));
+        };
+        if mark.n == 0 || mark.n > rows.len() {
+            return Err(ChatError::FlushFault(format!(
+                "cannot quarantine torn lines in {resolved}: flush mark n={} out of range for {} rows",
+                mark.n,
+                rows.len()
+            )));
+        }
+        let tail_fp = row_fingerprint(&rows[mark.n - 1])?;
+        if mark.tail.as_deref() != Some(tail_fp.as_str()) {
+            return Err(ChatError::FlushFault(format!(
+                "cannot quarantine torn lines in {resolved}: flush mark tail mismatch (unflushed rewrite)"
+            )));
+        }
+        mark.n
+    };
+
+    // 0. Persist all torn/undecodable lines whole on disk beside the journal BEFORE rewriting the room.
+    let torn_file = torn_path(store, &resolved);
+    let torn_quarantined = quarantine_torn_lines(store, &torn_file, &original_bytes, &corrupt_spans)?;
+    let quarantined_path = Some(torn_file.display().to_string());
+
+    // 1. Assemble the clean room bytes keeping every valid row (and blank line) verbatim, while
+    //    recording exact per-line Offsets so every cursor and receipt maps onto the new file.
+    let mut new_bytes = Vec::with_capacity(original_bytes.len());
+    let mut off = crate::rotate::Offsets {
+        old_starts: Vec::new(),
+        old_ends: Vec::new(),
+        new_starts: Vec::new(),
+        new_ends: Vec::new(),
+        old_size: original_bytes.len() as u64,
+        new_size: 0,
+    };
+    let mut kept_for_receipts: Vec<(String, u64, u64)> = Vec::new();
+    let mut mark_tail_span: Option<RowSpan> = None;
+    let mut mark_end_offset: u64 = 0;
+    let mut corrupt_idx = 0usize;
+    let mut row_idx = 0usize;
+    let mut offset: u64 = 0;
+    for chunk in original_bytes.split_inclusive(|&b| b == b'\n') {
+        let start = offset;
+        let end = start + chunk.len() as u64;
+        offset = end;
+        if corrupt_spans.get(corrupt_idx) == Some(&(start, end)) {
+            corrupt_idx += 1;
+            off.old_starts.push(start);
+            off.old_ends.push(end);
+            off.new_starts.push(off.new_size);
+            off.new_ends.push(off.new_size);
+            continue;
+        }
+        let ns = off.new_size;
+        new_bytes.extend_from_slice(chunk);
+        off.new_size += chunk.len() as u64;
+        off.old_starts.push(start);
+        off.old_ends.push(end);
+        off.new_starts.push(ns);
+        off.new_ends.push(off.new_size);
+        if row_spans
+            .get(row_idx)
+            .is_some_and(|&(rs, re, _)| rs == start && re == end)
+        {
+            if let Some(id) = rows[row_idx].id.as_deref().filter(|s| !s.is_empty()) {
+                kept_for_receipts.push((id.to_string(), start, ns));
+            }
+            if new_mark_n > 0 && row_idx + 1 == new_mark_n {
+                let terminated = row_spans[row_idx].2;
+                mark_tail_span = terminated.then_some((ns, off.new_size - ns));
+                mark_end_offset = off.new_size;
+            }
+            row_idx += 1;
+        }
+    }
+
+    // 2. Write clean room to a sibling temp file, fsync, and stage delivery receipts if present.
+    let next = path.with_extension(format!("tornheal.{}.next", std::process::id()));
+    let _ = fs::remove_file(&next);
+    {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true).mode(0o600);
+        let mut fh = fleetd_infra::fs::open_no_follow(&next, &mut opts, false)?;
+        fh.write_all(&new_bytes)?;
+        fh.sync_all()?;
+    }
+    let new_st = fs::metadata(&next)?;
+    let new = (new_st.dev(), new_st.ino());
+    let receipts = crate::rotate::Receipts {
+        root: store.chat_dir.join(crate::rotate::RECEIPTS_DIR),
+        room: &resolved,
+    };
+    let marked = receipts.present();
+    let retained_receipts: Vec<(String, String, String)> = if marked {
+        kept_for_receipts
+            .iter()
+            .map(|(id, os, ns)| {
+                (
+                    id.clone(),
+                    crate::cursor::occurrence(old.0, old.1, *os),
+                    crate::cursor::occurrence(new.0, new.1, *ns),
+                )
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if marked && !receipts.stage(&retained_receipts) {
+        let _ = fs::remove_file(&next);
+        return Err(ChatError::FlushFault(format!(
+            "cannot quarantine torn lines in {resolved}: could not stage delivery receipts"
+        )));
+    }
+    let dir = path.parent().map(Path::to_path_buf);
+    let next_for_install = next.clone();
+    let path_for_install = path.clone();
+    let install = move || -> std::io::Result<()> {
+        fs::rename(&next_for_install, &path_for_install)?;
+        if let Some(dir) = dir.as_deref() {
+            let _ = fleetd_infra::fs::sync_dir(dir);
+        }
+        Ok(())
+    };
+
+    // 3. Remap every cursor of this room beside the install in one cursor transaction.
+    let (committed, cursors_remapped) = match crate::rotate::remap_cursors_with_offsets(
+        store, &resolved, old, new, &off, &install,
+    ) {
+        Ok(res) => res,
+        Err(e) => {
+            let _ = fs::remove_file(&next);
+            if marked {
+                receipts.rollback(&retained_receipts);
+            }
+            return Err(e);
+        }
+    };
+    if !committed {
+        let _ = fs::remove_file(&next);
+        if marked {
+            receipts.rollback(&retained_receipts);
+        }
+        return Err(ChatError::FlushFault(format!(
+            "cannot quarantine torn lines in {resolved}: the cursor transaction refused the install"
+        )));
+    }
+    if marked {
+        receipts.finish(&retained_receipts);
+    }
+
+    // 4. Rebase flush mark and seed FLUSH_CLEAN so the next log_flush is clean and O(delta).
+    rebase_flush_mark_after_cut(
+        store,
+        &mut marks,
+        CutMarkRebase {
+            resolved: &resolved,
+            path: &path,
+            new,
+            kept: &rows,
+            new_mark_n,
+            has_corrupt_tail: false,
+            mark_tail_span,
+            mark_end_offset,
+        },
+    )?;
+
+    Ok(RetentionReport {
+        room: resolved,
+        original_rows,
+        dropped_rows: 0,
+        kept_rows: rows.len(),
+        cursors_remapped,
+        acks_pruned: 0,
+        torn_quarantined,
+        torn_path: quarantined_path,
     })
 }
 
@@ -2051,6 +2523,428 @@ mod flush_crash_tooth {
             "window_retention_with must refuse a symlinked room file"
         );
 
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// danger: stuck: window_retention rewrites busy rooms on a new inode without seeding FLUSH_CLEAN, causing the next log_flush to re-read the entire kept room from byte 0
+    #[test]
+    fn window_retention_seeds_flush_clean_so_next_log_flush_is_incremental() {
+        let (d, store) = store("window-retention-flush-clean");
+        let pad = "w".repeat(2048);
+        let room = "busy-room";
+        let mut lines = String::new();
+        for i in 0..800usize {
+            let ts = if i < 150 { "2026-12-10T00:00:00Z" } else { "2026-12-20T00:00:00Z" };
+            let row = serde_json::json!({
+                "id": format!("bb{i:010x}"),
+                "ts": ts,
+                "from": "worker-a",
+                "text": format!("row {i} {pad}"),
+            });
+            lines.push_str(&row.to_string());
+            lines.push('\n');
+        }
+        let rp = store.room_path(room);
+        fs::write(&rp, &lines).unwrap();
+        let cold = log_flush(&store, Some("2026-12-20"), None).unwrap();
+        assert_eq!(cold.rows_flushed, 800);
+
+        let floor = crate::meld::meeting::row_time(Some("2026-12-15T00:00:00Z")).unwrap() as f64;
+        let cut = window_retention_before(&store, room, floor).unwrap();
+        assert_eq!(cut.dropped_rows, 150);
+        assert_eq!(cut.kept_rows, 650);
+
+        // Append 1 new row after retention and flush again: must be O(delta), never re-read the ~1.4 MiB kept room.
+        let mut f = OpenOptions::new().append(true).open(&rp).unwrap();
+        let extra = serde_json::json!({
+            "id": "bbfffffffffe",
+            "ts": "2026-12-20T01:00:00Z",
+            "from": "worker-a",
+            "text": "post-cut row",
+        });
+        f.write_all(format!("{extra}\n").as_bytes()).unwrap();
+        f.flush().unwrap();
+
+        let before = thread_rchar();
+        let after_cut = log_flush(&store, Some("2026-12-20"), None).unwrap();
+        let delta = thread_rchar().saturating_sub(before);
+        eprintln!("[METRIC window_retention_next_flush] post_cut_rchar={delta}");
+        assert_eq!(after_cut.rows_flushed, 1);
+        assert_eq!(after_cut.rooms_flushed, 1);
+        assert!(
+            delta < 256 * 1024,
+            "post-retention log_flush read {delta} B (expected < 256 KiB via FLUSH_CLEAN incremental read)"
+        );
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// danger: lost-data: window_retention_with seeded FLUSH_CLEAN.settled_stamp checking only file length, not (dev, ino) == new
+    #[test]
+    fn settled_seed_stamp_requires_matching_dev_ino_and_length() {
+        let new_dev_ino = (11, 222);
+        let matching: Stamp = (11, 222, 4096, 1_700_000_000_000_000_000, 1_700_000_000_000_000_000);
+        let wrong_ino: Stamp = (11, 999, 4096, 1_700_000_000_000_000_000, 1_700_000_000_000_000_000);
+        let wrong_dev: Stamp = (12, 222, 4096, 1_700_000_000_000_000_000, 1_700_000_000_000_000_000);
+        let wrong_len: Stamp = (11, 222, 4097, 1_700_000_000_000_000_000, 1_700_000_000_000_000_000);
+
+        assert_eq!(settled_seed_stamp(Some(matching), new_dev_ino, 4096, true), Some(matching));
+        assert_eq!(settled_seed_stamp(Some(wrong_ino), new_dev_ino, 4096, true), None);
+        assert_eq!(settled_seed_stamp(Some(wrong_dev), new_dev_ino, 4096, true), None);
+        assert_eq!(settled_seed_stamp(Some(wrong_len), new_dev_ino, 4096, true), None);
+        assert_eq!(settled_seed_stamp(Some(matching), new_dev_ino, 4096, false), None);
+        assert_eq!(settled_seed_stamp(None, new_dev_ino, 4096, true), None);
+    }
+
+    fn row_json(id: &str, text: &str) -> String {
+        serde_json::json!({
+            "id": id,
+            "ts": "2026-12-24T12:00:00Z",
+            "from": "alice",
+            "text": text,
+        })
+        .to_string()
+    }
+
+    fn retention_store(tag: &str) -> (PathBuf, ChatStore) {
+        let (d, store) = store(tag);
+        fs::create_dir_all(&store.global_dir).unwrap();
+        fs::write(
+            store.global_dir.join("settings.json"),
+            br#"{"chat.room_window_min_drop_bytes": 0}"#,
+        )
+        .unwrap();
+        (d, store)
+    }
+
+    /// danger: lost-data: a blank line before the retention cut shifted cut_byte and remapped cursors/held tokens/.reborn past kept rows, silently skipping chat delivery
+    #[test]
+    fn window_retention_blank_line_before_cut_preserves_exact_cut_and_cursor_offsets() {
+        let (d, store) = retention_store("retention-blank-before-cut");
+        let r0 = row_json("aa0000000000", "row zero");
+        let r1 = row_json("aa0000000001", "row one");
+        let r2 = row_json("aa0000000002", "row two");
+        let r3 = row_json("aa0000000003", "row three");
+        let raw = format!("{r0}\n\n{r1}\n{r2}\n{r3}\n");
+        let rp = store.room_path("ops");
+        fs::write(&rp, &raw).unwrap();
+
+        let flushed = log_flush(&store, Some("2026-12-24"), None).unwrap();
+        assert_eq!(flushed.rows_flushed, 4);
+        assert!(flushed.quarantined.is_empty());
+
+        let old_st = fs::metadata(&rp).unwrap();
+        let old = (old_st.dev(), old_st.ino());
+        let old_r2_start = raw.find(&r2).unwrap() as u64;
+        let old_r3_start = raw.find(&r3).unwrap() as u64;
+        let mut cur = crate::cursor::state(
+            old.0,
+            old.1,
+            old_r3_start,
+            Some("aa0000000002"),
+            None,
+            true,
+            0,
+            crate::cursor::Anchor::Key("aa0000000002"),
+        );
+        crate::cursor::set_tokens(
+            &mut cur,
+            "held",
+            BTreeSet::from([crate::cursor::occurrence(old.0, old.1, old_r2_start)]),
+        );
+        {
+            let _held = crate::cursor::moving(&store, "ops", "bob", None).unwrap();
+            crate::cursor::commit(&store, "ops", "bob", None, Some(cur), None).unwrap();
+        }
+
+        let rep = window_retention(&store, "ops", 2).unwrap();
+        assert_eq!((rep.original_rows, rep.dropped_rows, rep.kept_rows), (4, 2, 2));
+
+        let kept_raw = fs::read_to_string(&rp).unwrap();
+        let ids: Vec<Option<String>> = read_room_all(&store, "ops").unwrap().into_iter().map(|r| r.id).collect();
+        assert_eq!(ids, vec![Some("aa0000000002".into()), Some("aa0000000003".into())]);
+
+        let new_st = fs::metadata(&rp).unwrap();
+        let new = (new_st.dev(), new_st.ino());
+        let new_r2_start = kept_raw.find(&r2).unwrap() as u64;
+        let new_r3_start = kept_raw.find(&r3).unwrap() as u64;
+
+        let (got, fault) = crate::cursor::checked(&store, "ops", "bob", None, false);
+        assert!(fault.is_none());
+        let got = got.expect("bob cursor present");
+        assert_eq!(got.get("off").and_then(|v| v.as_u64()), Some(new_r3_start));
+        let held_tokens: Vec<&str> = got
+            .get("held")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+            .unwrap_or_default();
+        assert_eq!(held_tokens, vec![crate::cursor::occurrence(new.0, new.1, new_r2_start)]);
+        assert_eq!(
+            crate::rotate::carried_forward(&store, "ops", old.0, old.1, old_r3_start, new),
+            (true, Some(new_r3_start))
+        );
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// danger: lost-data: window_retention re-serialized kept rows and silently dropped any torn line past the flush mark, misaligning cursors past it
+    #[test]
+    fn window_retention_preserves_torn_line_past_mark_and_cursor_alignment() {
+        let (d, store) = retention_store("retention-torn-past-mark");
+        let r0 = row_json("bb0000000000", "row zero");
+        let r1 = row_json("bb0000000001", "row one");
+        let r2 = row_json("bb0000000002", "row two");
+        let torn = "{\"id\":\"bb0000000099\",\"text\":\"partial-unflushed-write";
+        let r3 = row_json("bb0000000003", "row three");
+        let rp = store.room_path("ops");
+        fs::write(&rp, format!("{r0}\n{r1}\n{r2}\n")).unwrap();
+        assert_eq!(log_flush(&store, Some("2026-12-24"), None).unwrap().rows_flushed, 3);
+
+        let mut f = OpenOptions::new().append(true).open(&rp).unwrap();
+        writeln!(f, "{torn}").unwrap();
+        writeln!(f, "{r3}").unwrap();
+        f.flush().unwrap();
+
+        let raw = fs::read_to_string(&rp).unwrap();
+        let old_st = fs::metadata(&rp).unwrap();
+        let old_r3_start = raw.find(&r3).unwrap() as u64;
+        let cur = crate::cursor::state(
+            old_st.dev(),
+            old_st.ino(),
+            old_r3_start,
+            Some("bb0000000002"),
+            None,
+            true,
+            0,
+            crate::cursor::Anchor::Key("bb0000000002"),
+        );
+        {
+            let _held = crate::cursor::moving(&store, "ops", "bob", None).unwrap();
+            crate::cursor::commit(&store, "ops", "bob", None, Some(cur), None).unwrap();
+        }
+
+        let rep = window_retention(&store, "ops", 2).unwrap();
+        assert_eq!((rep.original_rows, rep.dropped_rows, rep.kept_rows), (4, 2, 2));
+
+        let kept_raw = fs::read_to_string(&rp).unwrap();
+        assert!(kept_raw.contains(torn), "torn line past flush mark must stay verbatim:\n{kept_raw}");
+        let ids: Vec<Option<String>> = read_room_all(&store, "ops").unwrap().into_iter().map(|r| r.id).collect();
+        assert_eq!(ids, vec![Some("bb0000000002".into()), Some("bb0000000003".into())]);
+
+        let new_r3_start = kept_raw.find(&r3).unwrap() as u64;
+        let (got, fault) = crate::cursor::checked(&store, "ops", "bob", None, false);
+        assert!(fault.is_none());
+        assert_eq!(got.expect("bob cursor").get("off").and_then(|v| v.as_u64()), Some(new_r3_start));
+        assert!(log_flush(&store, Some("2026-12-24"), None).unwrap().quarantined.contains_key("ops"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// danger: lost-data: keep_last=0 retention wiped an unflushed trailing torn line past the flush mark, and a torn line inside the flushed prefix must fail closed instead of dropping unjournaled bytes
+    #[test]
+    fn window_retention_guards_trailing_and_prefixed_torn_lines() {
+        // 1. Trailing torn line past mark.n stands verbatim when keep_last=0 drops all flushed rows.
+        let (d1, store1) = retention_store("retention-torn-at-eof");
+        let r0 = row_json("cc0000000000", "row zero");
+        let r1 = row_json("cc0000000001", "row one");
+        let torn_eof = "{\"id\":\"cc0000000099\",\"text\":\"trailing-partial";
+        let rp1 = store1.room_path("ops");
+        fs::write(&rp1, format!("{r0}\n{r1}\n")).unwrap();
+        log_flush(&store1, Some("2026-12-24"), None).unwrap();
+        write!(OpenOptions::new().append(true).open(&rp1).unwrap(), "{torn_eof}").unwrap();
+
+        let rep = window_retention(&store1, "ops", 0).unwrap();
+        assert_eq!((rep.original_rows, rep.dropped_rows, rep.kept_rows, rep.torn_quarantined), (2, 2, 0, 0));
+        assert!(rep.torn_path.is_none());
+        assert_eq!(fs::read_to_string(&rp1).unwrap(), torn_eof);
+        let _ = fs::remove_dir_all(&d1);
+
+        // 2. Symlinked `<room>.torn` sidecar must fail closed BEFORE trimming, leaving all room bytes untouched.
+        let (d2, store2) = retention_store("retention-torn-symlink-refuse");
+        let r2 = row_json("dd0000000002", "row two");
+        let r3 = row_json("dd0000000003", "row three");
+        let rp2 = store2.room_path("ops");
+        fs::write(&rp2, format!("{r0}\n{r1}\n{r2}\n{r3}\n")).unwrap();
+        log_flush(&store2, Some("2026-12-24"), None).unwrap();
+        let corrupted = format!("{r0}\n{{corrupt-in-middle\n{r1}\n{r2}\n{r3}\n");
+        fs::write(&rp2, &corrupted).unwrap();
+        let target = d2.join("outside.torn");
+        fs::write(&target, b"").unwrap();
+        let tf2 = torn_path(&store2, "ops");
+        fs::create_dir_all(tf2.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&target, &tf2).unwrap();
+
+        assert!(window_retention(&store2, "ops", 2).is_err(), "symlinked .torn sidecar must fail closed");
+        assert_eq!(fs::read_to_string(&rp2).unwrap(), corrupted);
+        assert!(fs::read(&target).unwrap().is_empty(), "symlink target must never be written");
+        let _ = fs::remove_dir_all(&d2);
+    }
+
+    /// danger: lost-data: the retention cut held no room lock, so a post that opened the room before the cut's rename wrote its row to the replaced file
+    #[test]
+    fn window_retention_waits_for_an_append_in_flight() {
+        let (d, store) = retention_store("retention-append-race");
+        let rp = store.room_path("ops");
+        fs::write(&rp, format!("{}\n{}\n", row_json("ee0000000000", "row zero"), row_json("ee0000000001", "row one"))).unwrap();
+        log_flush(&store, Some("2026-12-24"), None).unwrap();
+
+        // A poster (another process in the field) holds the room lock with the file open, its row not written yet.
+        let posting = store.room_lock("ops").unwrap();
+        let mut fh = OpenOptions::new().append(true).open(&rp).unwrap();
+        let flush_lock_path = store.journal_dir().join(".chat-flush.lock");
+        let cutter = std::thread::spawn({
+            let store = store.clone();
+            move || window_retention(&store, "ops", 1)
+        });
+        crate::testwait::until("cutter reaches room_lock or finishes", || {
+            cutter.is_finished()
+                || std::fs::File::open(&flush_lock_path)
+                    .ok()
+                    .and_then(|f| fleetd_infra::fs::exclusive_lock_is_held(&f).ok())
+                    .unwrap_or(false)
+        });
+        assert!(!cutter.is_finished(), "window_retention must wait on room_lock while an append is in flight");
+        writeln!(fh, "{}", row_json("ee0000000002", "row two")).unwrap();
+        drop(posting);
+        cutter.join().unwrap().unwrap();
+
+        let ids: Vec<Option<String>> = read_room_all(&store, "ops").unwrap().into_iter().map(|r| r.id).collect();
+        assert_eq!(ids.last(), Some(&Some("ee0000000002".into())), "the posted row stands");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// danger: stuck: a room with a torn line in its cut prefix could never be trimmed by window_retention until repaired by hand
+    #[test]
+    fn window_retention_quarantines_torn_line_in_cut_prefix_whole_and_remaps_cursors() {
+        let (d, store) = retention_store("retention-quarantine-torn");
+        let r0 = row_json("ff0000000000", "row zero");
+        let r1 = row_json("ff0000000001", "row one");
+        let r2 = row_json("ff0000000002", "row two");
+        let r3 = row_json("ff0000000003", "row three");
+        let rp = store.room_path("ops");
+        fs::write(&rp, format!("{r0}\n{r1}\n{r2}\n{r3}\n")).unwrap();
+        assert_eq!(log_flush(&store, Some("2026-12-25"), None).unwrap().rows_flushed, 4);
+
+        // Inject both a torn JSON line and an undecodable non-UTF-8 line inside the flushed prefix.
+        let torn_json = b"{corrupt-in-middle\n";
+        let torn_bytes = b"\xff\xfe-bad-utf8\n";
+        let mut raw = Vec::new();
+        raw.extend_from_slice(r0.as_bytes());
+        raw.push(b'\n');
+        raw.extend_from_slice(torn_json);
+        raw.extend_from_slice(torn_bytes);
+        raw.extend_from_slice(r1.as_bytes());
+        raw.push(b'\n');
+        let old_r2_start = raw.len() as u64;
+        raw.extend_from_slice(r2.as_bytes());
+        raw.push(b'\n');
+        let old_r3_start = raw.len() as u64;
+        raw.extend_from_slice(r3.as_bytes());
+        raw.push(b'\n');
+        fs::write(&rp, &raw).unwrap();
+
+        let old_st = fs::metadata(&rp).unwrap();
+        let old = (old_st.dev(), old_st.ino());
+        let mut cur = crate::cursor::state(
+            old.0,
+            old.1,
+            old_r3_start,
+            Some("ff0000000002"),
+            None,
+            true,
+            0,
+            crate::cursor::Anchor::Key("ff0000000002"),
+        );
+        crate::cursor::set_tokens(
+            &mut cur,
+            "held",
+            BTreeSet::from([crate::cursor::occurrence(old.0, old.1, old_r2_start)]),
+        );
+        {
+            let _held = crate::cursor::moving(&store, "ops", "bob", None).unwrap();
+            crate::cursor::commit(&store, "ops", "bob", None, Some(cur), None).unwrap();
+        }
+
+        let rep = window_retention(&store, "ops", 2)
+            .expect("window_retention must quarantine torn lines in the cut prefix and trim cleanly");
+        let torn_file = torn_path(&store, "ops");
+        assert!(torn_file.starts_with(store.journal_dir()), "torn sidecar must live beside journal on disk: {}", torn_file.display());
+        assert!(!torn_file.starts_with(&store.chat_dir), "torn sidecar must not live in tmpfs chat_dir: {}", torn_file.display());
+        assert_eq!(torn_path(&store, "dm-alice-1234"), store.journal_dir().join("torn/dm/alice-1234.torn"));
+        assert_eq!((rep.original_rows, rep.dropped_rows, rep.kept_rows, rep.torn_quarantined), (4, 2, 2, 2));
+        assert_eq!(rep.torn_path.as_deref(), Some(torn_file.display().to_string().as_str()));
+
+        let torn_meta = fs::symlink_metadata(&torn_file).expect("torn sidecar beside journal must exist");
+        assert!(torn_meta.file_type().is_file());
+        assert_eq!(torn_meta.mode() & 0o777, 0o600, "torn sidecar must be mode 0o600");
+        let saved = fs::read(&torn_file).expect("torn sidecar beside journal must hold quarantined lines whole");
+        let mut expected_saved = Vec::new();
+        expected_saved.extend_from_slice(torn_json);
+        expected_saved.extend_from_slice(torn_bytes);
+        assert_eq!(saved, expected_saved, "torn lines must be preserved byte-for-byte whole");
+
+        let kept_raw = fs::read_to_string(&rp).unwrap();
+        assert_eq!(kept_raw, format!("{r2}\n{r3}\n"), "valid rows past cut must stay verbatim");
+
+        let new_st = fs::metadata(&rp).unwrap();
+        let new = (new_st.dev(), new_st.ino());
+        let new_r2_start = kept_raw.find(&r2).unwrap() as u64;
+        let new_r3_start = kept_raw.find(&r3).unwrap() as u64;
+        let (got, fault) = crate::cursor::checked(&store, "ops", "bob", None, false);
+        assert!(fault.is_none());
+        let got = got.expect("bob cursor");
+        assert_eq!(got.get("off").and_then(|v| v.as_u64()), Some(new_r3_start));
+        let held_tokens: Vec<&str> = got
+            .get("held")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+            .unwrap_or_default();
+        assert_eq!(held_tokens, vec![crate::cursor::occurrence(new.0, new.1, new_r2_start)]);
+        assert_eq!(
+            crate::rotate::carried_forward(&store, "ops", old.0, old.1, old_r3_start, new),
+            (true, Some(new_r3_start))
+        );
+        // Room is now clean, so subsequent log_flush must not quarantine it.
+        assert!(log_flush(&store, Some("2026-12-25"), None).unwrap().quarantined.is_empty());
+
+        // Retry idempotency: if a previous pass wrote a torn line to `<room>.torn` and died before
+        // rename, a subsequent pass must NOT duplicate that torn line, while still appending new ones.
+        let r4 = row_json("ff0000000004", "row four");
+        let torn_second = b"{second-torn-line\n";
+        let mut raw2 = Vec::new();
+        raw2.extend_from_slice(r2.as_bytes());
+        raw2.push(b'\n');
+        raw2.extend_from_slice(torn_json);
+        raw2.extend_from_slice(torn_second);
+        raw2.extend_from_slice(r3.as_bytes());
+        raw2.push(b'\n');
+        raw2.extend_from_slice(r4.as_bytes());
+        raw2.push(b'\n');
+        fs::write(&rp, &raw2).unwrap();
+        let rep2 = window_retention(&store, "ops", 1).unwrap();
+        assert_eq!((rep2.dropped_rows, rep2.kept_rows, rep2.torn_quarantined), (2, 1, 2));
+        expected_saved.extend_from_slice(torn_second);
+        assert_eq!(fs::read(&torn_file).unwrap(), expected_saved, "already-quarantined torn line must not be duplicated");
+        assert_eq!(fs::read_to_string(&rp).unwrap(), format!("{r4}\n"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// danger: lost-data: a torn line past the flush mark stopped the whole room's journaling, so every later post stood in RAM alone and a reboot took it
+    #[test]
+    fn rows_after_a_torn_line_past_the_mark_reach_the_journal() {
+        let (d, store) = retention_store("flush-past-torn");
+        let rp = store.room_path("ops");
+        fs::write(&rp, format!("{}\n", row_json("ab0000000000", "row zero"))).unwrap();
+        log_flush(&store, Some("2026-12-24"), None).unwrap();
+        let mut f = OpenOptions::new().append(true).open(&rp).unwrap();
+        f.write_all(b"{\"id\":\"ab0000000009\",\"te\n").unwrap();
+        writeln!(f, "{}", row_json("ab0000000001", "after the tear")).unwrap();
+
+        let rep = log_flush(&store, Some("2026-12-24"), None).unwrap();
+        assert!(rep.quarantined.contains_key("ops"), "the tear is still told");
+        writeln!(f, "{}", row_json("ab0000000002", "later still")).unwrap();
+        log_flush(&store, Some("2026-12-24"), None).unwrap();
+        let got = fs::read_to_string(store.journal_dir().join("chat-2026-12-24.log")).unwrap();
+        for words in ["row zero", "after the tear", "later still"] {
+            assert_eq!(got.matches(words).count(), 1, "{words}: {got:?}");
+        }
         let _ = fs::remove_dir_all(&d);
     }
 }

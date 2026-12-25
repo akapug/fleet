@@ -252,31 +252,16 @@ pub fn parse_cursor_path(path: &Path) -> Option<Cursor> {
     parse_cursor_name(dir, &path.file_name()?.to_string_lossy())
 }
 
-/// {(dev, ino)} of every inode any process holds a lock on, or None when the table cannot be read.
-pub fn held_inodes(path: &Path) -> Option<BTreeSet<(u64, u64)>> {
-    let bytes = fleetd_infra::fs::read_regular(path).ok()?;
-    let text = String::from_utf8(bytes).ok()?;
-    let mut held = BTreeSet::new();
-    for line in text.lines() {
-        for tok in line.split_whitespace() {
-            let parts: Vec<&str> = tok.split(':').collect();
-            if parts.len() == 3 && !parts[0].is_empty() && !parts[1].is_empty() && !parts[2].is_empty()
-                && parts[0].chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-                && parts[1].chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-                && parts[2].chars().all(|c| c.is_ascii_digit())
-            {
-                let (Ok(maj), Ok(min), Ok(ino)) = (u64::from_str_radix(parts[0], 16), u64::from_str_radix(parts[1], 16), parts[2].parse::<u64>()) else { break };
-                held.insert((makedev(maj, min), ino));
-                break;
-            }
-        }
-    }
-    Some(held)
-}
-
-/// glibc's makedev, as Python's os.makedev builds a st_dev.
-fn makedev(major: u64, minor: u64) -> u64 {
-    ((major & 0xffff_f000) << 32) | ((major & 0xfff) << 8) | ((minor & 0xffff_ff00) << 12) | (minor & 0xff)
+/// Every inode any process holds a lock on, or None when the table cannot be read. The device is left out: btrfs reports
+/// another one in the table than stat does, and a wrong match only keeps a lock.
+pub fn held_inodes(path: &Path) -> Option<BTreeSet<u64>> {
+    let text = fleetd_infra::fs::lock_table(path).ok()?;
+    let hex = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_hexdigit());
+    Some(text.lines().filter_map(|line| line.split_whitespace().find_map(|word| {
+        let (device, inode) = word.rsplit_once(':')?;
+        let (major, minor) = device.split_once(':')?;
+        if hex(major) && hex(minor) { inode.parse().ok() } else { None }
+    })).collect())
 }
 
 fn mtime_f(md: &fs::Metadata) -> f64 {
@@ -451,7 +436,7 @@ fn sibling_locks(ctx: &Ctx) -> Result<Vec<PathBuf>, Unprovable> {
             continue;
         }
         let Ok(md) = fs::symlink_metadata(&path) else { continue };
-        if !held.contains(&(md.dev(), md.ino())) {
+        if !held.contains(&md.ino()) {
             out.push(path);
         }
     }
@@ -1485,13 +1470,15 @@ fn read_retired_index(path: &Path) -> BTreeMap<String, Value> {
     }).unwrap_or_default()
 }
 
-type FileStamp = (u64, u64, i64, i64, u64);
+type FileStamp = fleetd_infra::filecache::FileStamp;
+/// A directory's identity & mtime stamp: `(dev, ino, mtime, mtime_nsec)`. Left as its own shape on
+/// purpose — it stamps a directory (a different object than a file) and reads no `len`/`ctime`.
 type DirStamp = (u64, u64, i64, i64);
 type RetiredMap = std::sync::Arc<BTreeMap<String, Value>>;
 type RetiredCache = (Option<FileStamp>, RetiredMap);
 
 fn file_stamp(path: &Path) -> Option<FileStamp> {
-    fs::metadata(path).ok().map(|m| (m.dev(), m.ino(), m.mtime(), m.mtime_nsec(), m.len()))
+    fs::metadata(path).ok().map(|m| fleetd_infra::filecache::FileStamp::from_meta(&m))
 }
 
 fn dir_stamp(path: &Path) -> Option<DirStamp> {

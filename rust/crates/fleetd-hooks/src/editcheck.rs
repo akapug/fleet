@@ -1,8 +1,3 @@
-//! Settings (the product knows no assistant tool): `edit_check.command` — shipped EMPTY, so the feature is OFF — with
-//! `{file}` the placeholder for the edited file's absolute path; `edit_check.extensions` (a words list, `.` alone for a
-//! file with no extension; empty means
-//! every file); `edit_check.quiet_s`; `edit_check.max_running`; `edit_check.timeout_s`.
-//!
 //! Flow: the PostToolUse arm of the chain ([`observe`]) records (session, path, mtime) into the worker's pending
 //! set — the observation needs the caller's environment for the check to run under, which only the chain holds —
 //! and the worker waits out the quiet window, re-statting so an edit during the wait restarts it. A check that
@@ -41,16 +36,23 @@ use serde_json::{Map, Value};
 use crate::settle::{append_to, atomic_write_no_sync, session_dir};
 use crate::effects::ValidatedEffect;
 
-/// The settings keys. `edit_check.command` shipped EMPTY is the off switch.
+/// The settings keys. `edit_check.command` ships "auto" (the project's own toolchain); an explicit empty value is a
+/// site's own off switch.
 pub const COMMAND_KEY: &str = "edit_check.command";
 pub const EXTS_KEY: &str = "edit_check.extensions";
 pub const QUIET_KEY: &str = "edit_check.quiet_s";
 pub const MAXRUN_KEY: &str = "edit_check.max_running";
 pub const TIMEOUT_KEY: &str = "edit_check.timeout_s";
+pub const AGAIN_S_KEY: &str = "edit_check.ask_again_s";
+pub const AGAIN_MAX_KEY: &str = "edit_check.ask_again_max";
+pub const FINAL_GAPS_KEY: &str = "edit_check.final_gaps";
+pub const ONCE_MORE_GAPS_KEY: &str = "edit_check.once_more_gaps";
 pub const CLIPPY_KEY: &str = "edit_check.clippy";
 pub const CLIPPY_COMMAND_KEY: &str = "edit_check.clippy_command";
 pub const CLIPPY_ARGS_KEY: &str = "edit_check.clippy_args";
 pub const CLIPPY_TIMEOUT_KEY: &str = "edit_check.clippy_timeout_s";
+pub const HINT_KINDS_KEY: &str = "edit_check.hint_kinds";
+pub const SKIP_ROOTS_KEY: &str = "edit_check.skip_roots";
 pub const CHECK_SLICE_KEY: &str = "fleetd.check_slice";
 pub const CHECK_SLICE_RUNTIME_GRACE_KEY: &str = "fleetd.check_slice_runtime_grace_s";
 pub const CHECK_SLICE_RUNTIME_MIN_KEY: &str = "fleetd.check_slice_runtime_min_s";
@@ -59,8 +61,43 @@ pub const CHECK_SLICE_UNIT_STOP_WAIT_KEY: &str = "fleetd.check_slice_unit_stop_w
 
 const FINDINGS: &str = "editcheck-findings.jsonl";
 const DELIVERED: &str = "editcheck-delivered";
+const HINTS: &str = "editcheck-hints.jsonl";
+const HINTS_DELIVERED: &str = "editcheck-hints-delivered";
+const HINTS_STATE: &str = "editcheck-hints-state.json";
+const HINTS_LOCK: &str = "editcheck-hints.lock";
 const COUNTERS: &str = "editcheck.json";
 const LOCK: &str = "editcheck.lock";
+const CHECKED_LEDGER_DIR: &str = "editcheck-checked";
+const CHECKED_LEDGER_LOCK: &str = "editcheck-checked.lock";
+const CHECKED_LEDGER_CAPPED: &str = "editcheck-checked-capped";
+/// Allowed advisory hint kinds recognized from `file:line: hint: KIND: words` output lines.
+const HINT_KINDS: &[&str] = &["twin", "circle", "bug"];
+/// Checker `gap:` names whose answer cannot change without another edit: stop asking on a clock immediately.
+const DEFAULT_FINAL_GAPS: &[&str] = &[
+    "check-no-crate-compiles-it",
+    "check-lang-unsupported",
+    "check-cargo-cap-denied",
+    "check-file-unread",
+    "check-incomplete",
+    "check-stopped-elsewhere",
+    "check-build-setup-failed",
+    "check-file-changed",
+];
+/// The session scratch root's own last component: the directory an agent CLI lays its per-session throwaway tree out inside `$TMPDIR` (`<TMPDIR>/claude-<uid>/<cwd slug>/<session>/scratchpad/…`).
+const DEFAULT_SKIP_ROOTS: &[&str] = &["scratchpad"];
+/// Checker `gap:` names worth asking at most once more (ask 0 and ask 1) before stopping.
+const DEFAULT_ONCE_MORE_GAPS: &[&str] = &[
+    "check-root-unavailable",
+    "check-server-failed",
+    "check-job-pid-unknown",
+    "check-disk-full",
+];
+/// Bounded retention for session-scoped hint dedup and same-turn change tracking.
+const HINTS_SEEN_CAP: usize = 512;
+const HINTS_ACTIVE_CAP: usize = 32;
+/// Daily append-only checked-edit ledger limits (14-day retention by filename, 16 MiB/day cap).
+const CHECKED_LEDGER_KEEP_DAYS: i64 = 14;
+const CHECKED_LEDGER_DAY_MAX_BYTES: u64 = 16 << 20;
 /// The findings log's bound: past it the oldest rows drop (deliveries are cursors, so a truncated head just
 /// means those findings are gone, never re-sent).
 const FINDINGS_MAX: u64 = 512 << 10;
@@ -74,6 +111,8 @@ const CONTENT_HASH_MAX_BYTES: u64 = 8 << 20;
 const CONTENT_CACHE_MAX_BYTES: usize = 4 << 20;
 /// Bounded map of `(command, workspace_root) -> cooldown_until` after an `unchecked` outcome (exit != 0 with no findings or timeout).
 const COOLDOWN_CAP: usize = 256;
+/// The most characters of a run's reason kept in a `not_checked` row.
+const REASON_MAX: usize = 200;
 /// Bounded map of per-seat concurrency gates (evicts idle entries past this cap).
 const GATES_CAP: usize = 256;
 /// Cooldown after a workspace's checker returns `unchecked`, preventing repeat heavy spawns while a workspace checker is warming or broken.
@@ -103,6 +142,14 @@ static CLIPPY_ANSWERS: AtomicUsize = AtomicUsize::new(0);
 
 type ContentKey = (String, PathBuf, String);
 type Finding = (String, u64, String);
+/// `(file, line, kind, words)` parsed from `file:line: hint: KIND: words`.
+type Hint = (String, u64, String, String);
+
+#[derive(Clone)]
+struct CachedVerdict {
+    findings: Vec<Finding>,
+    hints: Vec<Hint>,
+}
 
 struct ContentEntry<V> {
     tick: u64,
@@ -173,11 +220,32 @@ fn findings_bytes(findings: &[Finding]) -> usize {
         .sum()
 }
 
+fn hints_bytes(hints: &[Hint]) -> usize {
+    hints
+        .iter()
+        .map(|(file, _, kind, words)| file.len().saturating_add(kind.len()).saturating_add(words.len()).saturating_add(64))
+        .sum()
+}
+
+fn verdict_bytes(verdict: &CachedVerdict) -> usize {
+    findings_bytes(&verdict.findings).saturating_add(hints_bytes(&verdict.hints))
+}
+
 /// Bounded no-follow SHA-256 of `path` atomically verified against `(expected_mtime, expected_len)`.
 /// Fails open (`None`) on symlinks, unreadable files, files over `CONTENT_HASH_MAX_BYTES`, or concurrent edits.
 fn file_sha256_for_meta(path: &Path, expected_mtime: SystemTime, expected_len: u64) -> Option<String> {
     let (bytes, cut, meta) = fleetd_infra::fs::read_no_follow_meta(path, CONTENT_HASH_MAX_BYTES, false).ok()?;
     if cut || meta.len() != expected_len || meta.modified().ok() != Some(expected_mtime) {
+        return None;
+    }
+    Some(fleetd_infra::crypto::sha256_hex(&bytes))
+}
+
+/// Bounded no-follow SHA-256 of `path` for delivery-time staleness checks.
+/// Returns `None` on deleted/unreadable files, symlinks, or files over `CONTENT_HASH_MAX_BYTES`.
+fn file_sha256(path: &Path) -> Option<String> {
+    let (bytes, cut, _) = fleetd_infra::fs::read_no_follow_meta(path, CONTENT_HASH_MAX_BYTES, false).ok()?;
+    if cut {
         return None;
     }
     Some(fleetd_infra::crypto::sha256_hex(&bytes))
@@ -236,10 +304,21 @@ struct Knobs {
     quiet: Duration,
     max_running: usize,
     timeout: Duration,
+    ask_again: Duration,
+    /// How often one edit of a file is put off or asked again; 0 asks once.
+    ask_again_max: u32,
+    /// Checker `gap:` names that are final: never re-ask on a clock.
+    final_gaps: BTreeSet<String>,
+    /// Checker `gap:` names asked at most once more (ask 0 and ask 1).
+    once_more_gaps: BTreeSet<String>,
     check_slice: String,
     check_slice_policy: fleetd_infra::child::CheckSlicePolicy,
     /// `edit_check.clippy` on with a non-empty `edit_check.clippy_command`; None is off.
     clippy: Option<ClippyKnobs>,
+    /// Allowed advisory hint kinds (`twin`, `circle`, `bug`); empty means off.
+    hint_kinds: BTreeSet<String>,
+    /// Path roots (or bare path components) whose files are throwaway: never checked, never recorded.
+    skip_roots: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -298,6 +377,26 @@ fn knobs(settings: &BTreeMap<String, Value>) -> Option<Knobs> {
         // "." alone names a file with no extension (a script under scripts/), matched by the empty extension below.
         .map(|e| if e == "." { String::new() } else { e.trim_start_matches('.').to_lowercase() })
         .collect();
+    let hint_kinds: BTreeSet<String> = settings
+        .get(HINT_KINDS_KEY)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|k| HINT_KINDS.contains(&k.as_str()))
+        .collect();
+    let gap_words = |key: &str, default: &[&str]| -> BTreeSet<String> {
+        match settings.get(key).and_then(Value::as_array) {
+            Some(items) => items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect(),
+            None => default.iter().map(|s| (*s).to_string()).collect(),
+        }
+    };
     Some(Knobs {
         command,
         exts,
@@ -308,6 +407,10 @@ fn knobs(settings: &BTreeMap<String, Value>) -> Option<Knobs> {
             .unwrap_or(2)
             .clamp(1, 16) as usize,
         timeout: fleetd_infra::time::safe_duration_secs(secs(TIMEOUT_KEY, 120.0).min(3600.0)),
+        ask_again: fleetd_infra::time::safe_duration_secs(secs(AGAIN_S_KEY, 30.0).min(3600.0)),
+        ask_again_max: settings.get(AGAIN_MAX_KEY).and_then(Value::as_u64).unwrap_or(12).min(100) as u32,
+        final_gaps: gap_words(FINAL_GAPS_KEY, DEFAULT_FINAL_GAPS),
+        once_more_gaps: gap_words(ONCE_MORE_GAPS_KEY, DEFAULT_ONCE_MORE_GAPS),
         check_slice: settings
             .get(CHECK_SLICE_KEY)
             .and_then(Value::as_str)
@@ -321,7 +424,31 @@ fn knobs(settings: &BTreeMap<String, Value>) -> Option<Knobs> {
             settings.get(CHECK_SLICE_UNIT_STOP_WAIT_KEY).and_then(Value::as_u64),
         ),
         clippy,
+        hint_kinds,
+        skip_roots: match settings.get(SKIP_ROOTS_KEY).and_then(Value::as_array) {
+            Some(items) => items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect(),
+            None => DEFAULT_SKIP_ROOTS.iter().map(|s| (*s).to_string()).collect(),
+        },
     })
+}
+
+/// Whether `path` sits under one of `roots`: a root matches as a whole path component (so `scratchpad` never
+/// matches `scratchpad-notes.rs`'s directory) or as a leading path prefix (so a site may name an absolute scratch
+/// root). Matched on the REAL path — symlinks resolved — so a scratch file reached through a link into the scratch
+/// root is skipped too, and a real file whose link happens to point away from one is not.
+fn under_skip_roots(path: &str, roots: &[String]) -> bool {
+    if roots.is_empty() {
+        return false;
+    }
+    let real = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+    let comps: Vec<String> = real.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+    roots.iter().any(|r| comps.iter().any(|c| c == r) || real.starts_with(r))
 }
 
 /// What a check thread needs, captured when the edit was seen (the caller's environment included — the check
@@ -345,13 +472,35 @@ struct Key {
     path: String,
 }
 
+#[derive(Clone, Copy, Default)]
+struct Attempts {
+    /// How often this state of the file was put off or asked already; a new edit starts at 0.
+    asks: u32,
+    /// How often the command has already run for this state of the file (0 on the first run, then 1, 2, …).
+    runs: u32,
+}
+
 struct Pending {
     mtime: SystemTime,
     len: u64,
     not_before: Instant,
     /// A Stop-flushed entry runs at once and does not wait out another quiet window on an mtime mismatch.
     forced: bool,
+    attempts: Attempts,
     snap: Snap,
+}
+
+impl Pending {
+    /// Come back to the same bytes at `not_before`, or give up (false) once the asks are spent. A newer edit
+    /// already waiting keeps its place.
+    fn later(state: &mut WorkerState, key: Key, mtime: SystemTime, len: u64, not_before: Instant, attempts: Attempts, snap: Snap) -> bool {
+        if attempts.asks >= snap.knobs.ask_again_max {
+            return false;
+        }
+        let next = Attempts { asks: attempts.asks + 1, runs: attempts.runs };
+        state.pending.entry(key).or_insert(Pending { mtime, len, not_before, forced: false, attempts: next, snap });
+        true
+    }
 }
 
 /// `max_running` per seat: checks past the bound are skipped, never queued (a queue would make "at most N at a
@@ -385,8 +534,9 @@ impl Gate {
 enum Msg {
     Schedule { key: Key, mtime: SystemTime, len: u64, snap: Box<Snap> },
     Flush { global_dir: PathBuf, session: String },
-    CacheVerdict { command: String, path: PathBuf, sha256: String, findings: Vec<Finding> },
-    Done { command: String, path: PathBuf, mtime: SystemTime, len: u64, root: PathBuf, unchecked: bool },
+    CacheVerdict { command: String, path: PathBuf, sha256: String, verdict: CachedVerdict },
+    /// `again` carries what a run that said "not yet" (exit 2, no finding) needs to be asked once more.
+    Done { command: String, path: PathBuf, mtime: SystemTime, len: u64, root: PathBuf, unchecked: bool, again: Option<Box<(Key, Attempts, Snap)>> },
     /// A checkout's Clippy run ended: its slot frees, and `files` (each at the state it was asked for) are cached as
     /// judged unless the run was not checked. `snap` rides along so `clippy_ran` is bumped only after the cache writes
     /// have landed on the worker actor (preventing callers observing `clippy_ran == 1` from mutating the file before
@@ -438,11 +588,95 @@ fn workspace_root(path: &Path) -> PathBuf {
     start.to_path_buf()
 }
 
+const AUTO_COMMAND: &str = "auto";
+
+/// How far up from the edited file the toolchain markers (`go.mod`, `tsconfig.json`, `node_modules/.bin/tsc`) are
+/// looked for — the same bound [`workspace_root`] walks.
+const AUTO_MARKER_MAX_DEPTH: usize = 12;
+
+/// The directories above `path`'s own, nearest first, bounded by [`AUTO_MARKER_MAX_DEPTH`].
+fn marker_dirs(path: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut cur = path.parent();
+    for _ in 0..AUTO_MARKER_MAX_DEPTH {
+        let Some(dir) = cur else { break };
+        dirs.push(dir.to_path_buf());
+        match dir.parent() {
+            Some(parent) if parent != dir => cur = Some(parent),
+            _ => break,
+        }
+    }
+    dirs
+}
+
+/// `path` is an executable file (a `node_modules/.bin` entry resolves through its symlink).
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else { return false };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// `name` is an executable file on `path_env` — the seat's own PATH, never the daemon's.
+fn on_path(name: &str, path_env: Option<&str>) -> bool {
+    let Some(path_env) = path_env else { return false };
+    std::env::split_paths(path_env).any(|dir| is_executable_file(&dir.join(name)))
+}
+
+/// The Python fallback's whole check, `python3 -c`'s script: compile() the file and print the finding itself in the
+/// `file:line: msg` shape every checker here answers in — the interpreter's own traceback (`File "...", line N`)
+/// is a shape `parse_output` does not read. It sits inside the command's single quotes, so it holds double quotes
+/// only and no apostrophe.
+const PY_COMPILE_SCRIPT: &str = "import sys\nf=sys.argv[1]\ntry:\n compile(open(f,encoding=\"utf-8\",errors=\"replace\").read(),f,\"exec\")\nexcept (SyntaxError,ValueError) as e:\n print(\"%s:%s: %s\"%(f,getattr(e,\"lineno\",0) or 1,getattr(e,\"msg\",str(e))))\n sys.exit(1)";
+
+fn auto_command(path: &Path, path_env: Option<&str>) -> Option<String> {
+    let dirs = marker_dirs(path);
+    match path.extension()?.to_string_lossy().to_lowercase().as_str() {
+        "go" => {
+            if !dirs.iter().any(|d| d.join("go.mod").is_file()) || !on_path("go", path_env) {
+                return None;
+            }
+            Some("go vet '{file}'".to_string())
+        }
+        "ts" | "tsx" | "mts" | "cts" => {
+            if !dirs.iter().any(|d| d.join("tsconfig.json").is_file()) || !on_path("node", path_env) {
+                return None;
+            }
+            let tsc = dirs
+                .iter()
+                .map(|d| d.join("node_modules/.bin/tsc"))
+                .find(|c| is_executable_file(c))
+                .map(|c| sh_quote(&c.to_string_lossy()))
+                .or_else(|| on_path("tsc", path_env).then(|| "tsc".to_string()))?;
+            Some(format!("{tsc} --noEmit --skipLibCheck --pretty false '{{file}}'"))
+        }
+        "py" | "pyi" => {
+            if on_path("ruff", path_env) {
+                return Some("ruff check --output-format concise '{file}'".to_string());
+            }
+            ["python3", "python"]
+                .iter()
+                .find(|py| on_path(py, path_env))
+                .map(|py| format!("{py} -c '{PY_COMPILE_SCRIPT}' '{{file}}'"))
+        }
+        _ => None,
+    }
+}
+
 struct WorkerState {
     pending: BTreeMap<Key, Pending>,
     gates: HashMap<String, Arc<Gate>>,
     checked: HashMap<(String, PathBuf), (SystemTime, u64)>,
-    content_checked: ContentCache<Vec<Finding>>,
+    content_checked: ContentCache<CachedVerdict>,
     unchecked_until: HashMap<(String, PathBuf), Instant>,
     /// Per checkout root: whether its one Clippy runs, and the crates waiting behind it.
     clippy: HashMap<PathBuf, ClippySlot>,
@@ -529,23 +763,28 @@ fn run(rx: Receiver<Msg>, tx: Sender<Msg>) {
             Ok(Msg::Schedule { key, mtime, len, snap }) => {
                 state.pending.insert(
                     key,
-                    Pending { mtime, len, not_before: Instant::now() + snap.knobs.quiet, forced: false, snap: *snap },
+                    Pending { mtime, len, not_before: Instant::now() + snap.knobs.quiet, forced: false, attempts: Attempts::default(), snap: *snap },
                 );
             }
             Ok(Msg::Flush { global_dir, session }) => {
                 let sd = session_dir(&global_dir, &session);
-                for p in state.pending.values_mut().filter(|p| p.snap.global_dir == global_dir && p.snap.sd == sd) {
+                for p in state.pending.values_mut().filter(|p| p.attempts.asks == 0 && p.snap.global_dir == global_dir && p.snap.sd == sd) {
                     p.not_before = Instant::now();
                     p.forced = true;
                 }
             }
-            Ok(Msg::CacheVerdict { command, path, sha256, findings }) => {
-                let vbytes = findings_bytes(&findings);
-                state.content_checked.insert((command, path, sha256), findings, vbytes);
+            Ok(Msg::CacheVerdict { command, path, sha256, verdict }) => {
+                let vbytes = verdict_bytes(&verdict);
+                state.content_checked.insert((command, path, sha256), verdict, vbytes);
                 CONTENT_CACHE_ENTRIES.store(state.content_checked.len(), Ordering::Relaxed);
                 CONTENT_CACHE_BYTES.store(state.content_checked.bytes(), Ordering::Relaxed);
             }
-            Ok(Msg::Done { command, path, mtime, len, root, unchecked }) => {
+            Ok(Msg::Done { command, path, mtime, len, root, unchecked, again }) => {
+                if let Some(again) = again.filter(|_| file_matches_meta(&path, mtime, len)) {
+                    let (key, attempts, snap) = *again;
+                    let not_before = Instant::now() + snap.knobs.ask_again;
+                    Pending::later(&mut state, key, mtime, len, not_before, attempts, snap);
+                }
                 if unchecked {
                     let now = Instant::now();
                     if state.unchecked_until.len() >= COOLDOWN_CAP {
@@ -605,49 +844,84 @@ fn fire(state: &mut WorkerState, key: &Key) {
     let (mtime, len) = match std::fs::metadata(&path).and_then(|m| Ok((m.modified()?, m.len()))) {
         Ok((mtime, len)) if !p.forced && (mtime != p.mtime || len != p.len) => {
             // Touched since it was scheduled (an edit the hook never saw, or a rewrite): the quiet window restarts.
-            state.pending.insert(key.clone(), Pending { mtime, len, not_before: Instant::now() + p.snap.knobs.quiet, forced: false, snap: p.snap });
+            state.pending.insert(key.clone(), Pending { mtime, len, not_before: Instant::now() + p.snap.knobs.quiet, forced: false, attempts: Attempts::default(), snap: p.snap });
             return;
         }
         Ok(pair) => pair,
         // Deleted before its check: nothing to check, nothing to count.
         Err(_) => return,
     };
-    let mut cached_sha: Option<Option<String>> = None;
+    // A file to be asked again that changed since is its new edit's to check, seen by the hook or not.
+    if p.attempts.asks > 0 && (mtime != p.mtime || len != p.len) {
+        return;
+    }
+    // Reuse the SHA-256 already computed on asks == 0 when retrying the same unchanged (mtime, len) file.
+    let mut cached_sha: Option<Option<String>> = (p.attempts.asks > 0)
+        .then(|| p.snap.content_sha256.clone())
+        .filter(Option::is_some);
     let mut get_sha = || -> Option<String> {
         cached_sha.get_or_insert_with(|| file_sha256_for_meta(&path, mtime, len)).clone()
     };
-    if p.snap.knobs.clippy.is_some() {
+    if p.snap.knobs.clippy.is_some() && p.attempts.asks == 0 {
         clippy_request(state, &p.snap, &path, mtime, len, &mut get_sha);
     }
     if p.snap.knobs.command.is_empty() {
         return;
     }
-    let check_key = (p.snap.knobs.command.clone(), path.clone());
+    let command = if p.snap.knobs.command == AUTO_COMMAND {
+        let Some(command) = auto_command(&path, p.snap.environ.get("PATH").map(String::as_str)) else {
+            return;
+        };
+        command
+    } else {
+        p.snap.knobs.command.clone()
+    };
+    let check_key = (command.clone(), path.clone());
     if state.checked.get(&check_key) == Some(&(mtime, len)) {
         return;
     }
     let sha256 = get_sha();
+    let root = workspace_root(&path);
     if let Some(ref hash) = sha256 {
-        let content_key = (p.snap.knobs.command.clone(), path.clone(), hash.clone());
+        let content_key = (command.clone(), path.clone(), hash.clone());
         if let Some(cached) = state.content_checked.get(&content_key).cloned() {
             if state.checked.len() >= CHECKED_CACHE_CAP {
                 state.checked.clear();
             }
             state.checked.insert(check_key, (mtime, len));
-            if !cached.is_empty() {
-                append_findings(&p.snap.sd, &cached);
-            }
-            bump(&p.snap, "cache_hit");
-            if !cached.is_empty() {
+            if !cached.findings.is_empty() {
+                append_findings(&p.snap.sd, &cached.findings, &path, Some(hash.as_str()));
+                record_checked(&p.snap.global_dir, &p.snap.seat, &path, Some(hash.as_str()), "errors", None, None);
+                bump(&p.snap, "cache_hit");
                 bump(&p.snap, "reported");
+            } else {
+                let seen = load_hint_seen(&p.snap.sd);
+                let chosen = pick_hint(&cached.hints, &path, &root, &p.snap.knobs.hint_kinds, &seen);
+                if let Some(ref h) = chosen {
+                    append_hint(&p.snap.sd, &p.snap.seat, h, Some(hash.as_str()), line_at(&path, h.1).as_deref());
+                }
+                record_checked(
+                    &p.snap.global_dir,
+                    &p.snap.seat,
+                    &path,
+                    Some(hash.as_str()),
+                    "clean",
+                    chosen.as_ref().map(|h| h.2.as_str()),
+                    None,
+                );
+                bump(&p.snap, "cache_hit");
             }
             return;
         }
     }
-    let root = workspace_root(&path);
-    let cooldown_key = (p.snap.knobs.command.clone(), root.clone());
-    if state.unchecked_until.get(&cooldown_key).is_some_and(|until| Instant::now() < *until) {
-        bump(&p.snap, "skipped");
+    let cooldown_key = (command.clone(), root.clone());
+    // The cooldown holds back new edits; a file already asked has its own clock and count.
+    let cooling = state.unchecked_until.get(&cooldown_key).copied().filter(|until| p.attempts.asks == 0 && Instant::now() < *until);
+    if let Some(until) = cooling {
+        let snap = p.snap.clone();
+        if !Pending::later(state, key.clone(), mtime, len, until, p.attempts, p.snap) {
+            bump(&snap, "skipped");
+        }
         return;
     }
     if state.gates.len() >= GATES_CAP && !state.gates.contains_key(&p.snap.seat) {
@@ -660,17 +934,23 @@ fn fire(state: &mut WorkerState, key: &Key) {
             .or_insert_with(|| Arc::new(Gate::new(p.snap.knobs.max_running))),
     );
     if !gate.try_take() {
-        bump(&p.snap, "skipped");
+        let snap = p.snap.clone();
+        let not_before = Instant::now() + snap.knobs.ask_again;
+        if !Pending::later(state, key.clone(), mtime, len, not_before, p.attempts, p.snap) {
+            bump(&snap, "skipped");
+        }
         return;
     }
     let snap = p.snap;
     let mut run_snap = snap.clone();
+    run_snap.knobs.command = command;
     run_snap.content_sha256 = sha256;
     let run_gate = Arc::clone(&gate);
     let run_tx = state.tx.clone();
     let path2 = path.clone();
+    let (key, attempts) = (key.clone(), p.attempts);
     match std::thread::Builder::new().name("editcheck-run".into()).spawn(move || {
-        fleetd_infra::dutyio::fold("editcheck-run", || run_check(&run_snap, &path2, mtime, len, root, &run_tx));
+        fleetd_infra::dutyio::fold("editcheck-run", || run_check(&run_snap, key, attempts, &path2, mtime, len, root, &run_tx));
         run_gate.release();
     }) {
         Ok(_) => {}
@@ -681,14 +961,19 @@ fn fire(state: &mut WorkerState, key: &Key) {
     }
 }
 
-/// The check itself: `sh -c` the command with `{file}` expanded, the seat's environment, `timeout_s` bound, output
-/// parsed for `file:line[:col]` errors. Runs through `fleetd_infra::child::capped_in_slice` under `fleetd.check_slice`
-/// so timeouts kill the whole control group/process group and check I/O bills to check children instead of the
-/// resident. Enqueues [`Msg::Done`] before updating counters so any observer waiting on counters sees the
-/// cache/cooldown state deterministically ahead of follow-ups.
-fn run_check(snap: &Snap, path: &Path, mtime: SystemTime, len: u64, root: PathBuf, tx: &Sender<Msg>) {
+/// The check itself: `sh -c` the command with `{ask}` and `{file}` expanded, the seat's environment, `timeout_s` bound,
+/// output parsed for `file:line[:col]` errors. Runs through `fleetd_infra::child::capped_in_slice` under
+/// `fleetd.check_slice` so timeouts kill the whole control group/process group and check I/O bills to check children
+/// instead of the resident. Enqueues [`Msg::Done`] before updating counters so any observer waiting on counters sees
+/// the cache/cooldown state deterministically ahead of follow-ups.
+#[allow(clippy::too_many_arguments)]
+fn run_check(snap: &Snap, key: Key, attempts: Attempts, path: &Path, mtime: SystemTime, len: u64, root: PathBuf, tx: &Sender<Msg>) {
     let file = path.to_string_lossy().into_owned();
-    let cmd = snap.knobs.command.replace("{file}", &file);
+    let cmd = snap
+        .knobs
+        .command
+        .replace("{ask}", &attempts.runs.to_string())
+        .replace("{file}", &file);
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("/"));
     let env: Vec<(std::ffi::OsString, std::ffi::OsString)> = snap
         .environ
@@ -706,7 +991,8 @@ fn run_check(snap: &Snap, path: &Path, mtime: SystemTime, len: u64, root: PathBu
         cap: EDITCHECK_OUTPUT_CAP,
         policy: snap.knobs.check_slice_policy,
     };
-    let send_done = |unchecked: bool| {
+    let next_attempts = Attempts { asks: attempts.asks, runs: attempts.runs + 1 };
+    let send_done = |unchecked: bool, again: bool| {
         let _ = tx.send(Msg::Done {
             command: snap.knobs.command.clone(),
             path: path.to_path_buf(),
@@ -714,13 +1000,16 @@ fn run_check(snap: &Snap, path: &Path, mtime: SystemTime, len: u64, root: PathBu
             len,
             root: root.clone(),
             unchecked,
+            again: again.then(|| Box::new((key.clone(), next_attempts, snap.clone()))),
         });
     };
     let ran = match fleetd_infra::child::capped_in_slice(std::ffi::OsStr::new("sh"), &args, &opts) {
         Ok(ran) => ran,
         Err(e) => {
             note_check(snap, "command", false, || format!("the command did not run: {e:?}"));
-            send_done(true);
+            let why = format!("the command did not run: {e:?}");
+            record_checked(&snap.global_dir, &snap.seat, path, snap.content_sha256.as_deref(), "not_checked", None, Some(&why));
+            send_done(true, false);
             bump(snap, "unchecked");
             return;
         }
@@ -728,7 +1017,7 @@ fn run_check(snap: &Snap, path: &Path, mtime: SystemTime, len: u64, root: PathBu
     let mut text = ran.out_text();
     text.push('\n');
     text.push_str(&ran.err_text());
-    let findings = parse_errors(&text);
+    let (findings, hints) = parse_output(&text);
     let answered = findings.iter().any(|(file, _, _)| names_file(file, path, &root));
     let settled = ran.code() == Some(0) || answered;
     // A cancelled run is no run at all: it answers for nothing and settles nothing.
@@ -748,35 +1037,78 @@ fn run_check(snap: &Snap, path: &Path, mtime: SystemTime, len: u64, root: PathBu
         // Exit 2 is the checker's own "not checked"; a timeout or an unparseable failure reads the same to the seat.
         let unchecked = ran.code() != Some(0);
         if !unchecked {
-            if let Some(sha256) = snap.content_sha256.as_ref().filter(|_| file_matches_meta(path, mtime, len)) {
+            let still_same = file_matches_meta(path, mtime, len);
+            let chosen = if still_same {
+                let seen = load_hint_seen(&snap.sd);
+                let h = pick_hint(&hints, path, &root, &snap.knobs.hint_kinds, &seen);
+                if let Some(ref h) = h {
+                    append_hint(&snap.sd, &snap.seat, h, snap.content_sha256.as_deref(), line_at(path, h.1).as_deref());
+                }
+                h
+            } else {
+                None
+            };
+            record_checked(
+                &snap.global_dir,
+                &snap.seat,
+                path,
+                snap.content_sha256.as_deref(),
+                "clean",
+                chosen.as_ref().map(|h| h.2.as_str()),
+                None,
+            );
+            if let Some(sha256) = snap.content_sha256.as_ref().filter(|_| still_same) {
                 let _ = tx.send(Msg::CacheVerdict {
                     command: snap.knobs.command.clone(),
                     path: path.to_path_buf(),
                     sha256: sha256.clone(),
-                    findings: Vec::new(),
+                    verdict: CachedVerdict { findings: Vec::new(), hints: hints.iter().take(NOTE_MAX).cloned().collect() },
                 });
             }
+        } else {
+            let why = not_checked_reason(&text, ran.code());
+            record_checked(&snap.global_dir, &snap.seat, path, snap.content_sha256.as_deref(), "not_checked", None, Some(&why));
         }
-        send_done(unchecked);
+        // Exit 2 is "not yet" unless the checker named a final gap (or a once-more gap after its retry).
+        let stop_asking = output_has_gap(&text, &snap.knobs.final_gaps)
+            || (attempts.runs >= 1 && output_has_gap(&text, &snap.knobs.once_more_gaps));
+        send_done(unchecked, ran.code() == Some(2) && !stop_asking);
         bump(snap, "ran");
         if unchecked {
             bump(snap, "unchecked");
         }
         return;
     }
-    append_findings(&snap.sd, &findings);
-    if let Some(sha256) = snap.content_sha256.as_ref().filter(|_| file_matches_meta(path, mtime, len)) {
-        let _ = tx.send(Msg::CacheVerdict {
-            command: snap.knobs.command.clone(),
-            path: path.to_path_buf(),
-            sha256: sha256.clone(),
-            findings: findings.iter().take(NOTE_MAX * 4).cloned().collect(),
-        });
+    let still_same = file_matches_meta(path, mtime, len);
+    let ledger_outcome = if answered {
+        "errors"
+    } else if ran.code() == Some(0) {
+        "clean"
+    } else {
+        "not_checked"
+    };
+    let why = (ledger_outcome == "not_checked").then(|| not_checked_reason(&text, ran.code()));
+    record_checked(&snap.global_dir, &snap.seat, path, snap.content_sha256.as_deref(), ledger_outcome, None, why.as_deref());
+    if still_same {
+        append_findings(&snap.sd, &findings, path, snap.content_sha256.as_deref());
+        if let Some(sha256) = snap.content_sha256.as_ref() {
+            let _ = tx.send(Msg::CacheVerdict {
+                command: snap.knobs.command.clone(),
+                path: path.to_path_buf(),
+                sha256: sha256.clone(),
+                verdict: CachedVerdict {
+                    findings: findings.iter().take(NOTE_MAX * 4).cloned().collect(),
+                    hints: Vec::new(),
+                },
+            });
+        }
     }
-    send_done(false);
+    send_done(false, false);
     bump(snap, "ran");
-    bump(snap, "reported");
-    let _ = fleetd_seats::toolmix::note_check(&snap.global_dir, &snap.mix, &snap.seat, now_epoch());
+    if still_same {
+        bump(snap, "reported");
+        let _ = fleetd_seats::toolmix::note_check(&snap.global_dir, &snap.mix, &snap.seat, now_epoch());
+    }
 }
 
 /// The crate and checkout a `.rs` file belongs to: the nearest ancestor holding `.git` (the checkout root) and the
@@ -1047,27 +1379,33 @@ fn run_clippy(
         bump(&job.snap, "clippy_unchecked");
         return ClippyEnd::Unchecked;
     }
-    let mut by_session: BTreeMap<&Path, Vec<(String, u64, String)>> = BTreeMap::new();
+    let mut by_file: BTreeMap<(&Path, &Path, Option<&str>), Vec<Finding>> = BTreeMap::new();
     for (path, (mtime, len, sd, sha256)) in &job.files {
+        let still_same = file_matches_meta(path, *mtime, *len);
         let mut matched_diag = false;
         for (file, line, msg) in &diags {
             if names_file(file, path, &job.root) {
                 matched_diag = true;
-                by_session.entry(sd.as_path()).or_default().push((path.to_string_lossy().into_owned(), *line, msg.clone()));
+                if still_same {
+                    by_file
+                        .entry((sd.as_path(), path.as_path(), sha256.as_deref()))
+                        .or_default()
+                        .push((path.to_string_lossy().into_owned(), *line, msg.clone()));
+                }
             }
         }
         // A failed dependency can emit diagnostics before Cargo even starts this crate.
         // Report any matching diagnostics, but only a successful run proves absence.
-        if ok && !matched_diag {
-            if let Some(hash) = sha256.as_ref().filter(|_| file_matches_meta(path, *mtime, *len)) {
+        if ok && !matched_diag && still_same {
+            if let Some(hash) = sha256.as_ref() {
                 clean_hashes.push((path.clone(), hash.clone()));
             }
         }
     }
-    for (sd, found) in &by_session {
-        append_findings(sd, found);
+    for ((sd, edited, sha256), found) in &by_file {
+        append_findings(sd, found, edited, *sha256);
     }
-    if !by_session.is_empty() {
+    if !by_file.is_empty() {
         bump(&job.snap, "clippy_reported");
         let _ = fleetd_seats::toolmix::note_check(&job.snap.global_dir, &job.snap.mix, &job.snap.seat, now_epoch());
     }
@@ -1092,7 +1430,13 @@ fn run_clippy(
 /// A module that a test target's generated list includes is named by its absolute path on the node that compiled it
 /// (`/tmp/fab-sccache/src/rust/crates/x/tests/y.rs`), which ends with the path inside the checkout.
 fn names_file(file: &str, path: &Path, root: &Path) -> bool {
-    let file = Path::new(file);
+    let raw = Path::new(file);
+    // `go vet`'s ad-hoc package names the file `./name.go`: a leading `.` is no component of the path it names.
+    let stripped = raw
+        .components()
+        .filter(|c| !matches!(c, std::path::Component::CurDir))
+        .collect::<PathBuf>();
+    let file = if stripped.as_os_str().is_empty() { raw } else { stripped.as_path() };
     path.ends_with(file) || (file.is_absolute() && path.strip_prefix(root).is_ok_and(|inside| file.ends_with(inside)))
 }
 
@@ -1157,49 +1501,498 @@ fn parse_clippy(text: &str) -> Vec<(String, u64, String)> {
     out
 }
 
-/// `file:line[:col] [severity] [code]: message` out of a checker's output — the shape the configured checker prints for
-/// errors. A line with no `file:line` anchor is chatter, never a finding.
-fn parse_errors(text: &str) -> Vec<(String, u64, String)> {
-    text.lines()
-        .filter_map(|line| {
-            let bytes = line.as_bytes();
-            for (i, &b) in bytes.iter().enumerate() {
-                if b != b':' {
-                    continue;
-                }
-                let rest = &line[i + 1..];
-                let digits = rest.bytes().take_while(|c| c.is_ascii_digit()).count();
-                if digits == 0 {
-                    continue;
-                }
-                let tail = &rest[digits..];
-                if !(tail.starts_with(':') || tail.starts_with(' ') || tail.is_empty()) {
-                    continue;
-                }
-                let line_no: u64 = rest[..digits].parse().ok()?;
-                let mut msg = tail;
-                if let Some(r) = msg.strip_prefix(':') {
-                    let cols = r.bytes().take_while(|c| c.is_ascii_digit()).count();
-                    let after = &r[cols..];
-                    msg = if cols > 0 && (after.starts_with(':') || after.starts_with(' ') || after.is_empty()) {
-                        after
-                    } else {
-                        r
-                    };
-                }
-                let msg = msg.trim_start_matches([':', ' ']).trim().to_string();
-                let file = line[..i].trim().to_string();
-                if file.is_empty() || line_no == 0 {
-                    continue;
-                }
-                return Some((file, line_no, msg));
+/// `file:line[:col] [severity] [code]: message` out of a checker's output, splitting plain advisory hint lines
+/// (`file:line[:col]: hint: KIND: words`, where `KIND` is `twin`, `circle`, or `bug`) apart from real errors, and
+/// reading tsc's `file(line,col): message` where the colon scan found nothing — a paren finding is an error,
+/// never a hint. Any `file:line: hint: ...` line is never misclassified as an error, even if its kind is unknown
+/// or empty.
+fn parse_output(text: &str) -> (Vec<Finding>, Vec<Hint>) {
+    let mut errors = Vec::new();
+    let mut hints = Vec::new();
+    for line in text.lines() {
+        let Some((file, line_no, msg)) = parse_anchor_line(line) else {
+            if let Some((file, line_no, msg)) = parse_paren_line(line) {
+                errors.push((file, line_no, msg));
             }
-            None
-        })
-        .collect()
+            continue;
+        };
+        if let Some(after_hint) = msg.strip_prefix("hint:") {
+            if let Some((raw_kind, raw_words)) = after_hint.trim_start().split_once(':') {
+                let kind = raw_kind.trim();
+                let words = raw_words.trim();
+                if HINT_KINDS.contains(&kind) && !words.is_empty() {
+                    hints.push((file, line_no, kind.to_string(), words.to_string()));
+                }
+            }
+            continue;
+        }
+        errors.push((file, line_no, msg));
+    }
+    (errors, hints)
 }
 
-fn append_findings(sd: &Path, findings: &[(String, u64, String)]) {
+/// `file(line,col): message` — tsc's diagnostic (`bad.ts(2,5): error TS2322: …`), tried only where the
+/// `file:line[:col]` scan found nothing so a colon-bearing line keeps its old reading.
+fn parse_paren_line(line: &str) -> Option<(String, u64, String)> {
+    for (i, _) in line.match_indices('(') {
+        let inner = &line[i + 1..];
+        let Some(close) = inner.find(')') else { continue };
+        let Some((l, c)) = inner[..close].split_once(',') else { continue };
+        let (Ok(line_no), Ok(_col)) = (l.trim().parse::<u64>(), c.trim().parse::<u64>()) else { continue };
+        if line_no == 0 {
+            continue;
+        }
+        let Some(msg) = inner[close + 1..].strip_prefix(':') else { continue };
+        let msg = msg.trim();
+        let file = line[..i].trim();
+        if msg.is_empty() || file.is_empty() {
+            continue;
+        }
+        return Some((file.to_string(), line_no, msg.to_string()));
+    }
+    None
+}
+
+fn parse_anchor_line(line: &str) -> Option<(String, u64, String)> {
+    let bytes = line.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b != b':' {
+            continue;
+        }
+        let rest = &line[i + 1..];
+        let digits = rest.bytes().take_while(|c| c.is_ascii_digit()).count();
+        if digits == 0 {
+            continue;
+        }
+        let tail = &rest[digits..];
+        if !(tail.starts_with(':') || tail.starts_with(' ') || tail.is_empty()) {
+            continue;
+        }
+        let line_no: u64 = rest[..digits].parse().ok()?;
+        let mut msg = tail;
+        if let Some(r) = msg.strip_prefix(':') {
+            let cols = r.bytes().take_while(|c| c.is_ascii_digit()).count();
+            let after = &r[cols..];
+            msg = if cols > 0 && (after.starts_with(':') || after.starts_with(' ') || after.is_empty()) {
+                after
+            } else {
+                r
+            };
+        }
+        let msg = msg.trim_start_matches([':', ' ']).trim().to_string();
+        let file = line[..i].trim().to_string();
+        if file.is_empty() || line_no == 0 {
+            continue;
+        }
+        return Some((file, line_no, msg));
+    }
+    None
+}
+
+fn is_build_rs(path: &Path) -> bool {
+    path.file_name().and_then(|n| n.to_str()) == Some("build.rs")
+}
+
+/// Choose at most one allowed, unseen advisory hint targeting `path` (excluding `build.rs` duplicate hints).
+fn pick_hint(
+    hints: &[Hint],
+    path: &Path,
+    root: &Path,
+    allowed: &BTreeSet<String>,
+    seen: &BTreeSet<(String, String, String)>,
+) -> Option<Hint> {
+    if allowed.is_empty() {
+        return None;
+    }
+    let canon = path.to_string_lossy().into_owned();
+    let skip_twin = is_build_rs(path);
+    for (h_file, line, kind, words) in hints {
+        if !names_file(h_file, path, root) || !allowed.contains(kind.as_str()) {
+            continue;
+        }
+        if skip_twin && kind == "twin" {
+            continue;
+        }
+        if seen.contains(&(canon.clone(), kind.clone(), words.clone())) {
+            continue;
+        }
+        return Some((canon, *line, kind.clone(), words.clone()));
+    }
+    None
+}
+
+/// 1-based line text of `path` (bounded, no-follow; fails open to `None` on symlinks, binary, or out-of-range lines).
+fn line_at(path: &Path, line_no: u64) -> Option<String> {
+    if line_no == 0 {
+        return None;
+    }
+    let (bytes, cut, _) = fleetd_infra::fs::read_no_follow_meta(path, CONTENT_HASH_MAX_BYTES, false).ok()?;
+    if cut {
+        return None;
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    text.lines().nth((line_no - 1) as usize).map(str::to_string)
+}
+
+#[derive(Default)]
+struct HintState {
+    seen: Vec<(String, String, String)>,
+    turn_pending: Vec<ActiveHint>,
+}
+
+struct ActiveHint {
+    file: String,
+    line: u64,
+    seat: String,
+    sha256: Option<String>,
+    line_text: Option<String>,
+    delivered_tool_use_id: Option<String>,
+}
+
+fn parse_hint_state(raw: &[u8]) -> HintState {
+    let Ok(doc) = serde_json::from_slice::<Value>(raw) else { return HintState::default() };
+    let seen = doc
+        .get("seen")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|v| {
+            let a = v.as_array()?;
+            Some((a.first()?.as_str()?.to_string(), a.get(1)?.as_str()?.to_string(), a.get(2)?.as_str()?.to_string()))
+        })
+        .collect();
+    let turn_pending = doc
+        .get("turn_pending")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|v| {
+            Some(ActiveHint {
+                file: v.get("file")?.as_str()?.to_string(),
+                line: v.get("line")?.as_u64()?,
+                seat: v.get("seat")?.as_str()?.to_string(),
+                sha256: v.get("sha256").and_then(Value::as_str).map(str::to_string),
+                line_text: v.get("line_text").and_then(Value::as_str).map(str::to_string),
+                delivered_tool_use_id: v.get("tool_use_id").and_then(Value::as_str).map(str::to_string),
+            })
+        })
+        .collect();
+    HintState { seen, turn_pending }
+}
+
+fn serialize_hint_state(state: &HintState) -> Vec<u8> {
+    let seen: Vec<Value> = state
+        .seen
+        .iter()
+        .map(|(f, k, w)| serde_json::json!([f, k, w]))
+        .collect();
+    let pending: Vec<Value> = state
+        .turn_pending
+        .iter()
+        .map(|h| {
+            serde_json::json!({
+                "file": h.file,
+                "line": h.line,
+                "seat": h.seat,
+                "sha256": h.sha256,
+                "line_text": h.line_text,
+                "tool_use_id": h.delivered_tool_use_id,
+            })
+        })
+        .collect();
+    let doc = serde_json::json!({"v": 1, "seen": seen, "turn_pending": pending});
+    format!("{doc}\n").into_bytes()
+}
+
+fn load_hint_seen(sd: &Path) -> BTreeSet<(String, String, String)> {
+    let path = sd.join(HINTS_STATE);
+    let Ok(raw) = fleetd_infra::fs::read_regular(&path) else { return BTreeSet::new() };
+    parse_hint_state(&raw).seen.into_iter().collect()
+}
+
+fn rewrite_hint_state(sd: &Path, change: impl FnOnce(&mut HintState) -> bool) {
+    let _ = std::fs::create_dir_all(sd);
+    let lock = sd.join(HINTS_LOCK);
+    let Ok(_held) = fleetd_infra::fs::LockGuard::exclusive_until(&lock, Instant::now() + Duration::from_secs(1), Duration::from_millis(5)) else {
+        return;
+    };
+    let path = sd.join(HINTS_STATE);
+    let mut state = fleetd_infra::fs::read_regular(&path)
+        .ok()
+        .map(|b| parse_hint_state(&b))
+        .unwrap_or_default();
+    if change(&mut state) {
+        let _ = atomic_write_no_sync(&path, &serialize_hint_state(&state), 0o600);
+    }
+}
+
+fn clear_turn_hints(sd: &Path) {
+    let path = sd.join(HINTS_STATE);
+    if std::fs::metadata(&path).is_err() {
+        return;
+    }
+    rewrite_hint_state(sd, |state| {
+        if state.turn_pending.is_empty() {
+            return false;
+        }
+        state.turn_pending.clear();
+        true
+    });
+}
+
+fn note_hint_changed(
+    global_dir: &Path,
+    sd: &Path,
+    seat: &str,
+    path: &str,
+    mtime: SystemTime,
+    len: u64,
+    tool_use_id: Option<&str>,
+) {
+    if std::fs::metadata(sd.join(HINTS_STATE)).is_err() {
+        return;
+    }
+    let mut bumped: Vec<String> = Vec::new();
+    let mut current_sha: Option<Option<String>> = None;
+    rewrite_hint_state(sd, |state| {
+        if state.turn_pending.is_empty() {
+            return false;
+        }
+        let before = state.turn_pending.len();
+        state.turn_pending.retain(|entry| {
+            if entry.file != path {
+                return true;
+            }
+            if let (Some(deliv), Some(cur)) = (entry.delivered_tool_use_id.as_deref(), tool_use_id) {
+                if deliv == cur {
+                    return true;
+                }
+            }
+            let sha = current_sha
+                .get_or_insert_with(|| file_sha256_for_meta(Path::new(path), mtime, len))
+                .as_deref();
+            if let (Some(old), Some(cur)) = (entry.sha256.as_deref(), sha) {
+                if old == cur {
+                    return true;
+                }
+            }
+            if let Some(ref old_line) = entry.line_text {
+                if line_at(Path::new(path), entry.line).as_deref() == Some(old_line.as_str()) {
+                    return true;
+                }
+            }
+            bumped.push(if entry.seat.is_empty() { seat.to_string() } else { entry.seat.clone() });
+            false
+        });
+        state.turn_pending.len() != before
+    });
+    for who in bumped {
+        bump_seat(global_dir, &who, "hints_changed");
+    }
+}
+
+fn append_hint(sd: &Path, seat: &str, hint: &Hint, sha256: Option<&str>, line_text: Option<&str>) {
+    let _ = std::fs::create_dir_all(sd);
+    let path = sd.join(HINTS);
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > FINDINGS_MAX {
+            if let Ok(raw) = fleetd_infra::fs::read_regular(&path) {
+                let keep_from = raw.len() / 2;
+                let start = raw[keep_from..]
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .map(|i| keep_from + i + 1)
+                    .unwrap_or(raw.len());
+                let _ = atomic_write_no_sync(&path, &raw[start..], 0o600);
+                let _ = std::fs::remove_file(sd.join(HINTS_DELIVERED));
+            }
+        }
+    }
+    let at = now_epoch();
+    let id = SEQ.fetch_add(1, Ordering::Relaxed);
+    let row = serde_json::json!({
+        "id": id,
+        "at": at,
+        "file": hint.0,
+        "line": hint.1,
+        "kind": hint.2,
+        "words": hint.3,
+        "seat": seat,
+        "sha256": sha256,
+        "line_text": line_text,
+    });
+    if let Some(mut f) = append_to(&path, &mut std::fs::OpenOptions::new()) {
+        use std::io::Write;
+        let _ = f.write_all(format!("{row}\n").as_bytes());
+    }
+}
+
+fn checked_day_str(day: i64) -> String {
+    let (y, m, d) = fleetd_infra::time::civil_from_days(day);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+fn parse_checked_day_name(name: &str) -> Option<i64> {
+    let stem = name.strip_suffix(".jsonl")?;
+    let (y, m, d) = fleetd_infra::time::parse_date(stem)?;
+    Some(fleetd_infra::time::days_from_civil(y, m, d))
+}
+
+fn prune_checked_dir(dir: &Path, today: i64, keep_days: i64) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        if !entry.file_type().ok().is_some_and(|ft| ft.is_file()) {
+            continue;
+        }
+        let Some(file_day) = entry.file_name().to_str().and_then(parse_checked_day_name) else {
+            continue;
+        };
+        if today - file_day > keep_days {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn note_checked_cap_once(global_dir: &Path, day_str: &str, day_max_bytes: u64) {
+    let state_dir = global_dir.join(".state");
+    let marker = state_dir.join(CHECKED_LEDGER_CAPPED);
+    if fleetd_infra::fs::read_regular(&marker)
+        .ok()
+        .is_some_and(|b| std::str::from_utf8(&b).ok().map(str::trim) == Some(day_str))
+    {
+        return;
+    }
+    let lock = state_dir.join(CHECKED_LEDGER_LOCK);
+    let Ok(_held) = fleetd_infra::fs::LockGuard::exclusive_until(&lock, Instant::now() + Duration::from_secs(1), Duration::from_millis(5)) else {
+        return;
+    };
+    if fleetd_infra::fs::read_regular(&marker)
+        .ok()
+        .is_some_and(|b| std::str::from_utf8(&b).ok().map(str::trim) == Some(day_str))
+    {
+        return;
+    }
+    let _ = atomic_write_no_sync(&marker, format!("{day_str}\n").as_bytes(), 0o644);
+    rewrite_counters_dir(global_dir, |doc| {
+        doc["checked_cap_day"] = Value::from(day_str);
+    });
+    crate::settle::saiddone::swallow(
+        global_dir,
+        "editcheck.checked_ledger",
+        "day_cap",
+        &format!("{CHECKED_LEDGER_DIR}/{day_str}.jsonl reached {day_max_bytes} B cap; stopped appending for today"),
+    );
+}
+
+/// Whether the checker's output carries a `gap: <name>` line naming one of `gaps`.
+fn output_has_gap(text: &str, gaps: &BTreeSet<String>) -> bool {
+    if gaps.is_empty() {
+        return false;
+    }
+    text.lines().filter_map(|l| l.trim().strip_prefix("gap:")).any(|rest| {
+        rest.split_whitespace()
+            .next()
+            .map(|w| w.trim_end_matches([';', ',']).to_ascii_lowercase())
+            .is_some_and(|w| gaps.contains(&w))
+    })
+}
+
+/// Why a run judged nothing, in the checker's own words: its `reason:` and `gap:` lines where it prints them, else
+/// the first line that is no advisory hint, with the exit code; a run cut off by a signal or the clock says so.
+fn not_checked_reason(text: &str, code: Option<i32>) -> String {
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let named: Vec<&str> = lines.clone().filter(|l| l.starts_with("gap:") || l.starts_with("reason:")).collect();
+    let said = if named.is_empty() {
+        lines.find(|l| !l.contains(": hint: ")).unwrap_or("no output").to_string()
+    } else {
+        // The gap is the short name of the answer, so it leads and survives the cut.
+        let (gap, rest): (Vec<&str>, Vec<&str>) = named.into_iter().partition(|l| l.starts_with("gap:"));
+        [gap, rest].concat().join("; ")
+    };
+    let code = code.map_or_else(|| "killed".to_string(), |c| format!("exit {c}"));
+    format!("{code}: {said}").chars().take(REASON_MAX).collect()
+}
+
+/// Append one checked-edit row to `.state/editcheck-checked/YYYY-MM-DD.jsonl` (append-only, no rewrites).
+/// First write of a day prunes strictly `YYYY-MM-DD.jsonl` regular files older than 14 days in that folder;
+/// reaching the 16 MiB per-day cap stops appending for today and records once.
+fn record_checked(
+    global_dir: &Path,
+    seat: &str,
+    path: &Path,
+    sha256: Option<&str>,
+    outcome: &str,
+    hint_kind: Option<&str>,
+    reason: Option<&str>,
+) {
+    record_checked_at(
+        global_dir,
+        seat,
+        path,
+        sha256,
+        outcome,
+        hint_kind,
+        reason,
+        now_epoch().max(0.0) as u64,
+        CHECKED_LEDGER_KEEP_DAYS,
+        CHECKED_LEDGER_DAY_MAX_BYTES,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_checked_at(
+    global_dir: &Path,
+    seat: &str,
+    path: &Path,
+    sha256: Option<&str>,
+    outcome: &str,
+    hint_kind: Option<&str>,
+    reason: Option<&str>,
+    now: u64,
+    keep_days: i64,
+    day_max_bytes: u64,
+) {
+    let state_dir = global_dir.join(".state");
+    let dir = state_dir.join(CHECKED_LEDGER_DIR);
+    let _ = std::fs::create_dir_all(&dir);
+    let today = (now as i64).div_euclid(86_400);
+    let day_str = checked_day_str(today);
+    let ledger = dir.join(format!("{day_str}.jsonl"));
+    if std::fs::symlink_metadata(&ledger).is_err() {
+        let lock = state_dir.join(CHECKED_LEDGER_LOCK);
+        if let Ok(_held) = fleetd_infra::fs::LockGuard::exclusive_until(&lock, Instant::now() + Duration::from_secs(1), Duration::from_millis(5)) {
+            if std::fs::symlink_metadata(&ledger).is_err() {
+                prune_checked_dir(&dir, today, keep_days);
+                let _ = append_to(&ledger, &mut std::fs::OpenOptions::new());
+            }
+        }
+    }
+    let len = std::fs::symlink_metadata(&ledger).map(|m| m.len()).unwrap_or(0);
+    if len >= day_max_bytes {
+        note_checked_cap_once(global_dir, &day_str, day_max_bytes);
+        return;
+    }
+    let row = serde_json::json!({
+        "at": now,
+        "seat": seat,
+        "path": path.to_string_lossy(),
+        "sha256": sha256,
+        "outcome": outcome,
+        "hint_kind": hint_kind,
+        "reason": reason,
+    });
+    let line = format!("{row}\n");
+    if len.saturating_add(line.len() as u64) > day_max_bytes {
+        note_checked_cap_once(global_dir, &day_str, day_max_bytes);
+        return;
+    }
+    if let Some(mut f) = append_to(&ledger, &mut std::fs::OpenOptions::new()) {
+        use std::io::Write;
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
+fn append_findings(sd: &Path, findings: &[(String, u64, String)], edited: &Path, sha256: Option<&str>) {
     // A subagent's dir is made here: the parent's exists already (settlement writes its other files), so this is a
     // no-op on that path.
     let _ = std::fs::create_dir_all(sd);
@@ -1223,9 +2016,14 @@ fn append_findings(sd: &Path, findings: &[(String, u64, String)]) {
     }
     let at = now_epoch();
     let id = SEQ.fetch_add(1, Ordering::Relaxed);
+    let edited_str = edited.to_string_lossy();
     let mut body = String::new();
     for (file, line, msg) in findings.iter().take(NOTE_MAX * 4) {
-        let row = serde_json::json!({"id": id, "at": at, "file": file, "line": line, "msg": msg});
+        let mut row = serde_json::json!({"id": id, "at": at, "file": file, "line": line, "msg": msg});
+        if let Some(hash) = sha256.filter(|h| !h.is_empty() && !edited_str.is_empty()) {
+            row["edited"] = Value::from(edited_str.as_ref());
+            row["sha256"] = Value::from(hash);
+        }
         body.push_str(&row.to_string());
         body.push('\n');
     }
@@ -1239,13 +2037,18 @@ fn append_findings(sd: &Path, findings: &[(String, u64, String)]) {
 /// `unchecked` ran without a verdict (exit 2 "not checked", timeout, spawn failure), `skipped` the max_running
 /// overflow — silent but counted, as the spec asks. `elsewhere` and `clippy_elsewhere`: a run that exited 101 with
 /// every error outside the file it was asked about (the command check) or outside the edited crate's folder (Clippy).
+/// `hints_told` and `hints_changed`: advisory hints delivered and same-turn edits to the flagged place, kept apart from `reported`.
 fn bump(snap: &Snap, field: &str) {
-    rewrite_counters(snap, |doc| {
+    bump_seat(&snap.global_dir, &snap.seat, field);
+}
+
+fn bump_seat(global_dir: &Path, seat: &str, field: &str) {
+    rewrite_counters_dir(global_dir, |doc| {
         if !doc["seats"].is_object() {
             doc["seats"] = serde_json::json!({});
         }
         let Some(seats) = doc["seats"].as_object_mut() else { return };
-        let row = seats.entry(snap.seat.clone()).or_insert_with(|| serde_json::json!({}));
+        let row = seats.entry(seat.to_string()).or_insert_with(|| serde_json::json!({}));
         let n = row.get(field).and_then(Value::as_i64).unwrap_or(0) + 1;
         row[field] = Value::from(n);
     });
@@ -1279,7 +2082,11 @@ fn note_check(snap: &Snap, kind: &str, settled: bool, said: impl FnOnce() -> Str
 }
 
 fn rewrite_counters(snap: &Snap, change: impl FnOnce(&mut Value)) {
-    let dir = snap.global_dir.join(".state");
+    rewrite_counters_dir(&snap.global_dir, change);
+}
+
+fn rewrite_counters_dir(global_dir: &Path, change: impl FnOnce(&mut Value)) {
+    let dir = global_dir.join(".state");
     let _ = std::fs::create_dir_all(&dir);
     let lock = dir.join(LOCK);
     let Ok(_held) = fleetd_infra::fs::LockGuard::exclusive_until(&lock, Instant::now() + Duration::from_secs(1), Duration::from_millis(5)) else {
@@ -1337,6 +2144,9 @@ pub fn observe(global_dir: &Path, front_root: &Path, settings: &BTreeMap<String,
             .join(&raw)
     };
     let path = path.to_string_lossy().into_owned();
+    if under_skip_roots(&path, &knobs.skip_roots) {
+        return;
+    }
     if !knobs.exts.is_empty() {
         let ext = Path::new(&path)
             .extension()
@@ -1359,9 +2169,19 @@ pub fn observe(global_dir: &Path, front_root: &Path, settings: &BTreeMap<String,
     // A subagent's payload names its agent_id: its findings live in that agent's own dir, keyed apart from the
     // parent's pending set, so neither ever delivers the other's.
     let agent = payload.get("agent_id").and_then(Value::as_str).filter(|a| !a.is_empty()).unwrap_or("");
+    let sd = session_dir(global_dir, &owner_key(sid, agent));
+    note_hint_changed(
+        global_dir,
+        &sd,
+        &seat,
+        &path,
+        mtime,
+        len,
+        payload.get("tool_use_id").and_then(Value::as_str),
+    );
     let snap = Snap {
         global_dir: global_dir.to_path_buf(),
-        sd: session_dir(global_dir, &owner_key(sid, agent)),
+        sd,
         seat,
         environ: Arc::new(environ.clone()),
         knobs,
@@ -1387,17 +2207,28 @@ pub fn flush(global_dir: &Path, payload: &Map<String, Value>) {
 
 /// The soonest context answer after findings landed carries them as ONE note and stages `editcheck_spend`, whose
 /// sink advances the session's delivered cursor past exactly what was shown — findings appended mid-answer are
-/// never eaten undelivered. Called from the chain for the events whose answers render notes.
+/// never eaten undelivered. Advisory hints ride separately under their own headline ("one thing to look at"),
+/// capped at one per delivery and suppressed whenever the same file has real errors in this delivery.
 pub fn deliver(global_dir: &Path, payload: &Map<String, Value>, notes: &mut Vec<String>, after: &mut Vec<ValidatedEffect>) {
     let Some(sid) = payload.get("session_id").and_then(Value::as_str).filter(|s| !s.is_empty()) else { return };
     // Only the owner of the findings hears them: the parent's own answer reads the parent's dir, a subagent's
     // answer (same session_id, its agent_id) reads that agent's dir - never the other's.
     let agent = payload.get("agent_id").and_then(Value::as_str).filter(|a| !a.is_empty()).unwrap_or("");
-    let sd = session_dir(global_dir, &owner_key(sid, agent));
+    let key = owner_key(sid, agent);
+    let sd = session_dir(global_dir, &key);
+    if payload.get("hook_event_name").and_then(Value::as_str) == Some("UserPromptSubmit") {
+        clear_turn_hints(&sd);
+    }
+    let error_files = deliver_findings(&sd, &key, notes, after);
+    deliver_hints(&sd, &key, payload.get("tool_use_id").and_then(Value::as_str), &error_files, notes, after);
+}
+
+fn deliver_findings(sd: &Path, key: &str, notes: &mut Vec<String>, after: &mut Vec<ValidatedEffect>) -> BTreeSet<String> {
+    let mut error_files = BTreeSet::new();
     let path = sd.join(FINDINGS);
-    let Ok(meta) = std::fs::metadata(&path) else { return };
+    let Ok(meta) = std::fs::metadata(&path) else { return error_files };
     if meta.len() > FINDINGS_MAX * 4 {
-        return;
+        return error_files;
     }
     let delivered = fleetd_infra::fs::read_regular(&sd.join(DELIVERED))
         .ok()
@@ -1405,19 +2236,20 @@ pub fn deliver(global_dir: &Path, payload: &Map<String, Value>, notes: &mut Vec<
         .and_then(|t| t.trim().parse::<u64>().ok())
         .unwrap_or(0) as usize;
     if meta.len() <= delivered as u64 {
-        return;
+        return error_files;
     }
-    let Ok(raw) = fleetd_infra::fs::read_regular(&path) else { return };
+    let Ok(raw) = fleetd_infra::fs::read_regular(&path) else { return error_files };
     if raw.len() <= delivered {
-        return;
+        return error_files;
     }
     let fresh = &raw[delivered..];
     // Deliver whole rows only: a row still being appended waits for the next answer.
     let end = fresh.iter().rposition(|&b| b == b'\n').map(|i| i + 1).unwrap_or(0);
     if end == 0 {
-        return;
+        return error_files;
     }
     let mut found: Vec<(String, u64, String)> = Vec::new();
+    let mut current_shas: HashMap<String, Option<String>> = HashMap::new();
     for line in String::from_utf8_lossy(&fresh[..end]).lines() {
         let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
         let (Some(file), Some(line_no), Some(msg)) = (
@@ -1427,6 +2259,22 @@ pub fn deliver(global_dir: &Path, payload: &Map<String, Value>, notes: &mut Vec<
         ) else {
             continue;
         };
+        if let Some(want_sha) = v.get("sha256").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            let target = v
+                .get("edited")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| Path::new(file).is_absolute().then_some(file));
+            if let Some(edited) = target {
+                let cur = current_shas
+                    .entry(edited.to_string())
+                    .or_insert_with(|| file_sha256(Path::new(edited)));
+                if cur.as_deref() != Some(want_sha) {
+                    continue;
+                }
+            }
+        }
+        error_files.insert(file.to_string());
         found.push((file.to_string(), line_no, msg.to_string()));
     }
     if !found.is_empty() {
@@ -1441,9 +2289,141 @@ pub fn deliver(global_dir: &Path, payload: &Map<String, Value>, notes: &mut Vec<
     }
     if let Ok(effect) = ValidatedEffect::from_value(&serde_json::json!({
         "op": "editcheck_spend",
-        "args": {"session": owner_key(sid, agent), "offset": (delivered + end).to_string()},
+        "args": {"session": key, "offset": (delivered + end).to_string()},
     })) {
         after.push(effect);
+    }
+    error_files
+}
+
+fn deliver_hints(
+    sd: &Path,
+    key: &str,
+    tool_use_id: Option<&str>,
+    error_files: &BTreeSet<String>,
+    notes: &mut Vec<String>,
+    after: &mut Vec<ValidatedEffect>,
+) {
+    let path = sd.join(HINTS);
+    let Ok(meta) = std::fs::metadata(&path) else { return };
+    if meta.len() > FINDINGS_MAX * 4 {
+        return;
+    }
+    let delivered = fleetd_infra::fs::read_regular(&sd.join(HINTS_DELIVERED))
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+        .and_then(|t| t.trim().parse::<u64>().ok())
+        .unwrap_or(0) as usize;
+    if meta.len() <= delivered as u64 {
+        return;
+    }
+    let Ok(raw) = fleetd_infra::fs::read_regular(&path) else { return };
+    if raw.len() <= delivered {
+        return;
+    }
+    let fresh = &raw[delivered..];
+    let end = fresh.iter().rposition(|&b| b == b'\n').map(|i| i + 1).unwrap_or(0);
+    if end == 0 {
+        return;
+    }
+    let seen = load_hint_seen(sd);
+    let mut chosen: Option<Value> = None;
+    for line in String::from_utf8_lossy(&fresh[..end]).lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        let (Some(file), Some(line_no), Some(kind), Some(words)) = (
+            v.get("file").and_then(Value::as_str),
+            v.get("line").and_then(Value::as_u64),
+            v.get("kind").and_then(Value::as_str),
+            v.get("words").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        if error_files.iter().any(|ef| ef == file || names_file(ef, Path::new(file), Path::new("/"))) {
+            continue;
+        }
+        if seen.contains(&(file.to_string(), kind.to_string(), words.to_string())) {
+            continue;
+        }
+        notes.push(format!("[fleet edit-check] one thing to look at:\n{file}:{line_no}: hint: {kind}: {words}"));
+        chosen = Some(serde_json::json!({
+            "file": file,
+            "line": line_no,
+            "kind": kind,
+            "words": words,
+            "seat": v.get("seat").and_then(Value::as_str).unwrap_or(""),
+            "sha256": v.get("sha256").cloned().unwrap_or(Value::Null),
+            "line_text": v.get("line_text").cloned().unwrap_or(Value::Null),
+            "tool_use_id": tool_use_id,
+        }));
+        break;
+    }
+    if let Ok(effect) = ValidatedEffect::from_value(&serde_json::json!({
+        "op": "editcheck_hint_spend",
+        "args": {
+            "session": key,
+            "offset": (delivered + end).to_string(),
+            "told": chosen.unwrap_or(Value::Null),
+        },
+    })) {
+        after.push(effect);
+    }
+}
+
+/// The hint spend sink: advances the delivered cursor, records `(file, kind, words)` dedup + same-turn active state,
+/// and bumps per-seat `hints_told` when a hint was delivered.
+pub fn spend_hint(global_dir: &Path, session: &str, offset: &str, told: &Value) {
+    if session.is_empty() {
+        return;
+    }
+    let Ok(new) = offset.trim().parse::<u64>() else { return };
+    let sd = session_dir(global_dir, session);
+    let path = sd.join(HINTS_DELIVERED);
+    let old = fleetd_infra::fs::read_regular(&path)
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+        .and_then(|t| t.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    if new > old {
+        let _ = atomic_write_no_sync(&path, format!("{new}\n").as_bytes(), 0o600);
+    }
+    let Some(obj) = told.as_object() else { return };
+    let (Some(file), Some(line_no), Some(kind), Some(words)) = (
+        obj.get("file").and_then(Value::as_str),
+        obj.get("line").and_then(Value::as_u64),
+        obj.get("kind").and_then(Value::as_str),
+        obj.get("words").and_then(Value::as_str),
+    ) else {
+        return;
+    };
+    let seat = obj.get("seat").and_then(Value::as_str).unwrap_or("");
+    let dedup_key = (file.to_string(), kind.to_string(), words.to_string());
+    let mut newly_recorded = false;
+    rewrite_hint_state(&sd, |state| {
+        if state.seen.contains(&dedup_key) {
+            return false;
+        }
+        state.seen.push(dedup_key.clone());
+        if state.seen.len() > HINTS_SEEN_CAP {
+            let extra = state.seen.len() - HINTS_SEEN_CAP;
+            state.seen.drain(..extra);
+        }
+        state.turn_pending.push(ActiveHint {
+            file: file.to_string(),
+            line: line_no,
+            seat: seat.to_string(),
+            sha256: obj.get("sha256").and_then(Value::as_str).map(str::to_string),
+            line_text: obj.get("line_text").and_then(Value::as_str).map(str::to_string),
+            delivered_tool_use_id: obj.get("tool_use_id").and_then(Value::as_str).map(str::to_string),
+        });
+        if state.turn_pending.len() > HINTS_ACTIVE_CAP {
+            let extra = state.turn_pending.len() - HINTS_ACTIVE_CAP;
+            state.turn_pending.drain(..extra);
+        }
+        newly_recorded = true;
+        true
+    });
+    if newly_recorded && !seat.is_empty() {
+        bump_seat(global_dir, seat, "hints_told");
     }
 }
 
@@ -1466,9 +2446,14 @@ pub fn spend(global_dir: &Path, session: &str, offset: &str) {
     }
 }
 
-/// `rung_writes`' Stop arm calls this: a Stop settlement flushes the session's pending checks.
+/// `rung_writes`' Stop arm calls this: a Stop settlement flushes the session's pending checks and ends the turn for
+/// same-turn hint-change tracking.
 pub fn settle_stop(global_dir: &Path, s: &crate::settle::Settlement) {
     if s.event == crate::Event::Stop {
+        if let Some(sid) = s.payload.get("session_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            let agent = s.payload.get("agent_id").and_then(Value::as_str).filter(|a| !a.is_empty()).unwrap_or("");
+            clear_turn_hints(&session_dir(global_dir, &owner_key(sid, agent)));
+        }
         flush(global_dir, &s.payload);
     }
 }
@@ -1576,5 +2561,288 @@ mod tests {
                 ("crates/foo/src/lib.rs".to_string(), 40, "clippy::clone_on_copy: using `clone` on type `u32`".to_string()),
             ]
         );
+    }
+
+    /// An executable stub at `path` (detection checks the mode bit, never runs it).
+    fn exec_stub(path: &Path) {
+        std::fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    // danger: false-green: a wrong pick here is a fresh install checking nothing, or the wrong tool, silently.
+    #[test]
+    fn auto_command_asks_the_toolchain_the_project_has() {
+        let root = std::env::temp_dir().join(format!("g5-ec-auto-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        let _ = std::fs::remove_dir_all(&root);
+        let bin = root.join("bin");
+        let work = root.join("work");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(work.join("node_modules/.bin")).unwrap();
+        let path_env = bin.to_string_lossy().into_owned();
+        let empty_path = "";
+
+        // Python: ruff on PATH wins; without it the interpreter's own compile() is the fallback; with neither, None.
+        let py = work.join("bad.py");
+        assert!(auto_command(&py, Some(empty_path)).is_none(), "no checker on PATH: nothing runs");
+        exec_stub(&bin.join("python3"));
+        let cmd = auto_command(&py, Some(&path_env)).expect("python3 answers a .py");
+        assert!(cmd.starts_with("python3 -c '") && cmd.ends_with("'{file}'"), "{cmd}");
+        exec_stub(&bin.join("ruff"));
+        let cmd = auto_command(&py, Some(&path_env)).expect("ruff answers a .py");
+        assert_eq!(cmd, "ruff check --output-format concise '{file}'");
+
+        // Go: go.mod upward and `go` on PATH; the marker alone or the tool alone answers nothing.
+        let go = work.join("bad.go");
+        assert!(auto_command(&go, Some(&path_env)).is_none(), "no go.mod: nothing runs");
+        std::fs::write(work.join("go.mod"), "module example.com/x\n").unwrap();
+        assert!(auto_command(&go, Some(empty_path)).is_none(), "no `go` on PATH: nothing runs");
+        exec_stub(&bin.join("go"));
+        assert_eq!(auto_command(&go, Some(&path_env)).as_deref(), Some("go vet '{file}'"));
+
+        // TypeScript: tsconfig.json upward, node on PATH, the project's own node_modules/.bin/tsc before PATH's.
+        let ts = work.join("bad.ts");
+        assert!(auto_command(&ts, Some(&path_env)).is_none(), "no tsconfig: nothing runs");
+        std::fs::write(work.join("tsconfig.json"), "{}\n").unwrap();
+        exec_stub(&bin.join("node"));
+        exec_stub(&bin.join("tsc"));
+        exec_stub(&work.join("node_modules/.bin/tsc"));
+        let cmd = auto_command(&ts, Some(&path_env)).expect("tsc answers a .ts under tsconfig");
+        assert!(cmd.contains("node_modules/.bin/tsc") && cmd.contains("--noEmit --skipLibCheck --pretty false"), "{cmd}");
+        std::fs::remove_file(work.join("node_modules/.bin/tsc")).unwrap();
+        let cmd = auto_command(&ts, Some(&path_env)).expect("PATH tsc answers when the project has none");
+        assert!(cmd.starts_with("tsc --noEmit"), "{cmd}");
+        // No node, no tsc run: tsc is a node program.
+        std::fs::remove_file(bin.join("node")).unwrap();
+        assert!(auto_command(&ts, Some(&path_env)).is_none(), "no node: tsc cannot run");
+
+        // Never a default: Rust and everything else stays silent, marker or not.
+        for name in ["lib.rs", "notes.md", "data.json", "script.sh", "Makefile"] {
+            let f = work.join(name);
+            std::fs::write(&f, "x\n").unwrap();
+            assert!(auto_command(&f, Some(&path_env)).is_none(), "{name} must not be auto-checked");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // danger: false-green: tsc's `file(line,col):` unread means every TypeScript finding drops before the agent sees it.
+    #[test]
+    fn parse_output_reads_tsc_parens_where_colon_finds_nothing() {
+        let (errors, hints) = parse_output(
+            "bad.ts(2,5): error TS2322: Type 'string' is not assignable to type 'number'.\n\
+             src/ok.ts(10,1): error TS2304: Cannot find name 'x'.\n\
+             bad.py:3:4: E999 syntax error\n\
+             x.ts(4,1): hint: twin: paren-shaped, so an error even though it says hint:\n\
+             foo(bar): no digits here\n\
+             foo(1): no comma\n\
+             foo(1,2) no colon\n\
+             Found 2 errors.",
+        );
+        assert_eq!(
+            errors,
+            vec![
+                ("bad.ts".to_string(), 2, "error TS2322: Type 'string' is not assignable to type 'number'.".to_string()),
+                ("src/ok.ts".to_string(), 10, "error TS2304: Cannot find name 'x'.".to_string()),
+                ("bad.py".to_string(), 3, "E999 syntax error".to_string()),
+                ("x.ts".to_string(), 4, "hint: twin: paren-shaped, so an error even though it says hint:".to_string()),
+            ]
+        );
+        assert!(hints.is_empty(), "a paren line is an error finding, never a hint: {hints:?}");
+        // A line both shapes match keeps the colon reading, as before.
+        let (errors, _) = parse_output("a(1,2): b:7: msg");
+        assert_eq!(errors, vec![("a(1,2): b".to_string(), 7, "msg".to_string())]);
+    }
+
+    #[test]
+    fn names_file_reads_go_vets_dot_slash() {
+        let path = Path::new("/a/b/bad.go");
+        let root = Path::new("/a/b");
+        assert!(names_file("./bad.go", path, root));
+        assert!(names_file("bad.go", path, root));
+        assert!(!names_file("./other.go", path, root));
+        assert!(!names_file(".", path, root), "a bare dot names nothing");
+    }
+
+    #[test]
+    fn the_shipped_command_default_is_auto() {
+        assert_eq!(crate::facts::catalog_default(COMMAND_KEY), Some(&serde_json::json!("auto")));
+    }
+
+    /// danger: false-green: without this guard, plain `hint:` lines (including unknown future kinds) could be misread as
+    /// real errors or silently dropped instead of split into the hint carrier.
+    #[test]
+    fn parse_output_splits_plain_hints_and_errors_without_misclassifying_unknown_hints() {
+        let out = "\
+a.rs:3:4 error E0425: missing value
+a.rs:10: hint: twin: use helper::run
+a.rs:12:2: hint: circle: cycle with b.rs
+a.rs:15: hint: bug: divides by zero when n == 0
+a.rs:18: hint: future_kind: ignored rather than error
+a.rs:19: hint: twin:
+not an anchor line
+";
+        let (errors, hints) = parse_output(out);
+        assert_eq!(errors, vec![("a.rs".to_string(), 3, "error E0425: missing value".to_string())]);
+        assert_eq!(
+            hints,
+            vec![
+                ("a.rs".to_string(), 10, "twin".to_string(), "use helper::run".to_string()),
+                ("a.rs".to_string(), 12, "circle".to_string(), "cycle with b.rs".to_string()),
+                ("a.rs".to_string(), 15, "bug".to_string(), "divides by zero when n == 0".to_string()),
+            ]
+        );
+    }
+
+    /// danger: lost-data: without this guard, daily checked-edit ledgers could prune non-ledger files/symlinks/subdirs,
+    /// retain >14d daily files, or rewrite/overflow past the per-day cap.
+    #[test]
+    fn checked_ledger_daily_files_prune_strictly_and_cap_without_rewriting() {
+        let dir = std::env::temp_dir().join(format!("g5-ec-ledger-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ledger_dir = dir.join(".state").join(CHECKED_LEDGER_DIR);
+        std::fs::create_dir_all(&ledger_dir).unwrap();
+        let now = 2_000_000_000u64;
+        let today = (now as i64).div_euclid(86_400);
+        let expired = ledger_dir.join(format!("{}.jsonl", checked_day_str(today - 15)));
+        let boundary = ledger_dir.join(format!("{}.jsonl", checked_day_str(today - 14)));
+        let non_matching = ledger_dir.join("notes.txt");
+        let bad_date = ledger_dir.join("2020-02-30.jsonl");
+        let subdir = ledger_dir.join(format!("{}.jsonl", checked_day_str(today - 20)));
+        let target = dir.join("outside.jsonl");
+        let symlink_old = ledger_dir.join(format!("{}.jsonl", checked_day_str(today - 16)));
+        std::fs::write(&expired, "{\"at\":1}\n").unwrap();
+        std::fs::write(&boundary, "{\"at\":2}\n").unwrap();
+        std::fs::write(&non_matching, "keep\n").unwrap();
+        std::fs::write(&bad_date, "keep\n").unwrap();
+        std::fs::create_dir_all(&subdir).unwrap();
+        std::fs::write(&target, "outside\n").unwrap();
+        std::os::unix::fs::symlink(&target, &symlink_old).unwrap();
+
+        // First write of today creates YYYY-MM-DD.jsonl, prunes >14d regular YYYY-MM-DD.jsonl files only, and caps at 300 B.
+        for i in 0..8u64 {
+            record_checked_at(&dir, "S", Path::new(&format!("/f{i}.rs")), Some("bb"), "clean", Some("twin"), None, now + i, 14, 300);
+        }
+        assert!(!expired.exists(), "15-day-old daily file must be pruned");
+        assert!(boundary.exists(), "14-day-old boundary file must survive");
+        assert!(non_matching.exists() && bad_date.exists() && subdir.is_dir(), "non-matching entries and subdirs must be untouched");
+        assert!(std::fs::symlink_metadata(&symlink_old).is_ok() && target.exists(), "symlinks must never be unlinked");
+
+        let today_file = ledger_dir.join(format!("{}.jsonl", checked_day_str(today)));
+        let raw = std::fs::read_to_string(&today_file).unwrap();
+        assert!(raw.len() <= 300, "per-day cap must stop appending cleanly: {} B", raw.len());
+        assert!(raw.contains("/f0.rs") && !raw.contains("/f7.rs"), "append-only keeps earliest rows and stops at cap: {raw}");
+        let counters_doc: Value = serde_json::from_slice(&std::fs::read(dir.join(".state").join(COUNTERS)).unwrap()).unwrap();
+        assert_eq!(counters_doc["checked_cap_day"].as_str(), Some(checked_day_str(today).as_str()), "{counters_doc}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// danger: false-green: without this guard, deliver_findings surfaces stale findings after the edited file was
+    /// modified or deleted, repeats unchanged findings, or breaks delivery of legacy rows lacking a content sha256.
+    #[test]
+    fn deliver_findings_drops_stale_sha_keeps_matching_once_and_delivers_legacy_rows() {
+        let dir = std::env::temp_dir().join(format!("g5-ec-stale-deliver-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let run_deliver = |sid: &str| -> (Vec<String>, Vec<ValidatedEffect>) {
+            let mut payload = Map::new();
+            payload.insert("session_id".into(), Value::from(sid));
+            let mut notes = Vec::new();
+            let mut after = Vec::new();
+            deliver(&dir, &payload, &mut notes, &mut after);
+            (notes, after)
+        };
+        let apply_spend = |after: &[ValidatedEffect]| {
+            for eff in after {
+                if eff.op == "editcheck_spend" {
+                    let s = eff.args.get("session").and_then(Value::as_str).unwrap_or("");
+                    let off = eff.args.get("offset").and_then(Value::as_str).unwrap_or("");
+                    spend(&dir, s, off);
+                }
+            }
+        };
+
+        // 1. Edited file changed after finding was recorded -> deliver tells NOTHING and advances cursor cleanly.
+        let changed = dir.join("changed.rs");
+        let old_bytes = b"fn bad() { prompt_verbs(); }\n";
+        std::fs::write(&changed, old_bytes).unwrap();
+        let old_sha = fleetd_infra::crypto::sha256_hex(old_bytes);
+        let sid_changed = "s-stale-changed";
+        let sd_changed = session_dir(&dir, sid_changed);
+        std::fs::create_dir_all(&sd_changed).unwrap();
+        let row_changed = serde_json::json!({
+            "id": 1, "at": 1.0, "file": "changed.rs", "line": 1747,
+            "msg": "error E0425: cannot find function prompt_verbs",
+            "edited": changed.to_string_lossy(), "sha256": old_sha,
+        });
+        std::fs::write(sd_changed.join(FINDINGS), format!("{row_changed}\n")).unwrap();
+        std::fs::write(&changed, "fn good() {}\n").unwrap();
+
+        let (notes, after) = run_deliver(sid_changed);
+        assert!(notes.is_empty(), "changed edited file must drop stale finding: {notes:?}");
+        assert!(after.iter().any(|e| e.op == "editcheck_spend"), "stale finding must still advance delivered cursor: {after:?}");
+        apply_spend(&after);
+        let (notes2, after2) = run_deliver(sid_changed);
+        assert!(notes2.is_empty() && after2.is_empty(), "cursor advanced past stale row: {notes2:?} {after2:?}");
+
+        // 2. Edited file deleted before delivery -> drops cleanly without crashing and advances cursor.
+        let deleted = dir.join("deleted.rs");
+        std::fs::write(&deleted, old_bytes).unwrap();
+        let sid_deleted = "s-stale-deleted";
+        let sd_deleted = session_dir(&dir, sid_deleted);
+        std::fs::create_dir_all(&sd_deleted).unwrap();
+        let row_deleted = serde_json::json!({
+            "id": 2, "at": 1.0, "file": "deleted.rs", "line": 5, "msg": "error E0425: gone",
+            "edited": deleted.to_string_lossy(), "sha256": old_sha,
+        });
+        std::fs::write(sd_deleted.join(FINDINGS), format!("{row_deleted}\n")).unwrap();
+        std::fs::remove_file(&deleted).unwrap();
+
+        let (notes, after) = run_deliver(sid_deleted);
+        assert!(notes.is_empty(), "deleted edited file must drop stale finding: {notes:?}");
+        assert!(after.iter().any(|e| e.op == "editcheck_spend"), "deleted stale finding must advance cursor: {after:?}");
+        apply_spend(&after);
+
+        // 3. Same content -> delivered ONCE, second deliver tells nothing.
+        let same = dir.join("same.rs");
+        let same_bytes = b"fn still_broken() {}\n";
+        std::fs::write(&same, same_bytes).unwrap();
+        let same_sha = fleetd_infra::crypto::sha256_hex(same_bytes);
+        let sid_same = "s-stale-same";
+        let sd_same = session_dir(&dir, sid_same);
+        std::fs::create_dir_all(&sd_same).unwrap();
+        let row_same = serde_json::json!({
+            "id": 3, "at": 1.0, "file": "same.rs", "line": 7, "msg": "error E0425: still here",
+            "edited": same.to_string_lossy(), "sha256": same_sha,
+        });
+        std::fs::write(sd_same.join(FINDINGS), format!("{row_same}\n")).unwrap();
+
+        let (notes, after) = run_deliver(sid_same);
+        assert_eq!(notes.len(), 1, "matching sha must deliver once: {notes:?}");
+        assert!(notes[0].contains("same.rs:7: error E0425: still here"), "{notes:?}");
+        apply_spend(&after);
+        let (notes2, after2) = run_deliver(sid_same);
+        assert!(notes2.is_empty() && after2.is_empty(), "second deliver must tell nothing: {notes2:?} {after2:?}");
+
+        // 4. Legacy row without sha256 -> delivered as today.
+        let sid_legacy = "s-stale-legacy";
+        let sd_legacy = session_dir(&dir, sid_legacy);
+        std::fs::create_dir_all(&sd_legacy).unwrap();
+        let row_legacy = serde_json::json!({
+            "id": 4, "at": 1.0, "file": "legacy.rs", "line": 12, "msg": "error E1: legacy row",
+        });
+        std::fs::write(sd_legacy.join(FINDINGS), format!("{row_legacy}\n")).unwrap();
+
+        let (notes, after) = run_deliver(sid_legacy);
+        assert_eq!(notes.len(), 1, "legacy row without sha256 must still deliver: {notes:?}");
+        assert!(notes[0].contains("legacy.rs:12: error E1: legacy row"), "{notes:?}");
+        apply_spend(&after);
+        let (notes2, after2) = run_deliver(sid_legacy);
+        assert!(notes2.is_empty() && after2.is_empty(), "legacy row spent once: {notes2:?} {after2:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,6 +1,6 @@
 //! Bounded git fact readers for `seat-attribution` (`rules/seat_attribution.ts`).
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -57,8 +57,9 @@ impl Budget {
     }
 }
 
+#[derive(Debug)]
 pub(super) enum AttrGitErr { InvalidTimeout, Timeout, Truncated, Spawn }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum LiveErr { Unreadable, Truncated }
 
 #[cfg(test)]
@@ -216,8 +217,229 @@ fn commits_from_typed_rows(at: &str, typed_rows: &str, budget: Budget) -> Result
         }
     }
     if !tags.is_empty() {
-        let mut tag_in = String::with_capacity(tags.len() * 52);
-        for oid in &tags {
+        let tag_oids: Vec<String> = tags.iter().map(|oid| oid.to_string()).collect();
+        for oid in peel_tag_commits(at, &tag_oids, budget)? {
+            commits.insert(oid);
+        }
+    }
+    Ok(commits.into_iter().collect())
+}
+
+/// What `cat-file --batch-check` says one remote-tip oid is in `at`'s object store. `missing` covers
+/// every absent or unanswerable row exactly as the unrowed `missing` rows did before.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OidKind {
+    Commit,
+    Tag,
+    Missing,
+}
+
+/// One memoized per-oid answer: the object's kind, a tag's peeled `^{commit}` target once read, the
+/// object-store stamp it was read under, and its LRU tick.
+#[derive(Clone)]
+struct OidRead {
+    kind: OidKind,
+    peel: Option<String>,
+    stamp: u64,
+    tick: u64,
+}
+
+impl fleetd_infra::heap::HeapSize for OidRead {
+    fn heap_bytes(&self) -> usize {
+        fleetd_infra::heap::HeapSize::heap_bytes(&self.peel)
+    }
+}
+
+const OID_READS_CACHE_MAX: usize = 1 << 16;
+
+#[derive(Default)]
+struct OidReads {
+    tick: u64,
+    total: usize,
+    /// common git dir -> oid -> held answer.
+    repos: HashMap<String, HashMap<String, OidRead>>,
+    /// LRU order: tick -> (common, oid); every held answer owns exactly one slot at its current tick.
+    order: BTreeMap<u64, (String, String)>,
+}
+
+impl OidReads {
+    /// The held answer for `oid` in `common`'s object store while `stamp` still reads the same, touched
+    /// for LRU. Answers read under any other stamp are misses, never served.
+    fn get(&mut self, common: &str, oid: &str, stamp: u64) -> Option<OidRead> {
+        let entry = self.repos.get_mut(common)?.get_mut(oid)?;
+        if entry.stamp != stamp {
+            return None;
+        }
+        self.tick += 1;
+        let tick = self.tick;
+        self.order.remove(&entry.tick);
+        self.order.insert(tick, (common.to_string(), oid.to_string()));
+        entry.tick = tick;
+        Some(entry.clone())
+    }
+
+    /// Hold `read` for `oid` under `stamp`, evicting the least recently touched answers past the cap.
+    fn put(&mut self, common: &str, oid: &str, kind: OidKind, peel: Option<String>, stamp: u64) {
+        let old_tick = self
+            .repos
+            .get(common)
+            .and_then(|repo| repo.get(oid))
+            .map(|entry| entry.tick);
+        if let Some(tick) = old_tick {
+            self.order.remove(&tick);
+            self.total -= 1;
+        } else if self.total >= OID_READS_CACHE_MAX {
+            while self.total >= OID_READS_CACHE_MAX {
+                let Some((_, (c, o))) = self.order.pop_first() else { break };
+                let mut empty = false;
+                if let Some(repo) = self.repos.get_mut(&c) {
+                    if repo.remove(&o).is_some() {
+                        self.total -= 1;
+                        empty = repo.is_empty();
+                    }
+                }
+                if empty {
+                    self.repos.remove(&c);
+                }
+            }
+        }
+        self.tick += 1;
+        let tick = self.tick;
+        self.order.insert(tick, (common.to_string(), oid.to_string()));
+        self.repos
+            .entry(common.to_string())
+            .or_default()
+            .insert(oid.to_string(), OidRead { kind, peel, stamp, tick });
+        self.total += 1;
+    }
+}
+
+fn ensure_oid_reads_heap_registered() {
+    static ONCE: OnceLock<()> = OnceLock::new();
+    ONCE.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            let r = fleetd_infra::heap::Reading::new(
+                "hooks.git_attribution.oid_reads",
+                "facts/git_attribution.rs:oid_reads",
+                "per-oid cat-file answers held against object-store stamps",
+            )
+            .bound(OID_READS_CACHE_MAX)
+            .read(oid_reads_cache(), |r, st| {
+                let entries: usize = st.repos.values().map(HashMap::len).sum();
+                r.entries(entries).bytes(
+                    (fleetd_infra::heap::HeapSize::heap_bytes(&st.repos)
+                        .saturating_add(fleetd_infra::heap::HeapSize::heap_bytes(&st.order)))
+                    as u64,
+                )
+            });
+            Some(vec![r])
+        });
+    });
+}
+
+fn oid_reads_cache() -> &'static Mutex<OidReads> {
+    static CACHE: OnceLock<Mutex<OidReads>> = OnceLock::new();
+    ensure_oid_reads_heap_registered();
+    CACHE.get_or_init(|| Mutex::new(OidReads::default()))
+}
+
+/// A digest of every directory and file a `cat-file` object answer can move with: the objects root, its
+/// pack/ and info/alternates, every fanout directory a loose object lands in, and the replace refs and
+/// packed-refs a lookup honors. Any fetch, repack, prune, alternate or replace moves one stamp, so a held
+/// per-oid answer is only served while the store reads identically. None when a stamp cannot be read
+/// without spawning git — then nothing is held.
+fn oid_store_stamp(gitdir: &Path, common: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt as _;
+    let objects = common.join("objects");
+    let mut buf = Vec::with_capacity(280 * 48);
+    let mut push = |path: &Path| -> bool {
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                buf.push(0);
+                return true;
+            }
+            Err(_) => return false,
+        };
+        // A symlinked objects/, pack/ or fanout dir answers for its target; stamp the target, not the link.
+        let meta = if meta.file_type().is_symlink() {
+            match std::fs::canonicalize(path).and_then(std::fs::symlink_metadata) {
+                Ok(t) => t,
+                Err(_) => return false,
+            }
+        } else {
+            meta
+        };
+        buf.extend_from_slice(&meta.dev().to_le_bytes());
+        buf.extend_from_slice(&meta.ino().to_le_bytes());
+        buf.extend_from_slice(&meta.len().to_le_bytes());
+        buf.extend_from_slice(
+            &(i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec())).to_le_bytes(),
+        );
+        buf.extend_from_slice(
+            &(i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec())).to_le_bytes(),
+        );
+        buf.push(u8::from(meta.is_dir()));
+        true
+    };
+    if !push(&objects) {
+        return None;
+    }
+    for i in 0..256u32 {
+        if !push(&objects.join(format!("{i:02x}"))) {
+            return None;
+        }
+    }
+    for path in [
+        objects.join("pack"),
+        objects.join("info").join("alternates"),
+        common.join("refs").join("replace"),
+        gitdir.join("refs").join("replace"),
+        common.join("packed-refs"),
+    ] {
+        if !push(&path) {
+            return None;
+        }
+    }
+    let digest = fleetd_infra::crypto::sha256(&[buf.as_slice()]);
+    Some(u64::from_le_bytes(digest[..8].try_into().unwrap_or([0; 8])))
+}
+
+/// The common git dir and object-store stamp `at`'s `cat-file` answers are held against, when both can
+/// be read without spawning git.
+fn oid_read_store(at: &str) -> Option<(String, u64)> {
+    let (gitdir, common) = fleetd_infra::revlist_cache::gitdirs_no_spawn(Path::new(at))?;
+    let stamp = oid_store_stamp(&gitdir, &common)?;
+    Some((common.to_string_lossy().into_owned(), stamp))
+}
+
+/// `oid^{commit}` peels for tag oids, memoized per (common, oid) under the object-store stamp — the
+/// second half of [`commits_from_typed_rows`]' read and of [`resolve_local_oids`]' cached path. Answers
+/// in input order is not assumed: batch-check replies one row per stdin line, so row `i` peels `todo[i]`.
+fn peel_tag_commits(at: &str, tags: &[String], budget: Budget) -> Result<Vec<String>, LiveErr> {
+    if tags.is_empty() {
+        return Ok(Vec::new());
+    }
+    let store = oid_read_store(at);
+    let mut out = Vec::with_capacity(tags.len());
+    let mut todo: Vec<String> = Vec::new();
+    if let Some((common, stamp)) = store.as_ref() {
+        let mut guard = oid_reads_cache().lock().unwrap_or_else(|p| p.into_inner());
+        for tag in tags {
+            match guard.get(common, tag, *stamp) {
+                Some(read) if read.kind == OidKind::Tag => match read.peel {
+                    Some(peeled) => out.push(peeled),
+                    None => todo.push(tag.clone()),
+                },
+                _ => todo.push(tag.clone()),
+            }
+        }
+    } else {
+        todo = tags.to_vec();
+    }
+    if !todo.is_empty() {
+        let mut tag_in = String::with_capacity(todo.len() * 52);
+        for oid in &todo {
             tag_in.push_str(oid);
             tag_in.push_str("^{commit}\n");
         }
@@ -231,37 +453,117 @@ fn commits_from_typed_rows(at: &str, typed_rows: &str, budget: Budget) -> Result
             Err(AttrGitErr::Truncated) => return Err(LiveErr::Truncated),
             Err(_) => return Err(LiveErr::Unreadable),
         };
-        if rc != 0 { return Err(LiveErr::Unreadable); }
+        if rc != 0 {
+            return Err(LiveErr::Unreadable);
+        }
         let lines = py_splitlines(&peeled);
-        if lines.len() != tags.len() { return Err(LiveErr::Unreadable); }
-        for row in lines {
-            let Some((oid, ty)) = row.split_once(' ') else { return Err(LiveErr::Unreadable); };
-            if ty != "commit" || !is_oid(oid) { return Err(LiveErr::Unreadable); }
-            commits.insert(oid.to_string());
+        if lines.len() != todo.len() {
+            return Err(LiveErr::Unreadable);
+        }
+        let mut guard = store
+            .as_ref()
+            .map(|_| oid_reads_cache().lock().unwrap_or_else(|p| p.into_inner()));
+        for (tag_oid, row) in todo.iter().zip(lines) {
+            let Some((oid, ty)) = row.split_once(' ') else { return Err(LiveErr::Unreadable) };
+            if ty != "commit" || !is_oid(oid) {
+                return Err(LiveErr::Unreadable);
+            }
+            out.push(oid.to_string());
+            if let (Some(g), Some((common, stamp))) = (guard.as_mut(), store.as_ref()) {
+                g.put(common, tag_oid, OidKind::Tag, Some(oid.to_string()), *stamp);
+            }
         }
     }
-    Ok(commits.into_iter().collect())
+    Ok(out)
 }
 
 fn resolve_local_oids(at: &str, unique_oids: &[String], budget: Budget) -> Result<Vec<String>, LiveErr> {
-    if unique_oids.is_empty() { return Ok(Vec::new()); }
-    let mut batch_in = String::with_capacity(unique_oids.len() * 41);
-    for oid in unique_oids {
-        batch_in.push_str(oid);
-        batch_in.push('\n');
+    if unique_oids.is_empty() {
+        return Ok(Vec::new());
     }
-    let (rc, present) = match run_attr_git_budget(
-        at,
-        &["cat-file", "--batch-check=%(objectname) %(objecttype)"],
-        Some(batch_in.as_bytes()),
-        budget,
-    ) {
-        Ok(res) => res,
-        Err(AttrGitErr::Truncated) => return Err(LiveErr::Truncated),
-        Err(_) => return Err(LiveErr::Unreadable),
-    };
-    if rc != 0 { return Err(LiveErr::Unreadable); }
-    commits_from_typed_rows(at, &present, budget)
+    let store = oid_read_store(at);
+    let mut kinds: HashMap<String, OidKind> = HashMap::with_capacity(unique_oids.len());
+    let mut to_check: Vec<String> = Vec::new();
+    if let Some((common, stamp)) = store.as_ref() {
+        let mut guard = oid_reads_cache().lock().unwrap_or_else(|p| p.into_inner());
+        for oid in unique_oids {
+            match guard.get(common, oid, *stamp) {
+                Some(read) => {
+                    kinds.insert(oid.clone(), read.kind);
+                }
+                None => to_check.push(oid.clone()),
+            }
+        }
+    } else {
+        to_check = unique_oids.to_vec();
+    }
+    if !to_check.is_empty() {
+        let mut batch_in = String::with_capacity(to_check.len() * 41);
+        for oid in &to_check {
+            batch_in.push_str(oid);
+            batch_in.push('\n');
+        }
+        let (rc, present) = match run_attr_git_budget(
+            at,
+            &["cat-file", "--batch-check=%(objectname) %(objecttype)"],
+            Some(batch_in.as_bytes()),
+            budget,
+        ) {
+            Ok(res) => res,
+            Err(AttrGitErr::Truncated) => return Err(LiveErr::Truncated),
+            Err(_) => return Err(LiveErr::Unreadable),
+        };
+        if rc != 0 {
+            return Err(LiveErr::Unreadable);
+        }
+        let mut guard = store
+            .as_ref()
+            .map(|_| oid_reads_cache().lock().unwrap_or_else(|p| p.into_inner()));
+        for row in py_splitlines(&present) {
+            let Some((oid, ty)) = row.split_once(' ') else { return Err(LiveErr::Unreadable) };
+            let kind = match ty {
+                "missing" => OidKind::Missing,
+                "commit" => {
+                    if !is_oid(oid) {
+                        return Err(LiveErr::Unreadable);
+                    }
+                    OidKind::Commit
+                }
+                "tag" => {
+                    if !is_oid(oid) {
+                        return Err(LiveErr::Unreadable);
+                    }
+                    OidKind::Tag
+                }
+                _ => return Err(LiveErr::Unreadable),
+            };
+            kinds.insert(oid.to_string(), kind);
+            if let (Some(g), Some((common, stamp))) = (guard.as_mut(), store.as_ref()) {
+                if is_oid(oid) {
+                    g.put(common, oid, kind, None, *stamp);
+                }
+            }
+        }
+    }
+    // Assembly walks the answered rows' oids exactly as the unrowed-row parse did: an input no row
+    // answered for contributes nothing, and a row's own `%(objectname)` is what lands in the result.
+    let (mut commits, mut tags) = (BTreeSet::new(), BTreeSet::new());
+    for (oid, kind) in &kinds {
+        match kind {
+            OidKind::Commit => {
+                commits.insert(oid.clone());
+            }
+            OidKind::Tag => {
+                tags.insert(oid.clone());
+            }
+            OidKind::Missing => {}
+        }
+    }
+    let tag_oids: Vec<String> = tags.iter().cloned().collect();
+    for oid in peel_tag_commits(at, &tag_oids, budget)? {
+        commits.insert(oid);
+    }
+    Ok(commits.into_iter().collect())
 }
 
 const LS_REMOTE_CACHE_MAX: usize = 64;
@@ -1668,6 +1970,55 @@ mod tests {
             !dot_log.iter().any(|c| matches!(c.subcmd.as_str(), "ls-remote" | "cat-file" | "rev-parse")),
             "dot push with commit refs must use for-each-ref directly without ls-remote/cat-file/rev-parse: {dot_log:?}"
         );
+    }
+
+    #[test]
+    fn resolve_local_oids_serves_settled_object_store_from_oid_reads_cache() {
+        let tmp = TmpDir::new("oid-reads");
+        let repo = tmp.path().join("work");
+        init_repo(&repo);
+        let c1 = commit(&repo, "a.txt", "1\n", "first");
+        let c2 = commit(&repo, "b.txt", "2\n", "second");
+        git(&repo, &["tag", "-a", "-m", "v1", "v1", &c2]);
+        let tag_oid = git(&repo, &["rev-parse", "v1^{tag}"]);
+        let missing = "0".repeat(40);
+        let oids = vec![c1.clone(), c2.clone(), tag_oid.clone(), missing.clone()];
+        let budget = || Budget::from_seconds(5.0, None, Duration::ZERO).unwrap();
+        let mut want = vec![c1.clone(), c2.clone()];
+        want.sort();
+
+        // Cold read: cat-file batch-checks for the kinds and the tag peel.
+        let (first, cold) = record_git(|| resolve_local_oids(repo.to_str().unwrap(), &oids, budget()).unwrap());
+        assert_eq!(first, want, "commit + peeled tag resolve to their commits, missing stays absent: {first:?}");
+        assert!(
+            cold.iter().any(|c| c.subcmd == "cat-file"),
+            "cold resolve must read the object store live: {cold:?}"
+        );
+
+        // Settled store: the same oids cost no git child at all — only the stamp pass runs.
+        let (second, warm) = record_git(|| resolve_local_oids(repo.to_str().unwrap(), &oids, budget()).unwrap());
+        assert_eq!(second, want);
+        assert!(warm.is_empty(), "settled object store must spawn no git child: {warm:?}");
+
+        // A new commit moves the object-store stamp: the next read goes live again and sees it.
+        let c3 = commit(&repo, "c.txt", "3\n", "third");
+        let oids2 = vec![c1.clone(), c2.clone(), c3.clone(), tag_oid.clone(), missing.clone()];
+        let mut want2 = vec![c1.clone(), c2.clone(), c3.clone()];
+        want2.sort();
+        let (third, moved) = record_git(|| resolve_local_oids(repo.to_str().unwrap(), &oids2, budget()).unwrap());
+        assert_eq!(third, want2, "a moved object store must re-resolve live: {third:?}");
+        assert!(
+            moved.iter().any(|c| c.subcmd == "cat-file"),
+            "moved object store must not be served from held answers: {moved:?}"
+        );
+        let (fourth, warm2) = record_git(|| resolve_local_oids(repo.to_str().unwrap(), &oids2, budget()).unwrap());
+        assert_eq!(fourth, want2);
+        assert!(warm2.is_empty(), "re-settled object store must spawn no git child: {warm2:?}");
+
+        // The held answers register a bounded heap reading like the sibling caches.
+        let reading = crate::census_row::of("hooks.git_attribution.oid_reads", fleetd_infra::heap::registered);
+        assert_eq!(reading.bound, Some(OID_READS_CACHE_MAX));
+        assert!(reading.entries >= 1, "heap reading must report live entries: {reading:?}");
     }
 
     #[test]

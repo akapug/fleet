@@ -726,7 +726,7 @@ impl crate::host::Holds for FoldHolds<'_> {
     fn hold_episode(&self, seat: &str) -> Result<(Option<String>, Option<String>), crate::host::HostError> {
         // The one hold read the typers share (freeze through pane_freeze_hold, desired-down, rest, an open wall park).
         let register = self.0.register();
-        DutyHolds { duty: self.0, register: &register, waking: None, asking: None }.hold_episode(seat)
+        DutyHolds { duty: self.0, register: &register, now: None, asking: None }.hold_episode(seat)
     }
 }
 

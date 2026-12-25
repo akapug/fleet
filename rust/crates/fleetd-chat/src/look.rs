@@ -41,24 +41,15 @@ pub struct Look {
     pub aside: BTreeSet<String>,
 }
 
-pub fn wall_reset_at(store: &ChatStore, seat: &str, session: Option<&str>, now: f64) -> Option<f64> {
-    use fleetd_seats::lifecycle::{episode, park_binding, PARK_FIELD, PARK_TERMINAL};
+/// The reset of a standing `walldoor` wall for `seat`, else `None`.
+/// Anything unread or already passed holds nothing.
+pub fn wall_reset_at(store: &ChatStore, seat: &str, _session: Option<&str>, now: f64) -> Option<f64> {
     if !fleetd_seats::record::valid_name(seat) {
         return None;
     }
-    let path = store.global_dir.join("seats").join(format!("{seat}.json"));
-    let bytes = fleetd_infra::fs::read_regular(&path).ok()?;
-    let record: Value = serde_json::from_slice(&bytes).ok()?;
-    episode(&record).ok()??;
-    let held = record.get(PARK_FIELD)?.as_object()?;
-    let phase = held.get("phase").and_then(Value::as_str)?;
-    let bound = held.get("binding").and_then(Value::as_object)?;
-    let reset_at = held.get("reset_at").and_then(Value::as_f64)?;
-    let session_ok = match bound.get("session") {
-        None => true,
-        Some(named) => *named == session.map_or(Value::Null, |s| Value::String(s.to_owned())),
-    };
-    (!PARK_TERMINAL.contains(&phase) && *bound == park_binding(&record) && session_ok && now < reset_at).then_some(reset_at)
+    fleetd_seats::walldoor::Door::new(store.settings_root())
+        .wall_end_of(seat)
+        .filter(|&reset_at| reset_at.is_finite() && now < reset_at)
 }
 
 /// `seat`'s rest record through the seat domain's one reader (fleetd-seats `wake::read::rest_record_in`: path, parse,
@@ -116,6 +107,32 @@ pub fn rest_holds_waits(store: &ChatStore, seat: &str, now: f64) -> Option<Strin
     }
 }
 
+/// How soon a parked waiter rechecks rows set aside for a queued restart, so a call-off or taken-back promise rings them
+/// promptly even if no new row arrives.
+const RESTART_RECHECK_S: f64 = 15.0;
+
+pub fn restarting(store: &ChatStore, seat: &str) -> bool {
+    let primary = store.global_dir.join("seats");
+    if fleetd_seats::relaunchqueue::promised(&primary, seat) {
+        return true;
+    }
+    let fallback = store.settings_root().join("fleetd-front").join("seats");
+    fallback != primary && fleetd_seats::relaunchqueue::promised(&fallback, seat)
+}
+
+/// Whether `row` is fleet's own notice telling a long-running turn to end for its queued restart (`tell_long_turn`).
+fn restart_tell(row: &Row) -> bool {
+    let from = row.get("from").and_then(Value::as_str).unwrap_or("");
+    let text = row.get("text").and_then(Value::as_str).unwrap_or("");
+    from == "bones" && crate::address::declared_act(text) && text.contains("waits for the end of this turn")
+}
+
+/// Whether `row` is a direct order (lead control / `[ACT]`, or fleet's own long-turn restart notice) that still arrives
+/// while a seat's own restart is asked; owner messages pass by their own mark (`owner_message`).
+pub(crate) fn direct_order(store: &ChatStore, settings: &crate::settings::Settings, seat: &str, row: &Row, now: f64) -> bool {
+    crate::restroute::admits(store, settings, seat, row, now) || restart_tell(row)
+}
+
 fn rest_aside(store: &ChatStore, seat: &str, st: &mut doorbell::DoorbellState, now: f64) -> (Aside, Option<f64>) {
     match rest_of(store, seat, now) {
         (false, _) => (Aside::default(), None),
@@ -157,14 +174,18 @@ pub fn look(
     let settings = store.settings();
     let (_lock, mut st) = open_doorbell(store, seat)?;
     let mut stale = false;
+    let pace_rest = answers_only(store, &settings, seat, now);
     for f in found {
         let ev = WakeEvent { room: f.room.clone(), rows: vec![f.row.clone()], at: f.at, start: f.start, line: f.line.clone() };
         if doorbell::record(&settings, &mut st, &ev, seat, names, now) {
-            // Stamped once at record, so a look under a rest needs no row.
-            if crate::restroute::admits(store, &settings, seat, &f.row, now)
-                || (answers_only(store, &settings, seat, now) && crate::pending::Pending { store, settings: &settings }.asks_seat(&f.row, names))
-            {
+            let order = direct_order(store, &settings, seat, &f.row, now);
+            let pace_ask = pace_rest && crate::pending::Pending { store, settings: &settings }.asks_seat(&f.row, names);
+            if order || pace_ask {
                 if let Some(entry) = st.unrung.last_mut() {
+                    // Stamped once at record, so a look under a rest or queued restart needs no row.
+                    if order {
+                        entry.insert("order_pass".into(), Value::Bool(true));
+                    }
                     entry.insert("rest_pass".into(), Value::Bool(true));
                 }
             }
@@ -186,7 +207,15 @@ pub fn look(
         stale = true;
     }
     let since = st.since;
-    let (aside, rest_until) = rest_aside(store, seat, &mut st, now);
+    let (mut aside, mut rest_until) = rest_aside(store, seat, &mut st, now);
+    if restarting(store, seat) {
+        let held_for_restart = doorbell::restart_aside(&mut st, !pace_rest);
+        if !held_for_restart.is_empty() {
+            let recheck_at = now + RESTART_RECHECK_S;
+            rest_until = Some(rest_until.map_or(recheck_at, |r| r.min(recheck_at)));
+            aside.extend(held_for_restart);
+        }
+    }
     let held = st.owed.len() + st.unrung.len();
     let moved = doorbell::forget_read(store, &settings, &mut st, seat, session, now);
     stale |= moved || st.owed.len() + st.unrung.len() != held;

@@ -1,5 +1,4 @@
 
-use crate::settings_ops;
 use crate::time;
 use fleetd_infra::crypto;
 use fleetd_infra::duty::{Call, Duty, Refusal, Writes};
@@ -158,7 +157,7 @@ impl EventsDuty {
             ));
         }
         let root = fleetd_infra::fs::effective_settings_root(&self.settings_root);
-        let wait = settings_ops::raw_setting_value(root, "fleetd.events_writer_lock_wait_ms").and_then(|v| v.as_u64()).unwrap_or(LOCK_WAIT_MS);
+        let wait = crate::settings::products::host_setting(root, "fleetd.events_writer_lock_wait_ms").and_then(|v| v.as_u64()).unwrap_or(LOCK_WAIT_MS);
         LockGuard::exclusive_until(
             &dir.join("writer.lock"),
             Instant::now() + fleetd_infra::time::safe_duration_secs(wait as f64 / 1000.0),
@@ -169,7 +168,7 @@ impl EventsDuty {
 
     /// `fleetd.events_receipts_max`: the most receipts the in-process ledger holds.
     fn receipts_max(&self) -> usize {
-        settings_ops::raw_setting_value(&self.state_root, "fleetd.events_receipts_max")
+        crate::settings::products::host_setting(&self.state_root, "fleetd.events_receipts_max")
             .and_then(|v| v.as_u64())
             .filter(|n| *n > 0)
             .unwrap_or(RECEIPTS_MAX) as usize

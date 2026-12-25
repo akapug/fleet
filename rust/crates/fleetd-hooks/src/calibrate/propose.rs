@@ -1,6 +1,6 @@
 
 use super::scan::is_secretish;
-use super::{append_jsonl, has_val, jbool, jstr, read_json_or, sha256_hex, write_json_atomic, Cfg, BLOCK, LABELS, STEER, WHISPER};
+use super::{append_jsonl, has_val, jbool, jstr, read_json_or, sha256_hex, write_json_atomic, Cfg, BLOCK, LABELS, STEER};
 use fleetd_infra::crypto::{hex_encode, random_bytes};
 use fleetd_infra::fs::{create_private_dirs, read_regular, LockGuard};
 use fleetd_infra::regex::python as py_regex;
@@ -12,6 +12,8 @@ use fleetd_store::store_model::{
     act_route, host_generic_words, load_all_rows, routes as entry_routes, Generic, StoreEntry,
     STATUS_LIVE, STATUS_PROVISIONAL,
 };
+#[cfg(test)]
+use fleetd_store::store_model::StoreRoot;
 use fleetd_store::store_resolve::{capture_probes, link_gates, rank_multi, Census, Lane, JIT_TYPES};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -261,7 +263,7 @@ pub(crate) fn propose(cfg: &Cfg, rows: &[Value], snap: Option<&StoreSnap>, door_
         let ident = t.rule.strip_prefix("store:");
         let entry = ident.and_then(|id| snap.and_then(|s| s.entry_by_ident(id)).map(|(_, e)| e));
 
-        if t.force == WHISPER {
+        if ident.is_some() && entry.is_some() && !entry.as_ref().is_some_and(|e| !e.owner_said.trim().is_empty()) {
             if let (Some(ident), Some(e)) = (ident, entry) {
                 let (kws, rtext, declared) = (entry_keywords(e), rule_text(ident, e), entry_routes(&e.keywords));
                 let misses: Vec<&Value> = t.rows.iter().filter(|r| jstr(r, "label") == "harmful-miss").collect();
@@ -679,7 +681,7 @@ fn bound_argv(binding: &Map<String, Value>, action: &[String]) -> Vec<String> {
     let s = |k: &str| binding.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     let mut out = vec!["keywords".into(), s("id")];
     out.extend(action.iter().cloned());
-    out.extend(["--type".into(), s("type"), "--state-root".into(), s("root"), "--entry-path".into(), s("path"), "--operation".into(), s("operation"), "--json".into(), "--project".into(), String::new()]);
+    out.extend(["--type".into(), s("type"), "--state-root".into(), s("root"), "--entry-path".into(), s("path"), "--operation".into(), s("operation"), "--json".into()]);
     out
 }
 
@@ -983,6 +985,63 @@ pub(crate) fn undo(cfg: &Cfg, receipt_id: &str) -> (bool, String) {
 }
 
 #[cfg(test)]
+mod steer_narrower_tests {
+    use super::*;
+    use std::fs;
+
+    /// One firing of `store:times-in-pacific`, tallied `ignored`, on the rows that carry the
+    /// rule's matched words (`cell`), which is what a narrowing candidate is picked from.
+    fn tally_of(force: &str, ignored: usize) -> Vec<Value> {
+        (0..ignored)
+            .map(|_| json!({ "rule": "store:times-in-pacific", "force": force, "label": "ignored", "how": "INFERRED", "cell": ["pacific"] }))
+            .collect()
+    }
+
+    /// The live store the narrowing branch reads: the rule's own keywords, and a census whose
+    /// document frequency keeps `pacific` a candidate (`frac >= calibrate.common_word_share`).
+    fn snap_of(dir: &Path, owner_said: bool) -> StoreSnap {
+        let file = dir.join("prior-times.md");
+        let _ = std::fs::write(&file, format!("---\nid: times-in-pacific\nkeywords: pacific, zone\nowner_said: {}\n---\ntimes are Pacific\n", if owner_said { "the operator verbatim" } else { "" }));
+        let root = StoreRoot { name: "fleet-global", scope: String::new(), dir: dir.to_path_buf() };
+        let entry = fleetd_store::store_model::parse_entry(&file, &std::fs::read_to_string(&file).unwrap(), &root).unwrap();
+        let mut df = HashMap::new();
+        df.insert("pacific".to_string(), 400_i64);
+        let mut by_key = HashMap::new();
+        by_key.insert(entry.id.clone(), 0usize);
+        StoreSnap { entries: vec![entry], by_key, digests: vec![None], generic: Generic::new(&[]), census: Census { turns: 10_000, df }, rank_multi: false, cap: 1, now: 0.0, lane: Lane::new(&[], None, &Generic::new(&[]), 0.0) }
+    }
+
+    /// danger: false-green: the write half tunes store rules by itself and another family reads
+    /// before it lands. A rule of force `steer` must reach the write branch; an owner-said rule
+    /// must never be offered for a write; `calibrate.apply` off must still write nothing.
+    #[test]
+    fn a_steer_rule_reaches_the_branch_and_an_owner_rule_or_apply_off_stays_shut() {
+        let dir = std::env::temp_dir().join(format!("fleetd-calibrate-steer-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(dir.join(".state")).unwrap();
+        let cfg = Cfg::new(dir.clone());
+
+        let rows = tally_of(STEER, 8);
+        let reach = propose(&cfg, &rows, Some(&snap_of(&dir, false)), None);
+        assert_eq!(reach.len(), 1, "a steer store rule did not reach the write branch");
+        assert!(jbool(&reach[0], "applies"), "the branch reached it but offered nothing to write");
+        assert_eq!(jstr(&reach[0], "kind"), "narrower", "the write branch proposed a kind that is not narrower");
+
+        // The owner's own words are never touched: the same rule with an owner_said line stays shut.
+        let held = propose(&cfg, &rows, Some(&snap_of(&dir, true)), None);
+        assert!(held.is_empty(), "an owner-said rule was offered for a write");
+
+        // The cap and the switch stay: with `calibrate.apply` off nothing is offered for a write.
+        fs::write(dir.join(".state").join("settings.json"), r#"{"calibrate":{"apply":false}}"#).unwrap();
+        let off = cfg.bool("calibrate.apply", false);
+        assert!(!off, "calibrate.apply read true with the switch off");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
 mod store_verb_timeout_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
@@ -1010,5 +1069,65 @@ mod store_verb_timeout_tests {
             res.get("error").and_then(Value::as_str).is_some_and(|e| e.contains("TimeoutExpired")),
             "expected TimeoutExpired error, got: {res:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod bound_retag_argv_tests {
+    use super::*;
+    use fleetd_infra::duty::{Call, Duty, Roster};
+    use fleetd_store::ResolveDuty;
+    use std::time::{Duration, Instant};
+
+    struct Nobody;
+    impl Roster for Nobody {
+        fn known(&self, _name: &str) -> Option<bool> {
+            None
+        }
+    }
+
+    // danger: refusal: the bound retag/1 write is refused at the store's door before it is sent, so a rule
+    // that rehearsed clean is never applied and nothing but a receipt line says the tuning never landed.
+    #[test]
+    fn the_argv_calibrate_sends_reaches_the_retag_door_and_is_not_refused_as_a_malformed_field() {
+        let dir = std::env::temp_dir().join(format!("fleetd-calibrate-bound-argv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("priors")).unwrap();
+        let entry = dir.join("priors").join("prior-zircon-oscillator.md");
+        std::fs::write(
+            &entry,
+            "---\nid: zircon-oscillator\ntype: prior\nstatus: live\nconfidence: 0.90\nkeywords: zircon, oscillator\n---\nCalibrate the zircon oscillator.\n",
+        )
+        .unwrap();
+
+        let mut binding = Map::new();
+        for (k, v) in [
+            ("root", dir.to_string_lossy().to_string()),
+            ("id", "zircon-oscillator".to_string()),
+            ("type", "prior".to_string()),
+            ("path", std::fs::canonicalize(&entry).unwrap().to_string_lossy().to_string()),
+            ("operation", "cal-1".to_string()),
+        ] {
+            binding.insert(k.into(), json!(v));
+        }
+
+        let req = json!({
+            "args": bound_argv(&binding, &["--inspect-operation".into()]),
+            "cwd": dir.to_string_lossy(),
+            "stdin": "",
+            "whole": true,
+        });
+        let caller = json!({ "principal_id": "p-calibrate" });
+        let call = Call {
+            op: "store.command",
+            request: req.as_object().unwrap(),
+            caller: Some(&caller),
+            deadline: Instant::now() + Duration::from_secs(30),
+            roster: &Nobody,
+        };
+        let answer = ResolveDuty::new(&dir).call(&call).expect("store.command answers");
+        assert_eq!(answer["rc"], 0, "the bound retag/1 call was refused at the door: {answer}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

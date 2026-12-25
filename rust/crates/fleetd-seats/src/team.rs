@@ -62,10 +62,12 @@ impl Team {
 /// The JSON object at `path`, decoded strictly; Ok(None) when the file is absent.
 pub(crate) fn read_obj(path: &Path) -> Result<Option<Map<String, Value>>, String> {
     let shown = path.display();
-    let Some(bytes) = crate::wake::read::read_regular(path).map_err(|e| format!("{shown} does not read ({e})"))? else { return Ok(None) };
-    if bytes.len() > MAX_BYTES {
-        return Err(format!("{shown} is over {MAX_BYTES} bytes"));
-    }
+    // Shared while the file's stat holds: a list of leads asks this once for each project.
+    let bytes = match fleetd_infra::filecache::read_bounded(path, MAX_BYTES as u64) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{shown} does not read ({e})")),
+    };
     match fleetd_infra::json::decode_strict(&bytes).map_err(|e| format!("{shown} does not decode ({e})"))? {
         Value::Object(map) => Ok(Some(map)),
         _ => Err(format!("{shown} is not a JSON object")),
@@ -466,6 +468,27 @@ fn also_lands(key: &str, project: &Value, listed: usize) -> String {
     }
 }
 
+fn set_line(key: &str, v: i64, spec: &str, reason: &str) -> String {
+    format!("fleet team set {key} --expect {v} --add {spec} --reason {reason} --apply")
+}
+
+/// What an add and a start say while `seat` is not on its project's team, so it cannot land until somebody puts it there:
+/// the line to run, filled in, for whoever may (it is printed, never run here, and gives nobody a right). None once the
+/// seat is on the team, or when its record names no registered project.
+pub(crate) fn join_line(global: &Path, seat: &str, record: &Map<String, Value>) -> Option<String> {
+    let word = |k: &str| record.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let project = word("project")?;
+    let unknown = |why: String| Some(format!("team: whether {seat} is on the team of {project} is UNKNOWN: {why}; fleet team {project} reads it"));
+    let projects = match registered(global) { Ok(p) => p, Err(why) => return unknown(why) };
+    let (key, _) = projects.iter().find(|(key, rec)| rec.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()).unwrap_or(key) == project)?;
+    let (policy, team) = match home_policy(global).and_then(|p| team_of(global, key, &p).map(|t| (p, t))) { Ok(read) => read, Err(why) => return unknown(why) };
+    if team.as_ref().is_some_and(|t| t.members.iter().any(|m| m["seat"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(seat)))) { return None; }
+    // A second lead is one the writer refuses, so a record that says lead joins as a builder.
+    let role = word("role").filter(|r| *r != "lead" && policy.roles.iter().any(|p| p == r)).unwrap_or("builder");
+    let line = set_line(key, team.map_or(0, |t| t.v), &format!("{seat}:{role}:{}", word("family").unwrap_or("FAMILY")), &format!("'new agent {seat}'"));
+    Some(format!("team: {seat} is not on the team of {key}; its lead, a seat holding {TEAM_GRANT} or the owner puts it there: {line}"))
+}
+
 fn show(global: &Path, args: &[String], now: f64) -> Result<Vec<String>, (i32, String)> {
     let json = args.iter().any(|a| a == "--json");
     let words: Vec<&String> = args.iter().filter(|a| *a != "--json").collect();
@@ -500,7 +523,7 @@ fn show(global: &Path, args: &[String], now: f64) -> Result<Vec<String>, (i32, S
         lines.push(format!("  why: {why}"));
     }
     lines.push(also_lands(key, project, projects.len()));
-    lines.push(format!("Put a seat on it: fleet team set {key} --expect {v} --add SEAT:builder:FAMILY --reason TEXT --apply"));
+    lines.push(format!("Put a seat on it: {}", set_line(key, v, "SEAT:builder:FAMILY", "TEXT")));
     lines.push(format!("Who may: its lead, a seat holding {TEAM_GRANT}, or the owner on the Projects page"));
     Ok(lines)
 }

@@ -1,7 +1,5 @@
 
-use crate::settings::catalog::shipped_fleet_json;
-use crate::settings_catalog::SettingsCatalog;
-use crate::settings_ops::SettingsEngine;
+use crate::settings::products::Product;
 use crate::{registry_bindings, registry_read};
 use crate::store_cmd_argv::{
     format_parse_error, header_end, is_writecmd_verb, parse_argv, take_skip, text_page, usage,
@@ -30,7 +28,6 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock};
 
 const OP: &str = "store.command";
 const OPTIONS: &str = "store.options";
@@ -47,25 +44,6 @@ const MAX_JSON_ITEMS: usize = 4096;
 const STDIN_WINDOW: &str = "argv.stdin_body_window_ms";
 const READ_BUDGET: &str = "chat.read_budget_bytes";
 const MISS_KIN_WORDS: &str = "store.miss_kin_words";
-
-/// The one key the store reads that the shipped catalog does not declare.
-const PROMPT_CAP: &str = r#"{"keys":{"store.resolve_prompt_cap": {"type":"int", "default":4, "min":1, "max":64}}}"#;
-
-/// Every key the store's commands may read: the whole shipped fleet catalog, read once a process. The duty kept hand-made
-/// lists of a few keys, and a command that read any other got its fallback (`store.coverage_files`: no file at all).
-pub(crate) fn shipped_catalog() -> Arc<SettingsCatalog> {
-    static SHIPPED: LazyLock<Arc<SettingsCatalog>> = LazyLock::new(|| {
-        let mut catalog = SettingsCatalog::new();
-        for (name, raw) in [("shipped_fleet.json", shipped_fleet_json()), ("fleetd.json", PROMPT_CAP)] {
-            catalog.load_doc(name, fleetd_infra::json::compiled_in(raw)).expect("the shipped settings load whole");
-        }
-        if !catalog.entry_warnings().is_empty() {
-            eprintln!("fleetd-store: shipped_catalog loaded with {} entry warning(s)", catalog.entry_warnings().len());
-        }
-        Arc::new(catalog)
-    });
-    Arc::clone(&SHIPPED)
-}
 
 const RESOLVE_CAP: usize = 4;
 const NO_MATCH: &str = "fleet store resolve: no JIT match (salience law — generic-only matches never fire); try `fleet store get <id>` for direct lookup\n";
@@ -86,7 +64,7 @@ const RESOLVE_GRAMMAR: Grammar<'static> = Grammar {
 pub struct ResolveDuty {
     state_root: PathBuf,
     front_state_root: Option<PathBuf>,
-    settings: SettingsEngine,
+    settings: Product,
     lens: store_scope::RegistryLens,
     bindings: Vec<registry_bindings::Binding>,
     /// Picks the estate from the project list as it is now, where no flag named it ([`with_derived_estate`]).
@@ -113,7 +91,7 @@ impl ResolveDuty {
         let duty = Self {
             state_root: root.to_owned(),
             front_state_root: None,
-            settings: SettingsEngine::new(root, shipped_catalog()),
+            settings: crate::settings::products::store_product(root),
             lens: store_scope::RegistryLens::new(root),
             bindings: Vec::new(),
             derive: None,
@@ -340,7 +318,7 @@ impl ResolveDuty {
     fn options(&self) -> Result<Value, Refusal> {
         let value = self
             .settings
-            .get(STDIN_WINDOW, None, wall_time()?)
+            .resolve(STDIN_WINDOW, None, wall_time()?)
             .map_err(|_| Refusal::new("internal_error"))?
             .value;
         Ok(json!({"stdin_window_ms": value}))
@@ -348,7 +326,7 @@ impl ResolveDuty {
 
     fn int_setting(&self, key: &str, fallback: usize, now: f64) -> usize {
         self.settings
-            .get(key, None, now)
+            .resolve(key, None, now)
             .ok()
             .and_then(|r| r.value.as_u64())
             .map(|n| n as usize)
@@ -476,7 +454,8 @@ fn caller_actor(call: &Call<'_>) -> String {
     call.seat().unwrap_or("").to_string()
 }
 
-fn caller_is_owner(call: &Call<'_>) -> bool {
+/// Whether the key is the one of whoever set this fleet up: it proves no seat, and it can add identities.
+pub fn caller_is_owner(call: &Call<'_>) -> bool {
     if call.seat().is_some() {
         return false;
     }

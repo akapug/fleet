@@ -441,6 +441,7 @@ pub fn wake_whole(settings: &Settings, short_id: &str, seen_prefix: &str, seat: 
     let trimmed = strip_cut_tail(crate::doorbell::strip_tail(seen_prefix));
     let visible = trimmed
         .split_once(", named past the cut: ")
+        .filter(|(lead, _)| lead.starts_with('@') && !lead.chars().any(char::is_whitespace))
         .map_or(trimmed, |(_, rest)| rest)
         .trim_end_matches('\u{fffd}')
         .trim_end();

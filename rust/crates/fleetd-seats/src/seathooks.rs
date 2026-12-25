@@ -194,6 +194,21 @@ pub fn taken_up(record: &Map<String, Value>) -> &'static str {
     }
 }
 
+/// Resolve `<cli>=<path>` from `seats.vendor_cli_hooks_file` (array of expanded words, or legacy single string for `agy`).
+pub(crate) fn hooks_file_for<'a>(settings: &'a Map<String, Value>, cli: &str) -> Option<&'a str> {
+    match settings.get(AGY_FILE_KEY) {
+        Some(Value::Array(words)) => words
+            .iter()
+            .rev()
+            .filter_map(Value::as_str)
+            .filter_map(|w| w.split_once('='))
+            .find(|(k, v)| k.trim() == cli && !v.trim().is_empty())
+            .map(|(_, v)| v.trim()),
+        Some(Value::String(path)) if cli == "agy" && !path.is_empty() => Some(path.as_str()),
+        _ => None,
+    }
+}
+
 /// The install itself. -> whether a file differed from what fleet writes now (and, when `apply`, was written); None when the
 /// record names no folder its hook file is in.
 fn install(seat: &str, record: &Map<String, Value>, settings: &Map<String, Value>, apply: bool) -> Result<Option<bool>, String> {
@@ -203,9 +218,18 @@ fn install(seat: &str, record: &Map<String, Value>, settings: &Map<String, Value
         // agy reads the host's one hooks file (`seats.vendor_cli_hooks_file` agy=), never a file under the seat's
         // config_home: the stub this branch used to write into `<config_home>/hooks.json` was a file agy never opens.
         let fail = |why: String| format!("{seat} (program {}, hook home {hook_home}): {why}", program.name);
-        let path = trimmed(record, "hooks_file").or_else(|| settings.get(AGY_FILE_KEY).and_then(Value::as_str).filter(|s| !s.is_empty()))
+        let path = trimmed(record, "hooks_file").or_else(|| hooks_file_for(settings, "agy"))
             .ok_or_else(|| fail(format!("{AGY_FILE_KEY} has no agy= word: agy's hooks file is unnamed")))?;
         return ensure_agy(Path::new(path), settings, apply).map(Some).map_err(fail);
+    }
+    if hook_home == CODEX_HOOK_HOME {
+        // codex reads the host's one hooks file (`seats.vendor_cli_hooks_file` codex=, default ~/.codex/hooks.json).
+        let fail = |why: String| format!("{seat} (program {}, hook home {hook_home}): {why}", program.name);
+        let path = trimmed(record, "hooks_file").or_else(|| hooks_file_for(settings, "codex"))
+            .ok_or_else(|| fail(format!(
+                "{AGY_FILE_KEY} has no codex= word: codex's hooks file is unnamed; run `fleet settings set {AGY_FILE_KEY} --add {CODEX_HOOKS_DEFAULT_WORD} --because \"codex hooks\"` (or add `{CODEX_HOOKS_DEFAULT_WORD}`)"
+            )))?;
+        return ensure_codex(Path::new(path), settings, apply).map(Some).map_err(fail);
     }
     let mut stale = hook_file(hook_home, record).map(|path| ensure_hook_file(seat, program, hook_home, &path, settings, apply)).transpose()?;
     if hook_home == "devin-config" {
@@ -234,7 +258,13 @@ fn hook_file(hook_home: &str, record: &Map<String, Value>) -> Option<PathBuf> {
 pub(crate) fn holds_guard(record: &Map<String, Value>, settings: &Map<String, Value>) -> bool {
     let Some(hook_home) = program_row(record).and_then(|program| program.hooks) else { return false };
     let agy = hook_home == AGY_HOOK_HOME;
-    let path = if agy { trimmed(record, "hooks_file").or_else(|| settings.get(AGY_FILE_KEY).and_then(Value::as_str)).map(PathBuf::from) } else { hook_file(hook_home, record) };
+    let path = if agy {
+        trimmed(record, "hooks_file").or_else(|| hooks_file_for(settings, "agy")).map(PathBuf::from)
+    } else if hook_home == CODEX_HOOK_HOME {
+        trimmed(record, "hooks_file").or_else(|| hooks_file_for(settings, "codex")).map(PathBuf::from)
+    } else {
+        hook_file(hook_home, record)
+    };
     let Some(Ok(Some(doc))) = path.map(|path| read_json_object(&path)) else { return false };
     let asks = |hook: &Value| agy || hook.get("command").and_then(Value::as_str).is_some_and(is_fleet_command);
     handlers(doc.get(if agy { AGY_NAME } else { "hooks" }), asks).iter().any(|row| row.event == "PreToolUse")
@@ -328,8 +358,24 @@ fn ensure_hook_file(seat: &str, program: &Family, hook_home: &str, path: &Path, 
     Ok(wrote)
 }
 
+/// Which CLI's file a hook row set is rendered for: Claude Code's settings.json, a Devin seat's `--config` file
+/// (whose every command names its event `devin:<Event>`), or Codex CLI's shared `~/.codex/hooks.json` (whose `hooks`
+/// object is Claude-shaped and whose commands exit 0 immediately when `FLEET_CHAT_NAME` is unset so non-Fleet codex
+/// runs are untouched).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Shape { Claude, Devin }
+pub enum Shape { Claude, Devin, Codex }
+
+/// The seat catalog's hook home for Codex CLI (`crate::recipe::FAMILIES`).
+const CODEX_HOOK_HOME: &str = "codex-hooks";
+/// The shipped default `seats.vendor_cli_hooks_file` word for Codex CLI, named in refusals when missing.
+const CODEX_HOOKS_DEFAULT_WORD: &str = "codex=~/.codex/hooks.json";
+/// The events Codex CLI 0.179.0 declares wire schemas for and fleetd serves.
+const CODEX_EVENTS: [&str; 10] = [
+    "SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop",
+    "SubagentStart", "SubagentStop", "PreCompact", "PostCompact", "SessionEnd",
+];
+/// Codex's local tool names -> canonical rules names (`Bash` already matches Claude's matcher).
+pub const CODEX_TOOLS: &[(&str, &str)] = &[("apply_patch", "Edit"), ("shell_command", "Bash"), ("exec_command", "Bash")];
 
 const DEVIN_PREFIX: &str = "devin:";
 const DEVIN_EVENTS: [&str; 9] =
@@ -458,6 +504,20 @@ impl HookLine {
         format!("{MARK} {pinned}{}", client(&self.live))
     }
 
+    /// Codex's command for a shared `~/.codex/hooks.json`: exits 0 immediately when `FLEET_CHAT_NAME` is unset (so the
+    /// user's own non-Fleet `codex` runs never touch fleetd), else runs the pinned or live `fleetc hook`.
+    fn codex(&self, patience_ms: u64) -> String {
+        let client = |bin: &str| format!(
+            "{CLIENT_ENV} FLEET_HOOK_RESTART_WAIT_MS={} FLEET_HOOK_PATIENCE_MS={patience_ms} exec {bin} hook --sock {} --timeout {patience_ms} --hello {}",
+            self.wait, self.sock, self.hello
+        );
+        let pinned = self.pins.as_deref().map(|front_seats| format!(
+            "if [ -L {front_seats}/\"$FLEET_CHAT_NAME\" ]; then {}; fi; ",
+            client(&format!("{front_seats}/\"$FLEET_CHAT_NAME\"/bin/fleetc"))
+        )).unwrap_or_default();
+        format!("{MARK} case \"${{FLEET_CHAT_NAME-}}\" in \"\"|*/*|.|..) exit 0 ;; esac; {pinned}{}", client(&self.live))
+    }
+
     fn agy(&self, patience_ms: u64, event: &str) -> String {
         let neutral = agy_neutral(event);
         let pick = match self.pins.as_deref() {
@@ -560,7 +620,7 @@ fn ensure_agy(path: &Path, settings: &Map<String, Value>, apply: bool) -> Result
 /// again (a hand bridge, or a line an older release wrote, converges); a file with none, or no file, is not given one: a
 /// seat's start installs it. -> one line for the flip's report.
 pub fn converge_agy(settings: &Map<String, Value>) -> String {
-    let Some(path) = settings.get(AGY_FILE_KEY).and_then(Value::as_str).filter(|s| !s.is_empty()).map(Path::new) else {
+    let Some(path) = hooks_file_for(settings, "agy").map(Path::new) else {
         return format!("unnamed ({AGY_FILE_KEY} has no agy= word)");
     };
     match read_json_object(path) {
@@ -574,6 +634,41 @@ pub fn converge_agy(settings: &Map<String, Value>) -> String {
     }
 }
 
+/// Make codex's shared `~/.codex/hooks.json` hold fleet's rows (guarded on `FLEET_CHAT_NAME`), leaving every other
+/// hook untouched, through the config writer's lock and backup. -> true when the file differed; written only when `apply`.
+// writes: ~/.codex/hooks.json: at a start, and again on release flips while it holds fleet's rows; asked fleet seat start
+fn ensure_codex(path: &Path, settings: &Map<String, Value>, apply: bool) -> Result<bool, String> {
+    let backups = backups_dir(settings)?;
+    let wrote = update_json(path, apply.then_some(backups), |doc, existed| {
+        let hooks_obj = doc.entry("hooks".to_string()).or_insert_with(|| Value::Object(Map::new()))
+            .as_object_mut().ok_or("hooks field is not an object")?;
+        let before = hooks_obj.clone();
+        fleet_rows(hooks_obj, settings, Shape::Codex)?;
+        Ok(!(existed && *hooks_obj == before))
+    }).map_err(|e| e.to_string())?;
+    if wrote && apply { narrow(path).map_err(|e| format!("{}: {e}", path.display()))?; }
+    Ok(wrote)
+}
+
+/// The release's pass over codex's shared hooks file at each green flip: if the file already holds a fleet row, render
+/// it again; if absent or holding none, leave it alone (a codex seat's start installs it, as [`converge_agy`]).
+pub fn converge_codex(settings: &Map<String, Value>) -> String {
+    let Some(path) = hooks_file_for(settings, "codex").map(Path::new) else {
+        return format!(
+            "unnamed ({AGY_FILE_KEY} has no codex= word; run `fleet settings set {AGY_FILE_KEY} --add {CODEX_HOOKS_DEFAULT_WORD} --because \"codex hooks\"`)"
+        );
+    };
+    match read_json_object(path) {
+        Ok(Some(doc)) if !fleets(CODEX_HOOK_HOME, &doc).is_empty() => match ensure_codex(path, settings, true) {
+            Ok(true) => format!("{} rendered", path.display()),
+            Ok(false) => format!("{} current", path.display()),
+            Err(why) => format!("refused ({why})"),
+        },
+        Ok(_) => format!("{} holds no fleet hook (no codex seat has started on it)", path.display()),
+        Err(why) => format!("refused ({}: {why})", path.display()),
+    }
+}
+
 // -- OpenCode: a plugin in the seat's own config folder ---------------------------------------------------------------
 
 /// Fleet's plugin, in the config folder the seat's launch line gives OpenCode ([`crate::vendor_trust::opencode_config_dir`]).
@@ -583,18 +678,18 @@ const OPENCODE_EVENT: &str = "opencode:PreToolUse";
 /// The event the plugin's compaction carry asks under: the SessionStart(compact) answer every family's fold start gets.
 const OPENCODE_CARRY_EVENT: &str = "opencode:SessionStart";
 
-/// The plugin as this release renders it: the hook line and the timeout of the PreToolUse row (and the carry line of
-/// the SessionStart row, asked once after each compaction), then its fixed body.
+/// The plugin as this release renders it: the hook line and the timeout of the PreToolUse row (and the carry line and
+/// timeout of the SessionStart row, asked once after each compaction), then its fixed body.
 fn opencode_plugin(settings: &Map<String, Value>) -> Result<String, String> {
     let events = hook_events(settings)?;
     let row = events.iter().find(|row| row.event == "PreToolUse").ok_or_else(|| format!("{EVENTS_KEY} has no PreToolUse row"))?;
     let line = Value::from(HookLine::read(settings)?.claude(row.patience_ms, Some(OPENCODE_EVENT)));
-    // The SessionStart row's line for the compaction carry; a table without that row leaves no carry line to ask.
-    let carry = match events.iter().find(|row| row.event == "SessionStart") {
-        Some(start) => Value::from(HookLine::read(settings)?.claude(start.patience_ms, Some(OPENCODE_CARRY_EVENT))),
-        None => Value::from(""),
+    // The SessionStart row's line and timeout for the compaction carry; a table without that row leaves no carry line to ask.
+    let (carry, limit_carry_s) = match events.iter().find(|row| row.event == "SessionStart") {
+        Some(start) => (Value::from(HookLine::read(settings)?.claude(start.patience_ms, Some(OPENCODE_CARRY_EVENT))), start.timeout_s),
+        None => (Value::from(""), row.timeout_s),
     };
-    Ok(format!("// Fleet writes this file at each start of the seat and at each release.\nconst LINE = {line};\nconst LINE_CARRY = {carry};\nconst LIMIT_S = {};\n\n{}", row.timeout_s, include_str!("opencode_plugin.js")))
+    Ok(format!("// Fleet writes this file at each start of the seat and at each release.\nconst LINE = {line};\nconst LINE_CARRY = {carry};\nconst LIMIT_S = {};\nconst LIMIT_CARRY_S = {limit_carry_s};\n\n{}", row.timeout_s, include_str!("opencode_plugin.js")))
 }
 
 /// Make `config`, a real folder, hold the plugin as it is rendered now. -> true when the file differed; written only when
@@ -748,13 +843,24 @@ fn wanted_rows(settings: &Map<String, Value>, shape: Shape) -> Result<Map<String
         if shape == Shape::Devin && !DEVIN_EVENTS.contains(&event.as_str()) {
             continue;
         }
+        if shape == Shape::Codex && !CODEX_EVENTS.contains(&event.as_str()) {
+            continue;
+        }
         let mut row = Map::new();
         if let Some(matcher) = matcher {
-            let tools = match shape { Shape::Claude => GROK_TOOLS.to_vec(), Shape::Devin => [DEVIN_TOOLS, &[(DEVIN_SPAWN, "Agent")]].concat() };
+            let tools = match shape {
+                Shape::Claude => GROK_TOOLS.to_vec(),
+                Shape::Devin => [DEVIN_TOOLS, &[(DEVIN_SPAWN, "Agent")]].concat(),
+                Shape::Codex => CODEX_TOOLS.to_vec(),
+            };
             row.insert("matcher".to_owned(), json!(with_vendor_names(&matcher, &tools)?));
         }
-        let named = (shape == Shape::Devin).then(|| format!("{DEVIN_PREFIX}{event}"));
-        let mut hook = json!({"type": "command", "command": line.claude(patience_ms, named.as_deref()), "timeout": timeout_s});
+        let command = match shape {
+            Shape::Codex => line.codex(patience_ms),
+            Shape::Devin => line.claude(patience_ms, Some(&format!("{DEVIN_PREFIX}{event}"))),
+            Shape::Claude => line.claude(patience_ms, None),
+        };
+        let mut hook = json!({"type": "command", "command": command, "timeout": timeout_s});
         if hide_output {
             hook["show_output"] = Value::Bool(false);
         }
@@ -802,6 +908,7 @@ fn place_rows(hooks_obj: &mut Map<String, Value>, mut rows: Map<String, Value>) 
 pub struct HookRows {
     claude: Result<Map<String, Value>, String>,
     devin: Result<Map<String, Value>, String>,
+    codex: Result<Map<String, Value>, String>,
     agy: Result<Map<String, Value>, String>,
     opencode: Result<String, String>,
     devin_mcps: usize,
@@ -809,7 +916,14 @@ pub struct HookRows {
 
 impl HookRows {
     pub fn read(settings: &Map<String, Value>) -> Self {
-        Self { claude: wanted_rows(settings, Shape::Claude), devin: wanted_rows(settings, Shape::Devin), agy: agy_hooks(settings), opencode: opencode_plugin(settings), devin_mcps: parse_devin_mcp_servers(settings).map_or(1, |s| s.len()) }
+        Self {
+            claude: wanted_rows(settings, Shape::Claude),
+            devin: wanted_rows(settings, Shape::Devin),
+            codex: wanted_rows(settings, Shape::Codex),
+            agy: agy_hooks(settings),
+            opencode: opencode_plugin(settings),
+            devin_mcps: parse_devin_mcp_servers(settings).map_or(1, |s| s.len()),
+        }
     }
 
     /// Whether this estate gives Devin seats any MCP server ([`DEVIN_MCP_KEY`]). Words that do not parse count as some.
@@ -833,6 +947,7 @@ impl HookRows {
         let rows = match hook_home {
             "claude-settings" => &self.claude,
             "devin-config" => &self.devin,
+            CODEX_HOOK_HOME => &self.codex,
             AGY_HOOK_HOME => &self.agy,
             _ => return None,
         };
@@ -1169,6 +1284,24 @@ mod hardening_audit_tests {
             .expect("start --dry-run's prompt-hook check");
         assert_eq!(program.name, "grok");
         assert_eq!(program.hooks, Some("claude-settings"));
+    }
+
+    /// `fleet seat start --dry-run` refuses before it prints when the seat's program declares no hook home
+    /// (`require_prompt_hook`). OpenCode 2 runs no hook command of its own: fleet's plugin in the seat's own
+    /// config folder (`plugin/fleet.js`, [`ensure_opencode`]) holds each tool call before it runs, so the
+    /// catalog names that home `opencode-plugin`. The wake stays the pane, and the rules ride the seat guide.
+    #[test]
+    fn opencode_start_dry_run_sees_its_plugin_hook_home() {
+        let opencode = crate::recipe::row_named("opencode").expect("opencode row");
+        assert_eq!(opencode.hooks, Some("opencode-plugin"));
+        assert!(opencode.hookless(), "declaring the hook home does not make an opencode seat wake itself");
+        let mut record = Map::new();
+        record.insert("harness".into(), json!(crate::recipe::VENDOR_CLI));
+        record.insert("cli".into(), json!("opencode"));
+        let program = require_prompt_hook("seat-x-opencode", &record)
+            .expect("start --dry-run's prompt-hook check");
+        assert_eq!(program.name, "opencode");
+        assert_eq!(program.hooks, Some("opencode-plugin"));
     }
 
 

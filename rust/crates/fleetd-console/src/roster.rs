@@ -37,6 +37,9 @@ const MEMO_SEATS_CACHE_MAX: usize = 32;
 const MEMO_SLOTS_DIR_CACHE_MAX: usize = 32;
 const MEMO_SLOT_FILE_CACHE_MAX: usize = 512;
 const STOP_SLOTS_MAX_FILES: usize = 512;
+const TRANSCRIPT_RULES_CACHE_MAX: usize = 256;
+const TRANSCRIPT_RULES_STEPS: [u64; 3] = [1 << 20, 4 << 20, 16 << 20];
+const TRANSCRIPT_RULES_MAX_BYTES: u64 = 16 << 20;
 
 use fleetd_infra::time::now_epoch as now_s;
 fn age_since(now: f64, at: f64) -> u64 { if now.is_finite() && at.is_finite() { (now - at).max(0.0) as u64 } else { 0 } }
@@ -324,7 +327,27 @@ pub(crate) fn mood_rollup(records: &[Value], state_root: &Path, global_dir: &Pat
     fleetd_seats::mood::rollup(&mood_state_dir(state_root, global_dir), &seats, &fleetd_seats::mood::Knobs::read(&Map::new()), now_s())
 }
 
-pub(crate) fn enrich_mood(data: &mut PageData, state_root: &Path, global_dir: &Path) {
+/// How old a mood may be and still be drawn as now's: `mood.old_s`'s own default.
+const DEFAULT_MOOD_OLD_S: f64 = 7_200.0;
+
+/// When a seat last changed its state: its program started, its rest began, or it went down. None when no record says.
+fn state_changed_at(rec: &Map<String, Value>, down_since: Option<f64>, rest_dir: &Path) -> Option<f64> {
+    let resting = rec.get("state").and_then(Value::as_str) == Some("Paused");
+    let rest = rec.get("seat").and_then(Value::as_str).filter(|_| resting).and_then(|seat| match fleetd_seats::wake::read::rest_record_in(rest_dir, seat) {
+        fleetd_seats::wake::Reader::Read(rest) => Some(rest.at),
+        _ => None,
+    });
+    [rec.get("started_at").and_then(Value::as_f64), rest, down_since].into_iter().flatten().reduce(f64::max)
+}
+
+/// Each seat record's row of the mood rollup as `mood` ({level, mood, face, stale, old, blocked, at, age_s, said}), for every
+/// place a face is drawn. `said` is the reason it gave. `old`: past `mood.old_s`, or given before the agent's last change of
+/// state, so no page draws it as today's. A Retired seat is not in the rollup and carries none. One that is down also gets
+/// `down_since`, when the pass that watches for it first saw it so.
+pub(crate) fn enrich_mood(data: &mut PageData, state_root: &Path, global_dir: &Path, old_s: Option<f64>) {
+    let (now, old_s) = (now_s(), old_s.filter(|s| *s > 0.0).unwrap_or(DEFAULT_MOOD_OLD_S));
+    let events = fleetd_seats::seatevents::load(&fleetd_seats::seatevents::state_path(global_dir));
+    let rest_dir = fleetd_seats::lifecycle::rest_dir(global_dir);
     let Some(records) = data.facts.get_mut("records").and_then(Value::as_array_mut) else { return };
     let roll = mood_rollup(records, state_root, global_dir);
     let by_seat: HashMap<&str, &Value> = roll["seats"].as_array().into_iter().flatten()
@@ -332,14 +355,17 @@ pub(crate) fn enrich_mood(data: &mut PageData, state_root: &Path, global_dir: &P
     for rec in records.iter_mut() {
         let Some(obj) = rec.as_object_mut() else { continue };
         let Some(row) = obj.get("seat").and_then(Value::as_str).and_then(|s| by_seat.get(s)) else { continue };
-        let said = row["report"]["note"].as_str()
-            .or_else(|| row["report"]["sentence"].as_str())
-            .or_else(|| row["report"]["reason"].as_str())
-            .or_else(|| row["report"]["word"].as_str())
-            .or_else(|| row["measured"]["state"].as_str())
-            .unwrap_or("");
-        let mood = json!({"level": row["level"], "mood": row["mood"], "face": row["face"], "stale": row["stale"],
-            "age_s": row["age_s"].as_f64().map(|a| a as u64), "said": said, "source": row["source"]});
+        let down_since = obj.get("seat").zip(obj.get("state")).and_then(|(seat, state)| events["down"][format!("{}#{}", seat.as_str()?, state.as_str()?)].as_f64());
+        if let Some(at) = down_since { obj.insert("down_since".into(), json!(at)); }
+        let measured = row["source"] == "measured";
+        let said = if measured { row["measured"]["reason"].as_str().or_else(|| row["measured"]["state"].as_str()) } else {
+            ["blocker", "why", "word"].iter().find_map(|k| row["report"][*k].as_str())
+        };
+        let at = row["age_s"].as_f64().map(|age| now - age);
+        let old = at.is_some_and(|at| now - at > old_s || state_changed_at(obj, down_since, &rest_dir).is_some_and(|changed| changed > at));
+        let mood = json!({"level": row["level"], "mood": row["mood"], "face": row["face"], "stale": row["stale"], "old": old, "at": at,
+            "blocked": !measured && row["report"]["blocker"].is_string(),
+            "age_s": row["age_s"].as_f64().map(|a| a as u64), "said": said.unwrap_or(""), "source": row["source"]});
         obj.entry("mood").or_insert(mood);
     }
 }
@@ -960,6 +986,8 @@ fn read_unanswered(state_root: &Path, now: f64) -> HashMap<String, UnansweredSta
     let floor = now - RULES_WINDOW_S;
     for line in lines {
         let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&line) else { continue };
+        let ev = obj.get("event").and_then(Value::as_str).unwrap_or("");
+        if crate::unanswered::is_cli_verb_event(ev) { continue; }
         let ts = field_epoch_s(&obj, &["at", "ts"]).unwrap_or(now);
         if ts < floor { continue; }
         if let Some(seat) = non_empty(&obj, "seat") {
@@ -1023,15 +1051,357 @@ fn check_hook_paths(rec: &Map<String, Value>) -> Value {
     else { dot_obj("unknown", "no settings.json read for hook paths", None) }
 }
 
-fn check_skills_dot(rec: &Map<String, Value>) -> Value {
-    let Some(ch) = non_empty(rec, "config_home") else { return dot_obj("unknown", "record names no config home", None) };
-    let skills = Path::new(ch).join("skills");
+fn is_idle_state(state: &str) -> bool {
+    ["listening", "asleep", "paused", "unattended", "parked", "saved only", "retired", "archived"]
+        .iter()
+        .any(|s| state.trim().eq_ignore_ascii_case(s))
+}
+
+fn check_skills_dot(rec: &Map<String, Value>, vendor_words: &[String], user_home: Option<&Path>) -> Value {
+    let skills = if rec.get("harness").and_then(Value::as_str) == Some("vendor-cli") {
+        let vendor = crate::seat_culture::vendor_cli_word(rec).and_then(|cli| {
+            let home = crate::seat_culture::effective_home(rec, user_home)?;
+            crate::seat_culture::vendor_skills_home(vendor_words, cli, &home)
+        });
+        match vendor {
+            Some(home) => home.join("skills"),
+            None => match non_empty(rec, "config_home") {
+                Some(ch) => Path::new(ch).join("skills"),
+                None => return dot_obj("unknown", "record names no config home", None),
+            },
+        }
+    } else {
+        let Some(ch) = non_empty(rec, "config_home") else {
+            return dot_obj("unknown", "record names no config home", None);
+        };
+        Path::new(ch).join("skills")
+    };
     match fs::symlink_metadata(&skills) {
         Ok(m) if m.file_type().is_symlink() => if fs::metadata(&skills).is_ok_and(|t| t.is_dir()) { dot_obj("trusted", "skills symlink resolves to directory", None) } else { dot_obj("disagree", "skills symlink target missing", None) },
         Ok(m) if m.is_dir() => dot_obj("trusted", "skills directory present", None),
         Ok(_) => dot_obj("disagree", "skills path is not a directory", None),
         Err(e) if e.kind() == ErrorKind::NotFound => dot_obj("disagree", "skills link absent", None),
         Err(e) => dot_obj("unknown", format!("skills link unreadable: {e}"), None),
+    }
+}
+
+fn check_code_mode(rec: &mut Map<String, Value>, seat: &str, opted_seats: &std::collections::HashSet<String>) {
+    if rec.get("code_mode").is_some_and(|v| !v.is_null()) {
+        return;
+    }
+    let harness = rec.get("harness").and_then(Value::as_str).unwrap_or("");
+    if matches!(harness, "vendor-cli" | "claude-proxy") {
+        rec.insert("code_mode".into(), json!("n/a"));
+        return;
+    }
+    if harness != "claude-native" {
+        return;
+    }
+    let opted = opted_seats.contains(seat);
+    let Some(ch) = non_empty(rec, "config_home") else {
+        if !opted {
+            rec.insert("code_mode".into(), json!("n/a"));
+        }
+        return;
+    };
+    match read_json_obj(&Path::new(ch).join("settings.json"), MAX_SETTINGS_BYTES) {
+        Ok(Some(doc)) => {
+            let env_on = doc
+                .get("env")
+                .and_then(Value::as_object)
+                .and_then(|e| e.get(fleetd_seats::seathooks::CODE_MODE_ENV))
+                .is_some_and(|v| v.as_str() == Some("1") || v.as_bool() == Some(true));
+            if env_on {
+                rec.insert("code_mode".into(), json!(true));
+            } else if opted {
+                rec.insert("code_mode".into(), json!(false));
+                rec.insert(
+                    "code_mode_why".into(),
+                    json!("seatconfig.code_mode_seats names this seat, but CLAUDE_CODE_EXPERIMENTAL_CODE_MODE is not set"),
+                );
+            } else {
+                rec.insert("code_mode".into(), json!("n/a"));
+            }
+        }
+        Ok(None) => {
+            if opted {
+                rec.insert("code_mode".into(), json!(false));
+                rec.insert(
+                    "code_mode_why".into(),
+                    json!("settings.json absent; CLAUDE_CODE_EXPERIMENTAL_CODE_MODE not set"),
+                );
+            } else {
+                rec.insert("code_mode".into(), json!("n/a"));
+            }
+        }
+        Err(why) => {
+            rec.insert("code_mode_why".into(), json!(format!("settings.json unreadable: {why}")));
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TranscriptRulesHit {
+    found: usize,
+    after_compaction: bool,
+    over_window: bool,
+    mtime_s: Option<f64>,
+}
+
+#[derive(Default)]
+struct TranscriptRulesCache {
+    tick: u64,
+    entries: HashMap<(PathBuf, u64), (u64, FileStamp, TranscriptRulesHit)>,
+}
+
+static TRANSCRIPT_RULES_CACHE: OnceLock<Mutex<TranscriptRulesCache>> = OnceLock::new();
+
+fn transcript_rules_cache() -> &'static Mutex<TranscriptRulesCache> {
+    TRANSCRIPT_RULES_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            use fleetd_infra::heap::Reading;
+            let r = Reading::new(
+                "console.roster.transcript_rules_cache",
+                "roster.rs:TRANSCRIPT_RULES_CACHE",
+                "stat-keyed transcript always-on rules presence cache",
+            )
+            .bound(TRANSCRIPT_RULES_CACHE_MAX);
+            let Some(held) = TRANSCRIPT_RULES_CACHE.get() else {
+                return Some(vec![r.entries(0)]);
+            };
+            Some(vec![r.read(held, |r, c| r.entries(c.entries.len()))])
+        });
+        Mutex::new(TranscriptRulesCache::default())
+    })
+}
+
+fn ids_hash(ids: &[String]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for id in ids {
+        for &b in id.as_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn has_injected_rule_id(text: &str, id: &str) -> bool {
+    let needle = format!("{id}:");
+    let mut off = 0usize;
+    while let Some(rel) = text[off..].find(&needle) {
+        let pos = off + rel;
+        let win_start = pos.saturating_sub(32);
+        let mut start = win_start;
+        while start < pos && !text.is_char_boundary(start) {
+            start += 1;
+        }
+        let prefix = &text[start..pos];
+        let trimmed = prefix.trim_end_matches(|c: char| c.is_ascii_whitespace() || c.is_ascii_digit() || c == '.');
+        let matched = ["PREMISE", "MOVE", "PRIOR", "LEXICON", "REF"].iter().any(|tag| {
+            trimmed.strip_suffix(tag).is_some_and(|before| {
+                before
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !c.is_ascii_uppercase() && c != '_')
+            })
+        });
+        if matched {
+            return true;
+        }
+        off = pos + needle.len();
+    }
+    false
+}
+
+fn find_last_compact_boundary_offset(bytes: &[u8]) -> Option<usize> {
+    let mut search_end = bytes.len();
+    while search_end > 0 {
+        let pos = bytes[..search_end]
+            .windows(b"compact_boundary".len())
+            .rposition(|w| w == b"compact_boundary")?;
+        let line_start = bytes[..pos].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        let line_end = bytes[pos..].iter().position(|&b| b == b'\n').map_or(bytes.len(), |i| pos + i);
+        let line = &bytes[line_start..line_end];
+        if let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(line) {
+            if transcript::compact_boundary(&obj).is_some() {
+                return Some(line_end.min(bytes.len()));
+            }
+        }
+        search_end = line_start;
+    }
+    None
+}
+
+fn resolve_seat_transcript(rec: &Map<String, Value>, session: &str, user_home: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = non_empty(rec, "transcript") {
+        let path = PathBuf::from(p);
+        if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
+            return Some(path);
+        }
+    }
+    if session.is_empty() || !transcript::session_id(session) {
+        return None;
+    }
+    if rec.get("harness").and_then(Value::as_str) == Some("vendor-cli") {
+        match crate::seat_culture::vendor_cli_word(rec) {
+            Some("agy") => {
+                let home = crate::seat_culture::effective_home(rec, user_home)?;
+                let p = home
+                    .join(".gemini/antigravity-cli/brain")
+                    .join(session)
+                    .join(".system_generated/logs/transcript.jsonl");
+                if fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file()) {
+                    return Some(p);
+                }
+            }
+            Some("devin") => {
+                let data = crate::seat_culture::launch_dir(rec, "XDG_DATA_HOME")
+                    .or_else(|| crate::seat_culture::effective_home(rec, user_home).map(|h| h.join(".local/share")))?;
+                let p = data.join("devin/cli/transcripts").join(format!("{session}.json"));
+                if fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file()) {
+                    return Some(p);
+                }
+            }
+            _ => {}
+        }
+        return None;
+    }
+    let ch = non_empty(rec, "config_home")?;
+    if let Some(cwd) = non_empty_any(rec, &["worktree", "cwd"]) {
+        if let Some((p, _)) = transcript::in_folder(&claude_project(ch, cwd), session) {
+            return Some(p);
+        }
+    }
+    transcript::newest_transcript(ch, session)
+}
+
+fn scan_transcript_rules(path: &Path, expected: &[String]) -> Result<TranscriptRulesHit, String> {
+    let stamp = settled_file_stamp(path);
+    let key_hash = ids_hash(expected);
+    if let Some(st) = stamp {
+        if let Ok(mut c) = transcript_rules_cache().lock() {
+            let key = (path.to_path_buf(), key_hash);
+            if c.entries.get(&key).is_some_and(|(_, s, _)| *s == st) {
+                c.tick = c.tick.wrapping_add(1);
+                let tick = c.tick;
+                if let Some(entry) = c.entries.get_mut(&key) {
+                    entry.0 = tick;
+                    return Ok(entry.2);
+                }
+            }
+        }
+    }
+
+    let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if !meta.file_type().is_file() {
+        return Err("transcript is not a regular file".into());
+    }
+    let mtime_s = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs_f64());
+    let packed = transcript::is_packed(path);
+    let is_jsonl = packed || path.extension().and_then(|s| s.to_str()) == Some("jsonl");
+
+    let mut chosen_bytes: Vec<u8> = Vec::new();
+    let mut cut = false;
+    let mut cb_off: Option<usize> = None;
+
+    for &step in &TRANSCRIPT_RULES_STEPS {
+        let (buf, was_cut) = if packed {
+            transcript::tail(path, step).map_err(|e| e.to_string())?
+        } else {
+            let mut file = open_read(path).map_err(|e| e.to_string())?;
+            let flen = file.metadata().map_err(|e| e.to_string())?.len();
+            let start = flen.saturating_sub(step);
+            if start > 0 {
+                file.seek(SeekFrom::Start(start)).map_err(|e| e.to_string())?;
+            }
+            let to_read = flen.saturating_sub(start).min(step);
+            let mut b = Vec::with_capacity(usize::try_from(to_read).unwrap_or(0));
+            (&file).take(to_read).read_to_end(&mut b).map_err(|e| e.to_string())?;
+            if b.len() as u64 >= fleetd_infra::fs::COLD_FADVISE_BYTES {
+                fleetd_infra::fs::fadvise_dontneed_range(&file, start, b.len() as u64);
+            }
+            (b, start > 0)
+        };
+        let found_cb = if is_jsonl { find_last_compact_boundary_offset(&buf) } else { None };
+        chosen_bytes = buf;
+        cut = was_cut;
+        cb_off = found_cb;
+        if found_cb.is_some() || !was_cut {
+            break;
+        }
+    }
+
+    let slice = match cb_off {
+        Some(off) => &chosen_bytes[off..],
+        None => &chosen_bytes[..],
+    };
+    let text = String::from_utf8_lossy(slice);
+    let found = expected.iter().filter(|id| has_injected_rule_id(&text, id)).count();
+    let hit = TranscriptRulesHit {
+        found,
+        after_compaction: cb_off.is_some(),
+        over_window: cut && cb_off.is_none() && found == 0,
+        mtime_s,
+    };
+
+    if let Some(st) = stamp {
+        if settled_file_stamp(path) == Some(st) {
+            if let Ok(mut c) = transcript_rules_cache().lock() {
+                while c.entries.len() >= TRANSCRIPT_RULES_CACHE_MAX {
+                    let Some(oldest) = c.entries.iter().min_by_key(|(_, (t, _, _))| *t).map(|(k, _)| k.clone()) else {
+                        break;
+                    };
+                    c.entries.remove(&oldest);
+                }
+                c.tick = c.tick.wrapping_add(1);
+                let tick = c.tick;
+                c.entries.insert((path.to_path_buf(), key_hash), (tick, st, hit));
+            }
+        }
+    }
+    Ok(hit)
+}
+
+fn check_rules_from_transcript(
+    rec: &Map<String, Value>,
+    session: &str,
+    user_home: Option<&Path>,
+    expected: &[String],
+    now: f64,
+) -> Value {
+    let total = expected.len();
+    let Some(path) = resolve_seat_transcript(rec, session, user_home) else {
+        return dot_obj("unknown", "no readable transcript for this seat", None);
+    };
+    match scan_transcript_rules(&path, expected) {
+        Ok(hit) => {
+            let age = hit.mtime_s.map(|t| age_since(now, t));
+            if hit.over_window {
+                return dot_obj(
+                    "unknown",
+                    format!("compaction boundary past {} MiB transcript window", TRANSCRIPT_RULES_MAX_BYTES >> 20),
+                    age,
+                );
+            }
+            let suffix = if hit.after_compaction { " since compaction" } else { "" };
+            let reading = format!("{} of {total} rules in transcript{suffix}", hit.found);
+            let verdict = if hit.found >= total {
+                "trusted"
+            } else if hit.found == 0 {
+                "disagree"
+            } else {
+                "partial"
+            };
+            dot_obj(verdict, reading, age)
+        }
+        Err(why) => dot_obj("unknown", format!("transcript unreadable: {why}"), None),
     }
 }
 
@@ -1048,7 +1418,7 @@ fn check_mcps_dot(rec: &Map<String, Value>, limit: u64, settings: &dyn RecipeSet
     }
 }
 
-fn check_hook_counters(global_dir: &Path, session: &str, now: f64, dropped: UnansweredStats) -> Value {
+fn check_hook_counters(global_dir: &Path, session: &str, now: f64, dropped: UnansweredStats, idle: bool) -> Value {
     if dropped.recent > 0 {
         let age = dropped.has_ts.then(|| age_since(now, dropped.newest_ts));
         let reading = if dropped.total > dropped.recent {
@@ -1070,7 +1440,11 @@ fn check_hook_counters(global_dir: &Path, session: &str, now: f64, dropped: Unan
             Ok(Some(c)) => {
                 let age = field_epoch_s(&c, &["call-at", "turn-opened-at", "turn-ended-at"]).map(|t| age_since(now, t));
                 if age.is_some_and(|a| a as f64 > STALE_TURN_S) {
-                    dot_obj("partial", "hook record past stale window", age)
+                    if idle {
+                        dot_obj("trusted", "idle; hooks ready", age)
+                    } else {
+                        dot_obj("partial", "hook record past stale window", age)
+                    }
                 } else {
                     dot_obj("trusted", "its hooks carry its calls", age)
                 }
@@ -1123,12 +1497,45 @@ pub(crate) fn enrich_roster(
     let mcp_limit = sources.settings.count("mcp.document_bytes").ok().and_then(|n| u64::try_from(n).ok()).filter(|&n| n > 0).unwrap_or(DEFAULT_MCP_LIMIT);
     let recipe_settings = HostToRecipe(&*sources.settings);
     let rest_dir = fleetd_seats::lifecycle::rest_dir(&sources.global_dir);
+    let vendor_words: Vec<String> = sources
+        .settings
+        .get(fleetd_seats::home::VENDOR_SKILLS_KEY)
+        .ok()
+        .and_then(|v| v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()))
+        .unwrap_or_default();
+    let code_mode_seats: std::collections::HashSet<String> = sources
+        .settings
+        .get(fleetd_seats::seathooks::CODE_MODE_SEATS_KEY)
+        .ok()
+        .and_then(|v| v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()))
+        .unwrap_or_default();
+    let user_home = sources.global_dir.parent().and_then(Path::parent);
+    let mut always_by_project: HashMap<Option<String>, Vec<String>> = HashMap::new();
 
     for rec in records.iter_mut() {
         let Some(obj) = rec.as_object_mut() else { continue };
         let Some(seat) = non_empty(obj, "seat").map(str::to_owned) else { continue };
         let chat_row = chat_roster.get(&seat).and_then(Value::as_object);
         let session = non_empty(obj, "session").or_else(|| chat_row.and_then(|r| non_empty(r, "session"))).unwrap_or("").to_owned();
+        let seat_state = non_empty_any(obj, &["state", "status"]).unwrap_or("");
+        let idle = is_idle_state(seat_state);
+        let proj_key = non_empty(obj, "project").map(str::to_owned);
+        let expected_rules = always_by_project.entry(proj_key.clone()).or_insert_with(|| {
+            let rows = fleetd_store::store_model::load_all_rows_shared(&sources.global_dir, proj_key.as_deref(), now);
+            let mut ids: Vec<String> = rows
+                .iter()
+                .filter(|e| {
+                    e.load_class == "always"
+                        && e.status == "live"
+                        && e.injects_into(proj_key.as_deref(), true)
+                        && !fleetd_store::store_model::expired(e, now)
+                })
+                .map(|e| e.id.clone())
+                .collect();
+            ids.sort();
+            ids.dedup();
+            ids
+        });
 
         let mut dots = Map::new();
         let beacon = match chat_row.and_then(|r| r.get("attendance")).and_then(Value::as_object) {
@@ -1146,13 +1553,17 @@ pub(crate) fn enrich_roster(
             Some(Err(why)) => dot_obj("unknown", why.clone(), None),
             None => dot_obj("unknown", "no bones kernel runs in this process", None),
         };
-        let rules_dot = match rules.get(&seat) {
-            Some(&(fired, turns, last_t)) => dot_obj(
-                if fired > 0 { "trusted" } else { "partial" },
-                format!("{fired} note{} fired over {turns} turn{}", if fired == 1 { "" } else { "s" }, if turns == 1 { "" } else { "s" }),
-                (last_t > 0.0).then(|| age_since(now, last_t)),
-            ),
-            None => dot_obj("unknown", "no rules ledger row for this seat", None),
+        let rules_dot = if !expected_rules.is_empty() {
+            check_rules_from_transcript(obj, &session, user_home, expected_rules, now)
+        } else {
+            match rules.get(&seat) {
+                Some(&(fired, turns, last_t)) => dot_obj(
+                    if fired > 0 { "trusted" } else { "partial" },
+                    format!("{fired} note{} fired over {turns} turn{}", if fired == 1 { "" } else { "s" }, if turns == 1 { "" } else { "s" }),
+                    (last_t > 0.0).then(|| age_since(now, last_t)),
+                ),
+                None => dot_obj("unknown", "no rules ledger row for this seat", None),
+            }
         };
         let lanes_dot = match memos.get(&seat) {
             Some(&(Some(room), Some(cap), running)) => {
@@ -1172,10 +1583,10 @@ pub(crate) fn enrich_roster(
         };
         dots.insert("beacon".into(), beacon);
         dots.insert("health".into(), health_dot);
-        dots.insert("hooks".into(), check_hook_counters(&sources.global_dir, &session, now, unanswered.get(&seat).copied().unwrap_or_default()));
+        dots.insert("hooks".into(), check_hook_counters(&sources.global_dir, &session, now, unanswered.get(&seat).copied().unwrap_or_default(), idle));
         dots.insert("hookpaths".into(), check_hook_paths(obj));
         dots.insert("rules".into(), rules_dot);
-        dots.insert("skills".into(), check_skills_dot(obj));
+        dots.insert("skills".into(), check_skills_dot(obj, &vendor_words, user_home));
         dots.insert("mcps".into(), check_mcps_dot(obj, mcp_limit, &recipe_settings, &sources.global_dir));
         dots.insert("lanes".into(), lanes_dot);
         dots.insert("mood".into(), mood_dot);
@@ -1197,12 +1608,13 @@ pub(crate) fn enrich_roster(
             obj.entry("activity_24h").or_insert_with(|| json!(bins));
         }
 
-        let walled = obj.get("wall_park").and_then(Value::as_object).and_then(|wp| {
-            let phase = wp.get("phase").and_then(Value::as_str).unwrap_or("");
-            (!phase.is_empty() && !matches!(phase, "woken" | "cancelled")).then(|| {
-                json!({"verdict": "walled", "text": format!("pool wall: {phase}"), "end": wp.get("reset_at")})
-            })
-        });
+        let walled = fleetd_seats::walldoor::Door::new(&sources.global_dir)
+            .open_wall_at(&seat, now)
+            .ok()
+            .flatten()
+            .map(|(end, hold, _)| {
+                json!({"verdict": "walled", "text": format!("pool wall: {hold}"), "end": end})
+            });
         let can_work = walled.unwrap_or_else(|| match fleetd_seats::wake::read::rest_record_in(&rest_dir, &seat) {
             fleetd_seats::wake::Reader::Read(rec) if !fleetd_seats::wake::rest::over(&rec, now) => {
                 json!({"verdict": "resting", "text": fleetd_seats::wake::rest::answers_words(&rec).unwrap_or_else(|| "rested".into())})
@@ -1216,7 +1628,7 @@ pub(crate) fn enrich_roster(
         });
         obj.insert("can_work".into(), can_work);
 
-        if obj.get("harness").and_then(Value::as_str) == Some("vendor-cli") { obj.insert("code_mode".into(), json!("n/a")); }
+        check_code_mode(obj, &seat, &code_mode_seats);
 
         if obj.get("agents_why").is_none() {
             if let Some(arr) = obj.get("agents").and_then(Value::as_array) {
@@ -1299,7 +1711,11 @@ pub(crate) fn seat_check_doc(data: &PageData, seat: &str) -> Value {
     // Memory carry: real powercompact verdict from traits["carry"] (replaces dead autofold-decisions.json).
     if let Some(carry) = row.get("traits").and_then(|t| t.get("carry")).and_then(Value::as_object) {
         let color = carry.get("color").and_then(Value::as_str).unwrap_or("unknown");
-        let detail = carry.get("detail").and_then(Value::as_str).unwrap_or("not read");
+        let detail = carry
+            .get("detail")
+            .and_then(Value::as_str)
+            .or_else(|| carry.get("status").and_then(Value::as_str))
+            .unwrap_or(if color == "green" { "ok" } else { "not read" });
         match color {
             "red" => bad.push(json!(["carry", "Memory carry", "bad", detail])),
             "yellow" => bad.push(json!(["carry", "Memory carry", "warn", detail])),
@@ -1316,7 +1732,7 @@ pub(crate) fn seat_check_doc(data: &PageData, seat: &str) -> Value {
             _ => {}
         }
     }
-    // code mode: false is a resume that pinned the ordinary tools; unread is grey, "n/a" (vendor-cli) is not a fault.
+    // code mode: false is a resume that pinned the ordinary tools; unread is grey, "n/a" (vendor-cli/proxy/non-opted) is not a fault.
     match row.get("code_mode") {
         Some(Value::Bool(false)) => bad.push(json!(["code_mode", "code mode", "bad",
             check_str(&row, &["code_mode_why"]).unwrap_or("a resume pinned the ordinary tools")])),
@@ -1325,9 +1741,10 @@ pub(crate) fn seat_check_doc(data: &PageData, seat: &str) -> Value {
         _ => bad.push(json!(["code_mode", "code mode", "unknown",
             check_str(&row, &["code_mode_why"]).unwrap_or("not read")])),
     }
-    // last turn: stale past STALE_TURN_S, or never read.
+    // last turn: stale past STALE_TURN_S, or never read — an idle/resting seat owes no fresh turn.
+    let idle = is_idle_state(row.get("state").and_then(Value::as_str).unwrap_or(""));
     let stale = row.get("last_turn_age").and_then(Value::as_f64).is_none_or(|a| a > CHECK_STALE_TURN_S);
-    if stale {
+    if stale && !idle {
         bad.push(json!(["last_turn", "last turn", "warn",
             check_str(&row, &["last_turn_why"]).unwrap_or("stale")]));
     }

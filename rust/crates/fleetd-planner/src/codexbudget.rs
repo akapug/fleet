@@ -1591,7 +1591,7 @@ impl Worker {
             while !wait_or_stop(&bg_gate, delay) {
                 delay = fleetd_infra::dutyio::fold("fleetd-codexbudget", || {
                     let s = Settings::load(&root).unwrap_or_else(|_| Settings::empty());
-                    if s.flag("proxywatch.pass_enabled") {
+                    if s.flag("proxywatch.pass_enabled") && s.own_proxy() {
                         let _ = budget.run(UtcTimestamp::now().map_or(0.0, UtcTimestamp::as_unix_f64));
                     }
                     safe_duration_secs(pass_period_s(&s), 900.0, 10.0, MAX_WORKER_DELAY_S)

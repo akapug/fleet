@@ -18,7 +18,7 @@ const clientUsage = `usage: fleetc VERB [flags]
   session-whoami | identity-add | identity-reconcile | identity-revoke
   settings | settings-get | settings-get-many | settings-version | settings-set
   settings-revert | settings-snapshot | settings-effective | settings-explain | settings-stamped
-  events-append | events-tail | records-attest | chat | map | roots | team | pause | cli | owner
+  events-append | events-tail | chat | map | roots | team | pause | cli | owner
   routes check | which PRODUCT WORD... | help PRODUCT [--all] | handlers | diagnose PRODUCT WORD...
   routes notyet [--json] | unbuilt [--json]  what a release does not serve, and what it routes but cannot serve
   routes help-catalog [--uncached]     raw/parser and rendered help census, offline

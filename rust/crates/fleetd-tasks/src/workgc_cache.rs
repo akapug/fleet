@@ -46,6 +46,9 @@ pub(super) const CLEAN_CACHE_TTL_S: i64 = 4_200;
 /// `WorkGcCache.approx_bytes` budget enforcement under `work.git_kept_bytes`.
 const CLEAN_ENTRY_BASE_BYTES: usize = 256;
 
+/// Left as its own shape on purpose: it derives `Serialize`/`Deserialize` and is persisted to disk,
+/// where the field names (`size`, not the canonical `len`) bind the on-disk format; the canonical
+/// `FileStamp` carries no serde derives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(super) struct FileStamp {
     dev: u64,
@@ -556,6 +559,8 @@ struct DirtyWitness {
     admin_index: Option<FileStamp>,
     common_config: ConfigDep,
     common_exclude: Option<FileStamp>,
+    /// The trunk's commit and the id of its ignore file, `COMMIT:ID`, the verdict was read under.
+    trunk_ignores: String,
     gitignores: Vec<(PathBuf, Option<FileStamp>)>,
     witness_path: PathBuf,
     witness_stamp: Option<(u8, FileStamp)>,
@@ -629,6 +634,8 @@ struct DirtyRow {
     admin_index: Option<FileStamp>,
     common_config: ConfigDep,
     common_exclude: Option<FileStamp>,
+    #[serde(default)]
+    trunk_ignores: String,
     gitignores: Vec<(String, Option<FileStamp>)>,
     witness_path: String,
     witness_stamp: Option<(u8, FileStamp)>,
@@ -822,6 +829,7 @@ impl WorkGcCache {
                 admin_index: w.admin_index,
                 common_config: w.common_config,
                 common_exclude: w.common_exclude,
+                trunk_ignores: w.trunk_ignores.clone(),
                 gitignores,
                 witness_path: witness_path.to_owned(),
                 witness_stamp: w.witness_stamp,
@@ -929,6 +937,7 @@ impl WorkGcCache {
                 admin_index: row.admin_index,
                 common_config: row.common_config,
                 common_exclude: row.common_exclude,
+                trunk_ignores: row.trunk_ignores,
                 gitignores,
                 witness_path,
                 witness_stamp: row.witness_stamp,
@@ -1397,6 +1406,7 @@ pub(super) fn is_dirty_cached(
     room: &Path,
     admin_dir: &Path,
     common: &Path,
+    trunk_ignores: &dyn Fn(&str) -> String,
     kept_bytes: usize,
 ) -> bool {
     if kept_bytes == 0 || room.join(".gitmodules").exists() || common.join("reftable").is_dir() {
@@ -1407,6 +1417,9 @@ pub(super) fn is_dirty_cached(
         evict_dirty(room);
         return false;
     };
+    // Asked with the cache unlocked: the answer may start a git.
+    let was = CACHE.lock().unwrap_or_else(|e| e.into_inner()).dirty.get(&key).filter(|w| !w.gitignores.is_empty()).map(|w| w.trunk_ignores.clone());
+    let trunk_ignores = was.map_or_else(String::new, |was| trunk_ignores(&was));
     let valid = {
         let cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
         let Some(w) = cache.dirty.get(&key) else {
@@ -1426,6 +1439,10 @@ pub(super) fn is_dirty_cached(
                 return Ok(false);
             }
             if !verify_head_dep(admin_dir, common, &w.head_dep)? {
+                return Ok(false);
+            }
+            // Named for an untracked file alone: any other change is work whatever the ignore rules say.
+            if !w.gitignores.is_empty() && trunk_ignores.rsplit(':').next() != w.trunk_ignores.rsplit(':').next() {
                 return Ok(false);
             }
             for (gi_path, gi_st) in &w.gitignores {
@@ -1449,8 +1466,14 @@ pub(super) fn is_dirty_cached(
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if valid {
         let seq = cache.next_seq();
+        let mut moved = false;
         if let Some(w) = cache.dirty.get_mut(&key) {
             w.seq = seq;
+            moved = w.trunk_ignores != trunk_ignores;
+            w.trunk_ignores = trunk_ignores;
+        }
+        if moved {
+            cache.mark_dirty();
         }
         true
     } else {
@@ -1477,6 +1500,7 @@ pub(super) fn record_dirty(
     room: &Path,
     admin_dir: &Path,
     common: &Path,
+    trunk_ignores: &dyn Fn(&str) -> String,
     porcelain_out: &str,
     now_s: i64,
     kept_bytes: usize,
@@ -1555,6 +1579,7 @@ pub(super) fn record_dirty(
             admin_index,
             common_config,
             common_exclude,
+            trunk_ignores: if xy == "??" { trunk_ignores("") } else { String::new() },
             gitignores,
             witness_path,
             witness_stamp,
@@ -1792,8 +1817,8 @@ mod tests {
             + 60;
         let kept = 8 << 20;
         for (wt, admin) in [(&wt_packed, &admin_packed), (&wt_loose, &admin_loose), (&wt_detached, &admin_detached)] {
-            record_dirty(wt, admin, &common, "?? dirty.txt\n", now, kept);
-            assert!(is_dirty_cached(wt, admin, &common, kept), "precondition: {} cached", wt.display());
+            record_dirty(wt, admin, &common, &str::to_owned, "?? dirty.txt\n", now, kept);
+            assert!(is_dirty_cached(wt, admin, &common, &str::to_owned, kept), "precondition: {} cached", wt.display());
         }
 
         git(&repo, &["tag", "v-bump"]);
@@ -1801,15 +1826,15 @@ mod tests {
         assert!(common.join("refs/heads/lane/loose").is_file(), "lane/loose must remain a loose ref");
 
         assert!(
-            is_dirty_cached(&wt_loose, &admin_loose, &common, kept),
+            is_dirty_cached(&wt_loose, &admin_loose, &common, &str::to_owned, kept),
             "loose-ref dirty worktree must stay warm across packed-refs rewrite"
         );
         assert!(
-            is_dirty_cached(&wt_detached, &admin_detached, &common, kept),
+            is_dirty_cached(&wt_detached, &admin_detached, &common, &str::to_owned, kept),
             "detached-HEAD dirty worktree must stay warm across packed-refs rewrite"
         );
         assert!(
-            is_dirty_cached(&wt_packed, &admin_packed, &common, kept),
+            is_dirty_cached(&wt_packed, &admin_packed, &common, &str::to_owned, kept),
             "packed-ref dirty worktree must stay warm when packed-refs rewrites unrelated refs"
         );
 
@@ -1818,7 +1843,7 @@ mod tests {
         git(&repo, &["update-ref", "refs/heads/lane/packed", &next]);
         git(&repo, &["pack-refs", "--all"]);
         assert!(
-            !is_dirty_cached(&wt_packed, &admin_packed, &common, kept),
+            !is_dirty_cached(&wt_packed, &admin_packed, &common, &str::to_owned, kept),
             "packed-ref dirty worktree must invalidate when its own packed ref OID moves"
         );
 

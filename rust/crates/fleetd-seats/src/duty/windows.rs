@@ -2,26 +2,37 @@ use super::*;
 
 const WINDOW_USAGE: &str = "usage: fleet seat window <seat> [<tokens>|default] [--json]";
 
-fn inherited_window(smap: &Map<String, Value>, record: &Map<String, Value>, seat: &str) -> (Option<i64>, &'static str) {
-    if record.get("harness").and_then(Value::as_str) == Some(crate::recipe::CLAUDE_PROXY) {
-        if let Some(&n) = start_env::home_windows(record).get(crate::recipe::WINDOW_ENV) { return (Some(n), "config_home.settings"); }
-        let fenv = crate::recipe::family_env(&seat_env_words(smap), record.get("family").and_then(Value::as_str), Some(record.get("seat").and_then(Value::as_str).unwrap_or(seat)));
-        if let Some(n) = positive_int_val(fenv.get(crate::recipe::WINDOW_ENV).map(|s| Value::String(s.clone())).as_ref()) { return (Some(n), "seat.env"); }
-        if let Some(n) = positive_int_val(record.get("launch_env").and_then(|e| e.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW"))) { return (Some(n), "record.launch_env"); }
-        return (None, "none");
-    }
-    (positive_int_val(smap.get("seatconfig.auto_compact_window")).or(Some(1_000_000)), "seatconfig.auto_compact_window")
+fn windowless_program(record: &Map<String, Value>) -> Option<String> {
+    if claude_harness(record) { return None; }
+    let named = record.get("cli").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned)
+        .or_else(|| crate::recipe::program_row(record).map(|row| row.name)
+            .filter(|name| !name.is_empty() && *name != crate::recipe::VENDOR_CLI).map(str::to_owned));
+    Some(named.unwrap_or_else(|| "the program".to_owned()))
 }
 
-/// The window a start of `seat` gets and who says it: its own word, else the environment's (seat.env, the record's launch
-/// words), else its memory profile's, else what it inherits.
-fn window_now(global: &Path, smap: &Map<String, Value>, record: &Map<String, Value>, seat: &str, cap: i64) -> (Option<i64>, String) {
+fn inherited_window(smap: &Map<String, Value>, record: &Map<String, Value>, seat: &str) -> (Option<i64>, String) {
+    if let Some(program) = windowless_program(record) {
+        return (None, format!("{program} takes no compaction-window number"));
+    }
+    if record.get("harness").and_then(Value::as_str) == Some(crate::recipe::CLAUDE_PROXY) {
+        if let Some(&n) = start_env::home_windows(record).get(crate::recipe::WINDOW_ENV) { return (Some(n), "config_home.settings".into()); }
+        let fenv = crate::recipe::family_env(&seat_env_words(smap), record.get("family").and_then(Value::as_str), Some(record.get("seat").and_then(Value::as_str).unwrap_or(seat)));
+        if let Some(n) = positive_int_val(fenv.get(crate::recipe::WINDOW_ENV).map(|s| Value::String(s.clone())).as_ref()) { return (Some(n), "seat.env".into()); }
+        if let Some(n) = positive_int_val(record.get("launch_env").and_then(|e| e.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW"))) { return (Some(n), "record.launch_env".into()); }
+        return (None, "none".into());
+    }
+    (positive_int_val(smap.get("seatconfig.auto_compact_window")).or(Some(1_000_000)), "seatconfig.auto_compact_window".into())
+}
+
+/// The window the settings words give `seat` and who says it: its own word, else the environment's (seat.env, the
+/// record's launch words), else its memory profile's, else what it inherits.
+fn window_said_by(global: &Path, smap: &Map<String, Value>, record: &Map<String, Value>, seat: &str, cap: i64) -> (Option<i64>, String) {
     if let Some(n) = crate::recipe::seat_window_override(&setting_words(smap, crate::recipe::SEAT_WINDOWS_KEY), seat, cap) {
         return (Some(n), crate::recipe::SEAT_WINDOWS_KEY.into());
     }
     let (inherited, source) = inherited_window(smap, record, seat);
     let get = |k: &str| smap.get(k);
-    if crate::profiles::used(get) && !matches!(source, "seat.env" | "record.launch_env") {
+    if crate::profiles::used(get) && !matches!(source.as_str(), "seat.env" | "record.launch_env") {
         let native = smap.get("seats.native_family").and_then(Value::as_str).or(Some("claude"));
         let named = crate::profiles::Named::of(global, seat, record, native);
         let env = crate::recipe::family_env(&seat_env_words(smap), named.family.as_deref(), Some(seat));
@@ -30,14 +41,32 @@ fn window_now(global: &Path, smap: &Map<String, Value>, record: &Map<String, Val
             return (Some(n), format!("profile {name}"));
         }
     }
-    (inherited, source.into())
+    (inherited, source)
+}
+
+/// The window a start of `seat` gets and who says it — [`window_said_by`]'s answer wrapped in the truth of
+/// [`windowless_program`]: for a program that takes no window number every word resolved names a number that
+/// reaches nobody, so the answer is none and says so (a word the seat itself is given is named as dead).
+fn window_now(global: &Path, smap: &Map<String, Value>, record: &Map<String, Value>, seat: &str, cap: i64) -> (Option<i64>, String) {
+    let (window, source) = window_said_by(global, smap, record, seat, cap);
+    let Some(program) = windowless_program(record) else { return (window, source) };
+    let said = if window.is_some() {
+        format!("{program} takes no compaction-window number; {source} names one that reaches nobody")
+    } else {
+        format!("{program} takes no compaction-window number")
+    };
+    (None, said)
 }
 
 /// The window words of the settings give `seat` (its own, its environment's, its profile's), and which; None when it only
-/// inherits `seatconfig.auto_compact_window`. For the readers that size a session whose process and record do not say.
+/// inherits `seatconfig.auto_compact_window`, and None for a program that takes no window number at all
+/// ([`windowless_program`]: a word fleet keeps reaches it nobody, so it sizes nothing). For the readers that size a
+/// session whose process and record do not say.
 pub fn window_said(global: &Path, record: &Map<String, Value>, seat: &str) -> Option<(i64, String)> {
     let smap = start_settings_map(global).ok()?; // fail-open-allow: the caller reads seatconfig.auto_compact_window next and reports its fault
-    let cap = smap.get(crate::recipe::WINDOW_CAP_KEY).and_then(Value::as_i64).unwrap_or(crate::recipe::DEFAULT_WINDOW_CAP);
+    // start_settings_map already merges the shipped catalog's defaults under the file's words, so the cap reads
+    // seat.window_cap's shipped default (4,000,000) when the file says nothing: the catalog's value, never a copy of it.
+    let cap = smap.get(crate::recipe::WINDOW_CAP_KEY).and_then(Value::as_i64).unwrap_or_else(|| shipped_num(crate::recipe::WINDOW_CAP_KEY) as i64);
     let (n, source) = window_now(global, &smap, record, seat, cap);
     n.filter(|_| source != "seatconfig.auto_compact_window").map(|n| (n, source))
 }
@@ -45,8 +74,8 @@ pub fn window_said(global: &Path, record: &Map<String, Value>, seat: &str) -> Op
 impl SeatsDuty {
     /// What `fleet settings explain KEY --seat S` says: the value S reads for a key a memory profile may set, and which word won.
     pub fn profile_said(&self, seat: Option<&str>, key: &str) -> Vec<String> {
-        use crate::recipe::{DEFAULT_WINDOW_CAP, SEAT_WINDOWS_KEY, WINDOW_CAP_KEY};
-        use fleetd_infra::scoped_words::{ARMS, PROFILE_KEYS};
+        use crate::recipe::{SEAT_WINDOWS_KEY, WINDOW_CAP_KEY};
+        use fleetd_infra::scoped_words::{ARMS, PROFILES, PROFILE_KEYS};
         let smap = match start_settings_map(&self.global_dir) { Ok(m) => m, Err(err) => return vec![format!("  the settings did not read: {err}")] };
         let records = match self.records() { Ok(r) => r, Err(err) => return vec![format!("  the register did not read: {err}")] };
         let get = |k: &str| smap.get(k);
@@ -68,12 +97,18 @@ impl SeatsDuty {
             let who = format!("  {seat} (family {}, tier {})", named.family.as_deref().unwrap_or("UNKNOWN"), tier);
             let profile = crate::profiles::value(get, named.who(), key);
             let env = crate::recipe::family_env(&seat_env_words(&smap), named.family.as_deref(), Some(seat));
-            out.push(if !PROFILE_KEYS.iter().any(|(k, _)| *k == key) {
+            out.push(if key == PROFILES {
+                crate::profiles::whole(get, named.who()).to_string()
+            } else if !PROFILE_KEYS.iter().any(|(k, _)| *k == key) {
                 format!("{who}: no profile sets {key}; the value above is every seat's")
             } else if key == SEAT_WINDOWS_KEY {
-                let cap = smap.get(WINDOW_CAP_KEY).and_then(Value::as_i64).unwrap_or(DEFAULT_WINDOW_CAP);
+                let cap = smap.get(WINDOW_CAP_KEY).and_then(Value::as_i64).unwrap_or_else(|| shipped_num(WINDOW_CAP_KEY) as i64);
                 let (n, source) = window_now(&self.global_dir, &smap, record, seat, cap);
-                format!("{who}: {} from {source}, at its next start", n.map_or_else(|| "Claude Code's own".to_owned(), |n| n.to_string()))
+                if windowless_program(record).is_some() {
+                    format!("{who}: {source}")
+                } else {
+                    format!("{who}: {} from {source}, at its next start", n.map_or_else(|| "Claude Code's own".to_owned(), |n| n.to_string()))
+                }
             } else if key == ARMS {
                 match crate::profiles::arm(get, named.who()) {
                     Some((f, source)) => format!("{who}: {f} from {source}, at its next start"),
@@ -99,7 +134,7 @@ impl SeatsDuty {
 }
 
 pub(super) fn seat_window(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAnswer {
-    use crate::recipe::{DEFAULT_WINDOW_CAP, MIN_WINDOW_TOKENS, SEAT_WINDOWS_KEY, WINDOW_CAP_KEY};
+    use crate::recipe::{MIN_WINDOW_TOKENS, SEAT_WINDOWS_KEY, WINDOW_CAP_KEY};
     let (words, flags) = match parse(rest, &["--json"]) {
         Scan::Help => return CliAnswer::refuse(2, WINDOW_USAGE.into()),
         Scan::Unknown(flag) => return CliAnswer::refuse(2, format!("fleet seat window: unknown flag {flag}\n{WINDOW_USAGE}")),
@@ -113,7 +148,7 @@ pub(super) fn seat_window(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) ->
         Err(err) => return CliAnswer::refuse(1, format!("fleet seat window: the register did not read: {err}")),
     };
     let smap = match read_settings_file(&duty.global_dir) { Ok(m) => m, Err(err) => return CliAnswer::refuse(1, format!("fleet seat window: {err}")) };
-    let cap = smap.get(WINDOW_CAP_KEY).and_then(Value::as_i64).unwrap_or(DEFAULT_WINDOW_CAP);
+    let cap = smap.get(WINDOW_CAP_KEY).and_then(Value::as_i64).unwrap_or_else(|| shipped_num(WINDOW_CAP_KEY) as i64);
     let ((reset_target, reset_source), as_json) = (inherited_window(&smap, &record, seat), flags.contains("--json"));
     if words.len() == 1 {
         let (window, source) = window_now(&duty.global_dir, &smap, &record, seat, cap);
@@ -141,7 +176,10 @@ pub(super) fn seat_window(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) ->
     if let Err(err) = write(who, SEAT_WINDOWS_KEY, &format!("fleet seat window {seat} {raw}"), &edit) {
         return CliAnswer::refuse(1, format!("fleet seat window: settings write failed: {err}"));
     }
-    let (window, source) = (tokens.or(reset_target), if tokens.is_some() { SEAT_WINDOWS_KEY } else { reset_source });
+    let (window, source) = match windowless_program(&record) {
+        Some(program) if tokens.is_some() => (None, format!("{program} takes no compaction-window number; {SEAT_WINDOWS_KEY} names one that reaches nobody")),
+        _ => (tokens.or(reset_target), if tokens.is_some() { SEAT_WINDOWS_KEY.to_owned() } else { reset_source }),
+    };
     if as_json { return CliAnswer::out(0, vec![json!({"seat": seat, "window": window, "requested": tokens, "source": source, "status": "saved_not_applied"}).to_string()]); }
     CliAnswer::out(0, vec![format!("fleet seat window: {seat} -> {} ({source}); status=saved_not_applied", window.map(|v| v.to_string()).unwrap_or_else(|| "none".into()))])
 }

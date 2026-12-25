@@ -1501,11 +1501,12 @@ pub(crate) fn probe_chat_signing_gap_incremental(
     }
 }
 
-/// What makes a restart loop: `max` automatic restarts inside `window_s`, on a unit that has not stayed up since.
+/// What makes a restart loop: `max` automatic restarts inside `window_s`, on a unit that then does not stay up for `down_s`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RestartRule {
     pub max: u64,
     pub window_s: f64,
+    pub down_s: f64,
 }
 
 impl RestartRule {
@@ -1513,16 +1514,25 @@ impl RestartRule {
         Self {
             max: settings.int("timerhealth.restart_loop_max").max(1) as u64,
             window_s: settings.int("incidents.restart_window_s").max(1) as f64,
+            down_s: settings.int("incidents.restart_down_s").max(0) as f64,
         }
     }
 }
 
-/// Each unit's earlier NRestarts readings as (epoch seconds, count), back to the newest one a window old.
-pub(crate) type RestartHistory = BTreeMap<String, Vec<(f64, u64)>>;
+/// One unit's earlier NRestarts readings as (epoch seconds, count), back to the newest one a window old, and since when it
+/// has been restarting without staying up.
+#[derive(Debug, Default)]
+pub(crate) struct UnitRestarts {
+    seen: Vec<(f64, u64)>,
+    down_since: Option<f64>,
+}
+
+pub(crate) type RestartHistory = BTreeMap<String, UnitRestarts>;
 
 /// Pure parser for `systemctl show --timestamp=unix` restart-loop output enforcing `health.timer_output_max_bytes`
 /// and `health.timer_max_units`. NRestarts counts for the unit's whole life, so only its rise inside the window is
-/// judged, and not on a unit that has since been active for a window's share per restart (window / max).
+/// judged. A unit is up again once it has been active for a window's share per restart (window / max); a burst it comes out
+/// of within `down_s` is a server's switch, not an incident.
 pub(crate) fn parse_service_restart_loop_output(
     out: &[u8],
     history: &mut RestartHistory,
@@ -1551,11 +1561,13 @@ pub(crate) fn parse_service_restart_loop_output(
         ));
     }
     let settled_s = rule.window_s / rule.max as f64;
+    // A unit that is no longer listed was stopped by somebody: nothing of it is carried to its next start.
+    history.retain(|id, _| blocks.iter().any(|b| b.get("Id") == Some(&id.as_str())));
     let mut looping = Vec::new();
     for block in blocks {
         let field = |key: &str| block.get(key).copied().unwrap_or_default();
         let (id, n) = (field("Id"), field("NRestarts").parse::<u64>().unwrap_or(0));
-        let seen = history.entry(id.to_string()).or_default();
+        let UnitRestarts { seen, down_since } = history.entry(id.to_string()).or_default();
         // A count that fell was reset by a start from outside systemd's own restart: begin again.
         if seen.last().is_some_and(|&(_, last)| n < last) {
             seen.clear();
@@ -1566,8 +1578,13 @@ pub(crate) fn parse_service_restart_loop_output(
         let risen = n.saturating_sub(seen[0].1);
         let up_since = field("ActiveEnterTimestamp").strip_prefix('@').and_then(|t| t.parse::<f64>().ok());
         let settled = field("ActiveState") == "active" && up_since.is_some_and(|at| now - at >= settled_s);
-        if risen >= rule.max && !settled {
-            looping.push(format!("{id} restarted {risen} times in {}s, {} (NRestarts={n})", rule.window_s, field("SubState")));
+        if settled {
+            *down_since = None;
+        } else if risen >= rule.max {
+            down_since.get_or_insert(now);
+        }
+        if let Some(down_s) = down_since.map(|at| now - at).filter(|s| *s >= rule.down_s) {
+            looping.push(format!("{id} keeps restarting and has not stayed up for {down_s:.0}s, {} (NRestarts={n})", field("SubState")));
         }
     }
     if !looping.is_empty() {
@@ -1663,7 +1680,7 @@ pub(crate) fn probe_service_restart_loop(
 
 /// Pure evaluator for `timer-failed`: checks enabled/loaded rendered timers (skipping masked,
 /// disabled, absent/retired, dropped, fenced, or actively paused timers) plus any loaded failed
-/// user timer or backing `.service`.
+/// user timer or backing `.service`, with the last thing `said` knows it printed: why it ended so.
 pub fn evaluate_timer_failed(
     rendered_timers: &[String],
     dropped_units: &BTreeSet<String>,
@@ -1671,6 +1688,7 @@ pub fn evaluate_timer_failed(
     live_units: &BTreeMap<String, (String, String, String)>,
     unit_file_states: Option<&BTreeMap<String, String>>,
     paused_keys: &BTreeSet<String>,
+    said: &dyn Fn(&str) -> Option<String>,
 ) -> ProbeReading {
     let mut off = Vec::new();
     let mut checked = 0usize;
@@ -1724,14 +1742,14 @@ pub fn evaluate_timer_failed(
         }
         let entry = format!("{unit} failed");
         if !off.contains(&entry) {
-            off.push(entry);
+            off.push(said(unit).map_or(entry.clone(), |why| format!("{entry}: {why}")));
         }
     }
     if !off.is_empty() {
         ProbeReading::red(format!(
             "{} timer issue(s): {}",
             off.len(),
-            off.into_iter().take(8).collect::<Vec<_>>().join(", ")
+            off.into_iter().take(8).collect::<Vec<_>>().join("; ")
         ))
     } else if checked == 0 {
         ProbeReading::unknown("not read: no enabled rendered timers found")
@@ -1824,7 +1842,19 @@ pub(crate) fn probe_timer_failed_live_with_pauses(
         live_units,
         unit_files.as_ref(),
         &paused_keys,
+        &|unit| last_words(unit, limits.read_timeout, limits.output_max_bytes),
     )
+}
+
+/// The last line the unit's own process printed, not what systemd said of it.
+fn last_words(unit: &str, timeout: Duration, output_max_bytes: usize) -> Option<String> {
+    const LONGEST: usize = 400;
+    let mut cmd = std::process::Command::new("journalctl");
+    cmd.args(["--user", "--quiet", "--no-pager", "--output=cat", "--lines=1", &format!("_SYSTEMD_USER_UNIT={unit}")]);
+    let out = fleetd_infra::child::bounded(&mut cmd, None, timeout).ok()?;
+    let line = String::from_utf8_lossy(out.out.get(..out.out.len().min(output_max_bytes))?).split_whitespace().collect::<Vec<_>>().join(" ");
+    let cut: String = line.chars().take(LONGEST).collect();
+    (!cut.is_empty()).then(|| if cut.len() < line.len() { cut + "..." } else { cut })
 }
 
 pub(crate) fn probe_dropped_units_live(shared_units: &crate::doctor_estate::Units) -> ProbeReading {
@@ -2485,10 +2515,17 @@ mod timer_census_limit_tests {
         let mut recovered = RestartHistory::new();
         read(&mut recovered, 1_000.0, 51, 100.0);
         assert_eq!(read(&mut recovered, 1_300.0, 306, 700.0), Status::Green);
-        // 5 restarts in 5 minutes, the last start a moment ago.
+        // Read in the middle of its server's switch, and up again before two minutes are over.
+        let mut switched = RestartHistory::new();
+        read(&mut switched, 1_000.0, 0, 100.0);
+        assert_eq!(read(&mut switched, 1_300.0, 19, 1_299.0), Status::Green);
+        assert_eq!(read(&mut switched, 1_420.0, 19, 1_300.0), Status::Green);
+        // Still starting again and again two minutes later, however far apart the readings are.
         let mut looping = RestartHistory::new();
         read(&mut looping, 1_000.0, 0, 100.0);
-        assert_eq!(read(&mut looping, 1_300.0, 5, 1_290.0), Status::Red);
+        read(&mut looping, 1_300.0, 5, 1_290.0);
+        assert_eq!(read(&mut looping, 1_420.0, 7, 1_419.0), Status::Red);
+        assert_eq!(read(&mut looping, 1_900.0, 8, 1_899.0), Status::Red);
     }
 
     #[test]

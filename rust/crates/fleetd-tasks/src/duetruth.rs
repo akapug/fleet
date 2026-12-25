@@ -1,7 +1,6 @@
-//! Every dated row is compared with what really happened. A close (`fab task close`, `observed --close`) or a
-//! landing (`landstamp::stamp_landed`) stamps `due_truth` on the record: `given` the due epoch the row carried,
-//! `taken_s` created→stamp, and `verdict` — `early` under half the given window, `kept` on or before the date,
-//! `late` past it. A LATE close must name one `--cause` of [`CAUSES`] or it is refused: the short list is the
+//! Every dated row is compared with what really happened. A close (`fab task close`, `observed --close`) stamps
+//! `due_truth` on the record: `given` the due epoch the row carried, `taken_s` created→stamp, and `verdict` —
+//! `early` under half the given window, `kept` on or before the date, `late` past it. A LATE close must name one `--cause` of [`CAUSES`] or it is refused: the short list is the
 //! criterion's own (waited for a person, a machine, the land line, a red, never started, wrong guess). And
 //! `fab task add` offers the median of the owner's last closed rows as the date ([`offer`]).
 

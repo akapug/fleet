@@ -89,7 +89,7 @@ mod tests {
         std::fs::write(global.join("settings.json"), json!({"land.next.on": ["shop"]}).to_string()).unwrap();
         std::fs::write(fab.join("_global/settings.json"), json!({"land.autoqueue_seats": ["*"], "land.autoqueue_look_s": 45}).to_string()).unwrap();
         let bones = fleetd_bones::Bones::start(&global).unwrap();
-        let land = Arc::new(fleetd_gates::land::LandDuty::with(fleetd_gates::land::lander::Lander::new(&root.join("fleet"), &fab)));
+        let land = Arc::new(fleetd_gates::land::LandDuty::with_homes(&root.join("fleet"), &fab));
         let setting = crate::residentpasses::Setting::from_duty(Arc::new(fleetd_store::SettingsDuty::with_homes(&global, Some(&fab))));
         super::mount(&bones, &global, &land, &setting, fleetd_chat::store::ChatStore::new(root.join("chat"), &global)).unwrap();
         // The pass runs beside the clock, so a later look books it.

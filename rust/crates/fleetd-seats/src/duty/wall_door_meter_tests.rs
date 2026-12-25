@@ -350,7 +350,7 @@ fn a_proxied_seat_is_rested_until_the_reset_its_recorded_refusal_names_and_nothi
     let heard = 4.0 * 3600.0 + 32.0 * 60.0 + 14.0;
     assert_eq!(e.rest().until, Some(ended - heard + (4.0 * 24.0 + 10.0) * 3600.0), "the later of its two resets, counted from when the vendor said it: {lines:?}");
     let register = e.duty.register();
-    let hold = crate::host::Holds::hold_episode(&DutyHolds { duty: &e.duty, register: &register, waking: None, asking: None }, SEAT).unwrap();
+    let hold = crate::host::Holds::hold_episode(&DutyHolds { duty: &e.duty, register: &register, now: None, asking: None }, SEAT).unwrap();
     assert_eq!(hold.1.as_deref(), Some("rest"), "the one gate every typer asks holds the seat: {hold:?}");
     let told = e.told.borrow().len();
     for minute in 1..=270 { look_recorded(&e, PROXY_PAGE, ended, now + f64::from(minute) * 60.0); }
@@ -377,7 +377,7 @@ fn a_refusal_dates_its_wall_by_the_later_of_the_proxys_own_wait_and_the_vendors(
 
 /// A Claude seat on the switch pool's home, whose login names `account`: the home is a link onto that account's profile.
 fn on_pool_home(e: &Estate, account: &str) -> PathBuf {
-    let home = e.root.join("fleet-demopb-claude-home");
+    let home = e.root.join("fleet-claude-home");
     let profile = e.root.join(format!("profile-{account}"));
     fs::create_dir_all(&profile).unwrap();
     fs::write(profile.join(".claude.json"), json!({"oauthAccount": {"emailAddress": account}}).to_string()).unwrap();

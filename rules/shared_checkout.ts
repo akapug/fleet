@@ -4,6 +4,8 @@
 //   `git.checked_out_ref`  the ref `<top>/.git/HEAD` names, for the checked-out ref `update-ref` must not move;
 //   `shared.top`     `_shared_top(at)`: the shared checkout a directory stands in, or null;
 //   `git.head`, `git.common_dir`  `_common_top(at)`: the checkout whose git directory a shallow fetch or pull would cut;
+//   `shared.followed`  the one shared checkout `fleet shared-ff` moves itself: there every form of a verb in
+//                    `shared_checkout.write_verbs` refuses, wherever a cd before it may have left the shell;
 //   `shared.opted_in` `opted_in(top)`: `work.shared_checkout_projects` names it;
 //   `claims.state`   `read_claims_strict(<chat>/.claims.json)` with the clock its rows expire against;
 //   `seat.of`, `seat.chat_name`, `env`  `caller_seat(call)`: `_seat.of(payload)`, then the launch's seat name;
@@ -33,12 +35,14 @@ export const descriptor: RungDescriptor = {
     "setting:shared_checkout.clean_ff",
     "setting:shared_checkout.clean_ff_branch",
     "setting:shared_checkout.wt_room_globs",
+    "setting:shared_checkout.write_verbs",
     "git.calls",
     "git.head",
     "git.common_dir",
     "git.checked_out_ref",
     "git.clean_ff",
     "shared.top",
+    "shared.followed",
     "shared.opted_in",
     "seat.home",
     "claims.state",
@@ -134,7 +138,9 @@ function word(value: Json, where: string): Word {
   return { text: row.text, dynamic: row.dynamic, glob: row.glob === true };
 }
 
-function gitCall(value: Json): { at: string | null; verb: string; rest: readonly Word[]; help: boolean } {
+function gitCall(value: Json): {
+  at: string | null; places: readonly (string | null)[]; start: string | null; verb: string; rest: readonly Word[]; help: boolean;
+} {
   const row = object(value, "git.calls holds a command that is not one git command");
   if (typeof row.verb !== "string" || typeof row.help !== "boolean" || (row.at !== null && typeof row.at !== "string") ||
       !Array.isArray(row.rest)) {
@@ -142,6 +148,8 @@ function gitCall(value: Json): { at: string | null; verb: string; rest: readonly
   }
   return {
     at: row.at as string | null,
+    places: Array.isArray(row.places) ? row.places.map((p) => (typeof p === "string" ? p : null)) : [],
+    start: typeof row.start === "string" ? row.start : null,
     verb: row.verb,
     rest: row.rest.map((w) => word(w, "git.calls rest")),
     help: row.help,
@@ -215,6 +223,37 @@ function cleanIsDryRun(args: readonly string[]): boolean {
   return dryRun;
 }
 
+/** The own options of a call, before `--`: `valued` names the long ones and `cluster` the short letters whose value is the
+ * rest of the word or the next one, so a message that reads `--dry-run` is no option. */
+function options(args: readonly string[], valued: readonly string[], cluster: string): { readonly long: readonly string[]; readonly short: string } {
+  const long: string[] = [];
+  let short = "";
+  for (let i = 0; i < args.length; i += 1) {
+    const v = args[i];
+    if (v === "--") break;
+    if (v.startsWith("--")) {
+      long.push(v);
+      if (valued.includes(v)) i += 1;
+    } else if (v.startsWith("-")) {
+      for (let idx = 1; idx < v.length; idx += 1) {
+        short += v[idx];
+        if (cluster.includes(v[idx])) {
+          if (idx === v.length - 1) i += 1;
+          break;
+        }
+      }
+    }
+  }
+  return { long, short };
+}
+
+/** `git apply` options that only look at the patch; `--apply` beside one writes after all. */
+const APPLY_READS: readonly string[] = ["--check", "--stat", "--numstat", "--summary"];
+const APPLY_VALUED: readonly string[] = ["--exclude", "--include", "--directory", "--whitespace", "--build-fake-ancestor"];
+/** `git commit` options that make it a dry run. */
+const COMMIT_READS: readonly string[] = ["--dry-run", "--short", "--porcelain", "--long"];
+const STASH_READS: readonly string[] = ["list", "show", "create"];
+
 /** `shared_checkout._TREE_WRITES`: the verb's test over its words, or null when the verb writes no tree. */
 function treeWrites(verb: string, args: readonly string[]): boolean | null {
   switch (verb) {
@@ -239,6 +278,57 @@ function treeWrites(verb: string, args: readonly string[]): boolean | null {
     default:
       return null;
   }
+}
+
+/** Whether a call of one of `shared_checkout.write_verbs` writes tracked files, the index or HEAD: every form does but the
+ * ones that only look, named here. */
+function anyWrite(verb: string, args: readonly string[]): boolean {
+  switch (verb) {
+    case "stash":
+      return !STASH_READS.includes(args[0] ?? "");
+    case "rm":
+    case "mv": {
+      const said = options(args, ["--pathspec-from-file"], "");
+      return !said.short.includes("n") && !said.long.some((w) => longPrefix(w, "--dry-run", 3));
+    }
+    case "apply": {
+      const said = options(args, APPLY_VALUED, "pC").long;
+      return said.includes("--apply") || !said.some((w) => APPLY_READS.includes(w));
+    }
+    case "commit":
+      return !options(args, COMMIT_VALUED_LONG, "mFCct").long.some((w) => COMMIT_READS.includes(w));
+    case "reset":
+      return true;
+    default:
+      return treeWrites(verb, args) ?? true;
+  }
+}
+
+function followedWrite(host: Host, call: ReturnType<typeof gitCall>, args: readonly string[],
+                       sharedTop: (at: string) => string | null, verbs: readonly string[]): Verdict | null {
+  if (!verbs.includes(call.verb) || call.places.length === 0 || !anyWrite(call.verb, args)) return null;
+  const lost = call.places.includes(null);
+  const found = [...call.places, lost ? call.start : null].filter((p): p is string => p !== null);
+  const followed = host.fact("shared.followed");
+  for (const place of found) {
+    const top = sharedTop(place);
+    if (top === null || top !== followed) continue;
+    const fast = call.verb === "merge" || call.verb === "pull";
+    if (fast && cleanFf(host, top, call.verb, call.rest)) continue;
+    if (homeDoor(host, place, call.verb, call.rest)) continue;
+    if (call.verb === "commit" && host.fact("shared.opted_in", { top, projects: settingWords(host) })) continue;
+    const why = call.places.includes(place) ? (call.at === place ? "" : ", where a `cd` before it that names a folder not there leaves the shell")
+      : ", as far as can be told: the folder it names cannot be read, and the call starts there";
+    return {
+      kind: "refuse",
+      reason:
+        "`git " + call.verb + "` would run in " + top + ", the shared checkout other seats read and land through" + why +
+        ". Do it in your own clone or `fab work` lane: `fab work claim NAME`, then `git -C <the folder it prints> " + call.verb + " …`." +
+        (DISCARDS.includes(call.verb) ? RESTORE_HINT(top) : fast ? FF_HINT(top)
+          : RESTORE_DOORS.includes(call.verb) ? DOOR_HINT(top) : "") + EXIT_HINT(call.verb),
+    };
+  }
+  return null;
 }
 
 /** This call is exactly `git <verb> --quit`, the way out of an open merge, pick, revert or patch run. */
@@ -467,7 +557,10 @@ export function judge(facts: Facts, host: Host): Verdict {
   const room = handRoom(facts, host, sharedTop);
   if (room !== null && room.kind === "refuse") return room;
   let unsure = false;
-  const calls = host.fact("git.calls", { verbs: ["stash", "checkout", "restore", "switch", "reset", "merge", "pull", "rebase", "cherry-pick", "revert", "am", "clean", "config", "update-ref", "add", "commit", "fetch"] });
+  const named = host.fact("setting", "shared_checkout.write_verbs");
+  const verbs = Array.isArray(named) ? named.filter((v): v is string => typeof v === "string") : [];
+  const judged = ["stash", "checkout", "restore", "switch", "reset", "merge", "pull", "rebase", "cherry-pick", "revert", "am", "clean", "config", "update-ref", "add", "commit", "fetch"];
+  const calls = host.fact("git.calls", { verbs: [...judged, ...verbs.filter((v) => !judged.includes(v))] });
   if (!Array.isArray(calls)) throw new TypeError("git.calls is not a list of git commands");
   for (const entry of calls) {
     const call = gitCall(entry);
@@ -494,6 +587,8 @@ export function judge(facts: Facts, host: Host): Verdict {
       }
     }
     if (quitsOnly(call.verb, call.rest)) continue;
+    const stop = followedWrite(host, call, args, sharedTop, verbs);
+    if (stop !== null) return stop;
     const writes = treeWrites(call.verb, args);
     if (writes === true) {
       if (call.at === null) {

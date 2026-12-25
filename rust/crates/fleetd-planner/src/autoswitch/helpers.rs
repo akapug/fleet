@@ -10,12 +10,12 @@
 
 use super::{cached_walled_notifs, error_text, own_note, real, rule, Pass, NOT_BOUND};
 use crate::settings::Settings;
-use fleetd_infra::fs::{open_no_follow, replace_atomic, LockGuard, ReplaceOptions};
+use fleetd_infra::fs::{replace_atomic, LockGuard, ReplaceOptions};
 use fleetd_infra::time::UtcTimestamp;
+use fleetd_infra::transcript;
 use fleetd_seats::helperdoor;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufRead, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -53,7 +53,7 @@ pub(super) fn ended(s: &Settings, now: f64, paths: &[PathBuf], skip: &dyn Fn(&st
         }
     }
     let mut out: Vec<Dead> = latest.into_values().filter(|(walled, d)| *walled && !skip(&d.id, d.at)).map(|(_, d)| d).collect();
-    let dirs: BTreeSet<PathBuf> = paths.iter().map(|p| p.with_extension("").join("subagents")).filter(|d| d.is_dir()).collect();
+    let dirs: BTreeSet<PathBuf> = paths.iter().map(|p| transcript::plain_name(p).with_extension("").join("subagents")).filter(|d| d.is_dir()).collect();
     out.retain(|d| !dirs.iter().any(|dir| runs_again(dir, d, number("autoswitch.refusal_tail_bytes") as u64)));
     if let Some(first) = out.iter().map(|d| d.at).reduce(f64::min) {
         let anew: Vec<(String, f64)> = dirs.iter().flat_map(|dir| started_since(dir, first)).collect();
@@ -82,8 +82,7 @@ fn runs_again_cache() -> &'static std::sync::Mutex<BTreeMap<(PathBuf, u64), Runs
 /// Whether the helper's own transcript went on after it ended: its newest message is later and is no API error.
 fn runs_again(dir: &Path, dead: &Dead, max: u64) -> bool {
     if dead.id.contains(['/', '\\', '\0']) { return false; }
-    let path = dir.join(format!("agent-{}.jsonl", dead.id));
-    let Ok(meta) = std::fs::symlink_metadata(&path) else { return false };
+    let Some((path, meta)) = transcript::in_folder(dir, &format!("agent-{}", dead.id)) else { return false };
     if !meta.file_type().is_file() || !written_since(&meta, dead.at) { return false; }
     let (file_stamp, settled) = fleetd_infra::filecache::meta_stamp(&meta);
     let key = (path.clone(), max);
@@ -113,6 +112,60 @@ fn runs_again(dir: &Path, dead: &Dead, max: u64) -> bool {
     last.is_some_and(|(is_err, at)| !is_err && at.is_some_and(|t| t > dead.at))
 }
 
+const FIRST_LINE_INITIAL_BYTES: u64 = 8 * 1024;
+const FIRST_STAMP_CACHE_MAX: usize = 512;
+type FirstStampEntry = (fleetd_infra::filecache::FileStamp, Option<f64>);
+
+fn first_stamp_cache() -> &'static std::sync::Mutex<BTreeMap<PathBuf, FirstStampEntry>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<BTreeMap<PathBuf, FirstStampEntry>>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            let r = fleetd_infra::heap::Reading::new(
+                "planner.autoswitch.first_stamp",
+                "autoswitch/helpers.rs:FIRST_STAMP_CACHE",
+                "stat-keyed helper transcript first-line timestamp cache",
+            )
+            .bound(FIRST_STAMP_CACHE_MAX);
+            Some(vec![r.read(first_stamp_cache(), |r, c| {
+                let bytes: usize = c.keys().map(|p| p.as_os_str().len() + 96).sum();
+                r.entries(c.len()).bytes(bytes as u64)
+            })])
+        });
+        std::sync::Mutex::new(BTreeMap::new())
+    })
+}
+
+fn first_line_stamp(tpath: &Path, tmeta: &std::fs::Metadata) -> Option<f64> {
+    if !tmeta.file_type().is_file() {
+        return None;
+    }
+    let (file_stamp, settled) = fleetd_infra::filecache::meta_stamp(tmeta);
+    if settled {
+        if let Ok(held) = first_stamp_cache().lock() {
+            if let Some((cached_stamp, at)) = held.get(tpath) {
+                if *cached_stamp == file_stamp {
+                    return *at;
+                }
+            }
+        }
+    }
+    let mut bytes = transcript::head(tpath, FIRST_LINE_INITIAL_BYTES).ok()?;
+    if bytes.len() as u64 >= FIRST_LINE_INITIAL_BYTES && !bytes.contains(&b'\n') {
+        bytes = transcript::head(tpath, FILING_MAX_BYTES).ok()?;
+    }
+    let row = bytes.split(|&b| b == b'\n').next().unwrap_or(&bytes);
+    let at = serde_json::from_slice::<Value>(row).ok().as_ref().and_then(stamp);
+    if settled && fleetd_infra::filecache::settled_file(tpath).is_some_and(|(after, ok)| ok && after == file_stamp) {
+        if let Ok(mut held) = first_stamp_cache().lock() {
+            if held.len() >= FIRST_STAMP_CACHE_MAX && !held.contains_key(tpath) {
+                held.clear();
+            }
+            held.insert(tpath.to_path_buf(), (file_stamp, at));
+        }
+    }
+    at
+}
+
 /// The helpers in `dir` whose first row is later than `since`: (description, when). Only filings written since then are opened.
 fn started_since(dir: &Path, since: f64) -> Vec<(String, f64)> {
     let mut out = Vec::new();
@@ -122,10 +175,8 @@ fn started_since(dir: &Path, since: f64) -> Vec<(String, f64)> {
         if !entry.metadata().is_ok_and(|m| m.is_file() && written_since(&m, since)) { continue; }
         let Ok(bytes) = fleetd_infra::filecache::read_bounded(&entry.path(), FILING_MAX_BYTES) else { continue }; // fail-open-allow: an unread filing proves no replacement, so the dead helper stays named
         let Some(description) = serde_json::from_slice::<Value>(&bytes).ok().and_then(|v| v["description"].as_str().map(str::to_owned)) else { continue }; // fail-open-allow: as above, no description proves no replacement
-        let Ok(file) = open_no_follow(&dir.join(format!("{stem}.jsonl")), std::fs::OpenOptions::new().read(true), true) else { continue };
-        let mut row = Vec::new();
-        if std::io::BufReader::new(file.take(FILING_MAX_BYTES)).read_until(b'\n', &mut row).is_err() { continue; }
-        if let Some(at) = serde_json::from_slice::<Value>(&row).ok().as_ref().and_then(stamp).filter(|at| *at > since) {
+        let Some((tpath, tmeta)) = transcript::in_folder(dir, stem) else { continue };
+        if let Some(at) = first_line_stamp(&tpath, &tmeta).filter(|at| *at > since) {
             out.push((description, at));
         }
     }
@@ -391,6 +442,58 @@ mod tests {
         }
         let delta = fleetd_infra::proc::thread_read_delta(mark).expect("/proc/thread-self/io rchar");
         assert!(delta < 4096, "warm read_json + runs_again on settled files must hit cache (< 4 KiB), read {delta} B");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// danger: stuck: autoswitch started_since reads 1 MiB per helper transcript to parse line 1 and re-reads uncached every pass (0.24-0.30 MB/s in autoswitch-pass)
+    #[test]
+    fn started_since_reads_progressive_first_line_and_caches_settled_helpers() {
+        let dir = std::env::temp_dir().join(format!(
+            "g5-asw-started-since-{}-{}",
+            std::process::id(),
+            fleetd_infra::time::unix_now_ns().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pad = "p".repeat(4000);
+        let mut body = String::with_capacity(600_000);
+        body.push_str(&json!({"type": "user", "timestamp": "2026-12-24T12:00:00Z", "message": {"content": "brief"}}).to_string());
+        body.push('\n');
+        for _ in 0..140 {
+            body.push_str(&json!({"type": "progress", "pad": pad}).to_string());
+            body.push('\n');
+        }
+        for i in 0..12 {
+            std::fs::write(dir.join(format!("agent-h{i:02}.meta.json")), json!({"description": format!("desc {i}")}).to_string()).unwrap();
+            std::fs::write(dir.join(format!("agent-h{i:02}.jsonl")), &body).unwrap();
+        }
+        let since = fleetd_infra::time::UtcTimestamp::parse_iso_utc("2026-12-24T11:00:00Z").unwrap().as_unix_f64();
+        let _clock = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(10));
+
+        // Cold pass: progressive 8 KiB head read must avoid reading 12 x 580 KiB (~7 MiB).
+        let mark_cold = fleetd_infra::proc::thread_read_mark();
+        let found = started_since(&dir, since);
+        let cold_delta = fleetd_infra::proc::thread_read_delta(mark_cold).expect("/proc/thread-self/io rchar");
+        assert_eq!(found.len(), 12);
+        assert!(cold_delta < 512 * 1024, "cold started_since over 12 x 580 KiB helpers must read only first line (< 512 KiB, got {cold_delta} B)");
+
+        // Warm repeat passes over settled helpers must hit cache (< 16 KiB across 5 calls).
+        let mark_warm = fleetd_infra::proc::thread_read_mark();
+        for _ in 0..5 {
+            assert_eq!(started_since(&dir, since).len(), 12);
+        }
+        let warm_delta = fleetd_infra::proc::thread_read_delta(mark_warm).expect("/proc/thread-self/io rchar");
+        assert!(warm_delta < 16 * 1024, "5 warm started_since calls over 12 settled helpers must hit cache (< 16 KiB, got {warm_delta} B)");
+
+        // Long first line (> 8 KiB) must still expand and parse cleanly.
+        let long_first = format!(
+            "{}\n",
+            json!({"type": "user", "timestamp": "2026-12-24T12:05:00Z", "message": {"content": "L".repeat(12_000)}})
+        );
+        std::fs::write(dir.join("agent-long01.meta.json"), json!({"description": "long brief"}).to_string()).unwrap();
+        std::fs::write(dir.join("agent-long01.jsonl"), long_first).unwrap();
+        let after = started_since(&dir, since);
+        assert!(after.iter().any(|(d, _)| d == "long brief"), "long first line (> 8 KiB) must expand and parse: {after:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

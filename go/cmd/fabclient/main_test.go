@@ -469,6 +469,39 @@ func TestJobGetPastRoot8ViaIndexAndProject(t *testing.T) {
 	}
 }
 
+// Task 14790: `fab job show JOB` answers what `fab job get JOB` says, `fab job state JOB` the one word.
+func TestJobShowAndState(t *testing.T) {
+	t.Setenv("FAB_HOME", t.TempDir())
+	rootDir := filepath.Join(t.TempDir(), "client-root")
+	startFakeServer(t, rootDir, "demo", "repo", func(_ net.Conn, req map[string]any) (map[string]any, bool) {
+		if req["op"] == "job.get" {
+			return map[string]any{"ok": true, "job": map[string]any{"job_id": "job_14790", "state": "SUCCEEDED"}}, true
+		}
+		return map[string]any{"ok": false, "error": "UNKNOWN_OPERATION"}, true
+	})
+	code, stdout, _ := captureRun([]string{"job", "show", "--client-root", rootDir, "job_14790"})
+	if code != 0 || !strings.Contains(stdout, `"job_id":"job_14790"`) {
+		t.Fatalf("job show exit=%d stdout=%q", code, stdout)
+	}
+	code, stdout, _ = captureRun([]string{"job", "state", "--client-root", rootDir, "job_14790"})
+	if code != 0 || strings.TrimSpace(stdout) != "SUCCEEDED" {
+		t.Fatalf("job state exit=%d stdout=%q", code, stdout)
+	}
+	code, _, stderr := captureRun([]string{"job", "state", "--client-root", rootDir})
+	if code == 0 || !strings.Contains(stderr, "name a job") {
+		t.Fatalf("job state with no job: code=%d stderr=%q", code, stderr)
+	}
+	code, stdout, stderr = captureRun([]string{"job", "get", "--client-root", rootDir, "job_14790", "--json"})
+	if code != 0 || !strings.Contains(stdout, `"job_id":"job_14790"`) {
+		t.Fatalf("job get --json exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	// A flag this verb does not take is still refused: the no-op is --json alone.
+	code, _, stderr = captureRun([]string{"job", "get", "--client-root", rootDir, "job_14790", "--bogus"})
+	if code == 0 || !strings.Contains(stderr, "unknown flag") {
+		t.Fatalf("job get --bogus: code=%d stderr=%q", code, stderr)
+	}
+}
+
 func TestFabTestInputFollowOutsideAndTreeFlags(t *testing.T) {
 	t.Setenv("FAB_HOME", t.TempDir())
 	repoDir, tree := initGitBranchRepo(t, "feat/input-tree-parity")

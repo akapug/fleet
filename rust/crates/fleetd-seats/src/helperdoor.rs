@@ -20,10 +20,12 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use fleetd_infra::filecache::FileStamp;
 use fleetd_infra::transcript::{in_folder, open_own};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use crate::atrest::HelperVerdict;
 
 pub const WAIT_S: &str = "seats.restart_helpers_wait_s";
@@ -36,19 +38,34 @@ pub const WALL_SWITCH: &str = "fleet-autoswitch";
 pub const FILE: &str = fleetd_infra::seat_name::HELPERS_FILE;
 /// What one look reads of a helper's transcript end: its last acts. A record is one line of any length (a tool's result), so
 /// an end that holds no whole one is read further back, to [`TAIL_MAX`]; past that the transcript did not read.
+const TAIL_INITIAL_BYTES: u64 = 32 * 1024;
 const TAIL_BYTES: u64 = 256 * 1024;
 const TAIL_MAX: u64 = 64 * 1024 * 1024;
+/// What a look for the calls still running reads: a script of code mode stays open while the helper goes on, so the record
+/// that started it is far behind the end.
+const CALLS_BYTES: u64 = 8 * 1024 * 1024;
+/// The code-mode tools: one answers `(dispatched #N)` at once and its script runs on until a `repl-eval` event says N ended.
+const SCRIPT_TOOLS: [&str; 2] = ["REPL", "Eval"];
 /// What one look reads of its start: the brief is its first message.
+const HEAD_INITIAL_BYTES: u64 = 16 * 1024;
 const HEAD_BYTES: u64 = 256 * 1024;
 const BRIEF_MAX: usize = 60_000;
+const DIGEST_CACHE_CAP: usize = 1024;
+const DIGEST_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
 /// The tools a helper is started with (fleetd-hooks holds::DELEGATION_TOOLS, and Devin's).
-const SPAWNS: [&str; 4] = ["Agent", "Task", "Workflow", crate::seathooks::DEVIN_SPAWN];
+pub const SPAWNS: [&str; 4] = ["Agent", "Task", "Workflow", crate::seathooks::DEVIN_SPAWN];
 
 /// The door's three bounds, in seconds.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Knobs { pub wait_s: f64, pub cut_s: f64, pub back_s: f64 }
 
 impl Knobs {
+    /// An explicit force waits for a readable count, but gives no extra time to
+    /// a helper first identified when a torn file becomes readable again.
+    pub(crate) fn for_exit(self, force: bool) -> Self {
+        if force { Self { wait_s: 0.0, cut_s: 0.0, ..self } } else { self }
+    }
+
     pub fn read(settings: &dyn crate::host::Settings) -> Knobs { Knobs::of(&|key| settings.number(key).ok()) }
 
     pub fn of(setting: &dyn Fn(&str) -> Option<f64>) -> Knobs {
@@ -104,9 +121,11 @@ pub struct Helper {
     pub brief: String,
     pub folder: Option<String>,
     pub lane: Option<String>,
-    /// Its last tool call, and whether that call had no answer yet.
+    /// Its last tool call.
     pub last_act: Option<String>,
-    pub inside: bool,
+    /// The calls that still run, newest last ([`running_calls`]).
+    #[serde(default)]
+    pub calls: Vec<String>,
     /// The last fab job its last acts name. It runs on its node whatever happens to the helper; the door never cancels it.
     pub job: Option<String>,
     /// Its last words.
@@ -250,32 +269,287 @@ fn said(record: &Value) -> String {
     blocks(record).into_iter().filter_map(|b| b.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join("\n")
 }
 
-/// The whole records of one end of `path`: its first `HEAD_BYTES`, or its last `tail` bytes, and whether that was all of
-/// it. A torn line is skipped.
-fn records(path: &Path, tail: Option<u64>) -> io::Result<(Vec<Value>, bool)> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = open_own(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file")); }
-    let most = tail.unwrap_or(HEAD_BYTES);
-    file.seek(SeekFrom::Start(tail.map_or(0, |t| meta.len().saturating_sub(t))))?;
-    let mut bytes = Vec::new();
-    file.take(most).read_to_end(&mut bytes)?;
-    Ok((bytes.split(|b| *b == b'\n').filter_map(|line| serde_json::from_slice(line).ok()).collect(), meta.len() <= most))
+/// The whole records of one end of `path`: its first `max` bytes, or its last `tail` bytes, and whether that was all of
+/// it. A torn line is skipped. Uses `transcript::head`/`tail` so packed `.jsonl.zst` files stream in memory without
+/// unpacking temp files to disk.
+fn records(path: &Path, tail: Option<u64>, head_max: u64) -> io::Result<(Vec<Value>, bool)> {
+    let (bytes, whole) = match tail {
+        Some(size) => {
+            let (bytes, cut) = fleetd_infra::transcript::tail(path, size)?;
+            (bytes, !cut)
+        }
+        None => {
+            let bytes = fleetd_infra::transcript::head(path, head_max)?;
+            let whole = (bytes.len() as u64) < head_max;
+            (bytes, whole)
+        }
+    };
+    Ok((bytes.split(|b| *b == b'\n').filter_map(|line| serde_json::from_slice(line).ok()).collect(), whole))
 }
 
-/// The first records of `path`: its brief is among them.
-fn first_records(path: &Path) -> io::Result<Vec<Value>> { records(path, None).map(|(found, _)| found) }
-
 /// The last records of `path`, a whole dated one among them unless it holds none at all.
-fn last_records(path: &Path) -> io::Result<Vec<Value>> {
-    let mut size = TAIL_BYTES;
+fn last_records_from(path: &Path, initial: u64, require_spoke: bool) -> io::Result<Vec<Value>> {
+    let mut size = initial;
     loop {
-        let (found, whole) = records(path, Some(size))?;
-        if whole || found.iter().any(|r| epoch(r).is_some()) { return Ok(found); }
-        if size >= TAIL_MAX { return Err(io::Error::new(io::ErrorKind::InvalidData, format!("its last {TAIL_MAX} bytes hold no whole record"))); }
-        size *= 4;
+        let (found, whole) = records(path, Some(size), HEAD_BYTES)?;
+        let dated = found.iter().any(|r| epoch(r).is_some());
+        let spoke_ok = !require_spoke || size >= TAIL_BYTES || found.iter().any(is_spoke);
+        if whole || (dated && spoke_ok) {
+            return Ok(found);
+        }
+        if size >= TAIL_MAX {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("its last {TAIL_MAX} bytes hold no whole record")));
+        }
+        size = if size < TAIL_BYTES { TAIL_BYTES } else { (size * 4).min(TAIL_MAX) };
     }
+}
+
+fn is_spoke(r: &Value) -> bool {
+    matches!(r.get("type").and_then(Value::as_str), Some("user" | "assistant"))
+}
+
+#[derive(Clone, Debug)]
+struct HeadDigest {
+    spoke: bool,
+    first_epoch: Option<f64>,
+    brief: String,
+}
+
+#[derive(Clone, Debug)]
+struct HelperTailDigest {
+    calls: Vec<String>,
+    last_act: Option<String>,
+    cwd: Option<String>,
+    call_paths: Vec<String>,
+    job: Option<String>,
+    note: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct TailDigest {
+    spoke: bool,
+    latest_epoch: Option<f64>,
+    last_spoke_interrupted: Option<bool>,
+    helper: Option<HelperTailDigest>,
+}
+
+type TranscriptStampKey = (Option<FileStamp>, Option<FileStamp>);
+
+struct DigestEntry {
+    stamp: TranscriptStampKey,
+    head: Option<HeadDigest>,
+    tail: Option<TailDigest>,
+    bytes: usize,
+    tick: u64,
+}
+
+#[derive(Default)]
+struct DigestCache {
+    tick: u64,
+    total_bytes: usize,
+    entries: HashMap<PathBuf, DigestEntry>,
+}
+
+impl DigestCache {
+    fn entry_bytes(path: &Path, head: &Option<HeadDigest>, tail: &Option<TailDigest>) -> usize {
+        let head_b = head.as_ref().map_or(0, |h| h.brief.len() + 32);
+        let tail_b = tail.as_ref().map_or(0, |t| {
+            48 + t.helper.as_ref().map_or(0, |ht| {
+                ht.calls.iter().map(|c| c.len() + 24).sum::<usize>()
+                    + ht.last_act.as_ref().map_or(0, String::len)
+                    + ht.cwd.as_ref().map_or(0, String::len)
+                    + ht.job.as_ref().map_or(0, String::len)
+                    + ht.note.as_ref().map_or(0, String::len)
+                    + ht.call_paths.iter().map(|p| p.len() + 24).sum::<usize>()
+                    + 96
+            })
+        });
+        path.as_os_str().len() + head_b + tail_b + 128
+    }
+
+    fn get_head(&mut self, path: &Path, stamp: TranscriptStampKey) -> Option<HeadDigest> {
+        let tick = self.tick.wrapping_add(1);
+        let entry = self.entries.get_mut(path)?;
+        if entry.stamp != stamp {
+            return None;
+        }
+        self.tick = tick;
+        entry.tick = tick;
+        entry.head.clone()
+    }
+
+    fn get_tail(&mut self, path: &Path, stamp: TranscriptStampKey) -> Option<TailDigest> {
+        let tick = self.tick.wrapping_add(1);
+        let entry = self.entries.get_mut(path)?;
+        if entry.stamp != stamp {
+            return None;
+        }
+        self.tick = tick;
+        entry.tick = tick;
+        entry.tail.clone()
+    }
+
+    fn upsert(&mut self, path: PathBuf, stamp: TranscriptStampKey, head: Option<HeadDigest>, tail: Option<TailDigest>) {
+        let (merged_head, merged_tail) = match self.entries.remove(&path) {
+            Some(old) => {
+                self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+                if old.stamp == stamp {
+                    (head.or(old.head), tail.or(old.tail))
+                } else {
+                    (head, tail)
+                }
+            }
+            None => (head, tail),
+        };
+        let bytes = Self::entry_bytes(&path, &merged_head, &merged_tail);
+        if bytes > DIGEST_CACHE_MAX_BYTES {
+            return;
+        }
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.entries.insert(path, DigestEntry { stamp, head: merged_head, tail: merged_tail, bytes, tick });
+        while self.entries.len() > DIGEST_CACHE_CAP || self.total_bytes > DIGEST_CACHE_MAX_BYTES {
+            let Some(oldest) = self.entries.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| k.clone()) else {
+                break;
+            };
+            if let Some(dropped) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(dropped.bytes);
+            }
+        }
+    }
+}
+
+fn digest_cache() -> &'static Mutex<DigestCache> {
+    static CACHE: OnceLock<Mutex<DigestCache>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            let r = fleetd_infra::heap::Reading::new(
+                "seats.helperdoor.digest",
+                "helperdoor.rs:DIGEST_CACHE",
+                "stat-keyed helper transcript head+tail digests",
+            )
+            .bound(DIGEST_CACHE_CAP)
+            .bound_bytes(DIGEST_CACHE_MAX_BYTES as u64);
+            Some(vec![r.read(digest_cache(), |r, c| r.entries(c.entries.len()).bytes(c.total_bytes as u64))])
+        });
+        Mutex::new(DigestCache::default())
+    })
+}
+
+fn transcript_stamps(path: &Path) -> Option<(PathBuf, TranscriptStampKey, bool)> {
+    let plain = fleetd_infra::transcript::plain_name(path);
+    let mut packed_os = plain.as_os_str().to_os_string();
+    packed_os.push(".zst");
+    let packed = PathBuf::from(packed_os);
+    let stat_one = |p: &Path| -> Result<Option<FileStamp>, ()> {
+        match std::fs::symlink_metadata(p) {
+            Ok(m) if m.file_type().is_file() => Ok(Some(FileStamp::from_meta(&m))),
+            Ok(_) => Err(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(()),
+        }
+    };
+    let plain_st = stat_one(&plain).ok()?;
+    let packed_st = stat_one(&packed).ok()?;
+    if plain_st.is_none() && packed_st.is_none() {
+        return None;
+    }
+    let settled = plain_st.is_none_or(|s| s.settled()) && packed_st.is_none_or(|s| s.settled());
+    Some((plain, (plain_st, packed_st), settled))
+}
+
+fn head_digest(path: &Path) -> io::Result<HeadDigest> {
+    let stamps = transcript_stamps(path);
+    if let Some((plain, key, true)) = &stamps {
+        if let Some(hit) = digest_cache().lock().unwrap_or_else(|e| e.into_inner()).get_head(plain, *key) {
+            return Ok(hit);
+        }
+    }
+    let (mut found, whole) = records(path, None, HEAD_INITIAL_BYTES)?;
+    let has_user = found.iter().any(|r| r.get("type").and_then(Value::as_str) == Some("user"));
+    let has_epoch = found.iter().any(|r| epoch(r).is_some());
+    if (!has_user || !has_epoch) && !whole {
+        found = records(path, None, HEAD_BYTES)?.0;
+    }
+    let spoke = found.iter().any(is_spoke);
+    let first_epoch = found.iter().find_map(epoch);
+    let brief: String = found
+        .iter()
+        .find(|r| r.get("type").and_then(Value::as_str) == Some("user"))
+        .map(said)
+        .unwrap_or_default()
+        .chars()
+        .take(BRIEF_MAX)
+        .collect();
+    let digest = HeadDigest { spoke, first_epoch, brief };
+    if let Some((plain, key, true)) = stamps {
+        if transcript_stamps(path).is_some_and(|(_, after, ok)| ok && after == key) {
+            digest_cache().lock().unwrap_or_else(|e| e.into_inner()).upsert(plain, key, Some(digest.clone()), None);
+        }
+    }
+    Ok(digest)
+}
+
+fn summarize_helper_tail(last: &[Value]) -> HelperTailDigest {
+    // An `api-request-blob` record holds a copy of messages already recorded.
+    let own_records: Vec<&Value> = last.iter().filter(|r| r.get("type").and_then(Value::as_str) != Some("api-request-blob")).collect();
+    let calls: Vec<&Value> = own_records.iter().flat_map(|r| blocks(r)).filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_use")).collect();
+    let open_calls = running_calls(&own_records);
+    let cwd = last.iter().rev().find_map(|r| r.get("cwd").and_then(Value::as_str)).map(str::to_owned);
+    let mut seen = BTreeSet::new();
+    let mut call_paths = Vec::new();
+    'outer: for c in calls.iter().rev() {
+        let given = c.get("input").map(Value::to_string).unwrap_or_default();
+        for p in paths_in(&given) {
+            if seen.insert(p.to_owned()) {
+                call_paths.push(p.to_owned());
+                if call_paths.len() >= 40 {
+                    break 'outer;
+                }
+            }
+        }
+    }
+    let note = last
+        .iter()
+        .rev()
+        .filter(|r| r.get("type").and_then(Value::as_str) == Some("assistant"))
+        .map(said)
+        .find(|t| !t.trim().is_empty())
+        .map(|t| crate::pytext::clip(t.trim(), 400));
+    let job = calls.iter().rev().take(20).find_map(|c| job_in(&c.get("input").map(Value::to_string).unwrap_or_default()));
+    let last_act = calls.last().map(|c| act(c));
+    HelperTailDigest { calls: open_calls, last_act, cwd, call_paths, job, note }
+}
+
+fn tail_digest(path: &Path, need_helper: bool) -> io::Result<TailDigest> {
+    let stamps = transcript_stamps(path);
+    if let Some((plain, key, true)) = &stamps {
+        if let Some(hit) = digest_cache().lock().unwrap_or_else(|e| e.into_inner()).get_tail(plain, *key) {
+            if !need_helper || hit.helper.is_some() {
+                return Ok(hit);
+            }
+        }
+    }
+    let found = match last_records_from(path, if need_helper { CALLS_BYTES } else { TAIL_INITIAL_BYTES }, !need_helper) {
+        Err(why) if why.kind() == io::ErrorKind::NotFound => Vec::new(),
+        other => other?,
+    };
+    let spoke = found.iter().any(is_spoke);
+    let latest_epoch = found.iter().filter_map(epoch).reduce(f64::max);
+    let last_spoke_interrupted = found
+        .iter()
+        .rev()
+        .find(|r| is_spoke(r))
+        .map(|r| r.get("type").and_then(Value::as_str) == Some("user") && said(r).trim_start().starts_with(INTERRUPTED));
+    let helper = need_helper.then(|| summarize_helper_tail(&found));
+    let digest = TailDigest { spoke, latest_epoch, last_spoke_interrupted, helper };
+    if let Some((plain, key, true)) = stamps {
+        if transcript_stamps(path).is_some_and(|(_, after, ok)| ok && after == key) {
+            digest_cache().lock().unwrap_or_else(|e| e.into_inner()).upsert(plain, key, None, Some(digest.clone()));
+        }
+    }
+    Ok(digest)
 }
 
 /// The helpers' meta files under `dir`, None for one that does not read. A folder that is not there holds none; one that
@@ -293,7 +567,7 @@ fn metas(dir: &Path, unread: &mut Vec<String>) -> Vec<(String, Option<Value>)> {
         let entry = match entry { Ok(entry) => entry, Err(why) => { unread.push(format!("{} ({why})", dir.display())); continue } };
         let name = entry.file_name();
         let Some(id) = name.to_str().and_then(|n| n.strip_prefix("agent-")?.strip_suffix(".meta.json")) else { continue };
-        match fleetd_infra::fs::read_regular(&entry.path()) {
+        match fleetd_infra::filecache::read_bounded(&entry.path(), 1 << 20) {
             Err(why) if why.kind() == io::ErrorKind::NotFound => {}
             read => found.push((id.to_owned(), read.ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()))),
         }
@@ -309,9 +583,9 @@ fn worktree(path: &str) -> Option<(String, Option<String>)> {
     let root = Path::new(path).ancestors().take(24).find(|p| p.join(".git").exists())?;
     let git = root.join(".git");
     let dir = if git.is_dir() { git } else {
-        PathBuf::from(String::from_utf8_lossy(&fleetd_infra::fs::read_regular(&git).ok()?).trim().strip_prefix("gitdir:")?.trim())
+        PathBuf::from(String::from_utf8_lossy(&fleetd_infra::filecache::read_bounded(&git, 64 * 1024).ok()?).trim().strip_prefix("gitdir:")?.trim())
     };
-    let head = fleetd_infra::fs::read_regular(&dir.join("HEAD")).ok().map(|b| String::from_utf8_lossy(&b).into_owned());
+    let head = fleetd_infra::filecache::read_bounded(&dir.join("HEAD"), 64 * 1024).ok().map(|b| String::from_utf8_lossy(&b).into_owned());
     Some((root.to_string_lossy().into_owned(), head.and_then(|h| h.trim().strip_prefix("ref: refs/heads/").map(str::to_owned))))
 }
 
@@ -337,37 +611,92 @@ fn act(call: &Value) -> String {
     format!("{name}: {}", crate::pytext::clip(&what.split_whitespace().collect::<Vec<_>>().join(" "), 200))
 }
 
+/// The words of a tool's result.
+fn answer(block: &Value) -> String {
+    match block.get("content") {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(parts)) => parts.iter().filter_map(|p| p.get("text").and_then(Value::as_str)).collect(),
+        _ => String::new(),
+    }
+}
+
+/// The numbers of the scripts `text` says have ended, by any status (a lost one is told so too). A script's own output
+/// cannot open such a tag: the harness escapes its `<`.
+fn ended_scripts(text: &str) -> impl Iterator<Item = &str> {
+    text.split("<event ").skip(1).filter_map(|e| e.split_once('>')).filter(|(head, _)| head.contains("kind=\"repl-eval\""))
+        .filter_map(|(head, _)| head.split_once(" eval=\"")?.1.split('"').next())
+}
+
+/// THE CALLS STILL RUNNING at the end of `records`, oldest first: a call with no answer, and a code-mode script
+/// that was dispatched and whose end no event told yet. `Poll` only waits, so it is never named. An event counts
+/// from a `Poll` or script tool's result and from the harness's `poll_events` record, never from other text.
+fn running_calls(records: &[&Value]) -> Vec<String> {
+    let mut names: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    // (the call's id, its script's number once dispatched, what it does)
+    let mut open: Vec<(&str, Option<String>, String)> = Vec::new();
+    for record in records {
+        let envelopes = record.pointer("/attachment/envelopes").and_then(Value::as_array);
+        for text in envelopes.into_iter().flatten().filter_map(Value::as_str) {
+            for n in ended_scripts(text) { open.retain(|c| c.1.as_deref() != Some(n)); }
+        }
+        for block in blocks(record) {
+            let word = |key: &str| block.get(key).and_then(Value::as_str);
+            match (word("type"), word("id"), word("tool_use_id")) {
+                (Some("tool_use"), Some(id), _) if !names.contains_key(id) => {
+                    let name = word("name").unwrap_or_default();
+                    names.insert(id, name);
+                    if name != "Poll" { open.push((id, None, act(block))); }
+                }
+                (Some("tool_result"), _, Some(id)) if seen.insert(id) => {
+                    let name = names.get(id).copied().unwrap_or_default();
+                    let (script, text) = (SCRIPT_TOOLS.contains(&name), answer(block));
+                    let number = text.strip_prefix("(dispatched #").filter(|_| script).and_then(|s| s.split_once(')')).map(|(n, _)| n.to_owned());
+                    match number {
+                        Some(number) => for c in open.iter_mut().filter(|c| c.0 == id) { c.1 = Some(number.clone()); },
+                        None => open.retain(|c| c.0 != id),
+                    }
+                    if script || name == "Poll" {
+                        for n in ended_scripts(&text) { open.retain(|c| c.1.as_deref() != Some(n)); }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    open.into_iter().map(|c| c.2).collect()
+}
+
 fn helper(parts: &[PathBuf], id: &str, meta: &Value) -> Helper {
     let word = |key: &str| meta.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
-    let brief = parts.first().and_then(|p| first_records(p).ok()).unwrap_or_default().iter().find(|r| r.get("type").and_then(Value::as_str) == Some("user")).map(said).unwrap_or_default();
-    let last: Vec<Value> = parts.iter().filter_map(|p| last_records(p).ok()).flatten().collect();
-    let answered: BTreeSet<&str> = last.iter().flat_map(blocks).filter_map(|b| b.get("tool_use_id").and_then(Value::as_str)).collect();
-    let calls: Vec<&Value> = last.iter().flat_map(blocks).filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_use")).collect();
-    let inside = calls.last().is_some_and(|c| c.get("id").and_then(Value::as_str).is_some_and(|i| !answered.contains(i)));
-    let cwd = last.iter().rev().find_map(|r| r.get("cwd").and_then(Value::as_str)).map(str::to_owned);
-    let home = cwd.as_deref().and_then(worktree);
+    let brief = parts.first().and_then(|p| head_digest(p).ok()).map(|d| d.brief).unwrap_or_default();
+    let tail = if parts.len() == 1 {
+        tail_digest(&parts[0], true).ok().and_then(|d| d.helper).unwrap_or(HelperTailDigest {
+            calls: Vec::new(), last_act: None, cwd: None, call_paths: Vec::new(), job: None, note: None,
+        })
+    } else {
+        // A part that does not read is named by whoever asked (`unread`), and [`first_turn`] then says so to the helper.
+        let last: Vec<Value> = parts.iter().filter_map(|p| last_records_from(p, CALLS_BYTES, false).ok()).flatten().collect();
+        summarize_helper_tail(&last)
+    };
+    let home = tail.cwd.as_deref().and_then(worktree);
     // Where it works: its own isolated tree, else the last tree its calls name that is not the seat's own.
     let own = word("worktreePath").and_then(|p| worktree(&p)).or_else(|| {
-        let mut seen = BTreeSet::new();
-        calls.iter().rev().find_map(|c| {
-            let given = c.get("input").map(Value::to_string).unwrap_or_default();
-            paths_in(&given).into_iter().filter(|p| seen.insert((*p).to_owned())).take(40).find_map(|p| worktree(p).filter(|w| home.as_ref().is_none_or(|h| h.0 != w.0)))
-        })
+        tail.call_paths.iter().find_map(|p| worktree(p).filter(|w| home.as_ref().is_none_or(|h| h.0 != w.0)))
     }).or(home);
-    let note = last.iter().rev().filter(|r| r.get("type").and_then(Value::as_str) == Some("assistant")).map(said).find(|t| !t.trim().is_empty());
     Helper {
         id: id.to_owned(),
         what: word("description").unwrap_or_else(|| "a helper".to_owned()),
         kind: word("agentType").unwrap_or_else(|| "general-purpose".to_owned()),
         model: word("model").unwrap_or_default(),
         parent: word("parentAgentId"),
-        brief: brief.chars().take(BRIEF_MAX).collect(),
-        folder: own.as_ref().map(|(root, _)| root.clone()).or(cwd),
+        brief,
+        folder: own.as_ref().map(|(root, _)| root.clone()).or(tail.cwd),
         lane: own.and_then(|(_, lane)| lane),
-        last_act: calls.last().map(|c| act(c)),
-        inside,
-        job: calls.iter().rev().take(20).find_map(|c| job_in(&c.get("input").map(Value::to_string).unwrap_or_default())),
-        note: note.map(|t| crate::pytext::clip(t.trim(), 400)),
+        last_act: tail.last_act,
+        calls: tail.calls,
+        job: tail.job,
+        note: tail.note,
         told_at: None,
         runs: Runs::Working,
         fate: Fate::Running,
@@ -412,6 +741,9 @@ pub fn living(dirs: &[PathBuf], since: f64, census: Option<&SubagentCensus>) -> 
         }
         for (id, (path, verdict)) in &verdicts {
             if !seen.insert(id.clone()) { continue; }
+            if matches!(verdict, HelperVerdict::Ended) && !matches!(dir_metas.get(id), Some(None)) {
+                continue;
+            }
             if never_began(&parts(dirs, id)) { continue; }
             let file = dir.join(format!("agent-{id}.meta.json"));
             match verdict {
@@ -421,7 +753,7 @@ pub fn living(dirs: &[PathBuf], since: f64, census: Option<&SubagentCensus>) -> 
                 HelperVerdict::Ended => {
                     // Census proved it ended; a torn meta file for a recent helper is still unread (fail closed).
                     if matches!(dir_metas.get(id), Some(None)) {
-                        let at = tail_of(path).ok().and_then(|all| all.iter().filter_map(epoch).reduce(f64::max));
+                        let at = tail_digest(path, false).ok().and_then(|d| d.latest_epoch);
                         if !at.is_some_and(|at| at < since) {
                             found.unread.push(file.display().to_string());
                         }
@@ -433,8 +765,8 @@ pub fn living(dirs: &[PathBuf], since: f64, census: Option<&SubagentCensus>) -> 
                         if p.is_empty() { vec![path.clone()] } else { p }
                     };
                     let named = |meta: &Value| Helper { runs: *runs, ..helper(&parts_vec, id, meta) };
-                    let written = match parts_vec.iter().map(|p| tail_of(p)).collect::<io::Result<Vec<_>>>() {
-                        Ok(all) => all.iter().flatten().filter_map(epoch).reduce(f64::max),
+                    let written = match parts_vec.iter().map(|p| tail_digest(p, false)).collect::<io::Result<Vec<_>>>() {
+                        Ok(all) => all.iter().filter_map(|d| d.latest_epoch).reduce(f64::max),
                         Err(why) => { found.unread.push(format!("the transcript of {id} ({why})")); continue }
                     };
                     let at = written.or_else(|| modified(&file).or_else(|| modified(path)));
@@ -445,7 +777,7 @@ pub fn living(dirs: &[PathBuf], since: f64, census: Option<&SubagentCensus>) -> 
                         Some(None) => found.unread.push(file.display().to_string()),
                         None => {
                             let side_meta = path.with_extension("meta.json");
-                            let meta_val = match fleetd_infra::fs::read_regular(&side_meta) {
+                            let meta_val = match fleetd_infra::filecache::read_bounded(&side_meta, 1 << 20) {
                                 Err(why) if why.kind() == io::ErrorKind::NotFound => Some(json!({})),
                                 read => read.ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()),
                             };
@@ -466,7 +798,7 @@ pub fn living(dirs: &[PathBuf], since: f64, census: Option<&SubagentCensus>) -> 
             let own_transcript = dir.join(format!("agent-{id}.jsonl"));
             if let Ok(st) = std::fs::symlink_metadata(&own_transcript) {
                 if st.file_type().is_file() {
-                    let at = tail_of(&own_transcript).ok().and_then(|all| all.iter().filter_map(epoch).reduce(f64::max));
+                    let at = tail_digest(&own_transcript, false).ok().and_then(|d| d.latest_epoch);
                     if !at.is_some_and(|at| at < since) {
                         found.unread.push(match meta {
                             Some(_) => format!("the census gave no verdict on {id}"),
@@ -490,10 +822,11 @@ const NEVER_BEGAN_S: f64 = 3600.0;
 fn never_began(parts: &[PathBuf]) -> bool {
     let mut newest: Option<f64> = None;
     for part in parts {
-        let (Ok(head), Ok(tail)) = (first_records(part), tail_of(part)) else { return false };
-        let spoke = |r: &Value| matches!(r.get("type").and_then(Value::as_str), Some("user" | "assistant"));
-        if head.iter().chain(&tail).any(spoke) { return false; }
-        newest = tail.iter().filter_map(epoch).chain(newest).reduce(f64::max);
+        let Ok(head) = head_digest(part) else { return false };
+        if head.spoke { return false; }
+        let Ok(tail) = tail_digest(part, false) else { return false };
+        if tail.spoke { return false; }
+        newest = tail.latest_epoch.into_iter().chain(newest).reduce(f64::max);
     }
     newest.is_some_and(|at| crate::record::now_epoch() - at > NEVER_BEGAN_S)
 }
@@ -522,9 +855,9 @@ fn collect_meta_helper(
         }
     }
     let file = dir.join(format!("agent-{id}.meta.json"));
-    let written = match parts_vec.iter().map(|p| tail_of(p)).collect::<io::Result<Vec<_>>>() {
-        Ok(all) if interrupted(&all) => return,
-        Ok(all) => all.iter().flatten().filter_map(epoch).reduce(f64::max),
+    let written = match parts_vec.iter().map(|p| tail_digest(p, false)).collect::<io::Result<Vec<_>>>() {
+        Ok(all) if interrupted_digests(&all) => return,
+        Ok(all) => all.iter().filter_map(|d| d.latest_epoch).reduce(f64::max),
         Err(why) => { found.unread.push(format!("the transcript of {id} ({why})")); return }
     };
     let at = written.or_else(|| modified(&file));
@@ -579,9 +912,8 @@ fn parts(dirs: &[PathBuf], id: &str) -> Vec<PathBuf> {
 /// (fleetd-planner census.rs, `subagent_cap.interrupt_marker`). The end of its process writes none (scripts/helper-resume-toy).
 const INTERRUPTED: &str = "[Request interrupted by user";
 
-fn interrupted(parts: &[Vec<Value>]) -> bool {
-    let spoke = |r: &&Value| matches!(r.get("type").and_then(Value::as_str), Some("user" | "assistant"));
-    parts.iter().flatten().rev().find(spoke).is_some_and(|r| r.get("type").and_then(Value::as_str) == Some("user") && said(r).trim_start().starts_with(INTERRUPTED))
+fn interrupted_digests(parts: &[TailDigest]) -> bool {
+    parts.iter().rev().find_map(|d| d.last_spoke_interrupted) == Some(true)
 }
 
 /// A FOLD MOVES THE SEAT, NOT ITS HELPERS: `/resume` onto another session leaves a running helper's meta and what
@@ -725,6 +1057,12 @@ pub fn named(dirs: &[PathBuf], id: &str) -> Option<Helper> {
     dirs.iter().find_map(read).map(|meta| helper(&parts(dirs, id), id, &meta))
 }
 
+/// A helper whose own files say it ENDED WITH ITS NOTE: its last call has an answer, and it wrote after it. None when its
+/// files say nothing of the kind, so that it was cut where it stood and its last call's outcome is UNKNOWN.
+fn ended(dirs: &[PathBuf], id: &str) -> Option<Helper> {
+    named(dirs, id).filter(|h| h.calls.is_empty() && h.note.is_some())
+}
+
 fn first_line(path: &Path) -> io::Result<Vec<u8>> {
     use std::io::BufRead as _;
     let mut line = Vec::new();
@@ -732,16 +1070,8 @@ fn first_line(path: &Path) -> io::Result<Vec<u8>> {
     Ok(line)
 }
 
-/// The transcript's last records, none when there is no such file, Err when it does not read.
-fn tail_of(transcript: &Path) -> io::Result<Vec<Value>> {
-    match last_records(transcript) {
-        Err(why) if why.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-        read => read,
-    }
-}
-
 /// When the helper's transcript last took a record, by the record's own time (a copied file keeps it).
-fn wrote(transcript: &Path) -> io::Result<Option<f64>> { tail_of(transcript).map(|found| found.iter().rev().find_map(epoch)) }
+fn wrote(transcript: &Path) -> io::Result<Option<f64>> { tail_digest(transcript, false).map(|d| d.latest_epoch) }
 
 // -- the steps -----------------------------------------------------------------------------------------------------
 
@@ -763,21 +1093,40 @@ pub fn open(records_dir: &Path, seat: &str, session: &str, dirs: &[PathBuf], sin
             }
         };
         door.session = session.to_owned();
-        if ask.at_once { (door.phase, door.until) = (Phase::Cut, now); }
         door.work = ask.work.map(str::to_owned);
         door.drain_at = ask.drain.then_some(now);
-        merge(&mut door, running);
+        merge_waiting(&mut door, dirs, running, knobs, now);
+        if ask.at_once { (door.phase, door.until) = (Phase::Cut, now); }
         (Some(door.clone()), door)
     })
 }
 
-/// Take a fresh reading into the record: one no longer running has finished by itself, unless it had been told to stop. While
-/// anything does not read, one that is missing may be what did not, so it still counts as running.
-fn merge(door: &mut Door, Reading { helpers: running, unread }: Reading) {
+/// A helper already starting when the door closed may appear only at the exit question.
+/// On retry it must not inherit the earlier helpers' expired deadline. `merge` keeps
+/// finished helpers too, so a repeated reading of the same ids never extends the wait.
+fn merge_waiting(door: &mut Door, dirs: &[PathBuf], running: Reading, knobs: Knobs, now: f64) {
+    let known = door.helpers.len();
+    merge(door, dirs, running);
+    if door.phase == Phase::Cut && door.drain_at.is_none() && door.helpers.len() > known {
+        (door.phase, door.until) = (Phase::Wait, now + knobs.wait_s);
+    }
+}
+
+/// Take a fresh reading into the record: one no longer running has finished by itself, unless it had been told to
+/// stop AND its own files do not say it ended. One that ended keeps what it really did last, so that a list never
+/// calls it cut inside a call whose answer it did get. While anything does not read, one that is missing may be
+/// what did not, so it still counts as running.
+fn merge(door: &mut Door, dirs: &[PathBuf], Reading { helpers: running, unread }: Reading) {
     door.unread = unread;
     for old in &mut door.helpers {
         if door.unread.is_empty() && old.fate == Fate::Running && !running.iter().any(|h| h.id == old.id) {
-            old.fate = if old.told_at.is_some() { Fate::Cut } else { Fate::Finished };
+            let told = old.told_at.is_some();
+            match ended(dirs, &old.id) {
+                // Its own files say it ended with its note: it is named with that note and the call that got its answer.
+                Some(helper) => { *old = helper; old.fate = Fate::Finished; }
+                None if told => old.fate = Fate::Cut,
+                None => old.fate = Fate::Finished,
+            }
         }
     }
     for mut new in running {
@@ -796,7 +1145,7 @@ pub fn step(records_dir: &Path, seat: &str, dirs: &[PathBuf], busy: bool, knobs:
         let Some(mut door) = was else { return (None, Step::Due) };
         if !door.coming() { return (Some(door), Step::Due); }
         let running = living(dirs, door.since, census);
-        merge(&mut door, running);
+        merge_waiting(&mut door, dirs, running, knobs, now);
         let left = door.helpers.iter().filter(|h| h.fate == Fate::Running).count();
         if left > 0 && door.phase == Phase::Wait && now >= door.until {
             (door.phase, door.until) = (Phase::Cut, now + knobs.cut_s);
@@ -828,7 +1177,7 @@ pub fn ending(was: Option<Door>, seat: &str, session: &str, dirs: &[PathBuf], si
         let seen = |h: &&Helper| h.fate == Fate::Running && !cut.helpers.iter().any(|c| c.id == h.id) && (h.runs == Runs::Shell || !judged(dirs, &h.id));
         let kept: Vec<Helper> = door.helpers.iter().filter(seen).cloned().collect();
         cut.helpers.extend(kept);
-        merge(&mut door, cut);
+        merge(&mut door, dirs, cut);
         for h in &mut door.helpers { if h.fate == Fate::Running { h.fate = Fate::Cut; } }
         (door.phase, door.until) = (Phase::Stopped, now);
     }
@@ -840,8 +1189,8 @@ pub fn ending(was: Option<Door>, seat: &str, session: &str, dirs: &[PathBuf], si
 fn judged(dirs: &[PathBuf], id: &str) -> bool {
     let Some((flow, child)) = id.split_once('/') else { return dirs.iter().any(|dir| dir.join(format!("agent-{id}.meta.json")).exists()) };
     dirs.iter().map(|dir| dir.join("workflows").join(flow)).any(|dir| {
-        let meta = fleetd_infra::fs::read_regular(&dir.join(format!("agent-{child}.meta.json"))).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-        meta.as_ref().is_some_and(finished) || tail_of(&dir.join(format!("agent-{child}.jsonl"))).is_ok_and(|all| interrupted(&[all]))
+        let meta = fleetd_infra::filecache::read_bounded(&dir.join(format!("agent-{child}.meta.json")), 1 << 20).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        meta.as_ref().is_some_and(finished) || tail_digest(&dir.join(format!("agent-{child}.jsonl")), false).is_ok_and(|d| d.last_spoke_interrupted == Some(true))
     })
 }
 
@@ -895,11 +1244,11 @@ pub fn count(records_dir: &Path, seat: &str, dirs: &[PathBuf], now: f64) -> Resu
                 metas(dir, &mut unread).into_iter().filter(|(id, _)| !known.contains(id)).map(|(id, _)| dir.join(format!("agent-{id}.jsonl"))).collect::<Vec<_>>()
             }).collect();
             begun.iter().filter_map(|path| {
-                let head = match first_records(path) {
+                let head = match head_digest(path) {
                     Ok(head) => head,
                     Err(why) => { if why.kind() != io::ErrorKind::NotFound { unread.push(format!("{} ({why})", path.display())); } return None }
                 };
-                (epoch(head.iter().find(|r| epoch(r).is_some())?)? >= at).then(|| head.iter().find(|r| r.get("type").and_then(Value::as_str) == Some("user")).map(said).unwrap_or_default())
+                (head.first_epoch? >= at).then_some(head.brief)
             }).collect()
         };
         for h in door.helpers.iter_mut().filter(|h| h.fate == Fate::Cut) {
@@ -919,7 +1268,7 @@ pub fn count(records_dir: &Path, seat: &str, dirs: &[PathBuf], now: f64) -> Resu
     })
 }
 
-fn clock(at: f64) -> String { crate::record::epoch_ts(at).unwrap_or_else(|| "UNKNOWN".to_owned()) }
+pub(crate) fn clock(at: f64) -> String { crate::record::epoch_ts(at).unwrap_or_else(|| "UNKNOWN".to_owned()) }
 
 /// The door in one line, for `fleet seat where` and the relaunch log.
 pub fn tally(door: &Door) -> String {
@@ -975,7 +1324,10 @@ pub fn first_turn(door: &Door, records_dir: &Path) -> Option<String> {
     let work = door.work.as_ref().map(|w| format!("The old process also ended other background work of yours, which does not come back by itself: {w}."));
     let unread = unknown(&door.unread).map(|why| format!("Who else ran when it ended is not known ({why}): look there yourself."));
     let work = match (work, unread) { (Some(work), Some(unread)) => Some(format!("{work}\n{unread}")), (work, unread) => work.or(unread) };
-    let done: Vec<String> = door.helpers.iter().filter(|h| h.fate == Fate::Finished).map(|h| format!("{} ({})", h.what, h.id)).collect();
+    // What one that ended did last: its words, and the call that had its answer. One told of the restart and ended with its
+    // note is named here with them, never as cut inside a call (helperdoor::merge).
+    let last = |h: &Helper| match (&h.note, &h.last_act) { (Some(note), Some(act)) => format!("; its note: {}; its last call: {act}", note.trim()), _ => String::new() };
+    let done: Vec<String> = door.helpers.iter().filter(|h| h.fate == Fate::Finished).map(|h| format!("{} ({}){}", h.what, h.id, last(h))).collect();
     let done = (!done.is_empty()).then(|| format!("Finished by themselves before it: {}.", done.join(", ")));
     if cut.is_empty() {
         let done = done.map(|done| format!("This restart cut none of your {} helper(s). {done}", door.helpers.len()));
@@ -985,7 +1337,14 @@ pub fn first_turn(door: &Door, records_dir: &Path) -> Option<String> {
     for h in cut.iter().filter(|h| !h.parent.as_ref().is_some_and(|p| cut.iter().any(|o| o.id == *p))) {
         let mut message = "Your seat was restarted and you were cut. Read your files again before you edit them.".to_owned();
         if let Some(folder) = &h.folder { message.push_str(&format!(" You work in {folder}{}: check git status there first.", h.lane.as_ref().map(|l| format!(" (branch {l})")).unwrap_or_default())); }
-        if let (true, Some(call)) = (h.inside, &h.last_act) { message.push_str(&format!(" You were inside this call, its outcome is unknown, so check what it did before you run it again: {call}")); }
+        match h.calls.as_slice() {
+            [] => {}
+            [call] => message.push_str(&format!(" You were inside this call, its outcome is unknown, so check what it did before you run it again: {call}")),
+            calls => message.push_str(&format!(" You were inside these {} calls, newest last, their outcomes are unknown, so check what each did before you run it again: {}", calls.len(), calls.join(" | "))),
+        }
+        if door.unread.iter().any(|why| why.contains(&h.id)) {
+            message.push_str(" Your transcript did not read, so what you were running is not known: check what your last calls did before you run anything again.");
+        }
         if let Some(job) = &h.job { message.push_str(&format!(" The restart did not cancel your fab job {job}: fab job get {job} says where it is.")); }
         for child in door.helpers.iter().filter(|c| c.parent.as_deref() == Some(h.id.as_str()) && cut.iter().any(|o| o.id == c.id)) {
             message.push_str(&format!(" Your own helper {} ({}) was cut too: continue it the same way.", child.id, child.what));

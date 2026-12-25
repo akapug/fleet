@@ -22,7 +22,8 @@ use std::time::Duration;
 pub const SETTINGS_FILE: &str = "outbox.json";
 pub const FOLDER: &str = "room-outbox";
 pub const REFUSED: &str = "refused";
-const KNOWN: [&str; 6] = ["writer", "poll_s", "timeout_s", "pull", "pull_s", "pull_page_bytes"];
+const KNOWN: [&str; 3] = ["writer", "poll_s", "timeout_s"];
+const RETIRED_DOWNLINK: [&str; 3] = ["pull", "pull_s", "pull_page_bytes"];
 const BLOCK_REFUSED: [&str; 6] = ["invalid_room", "invalid_author", "block_refused", "invalid_tree", "invalid_target", "invalid_agreement_scope"];
 
 /// `outbox.json`, read again at each use.
@@ -55,6 +56,9 @@ pub fn settings(root: &Path) -> Result<Conf, ChatError> {
         Err(e) => return Err(ChatError::Io(e)),
     };
     let obj = doc.as_object().ok_or_else(|| ChatError::InvalidInput(format!("{SETTINGS_FILE}: not a JSON object")))?;
+    if let Some(retired) = obj.keys().filter(|k| RETIRED_DOWNLINK.contains(&k.as_str())).min() {
+        return Err(ChatError::InvalidInput(format!("{SETTINGS_FILE}: {retired} is retired (room downlink is not in 0.1)")));
+    }
     if let Some(unknown) = obj.keys().filter(|k| !KNOWN.contains(&k.as_str())).min() {
         return Err(ChatError::InvalidInput(format!("{SETTINGS_FILE}: unknown setting {unknown}")));
     }

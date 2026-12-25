@@ -108,22 +108,178 @@ pub fn with_logins(mut reply: Value) -> Value {
     reply
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// What the pane host's own `rateLimits` snapshot says about one managed Claude id (never opens a login file).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum MeterReading {
+    /// The host's `accounts.list` answer carried no rate-limit reading for this id.
+    #[default]
+    Unread,
+    /// The host's rate-limit read for this id answered ok (no error), with its `updatedAt` epoch seconds if stated.
+    Ok { updated_at: Option<f64> },
+    /// The host's rate-limit read for this id failed or was unavailable, with its own reason (e.g. `"Sign in again"`).
+    Failed { why: String, updated_at: Option<f64> },
+}
+
+impl MeterReading {
+    pub fn is_ok(&self) -> bool {
+        matches!(self, Self::Ok { .. })
+    }
+
+    pub fn is_unread(&self) -> bool {
+        matches!(self, Self::Unread)
+    }
+
+    pub fn updated_at(&self) -> Option<f64> {
+        match self {
+            Self::Unread => None,
+            Self::Ok { updated_at } | Self::Failed { updated_at, .. } => *updated_at,
+        }
+    }
+
+    pub fn failed_why(&self) -> Option<&str> {
+        match self {
+            Self::Failed { why, .. } => Some(why.as_str()),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ClaudeAccount {
     pub id: String,
     pub email: Option<String>,
     pub home: Option<String>,
+    pub reading: MeterReading,
+    pub active: bool,
+}
+
+fn rate_limit_epoch_s(v: Option<&Value>) -> Option<f64> {
+    v.and_then(Value::as_f64).filter(|f| f.is_finite()).map(|at| if at > 1e11 { at / 1000.0 } else { at })
+}
+
+fn parse_meter_entry(rl: &Map<String, Value>) -> MeterReading {
+    let updated_at = rate_limit_epoch_s(rl.get("updatedAt"));
+    let error = match rl.get("error") {
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+        Some(other) if fleetd_infra::json::truthy_opt(Some(other)) => Some(other.to_string()),
+        _ => None,
+    };
+    if let Some(why) = error {
+        return MeterReading::Failed { why, updated_at };
+    }
+    let status = rl.get("status").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    if status.is_some_and(|s| s.eq_ignore_ascii_case("ok")) {
+        return MeterReading::Ok { updated_at };
+    }
+    if let Some(s) = status {
+        let why = if s.eq_ignore_ascii_case("error") { "rate-limit status error".to_owned() } else { s.to_owned() };
+        return MeterReading::Failed { why, updated_at };
+    }
+    let has_window = ["session", "weekly", "monthly"].iter().any(|k| {
+        rl.get(*k)
+            .and_then(Value::as_object)
+            .and_then(|w| w.get("usedPercent"))
+            .and_then(Value::as_f64)
+            .is_some_and(f64::is_finite)
+    });
+    if has_window {
+        return MeterReading::Ok { updated_at };
+    }
+    MeterReading::Unread
+}
+
+fn merge_meter_reading(prior: MeterReading, next: MeterReading) -> MeterReading {
+    match (&prior, &next) {
+        (MeterReading::Unread, _) => next,
+        (_, MeterReading::Unread) => prior,
+        _ => {
+            let p_at = prior.updated_at().unwrap_or(f64::NEG_INFINITY);
+            let n_at = next.updated_at().unwrap_or(f64::NEG_INFINITY);
+            if n_at > p_at {
+                next
+            } else if p_at > n_at {
+                prior
+            } else if next.is_ok() && !prior.is_ok() {
+                next
+            } else {
+                prior
+            }
+        }
+    }
+}
+
+fn meter_reading_for(reply: &Value, id: &str, active: bool) -> MeterReading {
+    let mut best = MeterReading::Unread;
+    if active {
+        if let Some(rl) = reply.pointer("/rateLimits/claude").and_then(Value::as_object) {
+            best = merge_meter_reading(best, parse_meter_entry(rl));
+        }
+    }
+    if let Some(rows) = reply.pointer("/rateLimits/inactiveClaudeAccounts").and_then(Value::as_array) {
+        for row in rows.iter().filter_map(Value::as_object) {
+            if row.get("accountId").and_then(Value::as_str) == Some(id) {
+                if let Some(rl) = row.get("rateLimits").and_then(Value::as_object) {
+                    best = merge_meter_reading(best, parse_meter_entry(rl));
+                }
+            }
+        }
+    }
+    best
 }
 
 /// Every Claude account of an `account list` answer's `claude` block; a row with no id is skipped.
 pub fn claude_accounts(reply: &Value) -> Vec<ClaudeAccount> {
     let text = |v: Option<&Value>| v.and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+    let active_id = text(reply.pointer("/claude/activeAccountId"));
     reply.pointer("/claude/accounts").and_then(Value::as_array).into_iter().flatten().filter_map(|row| {
         let (id, home) = (text(row.get("id"))?, text(row.get("home")));
-        let login = home.as_deref().and_then(|h| account_login(Path::new(h)));
-        let email = login.as_ref().and_then(|l| text(l.get("email"))).or_else(|| clean_email(row.get("email").unwrap_or(&Value::Null)));
-        Some(ClaudeAccount { id, email, home })
+        let active = active_id.as_deref() == Some(id.as_str());
+        let email = home
+            .as_deref()
+            .and_then(|h| identity(Path::new(h)).map(|(email, _)| email))
+            .or_else(|| clean_email(row.get("email").unwrap_or(&Value::Null)));
+        let reading = meter_reading_for(reply, &id, active);
+        Some(ClaudeAccount { id, email, home, reading, active })
     }).collect()
+}
+
+/// Resolve one email address against the pane host's managed Claude accounts: pick the managed id that reads ok
+/// (newest `updatedAt`, then active, then list order). When none reads ok, refuse and say why.
+pub fn pick_claude_account_for_address(accounts: &[ClaudeAccount], address: &str) -> Result<ClaudeAccount, String> {
+    let want = clean_email(&Value::String(address.to_owned()))
+        .ok_or_else(|| format!("not a Claude account address: {address:?}"))?;
+    let matches: Vec<&ClaudeAccount> = accounts
+        .iter()
+        .filter(|a| a.email.as_deref().is_some_and(|e| e.eq_ignore_ascii_case(&want)))
+        .collect();
+    if matches.is_empty() {
+        return Err(format!("no managed Claude account for {want}"));
+    }
+    let best_ok = matches
+        .iter()
+        .copied()
+        .filter(|a| a.reading.is_ok())
+        .fold(None::<&ClaudeAccount>, |best, cur| match best {
+            None => Some(cur),
+            Some(prev) => {
+                let prev_at = prev.reading.updated_at().unwrap_or(f64::NEG_INFINITY);
+                let cur_at = cur.reading.updated_at().unwrap_or(f64::NEG_INFINITY);
+                let better = cur_at > prev_at || (cur_at == prev_at && cur.active && !prev.active);
+                Some(if better { cur } else { prev })
+            }
+        });
+    if let Some(chosen) = best_ok {
+        return Ok(chosen.clone());
+    }
+    let details: Vec<String> = matches
+        .iter()
+        .map(|a| match &a.reading {
+            MeterReading::Failed { why, .. } => format!("{}: {why}", a.id),
+            MeterReading::Unread => format!("{}: no rate-limit reading", a.id),
+            MeterReading::Ok { .. } => unreachable!(),
+        })
+        .collect();
+    Err(format!("no managed Claude id for {want} reads ok ({})", details.join("; ")))
 }
 
 fn read_plain(path: &Path) -> Option<Value> {
@@ -217,5 +373,67 @@ mod hardening_audit_tests {
         for bad in ["@example.com", "a b@example.com", "a\tb@example.com", "a@.example.com", "a@example.com.", "a@b..example.com"] {
             assert_eq!(clean_email(&json!(bad)), None, "{bad:?}");
         }
+    }
+
+    // danger: login: duplicate Orca ids for one address must resolve to the working sign-in and refuse when none reads ok.
+    #[test]
+    fn claude_accounts_and_pick_take_the_id_that_reads_ok_and_refuse_when_none_does() {
+        let reply = json!({
+            "rateLimits": {
+                "claude": {"status": "ok", "updatedAt": 1796000000000_u64, "weekly": {"usedPercent": 90, "windowMinutes": 10080}},
+                "inactiveClaudeAccounts": [
+                    {"accountId": "alice-dead", "rateLimits": {"status": "error", "error": "Sign in again", "updatedAt": 1796000010000_u64}},
+                    {"accountId": "alice-good", "rateLimits": {"status": "ok", "updatedAt": 1796000005000_u64, "weekly": {"usedPercent": 0, "windowMinutes": 10080}}},
+                    {"accountId": "bob-good", "rateLimits": {"status": "ok", "updatedAt": 1796000005000_u64, "weekly": {"usedPercent": 0, "windowMinutes": 10080}}},
+                    {"accountId": "bob-dead", "rateLimits": {"status": "error", "error": "Sign in again", "updatedAt": 1796000010000_u64}},
+                    {"accountId": "duo-old", "rateLimits": {"status": "ok", "updatedAt": 1796000001000_u64}},
+                    {"accountId": "duo-new", "rateLimits": {"status": "ok", "updatedAt": 1796000009000_u64}},
+                    {"accountId": "both-1", "rateLimits": {"status": "error", "error": "Sign in again", "updatedAt": 1796000002000_u64}},
+                    {"accountId": "both-2", "rateLimits": {"status": "error", "error": "Sign in again", "updatedAt": 1796000003000_u64}},
+                    {"accountId": "bad-1", "rateLimits": {"status": "error", "error": "Sign in again", "updatedAt": 1796000002000_u64}}
+                ]
+            },
+            "claude": {
+                "activeAccountId": "act-1",
+                "accounts": [
+                    {"id": "act-1", "email": "active@example.org"},
+                    {"id": "alice-dead", "email": "alice@example.org"},
+                    {"id": "alice-good", "email": "alice@example.org"},
+                    {"id": "bob-good", "email": "bob@example.org"},
+                    {"id": "bob-dead", "email": "bob@example.org"},
+                    {"id": "duo-old", "email": "duo@example.org"},
+                    {"id": "duo-new", "email": "duo@example.org"},
+                    {"id": "both-1", "email": "both@example.org"},
+                    {"id": "both-2", "email": "both@example.org"},
+                    {"id": "bad-1", "email": "bad@example.org"},
+                    {"id": "bad-2", "email": "bad@example.org"}
+                ]
+            }
+        });
+        let accounts = claude_accounts(&reply);
+        // Both orders: [broken, ok] and [ok, broken] pick the copy that reads ok.
+        assert_eq!(pick_claude_account_for_address(&accounts, "Alice@Example.org").unwrap().id, "alice-good");
+        assert_eq!(pick_claude_account_for_address(&accounts, "bob@example.org").unwrap().id, "bob-good");
+        assert_eq!(pick_claude_account_for_address(&accounts, "duo@example.org").unwrap().id, "duo-new");
+        assert_eq!(pick_claude_account_for_address(&accounts, "active@example.org").unwrap().id, "act-1");
+
+        // Both Sign in again: refused naming both.
+        let both_err = pick_claude_account_for_address(&accounts, "both@example.org").unwrap_err();
+        assert!(both_err.contains("both-1: Sign in again") && both_err.contains("both-2: Sign in again"), "{both_err}");
+
+        // One Sign in again + one unread: neither reads ok, so refuse naming both.
+        let err = pick_claude_account_for_address(&accounts, "bad@example.org").unwrap_err();
+        assert!(err.contains("bad-1: Sign in again") && err.contains("bad-2: no rate-limit reading"), "{err}");
+
+        // Same managed id: newer reading supersedes an older stale reading.
+        let merged = merge_meter_reading(
+            MeterReading::Ok { updated_at: Some(100.0) },
+            MeterReading::Failed { why: "Sign in again".into(), updated_at: Some(200.0) },
+        );
+        assert_eq!(merged.failed_why(), Some("Sign in again"));
+
+        // Unknown address: refused.
+        let miss = pick_claude_account_for_address(&accounts, "none@example.org").unwrap_err();
+        assert!(miss.contains("no managed Claude account"), "{miss}");
     }
 }

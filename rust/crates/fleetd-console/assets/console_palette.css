@@ -12,6 +12,6 @@
 #palette .palette-views a{display:block;padding:9px;border-radius:6px;overflow-wrap:anywhere}
 #palette .palette-views a:hover,#palette .palette-views a:focus{background:var(--soft);color:var(--accent)}
 #palette .palette-views small{display:block}
-#palette [hidden],#palette .palette-views:has(a:not([hidden])) .palette-empty{display:none}
+#palette .palette-views:has(a:not([hidden])) .palette-empty{display:none}
 #palette .palette-actions{display:flex;justify-content:flex-end;gap:8px}
 #palette-open:focus-visible,#palette :focus-visible{outline:2px solid var(--accent);outline-offset:2px}

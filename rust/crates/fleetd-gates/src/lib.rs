@@ -33,8 +33,8 @@ use fleetd_judge::{ArtifactTree, GitOid};
 /// the land meter/config stat-keyed caches.
 pub fn heap_census() -> Vec<fleetd_infra::heap::Reading> {
     let mut out = fleetd_judge::heap_census();
-    out.extend(land::lander::caches_census());
-    out.extend(land::lander::meter::census());
+    out.extend(land::shared::caches_census());
+    out.extend(land::meter::census());
     out.push(land::stand::lifecycle_census());
     out
 }

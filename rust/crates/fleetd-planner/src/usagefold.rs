@@ -588,7 +588,7 @@ mod audit18_fail_open_state_tests {
         let profile_b = dir.join("profile-b");
         std::fs::create_dir_all(&profile_a).unwrap();
         std::fs::create_dir_all(&profile_b).unwrap();
-        let link = dir.join("fleet-demopb-claude-home");
+        let link = dir.join("fleet-claude-home");
         symlink(&profile_a, &link).unwrap();
         std::fs::write(
             dir.join("settings.json"),
@@ -617,12 +617,12 @@ mod audit18_fail_open_state_tests {
         assert!(pass.wants("asked"));
 
         // Actual account switch: atomically retarget the symlink to profile-b -> MUST wake immediately.
-        let tmp_link = dir.join(".fleet-demopb-claude-home.tmp");
+        let tmp_link = dir.join(".fleet-claude-home.tmp");
         symlink(&profile_b, &tmp_link).unwrap();
         std::fs::rename(&tmp_link, &link).unwrap();
         assert!(
             pass.wants(&trigger),
-            "retargeting fleet-demopb-claude-home to another profile dir must wake seat-facts immediately"
+            "retargeting fleet-claude-home to another profile dir must wake seat-facts immediately"
         );
         // Once observed, further writes inside profile-b are suppressed again.
         std::fs::write(profile_b.join(".claude.json"), r#"{"numStartups":1}"#).unwrap();
@@ -633,7 +633,7 @@ mod audit18_fail_open_state_tests {
 
         // Unlinking the symlink must also wake.
         std::fs::remove_file(&link).unwrap();
-        assert!(pass.wants(&trigger), "unlinking fleet-demopb-claude-home must wake seat-facts");
+        assert!(pass.wants(&trigger), "unlinking fleet-claude-home must wake seat-facts");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

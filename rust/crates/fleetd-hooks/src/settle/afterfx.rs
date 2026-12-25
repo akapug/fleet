@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read as _, Seek as _, SeekFrom};
-use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -464,32 +464,15 @@ fn serialize_row(row: &impl Serialize) -> Option<Vec<u8>> {
 }
 
 // Length and a tail probe cannot detect an in-place edit earlier in the journal.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct JournalStamp {
-    id: (u64, u64),
-    len: u64,
-    mtime: (i64, i64),
-    ctime: (i64, i64),
+type JournalStamp = fleetd_infra::filecache::FileStamp;
+
+fn journal_stamp_at_path(path: &Path, len: u64) -> Option<JournalStamp> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    (meta.is_file() && meta.len() == len).then(|| JournalStamp::from_meta(&meta))
 }
 
-impl JournalStamp {
-    fn from_meta(m: &std::fs::Metadata) -> Self {
-        Self {
-            id: (m.dev(), m.ino()),
-            len: m.len(),
-            mtime: (m.mtime(), m.mtime_nsec()),
-            ctime: (m.ctime(), m.ctime_nsec()),
-        }
-    }
-
-    fn at_path(path: &Path, len: u64) -> Option<Self> {
-        let meta = std::fs::symlink_metadata(path).ok()?;
-        (meta.is_file() && meta.len() == len).then(|| Self::from_meta(&meta))
-    }
-
-    fn matches_path(self, path: &Path) -> bool {
-        Self::at_path(path, self.len) == Some(self)
-    }
+fn journal_stamp_matches_path(stamp: JournalStamp, path: &Path) -> bool {
+    journal_stamp_at_path(path, stamp.len) == Some(stamp)
 }
 
 fn append_serialized_nosync(path: &Path, line: &[u8]) -> Option<(JournalStamp, JournalStamp)> {
@@ -1257,7 +1240,7 @@ impl CompactIndex {
         }
         // Check the generation *before* our write changes both timestamps and the tail.
         if self.stamp != Some(rec.before)
-            || rec.before.id != rec.after.id
+            || rec.before.dev != rec.after.dev || rec.before.ino != rec.after.ino
             || rec.before.len.checked_add(rec.bytes) != Some(rec.after.len)
         {
             self.invalidate();
@@ -1475,7 +1458,7 @@ pub fn compact_with_index(
             out.extend_from_slice(index.slice(entry));
             out.push(b'\n');
         }
-        if !stamp.matches_path(&file) || replace_atomic(&file, &out, ReplaceOptions { mode: 0o600 }).is_err() {
+        if !journal_stamp_matches_path(stamp, &file) || replace_atomic(&file, &out, ReplaceOptions { mode: 0o600 }).is_err() {
             index.invalidate();
             return None;
         }
@@ -1483,7 +1466,7 @@ pub fn compact_with_index(
         // Rebuild compact chunked index from surviving entries (zero per-key String allocations
         // for terminal rows; live open rows re-inserted within open budget).
         let mut next = CompactIndex::default();
-        if let Some(replacement) = JournalStamp::at_path(&file, after_bytes) {
+        if let Some(replacement) = journal_stamp_at_path(&file, after_bytes) {
             next.entries.reserve_exact(surviving);
             let mut ok = surviving <= COMPACT_INDEX_MAX_ENTRIES;
             if ok {
@@ -1617,7 +1600,7 @@ fn compact_bytes_and_seed(
     // endings, so rewriting would produce identical bytes. Skip allocation and replace_atomic.
     if dropped == 0 && matches!(text, Cow::Borrowed(_)) && kept_bytes == bytes.len() {
         if let Some((index, stamp)) = index {
-            if !stamp.matches_path(file) {
+            if !journal_stamp_matches_path(stamp, file) {
                 return None;
             }
             let mut key_by_idx: Vec<Option<&str>> = vec![None; kept.len()];
@@ -1648,7 +1631,7 @@ fn compact_bytes_and_seed(
         out.extend_from_slice(entry.line.as_bytes());
         out.push(b'\n');
     }
-    if index.as_ref().is_some_and(|(_, stamp)| !stamp.matches_path(file)) {
+    if index.as_ref().is_some_and(|(_, stamp)| !journal_stamp_matches_path(*stamp, file)) {
         return None;
     }
     replace_atomic(file, &out, ReplaceOptions { mode: 0o600 }).ok()?;
@@ -1667,7 +1650,7 @@ fn compact_bytes_and_seed(
             let k = key_by_idx[idx]?;
             Some((k.as_bytes(), entry.line.as_bytes(), entry.final_terminal, entry.terminal, entry.at))
         });
-        if let Some(replacement) = JournalStamp::at_path(file, after_bytes) {
+        if let Some(replacement) = journal_stamp_at_path(file, after_bytes) {
             seed_index_from_canonical(replacement, &out, iter, surviving_keys, index);
         }
     }
@@ -1687,7 +1670,8 @@ pub fn compact(state_root: &Path, retain_s: f64, now: f64) -> bool {
 /// Whether compaction is warranted under [`CompactPolicy::default()`] based on what compaction can
 /// remove — newly appended bytes since the last compaction or retained terminal rows whose
 /// retention window has expired — rather than raw retained file size alone.
-pub fn compact_due(
+#[cfg(test)]
+fn compact_due(
     state_root: &Path,
     wm: &CompactWatermark,
     retain_s: f64,

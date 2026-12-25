@@ -4,11 +4,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-use crate::settings_ops::SettingsEngine;
+use crate::settings::products::Product;
 use crate::store_obs;
 use crate::store_cmd_argv::ParsedArgs;
 use crate::time;
@@ -39,9 +38,9 @@ fn seat_key(seat: &str) -> String {
 
 /// `firelog.log_dir`: the setting with `{global}` -> the state root and a leading `~` expanded;
 /// default `{global}/.state/whisper-fires`.
-fn log_dir(state_root: &Path, settings: &SettingsEngine, now: f64) -> PathBuf {
+fn log_dir(state_root: &Path, settings: &Product, now: f64) -> PathBuf {
     let raw = settings
-        .get(FIRE_LOG_DIR, None, now)
+        .resolve(FIRE_LOG_DIR, None, now)
         .ok()
         .and_then(|r| r.value.as_str().map(str::to_string))
         .filter(|s| !s.trim().is_empty())
@@ -119,7 +118,6 @@ fn id_text(v: &Value) -> String {
 const HELD_MAX_FILES: usize = 256;
 const HELD_MAX_BYTES: usize = 16 << 20;
 const WHISPER_TAIL_HASH_BYTES: usize = 4096;
-const WHISPER_RACY_NS: i128 = 2_000_000_000;
 const WHISPER_SEEK_GRAIN: u64 = 64 << 10;
 const WHISPER_SEEK_PROBE_CHUNK: usize = 16 << 10;
 const WHISPER_SEEK_STRIDES: [u64; 6] = [0, 16 << 10, 64 << 10, 256 << 10, 1 << 20, 2 << 20];
@@ -157,10 +155,7 @@ impl HeldCache {
 }
 
 struct HeldFile {
-    dev: u64,
-    ino: u64,
-    mtime_ns: i128,
-    ctime_ns: i128,
+    stamp: fleetd_infra::filecache::FileStamp,
     covered_from: f64,
     offset: u64,
     file_len: u64,
@@ -225,12 +220,8 @@ fn held_entry_bytes(path: &Path, rows: &[TimedRow], rows_cap: usize, trailing: &
     n
 }
 
-fn meta_stamp(meta: &std::fs::Metadata) -> (u64, u64, u64, i128, i128, bool) {
-    let mtime_ns = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
-    let ctime_ns = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
-    let now_ns = fleetd_infra::time::unix_now_ns();
-    let settled = now_ns.is_some_and(|now| now - mtime_ns.max(ctime_ns) > WHISPER_RACY_NS);
-    (meta.dev(), meta.ino(), meta.len(), mtime_ns, ctime_ns, settled)
+fn meta_stamp(meta: &std::fs::Metadata) -> (fleetd_infra::filecache::FileStamp, bool) {
+    fleetd_infra::filecache::meta_stamp(meta)
 }
 
 fn read_tail_sha256(file: &mut std::fs::File, end_offset: u64) -> std::io::Result<[u8; 32]> {
@@ -446,11 +437,8 @@ fn read_held_file(path: &Path, since: f64, out: &mut Vec<Row>, metrics: &mut Rea
     enum Plan {
         Cold,
         VerifyUnchanged {
-            dev: u64,
-            ino: u64,
+            stamp: fleetd_infra::filecache::FileStamp,
             file_len: u64,
-            mtime_ns: i128,
-            ctime_ns: i128,
             file_tail_sha256: [u8; 32],
         },
         Append {
@@ -470,7 +458,8 @@ fn read_held_file(path: &Path, since: f64, out: &mut Vec<Row>, metrics: &mut Rea
             evict_path(path);
             return;
         }
-        let (sdev, sino, slen, smtime_ns, sctime_ns, settled) = meta_stamp(&smeta);
+        let (sstamp, settled) = meta_stamp(&smeta);
+        let slen = sstamp.len;
         if slen == 0 {
             evict_path(path);
             return;
@@ -481,34 +470,28 @@ fn read_held_file(path: &Path, since: f64, out: &mut Vec<Row>, metrics: &mut Rea
             let mut settled_hit = false;
             let mut next_plan = Plan::Cold;
             if let Some(entry) = guard.files.get(path) {
-                let same_stamp = entry.dev == sdev
-                    && entry.ino == sino
+                let same_stamp = entry.stamp == sstamp
                     && entry.file_len == slen
-                    && entry.mtime_ns == smtime_ns
-                    && entry.ctime_ns == sctime_ns
                     && entry.covered_from <= since;
                 if same_stamp && settled {
                     settled_hit = true;
                 } else if same_stamp && attempt == 0 {
                     next_plan = Plan::VerifyUnchanged {
-                        dev: entry.dev,
-                        ino: entry.ino,
+                        stamp: entry.stamp,
                         file_len: entry.file_len,
-                        mtime_ns: entry.mtime_ns,
-                        ctime_ns: entry.ctime_ns,
                         file_tail_sha256: entry.file_tail_sha256,
                     };
                 } else if attempt == 0
-                    && entry.dev == sdev
-                    && entry.ino == sino
+                    && entry.stamp.dev == sstamp.dev
+                    && entry.stamp.ino == sstamp.ino
                     && slen > entry.file_len
                     // A restore can grow the same inode without disturbing the old boundary.
-                    && smtime_ns >= entry.mtime_ns
+                    && (sstamp.mtime, sstamp.mtime_nsec) >= (entry.stamp.mtime, entry.stamp.mtime_nsec)
                     && entry.covered_from <= since
                 {
                     next_plan = Plan::Append {
-                        dev: entry.dev,
-                        ino: entry.ino,
+                        dev: entry.stamp.dev,
+                        ino: entry.stamp.ino,
                         offset: entry.offset,
                         offset_tail_sha256: entry.offset_tail_sha256,
                     };
@@ -538,35 +521,27 @@ fn read_held_file(path: &Path, since: f64, out: &mut Vec<Row>, metrics: &mut Rea
             evict_path(path);
             return;
         }
-        let (fdev, fino, flen, fmtime_ns, fctime_ns, _) = meta_stamp(&fmeta);
+        let (fstamp, _) = meta_stamp(&fmeta);
+        let (fdev, fino, flen) = (fstamp.dev, fstamp.ino, fstamp.len);
         if flen == 0 {
             evict_path(path);
             return;
         }
 
         if let Plan::VerifyUnchanged {
-            dev,
-            ino,
+            stamp,
             file_len,
-            mtime_ns,
-            ctime_ns,
             file_tail_sha256,
         } = plan
         {
-            if fdev == dev
-                && fino == ino
+            if fstamp == stamp
                 && flen == file_len
-                && fmtime_ns == mtime_ns
-                && fctime_ns == ctime_ns
                 && read_tail_sha256(&mut file, flen).ok() == Some(file_tail_sha256)
             {
                 let mut guard = held_cache().lock().unwrap_or_else(|p| p.into_inner());
                 let same = guard.files.get(path).is_some_and(|e| {
-                    e.dev == dev
-                        && e.ino == ino
+                    e.stamp == stamp
                         && e.file_len == file_len
-                        && e.mtime_ns == mtime_ns
-                        && e.ctime_ns == ctime_ns
                         && e.file_tail_sha256 == file_tail_sha256
                         && e.covered_from <= since
                 });
@@ -590,9 +565,7 @@ fn read_held_file(path: &Path, since: f64, out: &mut Vec<Row>, metrics: &mut Rea
         {
             if fdev == edev
                 && fino == eino
-                && flen == slen
-                && fmtime_ns == smtime_ns
-                && fctime_ns == sctime_ns
+                && fstamp == sstamp
                 && read_tail_sha256(&mut file, eoff).ok() == Some(expected_tail)
             {
                 if eoff > 0 && file.seek(SeekFrom::Start(eoff)).is_err() {
@@ -628,8 +601,8 @@ fn read_held_file(path: &Path, since: f64, out: &mut Vec<Row>, metrics: &mut Rea
                 };
                 let still_same = std::fs::symlink_metadata(path).ok().is_some_and(|m| {
                     m.file_type().is_file() && {
-                        let (d2, i2, l2, m2, c2, _) = meta_stamp(&m);
-                        (d2, i2, l2, m2, c2) == (fdev, fino, flen, fmtime_ns, fctime_ns)
+                        let (s2, _) = meta_stamp(&m);
+                        s2 == fstamp
                     }
                 });
 
@@ -640,8 +613,8 @@ fn read_held_file(path: &Path, since: f64, out: &mut Vec<Row>, metrics: &mut Rea
                 let mut evict_after = false;
                 let mut done = false;
                 if let Some(entry) = guard.files.get_mut(path) {
-                    if entry.dev == fdev
-                        && entry.ino == fino
+                    if entry.stamp.dev == fdev
+                        && entry.stamp.ino == fino
                         && entry.offset == eoff
                         && entry.offset_tail_sha256 == expected_tail
                         && entry.covered_from <= since
@@ -652,8 +625,7 @@ fn read_held_file(path: &Path, since: f64, out: &mut Vec<Row>, metrics: &mut Rea
                             entry.trailing = trailing;
                             entry.offset = new_offset;
                             entry.file_len = new_file_len;
-                            entry.mtime_ns = fmtime_ns;
-                            entry.ctime_ns = fctime_ns;
+                            entry.stamp = fstamp;
                             entry.offset_tail_sha256 = off_sha;
                             entry.file_tail_sha256 = file_sha;
                             entry.last_used = tick;
@@ -671,8 +643,8 @@ fn read_held_file(path: &Path, since: f64, out: &mut Vec<Row>, metrics: &mut Rea
                             }
                             done = true;
                         }
-                    } else if entry.dev == fdev
-                        && entry.ino == fino
+                    } else if entry.stamp.dev == fdev
+                        && entry.stamp.ino == fino
                         && entry.file_len >= new_file_len
                         && entry.covered_from <= since
                     {
@@ -739,8 +711,8 @@ fn read_held_file(path: &Path, since: f64, out: &mut Vec<Row>, metrics: &mut Rea
         }
         let still_same = std::fs::symlink_metadata(path).ok().is_some_and(|m| {
             m.file_type().is_file() && {
-                let (d2, i2, l2, m2, c2, _) = meta_stamp(&m);
-                (d2, i2, l2, m2, c2) == (fdev, fino, flen, fmtime_ns, fctime_ns)
+                let (s2, _) = meta_stamp(&m);
+                s2 == fstamp
             }
         });
         if !still_same {
@@ -766,10 +738,7 @@ fn read_held_file(path: &Path, since: f64, out: &mut Vec<Row>, metrics: &mut Rea
             guard.tick = guard.tick.saturating_add(1);
             let tick = guard.tick;
             let entry = HeldFile {
-                dev: fdev,
-                ino: fino,
-                mtime_ns: fmtime_ns,
-                ctime_ns: fctime_ns,
+                stamp: fstamp,
                 covered_from,
                 offset: new_offset,
                 file_len: new_file_len,
@@ -815,11 +784,11 @@ fn read_log_measured(
 
 /// `_hours(raw)`: a positive number of hours, else `console.whispers_window_h` (default 24 on
 /// any read failure); a non-positive or unparsable --hours answers None (the rc-2 refusal).
-fn hours_of(raw: Option<&str>, settings: &SettingsEngine, now: f64) -> Option<f64> {
+fn hours_of(raw: Option<&str>, settings: &Product, now: f64) -> Option<f64> {
     match raw {
         None => Some(
             settings
-                .get(WHISPERS_WINDOW_H, None, now)
+                .resolve(WHISPERS_WINDOW_H, None, now)
                 .ok()
                 .and_then(|r| r.value.as_f64())
                 .unwrap_or(24.0),
@@ -1163,7 +1132,7 @@ fn render_stats(report: &Value) -> String {
 /// `whispers.command(ns, project, say)` -> (stdout, stderr, rc).
 pub fn cmd_whispers(
     state_root: &Path,
-    settings: &SettingsEngine,
+    settings: &Product,
     ns: &ParsedArgs,
     now: f64,
 ) -> (String, String, u8) {
@@ -1345,6 +1314,29 @@ mod tests {
         std::fs::File::open(&path).unwrap().set_modified(prior - std::time::Duration::from_secs(10)).unwrap();
         let (after, _) = read_log_measured(&dir.0, now - 3600.0, None);
         assert_eq!(after["s3"].len(), 3);
+        assert_eq!(after["s3"][0]["turn"], json!(9));
+    }
+
+    #[test]
+    fn held_cache_rereads_growth_with_an_older_mtime_inside_the_same_second() {
+        let dir = TempDir::new("backdated-ns");
+        let path = dir.0.join("s3.jsonl");
+        let now = now_f64();
+        let line = |turn| format!("{}\n", json!({"t": now, "seat": "s3", "turn": turn, "fired": ["note"]}));
+        let boundary = format!("{}\n", json!({"t": now, "seat": "s3", "turn": 2, "fired": ["x".repeat(WHISPER_TAIL_HASH_BYTES)]}));
+        std::fs::write(&path, format!("{}{boundary}", line(1))).unwrap();
+        let second = UNIX_EPOCH + std::time::Duration::from_secs(now as u64 - 100);
+        let set_mtime = |ms| {
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(second + std::time::Duration::from_millis(ms)).unwrap();
+        };
+        set_mtime(900);
+        let (before, _) = read_log_measured(&dir.0, now - 3600.0, None);
+        assert_eq!(before["s3"][0]["turn"], json!(1));
+
+        std::fs::write(&path, format!("{}{boundary}{}", line(9), line(3))).unwrap();
+        set_mtime(100);
+        let (after, _) = read_log_measured(&dir.0, now - 3600.0, None);
         assert_eq!(after["s3"][0]["turn"], json!(9));
     }
 

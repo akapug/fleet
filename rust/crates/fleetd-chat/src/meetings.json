@@ -51,7 +51,7 @@
       "default": [
         "representative"
       ],
-      "doc": "the roles, as a seat's registry record names them (`fleet seat set SEAT --role ROLE`), that a later stall wake never invites: a representative takes only its own person's work. When only such seats have room nobody is asked and the row says so. Empty: every seat with room may be invited (read by the meeting-stall timer at each pass)",
+      "doc": "the roles, as a seat's registry record names them (`fleet seat set SEAT --role ROLE`), that a later stall wake never invites: a representative takes only its own person's work. A seat whose seats.role_traits answer offers:off is never invited either, whatever its role. When only such seats have room nobody is asked and the row says so. Empty: every seat with room may be invited (read by the meeting-stall timer at each pass)",
       "empty_ok": true,
       "type": "words"
     },

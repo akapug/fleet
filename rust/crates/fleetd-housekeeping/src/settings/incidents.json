@@ -7,6 +7,13 @@
       "max": 86400,
       "doc": "Seconds over which the incident watch's restart-loop probe counts a service's automatic restarts against timerhealth.restart_loop_max. Readings further apart than this are compared with the one before."
     },
+    "incidents.restart_down_s": {
+      "type": "int",
+      "default": 120,
+      "min": 0,
+      "max": 86400,
+      "doc": "Seconds a service may go on restarting before it is an incident: one that has been restarted timerhealth.restart_loop_max times and is up again for good within this time came through a switch of its server."
+    },
     "incidents.clear_after_s": {
       "type": "int",
       "default": 1800,

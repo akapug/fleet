@@ -3,7 +3,7 @@
 
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
-use super::{boxmap, jfloat, jint, BUILDING, SCHEMA, STATE_BUILDING, STATE_TIMED_OUT};
+use super::{boxmap, jfloat, jint, BUILDING, SCHEMA, STATE_BUILDING, STATE_NOT_SET_UP, STATE_TIMED_OUT};
 
 // ---------------------------------------------------------------- Output Data Structures
 
@@ -170,6 +170,9 @@ pub fn header(r: &SourceRecord) -> String {
     if !r.readable {
         if r.state == STATE_BUILDING {
             return format!("{} {}", r.source, r.reason.as_deref().unwrap_or(BUILDING));
+        }
+        if r.state == STATE_NOT_SET_UP {
+            return format!("{} not set up: {}", r.source, r.reason.as_deref().unwrap_or("nothing names it"));
         }
         if r.state == STATE_TIMED_OUT {
             return format!(

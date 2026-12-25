@@ -14,7 +14,7 @@ use crate::bad::Bad;
 use crate::behind::{self, Standing};
 use crate::clocks::LastRed;
 use crate::joined::{Builds, Confirm, ConfirmHead, HeadStatus};
-use crate::kinds::{Answer, Because, Change, ChangeId, Check, Entered, Fault, Landed, Oid, Place, Proof, Refusal, TestId, SECRETS};
+use crate::kinds::{Answer, Because, Change, ChangeId, Check, Danger, Entered, Fault, Landed, Oid, Place, Proof, Refusal, TestId, SECRETS};
 use crate::lints::Lints;
 use crate::log::{Ending, Entry, Event, LandedRef, Log};
 use crate::project::{NO_SUCH_TEST, RAN_NOTHING};
@@ -129,7 +129,7 @@ pub struct Still {
 impl Still {
     pub fn take(&mut self, e: &Entry) {
         match &e.event {
-            Event::Landed(l) if l.change.0 != l.place.commit.as_str() => self.not_in = None,
+            Event::Landed(l) if !l.by_hand() => self.not_in = None,
             Event::Beat { did, .. } if did.starts_with(NOT_IN) || did.starts_with(NOT_READ) => {
                 // A main that stays unread is written down again within minutes; after a longer gap it was read in between.
                 let gap = if did.starts_with(NOT_READ) { STILL_MS } else { TRIED_MS };
@@ -192,7 +192,8 @@ struct Board {
     going: Going,
     lists: Lists,
     /// Named by somebody and not out yet, each on its one way out.
-    named: Mutex<HashSet<ChangeId>>,
+    /// Each change that is on its way out by name, and how often it was asked again since it began.
+    named: Mutex<HashMap<ChangeId, u32>>,
     /// Found guilty for this test, and not gone because the hour had no room.
     kept: Mutex<HashMap<TestId, Found>>,
     /// What the hunts wait for, each since when.
@@ -378,6 +379,9 @@ impl Enter for Seen<'_> {
     fn worded(&self, change: &Change) -> Result<Change, Fault> {
         self.engine.enter.worded(change)
     }
+    fn still_unread(&self, change: &Change) -> Result<Option<BTreeSet<Danger>>, Fault> {
+        self.engine.enter.still_unread(change)
+    }
     fn undo(&self, change: &ChangeId, because: &Because) -> Result<Entered, Fault> {
         self.waits.during(self.engine.time.now_ms(), format!("the way out of {}", change.0), || self.engine.enter.undo(change, because))
     }
@@ -491,6 +495,15 @@ impl TryFrom<String> for Named {
 /// How long a thread sleeps between two looks at the clock.
 const NAP: Duration = Duration::from_millis(5);
 
+/// So long after each refusal with the same answer a named take-out is asked again, the last one from then on.
+const AGAIN_AFTER_MIN: [u64; 4] = [1, 5, 15, 60];
+
+/// What of a refusal stays when it is asked again: not the commits, jobs, boxes and times in it.
+fn same_answer(not: &str) -> String {
+    let (before, check) = not.split_once("Proof {").map_or((not, ""), |(before, proof)| (before, proof.split(',').next().unwrap_or_default()));
+    format!("{before}{check}").split_whitespace().filter(|w| !w.bytes().any(|b| b.is_ascii_digit())).collect::<Vec<_>>().join(" ")
+}
+
 fn held<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -520,7 +533,12 @@ impl Engine<'_> {
             // Not one that only a cure on top of main repairs.
             for (change, (by, since_ms, why)) in bad.named().iter().filter(|(_, (by, ..))| by != FALL_WORD) {
                 match Named::try_from(by.clone()) {
-                    Ok(by) => self.goes_out(s, board, change.clone(), by, why.clone(), Some(*since_ms)),
+                    Ok(by) => {
+                        // Refused before: who asked has so long to withdraw it, else a cure of what refused it takes it out
+                        // the moment the new process begins.
+                        let refused = self.log.after(0, usize::MAX).is_ok_and(|rows| rows.iter().filter(|e| matches!(&e.event, Event::Stays { change: c, since_ms: at, .. } if c == change && at == since_ms)).count() > 1);
+                        self.goes_out(s, board, change.clone(), by, why.clone(), Some((*since_ms, if refused { AGAIN_AFTER_MIN[2] * 60_000 } else { 0 })));
+                    }
                     Err(why) => (self.say)(&format!("{} was named by {by}: {why}", change.0)),
                 }
             }
@@ -555,35 +573,76 @@ impl Engine<'_> {
         });
     }
 
-    /// Takes a named change out, and tries until it is out. First the record, then the act: until the row of a new name is
-    /// `written` nothing goes out, for a process that begins anew would know nothing of it.
-    fn goes_out<'s>(&'s self, s: &'s Scope<'s, '_>, board: &'s Board, change: ChangeId, by: Named, why: String, written_ms: Option<u64>) {
-        let (since_ms, mut written) = (written_ms.unwrap_or_else(|| self.time.now_ms()), written_ms.is_some());
-        // Asked again it is the same wish: another way out beside this one would check the same undo once more.
-        if !held(&board.named).insert(change.clone()) {
+    /// Takes a named change out, and tries until it is out or the undo is withdrawn ([crate::desk::withdraw]). First the
+    /// record, then the act: until the row of a new name is `written` nothing goes out, for a process that begins anew would
+    /// know nothing of it.
+    /// `named`: the row of its name stands already, since when, and so long to wait before the first try.
+    fn goes_out<'s>(&'s self, s: &'s Scope<'s, '_>, board: &'s Board, change: ChangeId, by: Named, why: String, named: Option<(u64, u64)>) {
+        // Asked again it is the same wish: another way out beside this one would check the same undo once more. The one there
+        // is tries at once.
+        if let Some(asks) = held(&board.named).get_mut(&change) {
+            *asks += 1;
             return;
         }
-        let (mut tries, on_its_way) = (0_u32, change.clone());
-        let mut out = move || {
+        held(&board.named).insert(change.clone(), 0);
+        let mut out = move || self.way_out(board, &change, &by, &why, named);
+        s.spawn(move || self.stand("the way out by name", &mut out));
+    }
+
+    /// The tries of [Self::goes_out]. The same answer twice is not asked every minute: [AGAIN_AFTER_MIN], and it is said once.
+    fn way_out(&self, board: &Board, change: &ChangeId, by: &Named, why: &str, named: Option<(u64, u64)>) -> Result<(), Fault> {
+        let (mut since_ms, mut written) = (named.map_or_else(|| self.time.now_ms(), |(since, _)| since), named.is_some());
+        let wait_ms = named.map_or(0, |(_, wait)| wait);
+        let mut until = if wait_ms > 0 { self.time.now_ms().saturating_add(wait_ms) } else { 0 };
+        let (mut seen, mut failed, mut same, mut said) = (0_u32, 0_u32, 0_usize, String::new());
+        let stays = |since_ms: u64, why: &str| Event::Stays { change: change.clone(), by: by.as_str().into(), since_ms, why: why.to_owned() };
+        let withdrawn = |since_ms: u64| -> Result<bool, Fault> {
+            let rows = self.log.after(0, usize::MAX)?;
+            Ok(rows.iter().rev().find_map(|e| match &e.event {
+                Event::Stays { change: c, by, why, since_ms: at } if c == change && *at >= since_ms => Some(crate::bad::is_withdrawal(by, why)),
+                _ => None,
+            }) == Some(true))
+        };
+        while !(self.over)() {
+            let asks = held(&board.named).get(change).copied().unwrap_or(seen);
+            if asks != seen {
+                (seen, since_ms, written, until, failed, same) = (asks, self.time.now_ms(), false, 0, 0, 0);
+                said.clear();
+            }
+            if self.time.now_ms() < until {
+                std::thread::sleep(NAP);
+                continue;
+            }
+            if written && withdrawn(since_ms)? {
+                let mut named = held(&board.named);
+                if named.get(change).copied() == Some(seen) {
+                    named.remove(change);
+                    return Ok(());
+                }
+                continue;
+            }
             if !written {
-                let named = Event::Stays { change: change.clone(), by: by.as_str().into(), since_ms, why: why.clone() };
-                self.log.append(since_ms, named).map_err(|Fault(why)| Fault(format!("{NO_BOOK}: {} is not accepted as named: {why}", change.0)))?;
+                self.log.append(since_ms, stays(since_ms, why)).map_err(|Fault(why)| Fault(format!("{NO_BOOK}: {} is not accepted as named: {why}", change.0)))?;
                 written = true;
             }
-            let end = self.named(&board.going, &change, &by, &why);
-            if let Err(Fault(why)) = &end {
-                tries += 1;
-                // Why it can not go: once, and not for a first try that a moment later goes well.
-                if tries == 2 {
-                    self.log.append(self.time.now_ms(), Event::Stays { change: change.clone(), by: by.as_str().into(), since_ms, why: why.clone() })?;
-                }
+            let Err(Fault(not)) = self.named(&board.going, change, by, why) else {
+                held(&board.named).remove(change);
+                return Ok(());
+            };
+            failed += 1;
+            let answer = same_answer(&not);
+            if answer != said {
+                (said, same) = (answer, 0);
+                (self.say)(&format!("the way out by name: !!!! {not}; it is asked again after {AGAIN_AFTER_MIN:?} minutes, then every {} minutes", AGAIN_AFTER_MIN[3]));
             }
-            end
-        };
-        s.spawn(move || {
-            self.stand("the way out by name", &mut out);
-            held(&board.named).remove(&on_its_way);
-        });
+            // Why it can not go: once, and not for a first try that a moment later goes well.
+            if failed == 2 && !withdrawn(since_ms)? {
+                self.log.append(self.time.now_ms(), stays(since_ms, &not))?;
+            }
+            until = self.time.now_ms().saturating_add(AGAIN_AFTER_MIN[same.min(3)] * 60_000);
+            same += 1;
+        }
+        Ok(())
     }
 
     /// A part has gone round once more. One that stops is seen by its last beat ([still]).
@@ -652,6 +711,10 @@ impl Engine<'_> {
                 if round.silent.is_some() {
                     (self.say)(&format!("!!!! behind: {round}"));
                     self.pause(self.conf.look_ms.saturating_mul(1 << silent.min(6)));
+                }
+                if let Some(none) = &round.twice {
+                    let did = crate::words::say_no_answer(none);
+                    self.log.append(self.time.now_ms(), Event::Beat { part: behind::PART.into(), round: board.rounds.load(Ordering::SeqCst), did, ended: None })?;
                 }
                 if round.proofs.is_empty() {
                     self.pause(self.conf.look_ms);
@@ -1395,7 +1458,7 @@ impl Engine<'_> {
     fn repair_forward(&self, red: &Red, change: &ChangeId, paths: &[String]) -> Result<(), Fault> {
         let rows = self.log.after(0, usize::MAX)?;
         let last = rows.iter().rev().find_map(|e| match &e.event {
-            Event::Stays { change: c, .. } if c == change => Some(None),
+            Event::Stays { change: c, by, why, .. } if c == change && !crate::bad::is_withdrawal(by, why) => Some(None),
             Event::Landed(l) if l.change == *change => Some(Some(l.author.clone())),
             _ => None,
         });
@@ -1409,6 +1472,15 @@ impl Engine<'_> {
         );
         (self.say)(&format!("STAYS: {}: {why}", change.0));
         self.log.append(self.time.now_ms(), Event::Stays { change: change.clone(), by: FALL_WORD.into(), since_ms: self.time.now_ms(), why }).map(drop)
+    }
+
+    /// Writes down once that the row leaves a guilty change on main: its lead hears it by this row.
+    fn kept_by_row(&self, change: &ChangeId, why: &str) -> Result<(), Fault> {
+        let said = |e: &Entry| matches!(&e.event, Event::Stays { change: c, why, .. } if c == change && why.contains(take_out::BY_ROW));
+        if self.log.after(0, usize::MAX)?.iter().any(said) {
+            return Ok(());
+        }
+        self.log.append(self.time.now_ms(), Event::Stays { change: change.clone(), by: FALL_WORD.into(), since_ms: self.time.now_ms(), why: why.to_owned() }).map(drop)
     }
 
     /// Takes a guilty change out together with the later ones that stand on it, the newest first. For a test the evidence is
@@ -1471,8 +1543,13 @@ impl Engine<'_> {
         }
         // Asked of all before the first one goes. A person's word is enough for it, the machine's is not.
         let machine = !matches!(because, Because::Word { by, .. } if !is_own_word(by));
-        if let Some(l) = group.iter().copied().chain([guilty]).find(|l| machine && l.touched.needs_a_word().is_some()) {
-            return Ok(Some(Fell::Named(take_out::asks_a_word(change, l))));
+        if let Some((l, why)) = group.iter().copied().chain([guilty]).filter(|_| machine).find_map(|l| Some((l, self.conf.out.stays(l)?))) {
+            let said = take_out::asks_a_word(change, l, &why);
+            // A search writes how it ended. Without one, only this row tells anybody.
+            if hunt.is_none() && self.conf.out.by_row(l).is_some() {
+                self.kept_by_row(change, &said)?;
+            }
+            return Ok(Some(Fell::Named(said)));
         }
         let falls = Because::Word { by: FALL_WORD.into(), why: format!("it stands on {}, which goes out: {because:?}", change.0) };
         for (l, why) in group.iter().map(|l| (*l, &falls)).chain([(guilty, because)]) {
@@ -1607,6 +1684,7 @@ mod tests {
                 asked_at_ms: n as u64,
                 waited: vec![],
                 undoes: None,
+                unread: false,
             };
             log.append(n as u64, Event::Landed(l)).unwrap();
             log.append(
@@ -1674,6 +1752,7 @@ mod tests {
                 asked_at_ms: next as u64,
                 waited: vec![],
                 undoes: None,
+                unread: false,
             }),
         )
         .unwrap();
@@ -1724,6 +1803,7 @@ mod tests {
                     asked_at_ms: n as u64,
                     waited: vec![],
                     undoes: None,
+                    unread: false,
                 }),
             )
             .unwrap()

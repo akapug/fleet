@@ -285,6 +285,8 @@ impl CachedRefusalRow {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct CachedAutopilotFile {
+    #[serde(default)]
+    version: u8,
     path: PathBuf,
     excluded: Vec<String>,
     bypass_prefix: String,
@@ -344,7 +346,8 @@ fn scan_autopilot_file(path: &Path, settings: &Settings, out: &mut Vec<CachedRef
         })
         .or_else(|| {
             let mut loaded: CachedAutopilotFile = load_ckpt(path, "autopilot")?;
-            if loaded.excluded != settings.exclude_project_prefixes
+            if loaded.version != super::FRICTION_FOLD_VERSION
+                || loaded.excluded != settings.exclude_project_prefixes
                 || loaded.bypass_prefix != settings.bypass_prefix
             {
                 return None;
@@ -374,6 +377,7 @@ fn scan_autopilot_file(path: &Path, settings: &Settings, out: &mut Vec<CachedRef
         return Ok(());
     };
     let fresh = || CachedAutopilotFile {
+        version: super::FRICTION_FOLD_VERSION,
         path: path.to_path_buf(),
         excluded: settings.exclude_project_prefixes.clone(),
         bypass_prefix: settings.bypass_prefix.clone(),

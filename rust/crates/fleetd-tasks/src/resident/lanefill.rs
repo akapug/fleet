@@ -28,10 +28,55 @@ use super::{secs, values, Tell};
 use fleetd_bones::clock::{hold, Body, Ctx, Input, Mount, Outcome};
 use fleetd_bones::lane_passes::{lanefill_decide, lanefill_stopped_line, LaneFillDecision, LaneFillRow, LaneFillState};
 use fleetd_bones::{lanecap_sample, Bones};
+use fleetd_infra::filecache::FileStamp;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+
+const LEDGER_DOC_CACHE_MAX: usize = 256;
+
+type LedgerDocEntry = (FileStamp, Arc<Map<String, Value>>, u64);
+
+#[derive(Default)]
+struct LedgerDocCache {
+    tick: u64,
+    entries: HashMap<PathBuf, LedgerDocEntry>,
+}
+
+static LEDGER_DOC_CACHE: OnceLock<Mutex<LedgerDocCache>> = OnceLock::new();
+
+fn ledger_doc_cache() -> &'static Mutex<LedgerDocCache> {
+    LEDGER_DOC_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            use fleetd_infra::heap::Reading;
+            let r = Reading::new("tasks.lanefill.ledger_docs", "lanefill.rs:LEDGER_DOC_CACHE", "stamp-keyed lanefill seat ledger cache")
+                .bound(LEDGER_DOC_CACHE_MAX);
+            let Some(held) = LEDGER_DOC_CACHE.get() else {
+                return Some(vec![r.entries(0)]);
+            };
+            Some(vec![r.read(held, |r, c| r.entries(c.entries.len()))])
+        });
+        Mutex::new(LedgerDocCache::default())
+    })
+}
+
+fn started_from_doc(doc: &Map<String, Value>) -> Vec<Started> {
+    let one = |v: &Value| {
+        let text = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
+        Some(Started {
+            row: text("row")?,
+            at: v.get("at").and_then(Value::as_f64).unwrap_or(0.0),
+            handle: text("handle")?,
+            rev: text("rev").unwrap_or_default(),
+        })
+    };
+    match doc.get("started") {
+        Some(Value::Array(a)) => a.iter().filter_map(one).collect(),
+        Some(v) => one(v).into_iter().collect(),
+        None => Vec::new(),
+    }
+}
 
 pub const TICK: &str = "timer:kernel:tick:lane-fill";
 pub const SUB: &str = "timer:kernel:sub:lane-fill-nudge";
@@ -47,9 +92,7 @@ pub type Names = Arc<dyn Fn(&[String]) -> Vec<String> + Send + Sync>;
 pub type Read = Arc<dyn Fn(&str, f64) -> Value + Send + Sync>;
 pub type Waker = Arc<dyn Fn(&str, &[String], Option<i64>) -> Result<(String, String), String> + Send + Sync>;
 pub type Lead = Arc<dyn Fn(&str) -> Result<Option<String>, String> + Send + Sync>;
-/// Launch ONE headless helper for `(seat, row)` with the seat's own launch recipe (built by duty 2's `build_start`
-/// and run by the headless pane host): Ok is the pane handle the ledger keeps to tell whether it still runs.
-pub type Launch = Arc<dyn Fn(&str, &str) -> Result<String, String> + Send + Sync>;
+pub type Launch = Arc<dyn Fn(&str, &str, Option<&str>) -> Result<String, String> + Send + Sync>;
 /// Whether the helper behind a pane handle is still alive (the headless host's own pid-start-time proof).
 pub type Alive = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
@@ -78,6 +121,571 @@ pub struct LaneTip {
     pub sha: String,
     pub on_main: bool,
     pub ahead: u64,
+    pub own_commit: bool,
+    pub commit_ts: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LandedLane {
+    pub lane: String,
+    pub sha: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettlingLane {
+    pub lane: String,
+    pub sha: String,
+    pub until_s: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StandingLanes {
+    pub blocking: BTreeMap<String, Vec<String>>,
+    pub settling: BTreeMap<String, Vec<SettlingLane>>,
+    pub landed: BTreeMap<String, Vec<LandedLane>>,
+}
+
+/// Setting key for the settle window a landed standing lane still holds its row (`shipped_fleet.json` default 900 s;
+/// live estates configure 3600 s).
+const MOVE_SETTLE_KEY: &str = "runnext.move_settle_s";
+const MOVE_SETTLE_DEFAULT_S: f64 = 900.0;
+
+fn move_settle_s(global: &Path) -> f64 {
+    super::values_arc(global)
+        .get(MOVE_SETTLE_KEY)
+        .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok())))
+        .filter(|n| n.is_finite())
+        .unwrap_or(MOVE_SETTLE_DEFAULT_S)
+        .max(0.0)
+}
+
+#[derive(Default)]
+pub struct StandingLaneCache {
+    land_doc: Option<Arc<crate::workgc::LandDoc>>,
+    settle_s: Option<f64>,
+    living: HashMap<String, Result<BTreeSet<String>, String>>,
+    tips: HashMap<(String, String), Result<Option<LaneTip>, String>>,
+    rooms: HashMap<(String, String, Option<String>), Result<bool, String>>,
+}
+
+impl StandingLaneCache {
+    fn land_doc(&mut self, global: &Path) -> Arc<crate::workgc::LandDoc> {
+        Arc::clone(self.land_doc.get_or_insert_with(|| crate::workgc::land_doc_for(global)))
+    }
+
+    fn settle_s(&mut self, global: &Path) -> f64 {
+        *self.settle_s.get_or_insert_with(|| move_settle_s(global))
+    }
+
+    fn living(&mut self, global: &Path, seat: &str, now: f64, helpers: Option<&Helpers>) -> Result<&BTreeSet<String>, String> {
+        let key = seat.to_ascii_lowercase();
+        let entry = self.living.entry(key).or_insert_with(|| match helpers {
+            Some(read) => read(seat),
+            None => seat_living_helper_rows(global, &global.join("fleetd-front"), seat, now, None),
+        });
+        entry.as_ref().map_err(Clone::clone)
+    }
+
+    fn tip(&mut self, repo: &str, lane: &str, lane_state: Option<&LaneState>) -> Result<Option<&LaneTip>, String> {
+        let key = (repo.to_owned(), lane.to_owned());
+        let entry = self.tips.entry(key).or_insert_with(|| match lane_state {
+            Some(read) => read(repo, lane),
+            None => lane_tip(repo, lane),
+        });
+        match entry {
+            Ok(opt) => Ok(opt.as_ref()),
+            Err(why) => Err(why.clone()),
+        }
+    }
+
+    fn room_clean(&mut self, repo: &str, lane: &str, explicit_room: Option<&str>) -> Result<bool, String> {
+        let key = (repo.to_owned(), lane.to_owned(), explicit_room.map(str::to_owned));
+        let entry = self.rooms.entry(key).or_insert_with(|| lane_room_clean(repo, lane, explicit_room));
+        entry.clone()
+    }
+}
+
+/// Optional explicit room/worktree path recorded directly on a custody grant.
+fn grant_room(grant: &Map<String, Value>) -> Option<&str> {
+    ["worktree", "room", "path", "dir"]
+        .into_iter()
+        .find_map(|k| grant.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()))
+}
+
+/// Whether `room` is a readable git worktree directory with zero uncommitted or untracked changes.
+/// Fails closed (`Err`) on missing, non-directory, non-worktree, or unreadable rooms (`Unread room = holds`).
+fn room_is_clean(room: &Path) -> Result<bool, String> {
+    let meta = std::fs::symlink_metadata(room)
+        .map_err(|e| format!("lane room {} did not read: {e}", room.display()))?;
+    if !meta.is_dir() {
+        return Err(format!("lane room {} is not a directory", room.display()));
+    }
+    std::fs::symlink_metadata(room.join(".git"))
+        .map_err(|e| format!("lane room {} has no readable .git: {e}", room.display()))?;
+    let git = crate::git::Git { timeout: std::time::Duration::from_secs(30) };
+    let ran = git.call(
+        room,
+        &["status", "--porcelain"],
+        crate::git::How { raw: true, read: true, ..Default::default() },
+    );
+    if !ran.ok() {
+        return Err(format!("git status in {} failed: {}", room.display(), ran.err));
+    }
+    Ok(ran.out.is_empty())
+}
+
+/// Find the registered worktree path that currently checks out `lane/<bare>` or `<bare>` under `<common>/worktrees`.
+fn registered_branch_room(common: &Path, bare: &str) -> Result<Option<PathBuf>, String> {
+    let want_lane = format!("ref: refs/heads/lane/{bare}");
+    let want_bare = format!("ref: refs/heads/{bare}");
+    let entries = match std::fs::read_dir(common.join("worktrees")) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("worktree registry under {} did not read: {e}", common.display())),
+    };
+    for entry in entries {
+        let admin = entry.map_err(|e| format!("worktree registry entry did not read: {e}"))?.path();
+        let Ok(head_bytes) = crate::retire::read_small(&admin.join("HEAD"), 4096, true) else { continue };
+        let head = String::from_utf8_lossy(&head_bytes);
+        let head = head.trim();
+        if head != want_lane && head != want_bare {
+            continue;
+        }
+        let back_bytes = crate::retire::read_small(&admin.join("gitdir"), 4096, true)
+            .map_err(|e| format!("worktree gitdir {} did not read: {e}", admin.display()))?;
+        let back = String::from_utf8_lossy(&back_bytes);
+        let Some(parent) = Path::new(back.trim()).parent().filter(|p| p.is_absolute()) else {
+            return Err(format!("worktree gitdir {} is not an absolute path", admin.display()));
+        };
+        return Ok(Some(parent.to_path_buf()));
+    }
+    Ok(None)
+}
+
+fn lane_room_clean(repo: &str, lane: &str, explicit_room: Option<&str>) -> Result<bool, String> {
+    if let Some(path) = explicit_room {
+        return room_is_clean(Path::new(path));
+    }
+    let bare = lane.strip_prefix("lane/").unwrap_or(lane);
+    let trimmed = repo.trim_end_matches('/');
+    let checkout = trimmed.strip_suffix("/.git").unwrap_or(trimmed);
+    let common = {
+        let p = Path::new(trimmed);
+        if p.is_dir() && p.join("HEAD").is_file() {
+            Some(p.to_path_buf())
+        } else {
+            crate::vcs::common_of(Path::new(checkout)).map(|(_, c)| c)
+        }
+    };
+    for cand_str in [format!("{checkout}-wt/{bare}"), format!("{checkout}-wt/seats/{bare}")] {
+        let cand = PathBuf::from(cand_str);
+        match std::fs::symlink_metadata(&cand) {
+            Ok(m) if m.is_dir() => {
+                if !room_is_clean(&cand)? {
+                    return Ok(false);
+                }
+                if let Some(common_dir) = common.as_deref() {
+                    if let Some(other) = registered_branch_room(common_dir, bare)? {
+                        if other != cand && !room_is_clean(&other)? {
+                            return Ok(false);
+                        }
+                    }
+                }
+                return Ok(true);
+            }
+            Ok(_) => return Err(format!("lane room {} is not a directory", cand.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("lane room {} did not read: {e}", cand.display())),
+        }
+    }
+    let Some(common) = common else {
+        return Err(format!("repo git dir for {repo} did not read"));
+    };
+    if let Some(room) = registered_branch_room(&common, bare)? {
+        return room_is_clean(&room);
+    }
+    if let Ok(head_bytes) = crate::retire::read_small(&common.join("HEAD"), 4096, true) {
+        let head = String::from_utf8_lossy(&head_bytes);
+        let head = head.trim();
+        if head == format!("ref: refs/heads/lane/{bare}") || head == format!("ref: refs/heads/{bare}") {
+            return room_is_clean(Path::new(checkout));
+        }
+    }
+    Err(format!("no worktree room found for lane {bare}"))
+}
+
+pub fn seat_living_helper_rows(
+    global: &Path,
+    state_root: &Path,
+    seat: &str,
+    now: f64,
+    claude_census: Option<&fleetd_seats::helperdoor::SubagentCensus>,
+) -> Result<BTreeSet<String>, String> {
+    let duty = fleetd_seats::duty::SeatsDuty::new(global, state_root, None);
+    let mut rows = fleetd_seats::duty::headless_helper_rows(&duty, seat)?;
+    let in_app = if state_root != global.join("fleetd-front") && state_root.join("seats").is_dir() {
+        crate::lane_census::living_in_app_helper_rows_in(
+            global,
+            Some(state_root),
+            seat,
+            now,
+            claude_census,
+            &fleetd_seats::lifecycle::RealStat::at(Path::new("/proc")),
+        )?
+    } else {
+        crate::lane_census::living_in_app_helper_rows(global, seat, now, claude_census)?
+    };
+    rows.extend(in_app);
+    Ok(rows)
+}
+
+pub fn landed_lane_note(row: &str, landed: &[LandedLane]) -> Option<String> {
+    if landed.is_empty() {
+        return None;
+    }
+    let parts: Vec<String> = landed.iter().map(|l| format!("{} (lane {})", l.sha, l.lane)).collect();
+    Some(format!(
+        "Prior lane work for {row} already landed on main at {}: inspect the landed commit against {row}'s done criterion and either propose the close or do what is left.",
+        parts.join(", ")
+    ))
+}
+
+/// The landed commit SHA on main from `doc.rows` for `asked_tip`, when present and not taken out.
+fn row_commit(doc: &crate::workgc::LandDoc, asked_tip: &str) -> Option<String> {
+    let row = doc.rows.get(asked_tip)?;
+    if !row.get("out").is_none_or(Value::is_null) {
+        return None;
+    }
+    row.get("commit").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
+/// The landing timestamp (unix seconds) from `doc.rows` for `asked_tip`, checking `at` then `asked_at_ms`.
+fn row_land_ts(doc: &crate::workgc::LandDoc, asked_tip: &str) -> Option<f64> {
+    let row = doc.rows.get(asked_tip)?;
+    if !row.get("out").is_none_or(Value::is_null) {
+        return None;
+    }
+    row.get("at")
+        .and_then(fleetd_bones::seat_passes::parse_ts_epoch)
+        .or_else(|| {
+            row.get("asked_at_ms")
+                .and_then(|v| v.as_f64().or_else(|| v.as_i64().map(|n| n as f64)))
+                .filter(|ms| ms.is_finite())
+                .map(|ms| ms / 1000.0)
+        })
+        .filter(|ts| ts.is_finite())
+}
+
+/// Newest landing timestamp across all active (non-out) landings recorded for `tips`; `None` if any active row's
+/// timestamp is unreadable so settle-window checks fail closed.
+fn latest_branch_land_ts(doc: &crate::workgc::LandDoc, tips: &BTreeSet<String>) -> Option<f64> {
+    let mut latest: Option<f64> = None;
+    for t in tips {
+        if doc.out.contains(t.as_str()) {
+            continue;
+        }
+        let Some(row) = doc.rows.get(t.as_str()) else { continue };
+        if !row.get("out").is_none_or(Value::is_null) {
+            continue;
+        }
+        let ts = row_land_ts(doc, t)?;
+        latest = Some(latest.map_or(ts, |prev| prev.max(ts)));
+    }
+    latest
+}
+
+struct LandedProof {
+    sha: String,
+    land_ts: Option<f64>,
+}
+
+fn landed_sha_for_tip(lane: &str, tip: &LaneTip, doc: &crate::workgc::LandDoc) -> Option<LandedProof> {
+    if !tip.on_main || doc.unreadable {
+        return None;
+    }
+    if doc.out.contains(&tip.sha) || doc.waits.contains(&tip.sha) {
+        return None;
+    }
+    let branch = if lane.starts_with("lane/") { lane.to_owned() } else { format!("lane/{lane}") };
+    if let Some(tips) = doc.lanes.get(&branch).or_else(|| doc.lanes.get(lane)) {
+        if tips.contains(&tip.sha) {
+            let sha = row_commit(doc, &tip.sha).unwrap_or_else(|| tip.sha.clone());
+            let land_ts = match (row_land_ts(doc, &tip.sha), latest_branch_land_ts(doc, tips)) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                _ => None,
+            };
+            return Some(LandedProof { sha, land_ts });
+        }
+        let mut active: Vec<(f64, &str, Option<f64>, String)> = tips
+            .iter()
+            .filter(|t| !doc.out.contains(t.as_str()))
+            .filter_map(|t| {
+                let row = doc.rows.get(t.as_str())?;
+                if !row.get("out").is_none_or(Value::is_null) {
+                    return None;
+                }
+                let at = row.get("at").and_then(Value::as_str).unwrap_or("");
+                let ts = row_land_ts(doc, t);
+                let sha = row.get("commit").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(t.as_str()).to_owned();
+                Some((ts.unwrap_or(f64::INFINITY), at, ts, sha))
+            })
+            .collect();
+        active.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(b.1)).then_with(|| a.3.cmp(&b.3)));
+        if let Some((_, _, land_ts, sha)) = active.pop() {
+            return Some(LandedProof { sha, land_ts });
+        }
+        if let Some(t) = tips.iter().rev().find(|t| !doc.out.contains(t.as_str())) {
+            return Some(LandedProof { sha: t.clone(), land_ts: None });
+        }
+    }
+    tip.own_commit.then(|| LandedProof { sha: tip.sha.clone(), land_ts: tip.commit_ts })
+}
+
+enum GrantStatus {
+    Released(String),
+    Settling { sha: String, until_s: i64 },
+    Blocked,
+}
+
+/// Evaluate one live lane grant `(lane, holder, repo)` for `task_id` at `now`: returns `Released(landed_sha)` only
+/// when no helper of `holder` is alive on `task_id`, the lane's work is proven landed on main, its worktree room is
+/// readable and clean (`Unread room = holds`), AND both its last commit and landing are at least
+/// `runnext.move_settle_s` old; returns `Settling { sha, until_s }` when held ONLY by the settle clock; otherwise
+/// `Blocked`.
+#[allow(clippy::too_many_arguments)]
+fn grant_landed_status(
+    global: &Path,
+    now: f64,
+    task_id: &str,
+    lane: &str,
+    holder: &str,
+    repo: Option<&str>,
+    explicit_room: Option<&str>,
+    helpers: Option<&Helpers>,
+    lane_state: Option<&LaneState>,
+    cache: &mut StandingLaneCache,
+) -> GrantStatus {
+    let Some(repo) = repo.filter(|r| !r.is_empty()) else {
+        return GrantStatus::Blocked;
+    };
+    if !holder.is_empty() {
+        let Ok(living) = cache.living(global, holder, now, helpers) else {
+            return GrantStatus::Blocked;
+        };
+        if living.contains(task_id) {
+            return GrantStatus::Blocked;
+        }
+    }
+    let Ok(Some(tip)) = cache.tip(repo, lane, lane_state) else {
+        return GrantStatus::Blocked;
+    };
+    let tip = tip.clone();
+    if !tip.on_main {
+        return GrantStatus::Blocked;
+    }
+    let doc = cache.land_doc(global);
+    let Some(proof) = landed_sha_for_tip(lane, &tip, &doc) else {
+        return GrantStatus::Blocked;
+    };
+    if !matches!(cache.room_clean(repo, lane, explicit_room), Ok(true)) {
+        return GrantStatus::Blocked;
+    }
+    let settle_s = cache.settle_s(global);
+    if settle_s > 0.0 {
+        let (Some(commit_ts), Some(land_ts)) = (
+            tip.commit_ts.filter(|t| t.is_finite()),
+            proof.land_ts.filter(|t| t.is_finite()),
+        ) else {
+            return GrantStatus::Blocked;
+        };
+        let latest = commit_ts.max(land_ts);
+        if now - latest < settle_s {
+            return GrantStatus::Settling { sha: proof.sha, until_s: (latest + settle_s).ceil() as i64 };
+        }
+    }
+    GrantStatus::Released(proof.sha)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn grant_landed_sha(
+    global: &Path,
+    now: f64,
+    task_id: &str,
+    lane: &str,
+    holder: &str,
+    repo: Option<&str>,
+    explicit_room: Option<&str>,
+    helpers: Option<&Helpers>,
+    lane_state: Option<&LaneState>,
+    cache: &mut StandingLaneCache,
+) -> Option<String> {
+    match grant_landed_status(global, now, task_id, lane, holder, repo, explicit_room, helpers, lane_state, cache) {
+        GrantStatus::Released(sha) => Some(sha),
+        GrantStatus::Settling { .. } | GrantStatus::Blocked => None,
+    }
+}
+
+/// Format an explicit settle-clock wait reason when every blocking lane for `id` is held ONLY by `runnext.move_settle_s`.
+fn settle_hold_reason(standing: &StandingLanes, id: &str) -> Option<String> {
+    let lanes = standing.blocking.get(id)?;
+    let settling = standing.settling.get(id)?;
+    if lanes.is_empty() || settling.len() != lanes.len() {
+        return None;
+    }
+    let latest = settling.iter().max_by(|a, b| {
+        a.until_s.cmp(&b.until_s).then_with(|| a.lane.cmp(&b.lane)).then_with(|| a.sha.cmp(&b.sha))
+    })?;
+    let iso = crate::clock::iso(latest.until_s as f64);
+    let hhmm = iso.get(11..16).unwrap_or("??:??");
+    let short_sha = &latest.sha[..latest.sha.len().min(12)];
+    Some(format!("held till {hhmm}Z (settle), landed as {short_sha}"))
+}
+
+#[derive(Clone, Debug)]
+struct IndexedGrant {
+    lane: String,
+    holder: String,
+    repo: Option<String>,
+    room: Option<String>,
+    end: f64,
+}
+
+/// Inverted index of custody grants by `task/N` id, built once per pass so O(1) lookup replaces scanning
+/// every grant in `.claims.json` on every open task row.
+#[derive(Clone, Debug, Default)]
+pub struct GrantTaskIndex {
+    by_task: HashMap<String, Vec<IndexedGrant>>,
+}
+
+impl GrantTaskIndex {
+    pub fn from_grants(rows: &Map<String, Value>) -> Self {
+        let mut by_task: HashMap<String, Vec<IndexedGrant>> = HashMap::new();
+        for (resource, val) in rows {
+            if resource == crate::custody::FENCE {
+                continue;
+            }
+            let Some(grant) = val.as_object() else { continue };
+            let Some(end) = crate::custody::Grants::end(grant) else { continue };
+            let Some(lane) = crate::custody::worktree_lane(resource) else { continue };
+            let holder = grant.get("holder").and_then(Value::as_str).unwrap_or("").trim().to_owned();
+            let repo = grant.get("repo").and_then(Value::as_str).map(str::to_owned);
+            let room = grant_room(grant).map(str::to_owned);
+            let ids = crate::custody::grant_task_ids(lane, grant.get("task").and_then(Value::as_str));
+            if ids.is_empty() {
+                continue;
+            }
+            let entry = IndexedGrant { lane: lane.to_owned(), holder, repo, room, end };
+            for id in ids {
+                by_task.entry(id).or_default().push(entry.clone());
+            }
+        }
+        Self { by_task }
+    }
+}
+
+/// Same as [`blocking_lanes_for_row`], using a prebuilt [`GrantTaskIndex`] for O(1) task lookup per row.
+pub fn blocking_lanes_for_row_indexed(
+    global: &Path,
+    index: &GrantTaskIndex,
+    now: f64,
+    task_id: &str,
+    only_holder: Option<&str>,
+    cache: &mut StandingLaneCache,
+) -> Vec<(String, String)> {
+    let mut blocking: Vec<(String, String)> = Vec::new();
+    if let Some(grants) = index.by_task.get(task_id) {
+        for g in grants {
+            if g.end <= now {
+                continue;
+            }
+            if let Some(want) = only_holder {
+                if !g.holder.eq_ignore_ascii_case(want) {
+                    continue;
+                }
+            }
+            if grant_landed_sha(
+                global,
+                now,
+                task_id,
+                &g.lane,
+                &g.holder,
+                g.repo.as_deref(),
+                g.room.as_deref(),
+                None,
+                None,
+                cache,
+            )
+            .is_some()
+            {
+                continue;
+            }
+            let pair = (g.lane.clone(), g.holder.clone());
+            if !blocking.contains(&pair) {
+                blocking.push(pair);
+            }
+        }
+    }
+    if blocking.is_empty() {
+        if let Some(holder) = only_holder.filter(|h| !h.is_empty()) {
+            match cache.living(global, holder, now, None) {
+                Ok(living) if living.contains(task_id) => blocking.push(("living helper".to_owned(), holder.to_owned())),
+                Ok(_) => {}
+                Err(_) => blocking.push(("living helpers did not read".to_owned(), holder.to_owned())),
+            }
+        }
+    }
+    blocking.sort();
+    blocking
+}
+
+pub fn blocking_lanes_for_row(
+    global: &Path,
+    rows: &Map<String, Value>,
+    now: f64,
+    task_id: &str,
+    only_holder: Option<&str>,
+    cache: &mut StandingLaneCache,
+) -> Vec<(String, String)> {
+    let mut blocking: Vec<(String, String)> = Vec::new();
+    for (resource, val) in rows {
+        if resource == crate::custody::FENCE {
+            continue;
+        }
+        let Some(grant) = val.as_object() else { continue };
+        if !crate::custody::Grants::end(grant).is_some_and(|end| end > now) {
+            continue;
+        }
+        let Some(lane) = crate::custody::worktree_lane(resource) else { continue };
+        let holder = grant.get("holder").and_then(Value::as_str).unwrap_or("").trim();
+        if let Some(want) = only_holder {
+            if !holder.eq_ignore_ascii_case(want) {
+                continue;
+            }
+        }
+        let ids = crate::custody::grant_task_ids(lane, grant.get("task").and_then(Value::as_str));
+        if !ids.iter().any(|id| id == task_id) {
+            continue;
+        }
+        let repo = grant.get("repo").and_then(Value::as_str);
+        if grant_landed_sha(global, now, task_id, lane, holder, repo, grant_room(grant), None, None, cache).is_some() {
+            continue;
+        }
+        let pair = (lane.to_owned(), holder.to_owned());
+        if !blocking.contains(&pair) {
+            blocking.push(pair);
+        }
+    }
+    if blocking.is_empty() {
+        if let Some(holder) = only_holder.filter(|h| !h.is_empty()) {
+            match cache.living(global, holder, now, None) {
+                Ok(living) if living.contains(task_id) => blocking.push(("living helper".to_owned(), holder.to_owned())),
+                Ok(_) => {}
+                Err(_) => blocking.push(("living helpers did not read".to_owned(), holder.to_owned())),
+            }
+        }
+    }
+    blocking.sort();
+    blocking
 }
 
 /// One standing lane's branch read against the trunk: `repo` is the claims grant's gitdir (`<checkout>/.git`), `lane`
@@ -198,15 +806,16 @@ pub fn startable_now(global: &Path, sample: &Value) -> Result<Vec<String>, Strin
     state.apply(0.0, sample);
     let Some(row) = state.seats.get(seat) else { return said("no row it holds can start now") };
     let ledger = Ledger::under(global);
-    let standing = ledger.standing_lanes(seat).map_err(|why| format!("standing lanes did not read ({why})"))?;
     let ready = row.startable.as_ref().unwrap_or(&row.rows);
-    let fresh = ledger.fresh(seat, ready, row, &ledger.started(seat), &standing);
+    let standing = ledger.standing_lanes_checked(seat, Some(ready), None, None)
+        .map_err(|why| format!("standing lanes did not read ({why})"))?;
+    let fresh = ledger.fresh(seat, ready, row, &ledger.started(seat), &standing.blocking);
     if fresh.is_empty() {
         if ready.is_empty() {
             return said("no ready row it holds says what done is");
         }
         let held: Vec<String> = ready.iter()
-            .filter_map(|id| standing.get(id).map(|lanes| format!("{id} on lane {}", lanes.join(", "))))
+            .filter_map(|id| standing.blocking.get(id).map(|lanes| format!("{id} on lane {}", lanes.join(", "))))
             .collect();
         if !held.is_empty() {
             return said(&format!("each ready row it holds has a helper, a standing lane ({}), or stands as its last one left it", held.join("; ")));
@@ -218,7 +827,7 @@ pub fn startable_now(global: &Path, sample: &Value) -> Result<Vec<String>, Strin
 
 pub struct Ledger {
     dir: PathBuf,
-    /// The fleet's global directory, whose records [`fleetd_seats::wallstate::wall_state`] reads before any nudge.
+    /// The fleet's global directory, whose records [`fleetd_seats::walldoor::wall_state`] reads before any nudge.
     global: PathBuf,
 }
 
@@ -227,12 +836,58 @@ impl Ledger {
         Ledger { dir: global.join(".state").join("lanefill"), global: global.to_owned() }
     }
 
+    /// The fleet's global directory backing this ledger.
+    pub fn global(&self) -> &Path {
+        &self.global
+    }
+
     fn path(&self, seat: &str) -> PathBuf {
         self.dir.join(format!("{}.json", slug(seat)))
     }
 
+    fn doc_cached(&self, seat: &str) -> Arc<Map<String, Value>> {
+        let path = self.path(seat);
+        let Some(stamp) = FileStamp::of_file(&path) else {
+            if let Ok(mut guard) = ledger_doc_cache().lock() {
+                guard.entries.remove(&path);
+            }
+            return Arc::default();
+        };
+        let settled = stamp.settled();
+        if settled {
+            if let Ok(mut guard) = ledger_doc_cache().lock() {
+                if guard.entries.get(&path).is_some_and(|(s, _, _)| *s == stamp) {
+                    guard.tick = guard.tick.wrapping_add(1);
+                    let tick = guard.tick;
+                    if let Some(entry) = guard.entries.get_mut(&path) {
+                        entry.2 = tick;
+                        return Arc::clone(&entry.1);
+                    }
+                }
+            }
+        }
+        let map: Map<String, Value> = fleetd_infra::fs::read_regular(&path)
+            .ok()
+            .and_then(|b| fleetd_infra::json::decode(&b).ok())
+            .unwrap_or_default();
+        let arc = Arc::new(map);
+        if settled && FileStamp::of_file(&path) == Some(stamp) {
+            if let Ok(mut guard) = ledger_doc_cache().lock() {
+                if !guard.entries.contains_key(&path) && guard.entries.len() >= LEDGER_DOC_CACHE_MAX {
+                    if let Some(oldest) = guard.entries.iter().min_by_key(|(_, (_, _, t))| *t).map(|(k, _)| k.clone()) {
+                        guard.entries.remove(&oldest);
+                    }
+                }
+                guard.tick = guard.tick.wrapping_add(1);
+                let tick = guard.tick;
+                guard.entries.insert(path, (stamp, Arc::clone(&arc), tick));
+            }
+        }
+        arc
+    }
+
     fn doc(&self, seat: &str) -> Map<String, Value> {
-        fleetd_infra::fs::read_regular(&self.path(seat)).ok().and_then(|b| fleetd_infra::json::decode(&b).ok()).unwrap_or_default()
+        (*self.doc_cached(seat)).clone()
     }
 
     fn write(&self, seat: &str, doc: &Map<String, Value>) {
@@ -241,18 +896,23 @@ impl Ledger {
 
     fn try_write(&self, seat: &str, doc: &Map<String, Value>) -> Result<(), String> {
         std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
+        let path = self.path(seat);
         let bytes = Value::Object(doc.clone()).to_string();
-        fleetd_infra::fs::replace_atomic(&self.path(seat), bytes.as_bytes(), fleetd_infra::fs::ReplaceOptions { mode: 0o600 })
+        let res = fleetd_infra::fs::replace_atomic(&path, bytes.as_bytes(), fleetd_infra::fs::ReplaceOptions { mode: 0o600 })
             .map(|_| ())
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string());
+        if let Ok(mut guard) = ledger_doc_cache().lock() {
+            guard.entries.remove(&path);
+        }
+        res
     }
 
     pub fn nudged_at(&self, seat: &str) -> Option<f64> {
-        self.doc(seat).get("at").and_then(Value::as_f64)
+        self.doc_cached(seat).get("at").and_then(Value::as_f64)
     }
 
     pub fn unchanged(&self, seat: &str, state: &Value) -> (u64, bool) {
-        let doc = self.doc(seat);
+        let doc = self.doc_cached(seat);
         if doc.get("state") != Some(state) {
             return (0, false);
         }
@@ -261,7 +921,7 @@ impl Ledger {
     }
 
     fn chat_keys(&self, seat: &str) -> Vec<String> {
-        self.doc(seat).get("chat_keys").and_then(Value::as_array).map_or_else(Vec::new, |a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+        self.doc_cached(seat).get("chat_keys").and_then(Value::as_array).map_or_else(Vec::new, |a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
     }
 
     fn record_nudge(&self, seat: &str, at: f64, rows: &[String], state: &Value, sent: bool, chat_key: Option<&str>) {
@@ -293,7 +953,7 @@ impl Ledger {
     }
 
     fn told(&self, seat: &str) -> Option<Told> {
-        let doc = self.doc(seat);
+        let doc = self.doc_cached(seat);
         let told = doc.get("told")?;
         Some(Told { at: told.get("at")?.as_f64()?, running: told.get("running")?.as_i64()?, paged: told.get("paged").is_some() })
     }
@@ -310,15 +970,7 @@ impl Ledger {
     /// The helpers this seat's Starts launched, oldest first. One helper is written as the bare object releases before
     /// `lanefill.headless_per_look` wrote, so each side of a release or a rollback reads the other's live handle.
     pub fn started(&self, seat: &str) -> Vec<Started> {
-        let one = |v: &Value| {
-            let text = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
-            Some(Started { row: text("row")?, at: v.get("at").and_then(Value::as_f64).unwrap_or(0.0), handle: text("handle")?, rev: text("rev").unwrap_or_default() })
-        };
-        match self.doc(seat).get("started") {
-            Some(Value::Array(a)) => a.iter().filter_map(one).collect(),
-            Some(v) => one(v).into_iter().collect(),
-            None => Vec::new(),
-        }
+        started_from_doc(&self.doc_cached(seat))
     }
 
     /// Write the helpers that run, and what `more` adds. Err: it is not on disk, so a restart could not know them.
@@ -336,22 +988,22 @@ impl Ledger {
 
     /// Whether `row` was already started at this revision: it is not started again until it changes.
     fn tried(&self, seat: &str, row: &str, rev: Option<&String>) -> bool {
-        rev.is_some_and(|rev| self.doc(seat).get("tried").and_then(|t| t.get(row)?.get("rev")?.as_str().map(|was| unmoved(was, rev))).unwrap_or(false))
+        rev.is_some_and(|rev| self.doc_cached(seat).get("tried").and_then(|t| t.get(row)?.get("rev")?.as_str().map(|was| unmoved(was, rev))).unwrap_or(false))
     }
 
     /// When lane-fill last started a helper of this seat on `row`, as far back as its ledger keeps; None: it never did.
     /// A helper that still runs, or a line with no time, reads as never past ([`f64::INFINITY`]).
     pub fn ran_on(&self, seat: &str, row: &str) -> Option<f64> {
-        if self.started(seat).iter().any(|h| h.row == row) {
+        let doc = self.doc_cached(seat);
+        if started_from_doc(&doc).iter().any(|h| h.row == row) {
             return Some(f64::INFINITY);
         }
-        let doc = self.doc(seat);
         doc.get("tried")?.get(row).map(|t| t.get("at").and_then(Value::as_f64).unwrap_or(f64::INFINITY))
     }
 
     /// What the ledger keeps of the starts on `row`: `{at, empty}` of the last one, and `rest`, the revision it rests at.
     fn ran(&self, seat: &str, row: &str) -> Option<Value> {
-        self.doc(seat).get("ran")?.get(row).cloned()
+        self.doc_cached(seat).get("ran")?.get(row).cloned()
     }
 
     /// Whether `row` rests at this revision. 0 in `lanefill.rest_after_empty` turns resting off for resting rows too.
@@ -369,9 +1021,89 @@ impl Ledger {
         self.try_write(seat, &doc)
     }
 
-    /// Standing live lane leases of `seat`, keyed by task row id (`task/N` -> sorted lane names).
-    fn standing_lanes(&self, seat: &str) -> Result<BTreeMap<String, Vec<String>>, String> {
-        crate::custody::standing_lanes(&self.global, seat)
+    pub fn standing_lanes_checked(
+        &self,
+        seat: &str,
+        only_rows: Option<&[String]>,
+        helpers: Option<&Helpers>,
+        lane_state: Option<&LaneState>,
+    ) -> Result<StandingLanes, String> {
+        let rows = crate::custody::read_grants_raw(&self.global)?;
+        let grants = crate::custody::Grants { rows, now: crate::clock::now() };
+        let filter: Option<BTreeSet<&str>> = only_rows.map(|r| r.iter().map(String::as_str).collect());
+        let mut out = StandingLanes::default();
+        let mut cache = StandingLaneCache::default();
+        for (resource, grant) in grants.all_live() {
+            if !grant.get("holder").and_then(Value::as_str).is_some_and(|h| h.eq_ignore_ascii_case(seat)) {
+                continue;
+            }
+            let Some(lane) = crate::custody::worktree_lane(resource) else { continue };
+            let repo = grant.get("repo").and_then(Value::as_str);
+            for id in crate::custody::grant_task_ids(lane, grant.get("task").and_then(Value::as_str)) {
+                if let Some(want) = &filter {
+                    if !want.contains(id.as_str()) {
+                        continue;
+                    }
+                }
+                match grant_landed_status(&self.global, grants.now, &id, lane, seat, repo, grant_room(grant), helpers, lane_state, &mut cache) {
+                    GrantStatus::Released(sha) => {
+                        let landed = out.landed.entry(id).or_default();
+                        let item = LandedLane { lane: lane.to_owned(), sha };
+                        if !landed.contains(&item) {
+                            landed.push(item);
+                        }
+                    }
+                    GrantStatus::Settling { sha, until_s } => {
+                        let lanes = out.blocking.entry(id.clone()).or_default();
+                        let already_blocked = lanes.iter().any(|l| l == lane)
+                            && !out.settling.get(&id).is_some_and(|s| s.iter().any(|x| x.lane == lane));
+                        if !lanes.iter().any(|l| l == lane) {
+                            lanes.push(lane.to_owned());
+                        }
+                        if !already_blocked {
+                            let settling = out.settling.entry(id).or_default();
+                            let item = SettlingLane { lane: lane.to_owned(), sha, until_s };
+                            if !settling.iter().any(|s| s.lane == item.lane) {
+                                settling.push(item);
+                            }
+                        }
+                    }
+                    GrantStatus::Blocked => {
+                        let lanes = out.blocking.entry(id.clone()).or_default();
+                        if !lanes.iter().any(|l| l == lane) {
+                            lanes.push(lane.to_owned());
+                        }
+                        if let Some(settling) = out.settling.get_mut(&id) {
+                            settling.retain(|s| s.lane != lane);
+                        }
+                    }
+                }
+            }
+        }
+        let living = cache.living(&self.global, seat, grants.now, helpers)?.clone();
+        for id in living {
+            if let Some(want) = &filter {
+                if !want.contains(id.as_str()) {
+                    continue;
+                }
+            }
+            out.landed.remove(&id);
+            out.settling.remove(&id);
+            let lanes = out.blocking.entry(id).or_default();
+            if lanes.is_empty() {
+                lanes.push("living helper".to_owned());
+            }
+        }
+        for lanes in out.blocking.values_mut() {
+            lanes.sort();
+        }
+        for settling in out.settling.values_mut() {
+            settling.sort_by(|a, b| a.lane.cmp(&b.lane).then_with(|| a.until_s.cmp(&b.until_s)).then_with(|| a.sha.cmp(&b.sha)));
+        }
+        for landed in out.landed.values_mut() {
+            landed.sort_by(|a, b| a.lane.cmp(&b.lane).then_with(|| a.sha.cmp(&b.sha)));
+        }
+        Ok(out)
     }
 
     fn standing_lane_repos(&self, seat: &str, now: f64) -> Result<BTreeMap<String, Vec<(String, String)>>, String> {
@@ -704,14 +1436,14 @@ impl Nudge {
                 }
                 continue;
             }
-            let standing = match self.ledger.standing_lanes(seat) {
+            let standing = match self.ledger.standing_lanes_checked(seat, Some(startable), self.helpers.as_ref(), self.lane_state.as_ref()) {
                 Ok(s) => s,
                 Err(why) => {
                     failed.push(format!("{seat} (lanefill refill: standing lanes did not read: {why})"));
                     continue;
                 }
             };
-            if !self.ledger.fresh(seat, startable, row, &fill.running, &standing).is_empty() {
+            if !self.ledger.fresh(seat, startable, row, &fill.running, &standing.blocking).is_empty() {
                 failed.extend(self.start(seat, None, row, fill, &standing, now));
             }
         }
@@ -846,7 +1578,7 @@ impl Nudge {
     /// per free lane, `lanefill.headless_per_look` at most. Above one a look a row already
     /// started at its revision is passed over, and after `lanefill.headless_fail_stop` failures one is tried at a time. A
     /// second refused launch ends the pass: it is the door's answer then, not the row's.
-    fn start(&self, seat: &str, head: Option<&str>, row: &LaneFillRow, fill: Filling, standing: &BTreeMap<String, Vec<String>>, now: f64) -> Vec<String> {
+    fn start(&self, seat: &str, head: Option<&str>, row: &LaneFillRow, fill: Filling, standing: &StandingLanes, now: f64) -> Vec<String> {
         let mut failed = Vec::new();
         let (per_look, mut helpers, mut fails) = (row.headless_per_look, fill.running, fill.fails);
         let many = per_look > 1;
@@ -899,17 +1631,18 @@ impl Nudge {
                 break;
             }
             let rev = row.revs.get(next);
-            if helpers.iter().any(|h| h.row == next) || standing.contains_key(next) || (many && self.ledger.tried(seat, next, rev)) {
+            if helpers.iter().any(|h| h.row == next) || standing.blocking.contains_key(next) || (many && self.ledger.tried(seat, next, rev)) {
                 continue;
             }
             let Some(empty) = self.empty_starts(seat, next, rev, now, &mut failed) else { continue };
+            let note = landed_lane_note(next, standing.landed.get(next).map(Vec::as_slice).unwrap_or(&[]));
             // On disk before the launch: a front that dies during it must not start this row again when it comes back.
             helpers.push(Started { row: next.to_owned(), at: now, handle: String::new(), rev: rev.cloned().unwrap_or_default() });
             if let Err(e) = self.ledger.record_started(seat, &helpers, |_| ()) {
                 failed.push(format!("{seat} (lanefill Start for {next}: not started, its ledger line did not write: {e})"));
                 return failed;
             }
-            let wrote = match launch(seat, next) {
+            let wrote = match launch(seat, next, note.as_deref()) {
                 Ok(handle) => {
                     owed -= 1;
                     let helper = helpers.last_mut().expect("just pushed");
@@ -948,7 +1681,7 @@ impl Nudge {
     /// rests a still-walled seat again.
     fn open(&self, seat: &str, now: f64) -> Result<bool, String> {
         use fleetd_seats::relaunchqueue::{self as rq, FreshStartDrain};
-        use fleetd_seats::wallstate::{wall_state, Records, WallState};
+        use fleetd_seats::walldoor::{wall_state, Records, WallState};
         let records_dir = self.ledger.global.join("fleetd-front/seats");
         let bound_h = rq::fresh_start_drain_h(&super::values_arc(&self.ledger.global));
         match rq::fresh_start_drain(&records_dir, seat, now, bound_h) {
@@ -976,20 +1709,21 @@ impl Nudge {
                     continue;
                 }
             }
-            let live_lanes = match self.ledger.standing_lanes(seat) {
+            let candidates: Vec<String> = row.rows.iter().chain(row.startable.iter().flatten()).cloned().collect();
+            let live_lanes = match self.ledger.standing_lanes_checked(seat, Some(&candidates), self.helpers.as_ref(), self.lane_state.as_ref()) {
                 Ok(s) => s,
                 Err(why) => {
                     failed.push(format!("{seat} (standing lanes did not read, so nothing was sent: {why})"));
                     continue;
                 }
             };
-            let mut rows_free: Vec<String> = row.rows.iter().filter(|id| !live_lanes.contains_key(*id)).cloned().collect();
+            let mut rows_free: Vec<String> = row.rows.iter().filter(|id| !live_lanes.blocking.contains_key(*id)).cloned().collect();
             if rows_free.len() < row.rows.len() {
                 for id in row.startable.iter().flatten() {
                     if rows_free.len() >= row.rows.len() {
                         break;
                     }
-                    if !live_lanes.contains_key(id) && !rows_free.contains(id) {
+                    if !live_lanes.blocking.contains_key(id) && !rows_free.contains(id) {
                         rows_free.push(id.clone());
                     }
                 }
@@ -1051,9 +1785,13 @@ impl Nudge {
                         },
                     };
                     let held = self.ledger.chat_keys(seat).contains(&key_id);
+                    let notes: Vec<String> = rows.iter()
+                        .filter_map(|id| landed_lane_note(id, live_lanes.landed.get(id).map(Vec::as_slice).unwrap_or(&[])))
+                        .collect();
+                    let extra = if notes.is_empty() { String::new() } else { format!(" {}", notes.join(" ")) };
                     // A machine's row reaches a seat's conversation only when it names the seat (fleetd_chat deliverable.rs): without
                     // the name every telling lay unread in its inbox and its lead was paged for no answer.
-                    match (self.tell)(seat, &format!("@{seat} {}", line(&rows, row.queued_n, row.cap)), &key_id) {
+                    match (self.tell)(seat, &format!("@{seat} {}{extra}", line(&rows, row.queued_n, row.cap)), &key_id) {
                         Ok(()) => self.ledger.record_nudge(seat, now, &rows, &standing, !held, Some(&key_id)),
                         Err(e) if reused(&e) => self.ledger.record_nudge(seat, now, &rows, &standing, false, Some(&key_id)),
                         Err(e) => failed.push(format!("{seat} (pane: {pane_why}; chat: {e})")),
@@ -1078,11 +1816,11 @@ pub fn lane_tip(repo: &str, lane: &str) -> Result<Option<LaneTip>, String> {
     let git = crate::git::Git { timeout: std::time::Duration::from_secs(60) };
     let rev = |name: &str| git.run(at, &["rev-parse", "--verify", "-q", "--end-of-options", name]);
     // A missing ref answers empty handed; a repo or ref git could not read answers with its fatal line.
-    let resolve = |names: &[String]| -> Result<Option<String>, String> {
+    let resolve = |names: &[String]| -> Result<Option<(String, String)>, String> {
         for name in names {
             let got = rev(&format!("{name}^{{commit}}"));
             if got.ok() && !got.out.is_empty() {
-                return Ok(Some(got.out));
+                return Ok(Some((name.clone(), got.out)));
             }
             if !got.err.is_empty() {
                 return Err(format!("git rev-parse {name}: {}", got.err));
@@ -1091,9 +1829,9 @@ pub fn lane_tip(repo: &str, lane: &str) -> Result<Option<LaneTip>, String> {
         Ok(None)
     };
     let branches = [format!("refs/heads/lane/{lane}"), format!("refs/heads/{lane}")];
-    let Some(tip) = resolve(&branches)? else { return Ok(None) };
+    let Some((branch_ref, tip)) = resolve(&branches)? else { return Ok(None) };
     let trunks = ["origin/main".to_owned(), "main".to_owned()];
-    let Some(trunk) = resolve(&trunks)? else { return Err("no trunk (origin/main or main) resolved".to_owned()) };
+    let Some((_, trunk)) = resolve(&trunks)? else { return Err("no trunk (origin/main or main) resolved".to_owned()) };
     let ancestor = git.run(at, &["merge-base", "--is-ancestor", "--end-of-options", &tip, &trunk]);
     let on_main = match ancestor.code {
         0 => true,
@@ -1109,7 +1847,52 @@ pub fn lane_tip(repo: &str, lane: &str) -> Result<Option<LaneTip>, String> {
         }
         got.out.trim().parse::<u64>().map_err(|_| format!("git rev-list printed no count: {}", got.out))?
     };
-    Ok(Some(LaneTip { sha: tip, on_main, ahead }))
+    let own_commit = branch_made_tip(repo, at, &branch_ref, &tip);
+    let ct = git.call(
+        at,
+        &["show", "-s", "--format=%ct", "--end-of-options", &tip],
+        crate::git::How { read: true, ..Default::default() },
+    );
+    let commit_ts = ct.ok().then(|| ct.out.trim().parse::<f64>().ok().filter(|t| t.is_finite())).flatten();
+    Ok(Some(LaneTip { sha: tip, on_main, ahead, own_commit, commit_ts }))
+}
+
+/// Whether `branch_ref`'s reflog in the repository common git dir proves `tip` was made as a commit on this branch
+/// (not branched off trunk with 0 commits, reset, or fast-forwarded). No reflog reads as `false`.
+fn branch_made_tip(repo: &str, checkout: &Path, branch_ref: &str, tip: &str) -> bool {
+    let common = {
+        let p = Path::new(repo);
+        if p.is_dir() && p.join("HEAD").is_file() {
+            Some(p.to_path_buf())
+        } else {
+            crate::vcs::common_of(checkout).map(|(_, c)| c)
+        }
+    };
+    let Some(common) = common else { return false };
+    let log_path = common.join("logs").join(branch_ref);
+    let Ok(bytes) = crate::retire::read_small(&log_path, 1 << 20, true) else { return false };
+    reflog_made_tip(&String::from_utf8_lossy(&bytes), tip)
+}
+
+/// Whether the most recent transition into `tip` in a branch reflog (`logs/refs/heads/...`) created a commit on the
+/// branch rather than branching off trunk, resetting, or fast-forwarding.
+fn reflog_made_tip(text: &str, tip: &str) -> bool {
+    let Some(line) = text.lines().rev().find(|line| {
+        let Some((head, _)) = line.split_once('\t') else { return false };
+        let mut parts = head.split(' ');
+        let (old, new) = (parts.next(), parts.next());
+        new == Some(tip) && old != Some(tip)
+    }) else {
+        return false;
+    };
+    let Some((_, said)) = line.split_once('\t') else { return false };
+    let said = said.to_ascii_lowercase();
+    let tip_lower = tip.to_ascii_lowercase();
+    !said.contains("fast-forward")
+        && (["commit:", "commit (", "cherry-pick:", "revert:"].iter().any(|w| said.starts_with(w))
+            || (said.starts_with("merge ") && said.contains("merge made by"))
+            || ["rebase (pick)", "rebase (reword)", "rebase (squash)", "rebase (fixup)", "rebase (continue)"].iter().any(|w| said.starts_with(w))
+            || (said.starts_with("rebase (finish):") && !said.ends_with(&tip_lower)))
 }
 
 /// The helpers started since `row` was sampled: its running count holds those that ran then, and must not be spent twice.
@@ -1263,7 +2046,13 @@ pub fn mount(bones: &Bones, global: &Path, b: Binds) -> Result<(), String> {
     let part = |job| Box::new(Part { job, held: Arc::clone(&held), root: root.clone() });
     let mount = |inputs, at_start, doc: &str, body: Box<dyn Body>| Mount { inputs, due_in: None, at_start, doc: doc.into(), body };
     let reader: crate::books::BookReader = {
-        let (held, global, ledger) = (Arc::clone(&held), global.to_path_buf(), Ledger::under(global));
+        let (held, global, ledger, helpers, lane_state) = (
+            Arc::clone(&held),
+            global.to_path_buf(),
+            Ledger::under(global),
+            b.helpers.clone(),
+            b.lane_state.clone(),
+        );
         Arc::new(move |args: &[String]| match args.iter().position(|a| a == "--hours") {
             Some(i) => use_lines(&global, args.get(i + 1).map_or("", String::as_str), secs(std::time::SystemTime::now())),
             None => {
@@ -1271,17 +2060,22 @@ pub fn mount(bones: &Bones, global: &Path, b: Binds) -> Result<(), String> {
                 let mut out = state.query();
                 for (seat, row) in &state.seats {
                     let mut standing_ids = BTreeSet::new();
-                    match ledger.standing_lanes(seat) {
+                    let query_rows: Vec<String> = row.rows.iter().chain(row.startable.iter().flatten()).cloned().collect();
+                    match ledger.standing_lanes_checked(seat, Some(&query_rows), helpers.as_ref(), lane_state.as_ref()) {
                         Ok(standing) => {
                             let mut seen = BTreeSet::new();
                             for id in row.rows.iter().chain(row.startable.iter().flatten()) {
                                 if !seen.insert(id.as_str()) {
                                     continue;
                                 }
-                                if let Some(lanes) = standing.get(id) {
+                                if let Some(lanes) = standing.blocking.get(id) {
                                     standing_ids.insert(id.as_str());
-                                    let noun = if lanes.len() == 1 { "standing lane" } else { "standing lanes" };
-                                    out.push(format!("  {seat:<20} waits: {noun} {}, {id}", lanes.join(", ")));
+                                    if let Some(reason) = settle_hold_reason(&standing, id) {
+                                        out.push(format!("  {seat:<20} waits: {reason}, {id}"));
+                                    } else {
+                                        let noun = if lanes.len() == 1 { "standing lane" } else { "standing lanes" };
+                                        out.push(format!("  {seat:<20} waits: {noun} {}, {id}", lanes.join(", ")));
+                                    }
                                 }
                             }
                         }
@@ -1304,4 +2098,56 @@ pub fn mount(bones: &Bones, global: &Path, b: Binds) -> Result<(), String> {
         part(Job::Nudge(nudge))))?;
     bones.mount(TICK, mount(Vec::new(), true, "each named vendor-CLI seat's lane budget, running lanes and queued rows",
         part(Job::Tick(b.names, b.read))))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod ledger_cache_tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// danger: stuck: `lanefill::Ledger::ran_on` previously called uncached `read_regular` twice per (seat, row)
+    /// inside `rowmove::Clear::ran` (O(open_rows * seats) = tens of MB and seconds of JSON parsing per
+    /// `plan-lead-tick`); settled ledger docs must serve from a stamp-keyed cache and invalidate on write.
+    #[test]
+    fn ledger_ran_on_caches_settled_docs_and_invalidates_on_write() {
+        let root = std::env::temp_dir().join(format!("g5-lanefill-doccache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ledger = Ledger::under(&root);
+        let seats = ["seat-a", "seat-b", "seat-c", "seat-d"];
+        let mut tried = Map::new();
+        for k in 0..120usize {
+            tried.insert(format!("task/{k}"), json!({"at": 1_798_000_000.0 + k as f64, "rev": format!("rev-{k:04}-{}", "x".repeat(80))}));
+        }
+        let mut doc = Map::new();
+        doc.insert("tried".into(), Value::Object(tried));
+        for seat in seats {
+            ledger.try_write(seat, &doc).unwrap();
+        }
+        let _clk = fleetd_infra::time::advance_test_clock(Duration::from_secs(3));
+
+        for seat in seats {
+            assert!(ledger.ran_on(seat, "task/10").is_some());
+        }
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        for row_i in 0..200usize {
+            let id = format!("task/{row_i}");
+            for seat in seats {
+                let got = ledger.ran_on(seat, &id);
+                assert_eq!(got.is_some(), row_i < 120);
+            }
+        }
+        let warm_rchar = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+        eprintln!("[METRIC lanefill_ledger_ran_on_800x] warm_rchar={warm_rchar}");
+        assert!(
+            warm_rchar < 16 * 1024,
+            "800x warm Ledger::ran_on over 4 settled ~16 KiB docs must read < 16 KiB, read {warm_rchar} B"
+        );
+
+        // Write invalidation: adding a newly started row must be observed immediately.
+        doc.insert("started".into(), json!({"row": "task/999", "at": 1_798_001_000.0, "handle": "h1", "rev": "r1"}));
+        ledger.try_write("seat-a", &doc).unwrap();
+        assert_eq!(ledger.ran_on("seat-a", "task/999"), Some(f64::INFINITY));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

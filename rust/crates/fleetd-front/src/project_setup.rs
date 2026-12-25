@@ -333,6 +333,12 @@ impl Setup {
         self.fleet_home.join(fleetd_land::desk::DIR).join(format!("{}.{end}", self.name))
     }
 
+    fn land_engine_hint(&self) -> Option<String> {
+        let global = self.fleet_home.join("_global");
+        let dir = fleetd_release::units::user_unit_dir_for(Some(&global))?;
+        land_engine_hint_in(&dir, &self.land_file("jsonl"), &self.name)
+    }
+
     fn git(&self, args: &[&str]) -> Option<String> {
         let ran = trunk_git(&self.root, args, false);
         ran.ok().then(|| ran.out.trim().to_owned()).filter(|out| !out.is_empty())
@@ -632,10 +638,13 @@ impl Setup {
         say(&format!("  Quick check:  {}", shown(&fast, "none")));
         say(&format!("  Look first:   {}", if risky.is_empty() { "none".into() } else if self.flag("--risky").is_some() || ask { risky.join(", ").chars().take(400).collect() } else { format!("{named}; found by their names, some may be missing") }));
         if !risky.is_empty() {
-            say("                a change of these waits for a reader where the project's team has agents of two model families");
+            say("                by default (flag) a change of these lands, stands in your Work veto list (one press takes it out), and asks another model family to read it; to wait for a reader first, set land.dangers_mode to read_first");
         }
         if public.is_some() {
             say(&format!("  Public:       everybody can read it; changes go there {}", if yes { "without asking you" } else { "only after your yes" }));
+        }
+        if let Some(line) = self.land_engine_hint() {
+            say(&format!("  {line}"));
         }
         let ran = |c: &String| [&test, &fast].iter().any(|t| t.as_ref().is_some_and(|t| t.command == *c));
         let rest: Vec<String> = rest.into_iter().filter(|c| !ran(c)).collect();
@@ -733,6 +742,9 @@ impl Setup {
             Ok(_) => say("Ready. In a finished branch, type: fleet land enter"),
             Err(why) => say(&format!("NOT READY YET: {why}")),
         }
+        if let Some(line) = self.land_engine_hint() {
+            say(&line);
+        }
         say(&undo);
         Ok(())
     }
@@ -823,9 +835,38 @@ impl Setup {
     }
 }
 
+fn land_engine_hint_in(unit_dir: &Path, land_log: &Path, project: &str) -> Option<String> {
+    let running = land_log.is_file() && !fleetd_land::log::Rows::lock_free(land_log);
+    fleetd_release::units::land_engine_start_hint(unit_dir, project, running)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// danger: release: project setup must report off + start command when template is installed and stay silent otherwise
+    #[test]
+    fn land_engine_summary_names_project_instance_and_template() {
+        let dir = std::env::temp_dir().join(format!("project-setup-land-hint-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let units = dir.join("systemd-user");
+        let log = dir.join("shop.jsonl");
+        std::fs::create_dir_all(&units).unwrap();
+
+        assert_eq!(land_engine_hint_in(&units, &log, "shop"), None, "silent without template");
+
+        std::fs::write(units.join("land-engine@.service"), "[Unit]\nDescription=landing engine for %i\n").unwrap();
+        assert_eq!(
+            land_engine_hint_in(&units, &log, "shop").as_deref(),
+            Some("Landing engine: off. Start it: systemctl --user enable --now land-engine@shop"),
+        );
+        assert_eq!(land_engine_hint_in(&units, &log, "bad/name"), None);
+
+        std::fs::write(&log, b"").unwrap();
+        let _held = fleetd_infra::fs::LockGuard::try_exclusive(&log).expect("hold engine lock");
+        assert_eq!(land_engine_hint_in(&units, &log, "shop"), None, "silent when engine is running");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// danger: false-green: a command that is red on the project's own main, or that ran no test, is set as its test without a word
     #[test]

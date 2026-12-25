@@ -955,7 +955,7 @@ const WRITERS: &[WriterDef] = &[
     WriterDef {
         site: "accounts:retarget",
         key: "accounts.fleet_home_path",
-        file: "fleet-demopb-claude-home (symlink)",
+        file: "fleet-claude-home (symlink)",
         homes: None,
         setting: Some("accounts.fleet_home_path"),
         why: "The stable config-dir alias every seat runs as CLAUDE_CONFIG_DIR is re-pointed on an account switch.",
@@ -1000,7 +1000,7 @@ enum Place {
 }
 
 /// What Fleet and its installer write outside their own folders (~/.fleet, ~/.fab, ~/.local/share/fabd) and outside a Claude
-/// folder's files, which [`WRITERS`] names. docs/install.md "Remove it" gives the same rows, bound by a test below.
+/// folder's files, which [`WRITERS`] names. docs/remove.md gives the same rows, bound by a test below.
 struct OutsideDef {
     place: Place,
     when: &'static str,
@@ -1013,7 +1013,7 @@ const OUTSIDE: &[OutsideDef] = &[
     OutsideDef {
         place: Place::Words("seats.vendor_cli_hooks_file"),
         when: "an agent of that program is added or starts",
-        undo: "delete the entry named `fleet`",
+        undo: "delete Fleet's entries: the one named `fleet`, or under `hooks` those whose `command` starts with `: fleet`; yours stay",
         off: None,
     },
     OutsideDef {
@@ -1035,6 +1035,12 @@ const OUTSIDE: &[OutsideDef] = &[
         off: None,
     },
     OutsideDef {
+        place: Place::Words("culture.tool_guide_files"),
+        when: "each upgrade and `fleet seat supervise --render-guides`: only the block between the file's `tool guide` marks",
+        undo: "delete the lines between its `tool guide: begin` and `tool guide: end` mark lines",
+        off: None,
+    },
+    OutsideDef {
         place: Place::At("<project>/.git/config"),
         when: "`fleet projects add --apply`, and each lane an agent claims",
         undo: "`fleet projects forget NAME --apply` before you remove Fleet; after it `git config --unset fab.trunkRef; git config --unset fab.trunkRemote` in the project; `git branch -D lane/NAME` takes a lane's lines out with its branch",
@@ -1048,7 +1054,7 @@ const OUTSIDE: &[OutsideDef] = &[
     },
     OutsideDef {
         place: Place::Setting("gcloop.trash_dir"),
-        when: "cleanup moves old logs and finished work here and deletes nothing",
+        when: "cleanup moves old logs and finished work here; they are deleted only once you turn on `trash.reap_apply`",
         undo: "look through `gcloop`, `work-gc` and `fleet-disk` in it, then delete them; the setting stops the server's own cleanup, not a `fab work gc --apply` you run",
         off: Some("gcloop.enabled"),
     },
@@ -1355,11 +1361,10 @@ mod tests {
         assert!(got.lines.iter().any(|l| l == "## Turn one off"), "the page's own off-switch section");
     }
 
-    /// "Remove it" is this list, row for row, as the shipped settings name the places.
+    /// docs/remove.md is this list, row for row, as the shipped settings name the places.
     #[test]
-    fn remove_it_in_the_install_guide_names_every_place_outside() {
-        let guide = include_str!("../../../../docs/install.md");
-        let (_, section) = guide.split_once("## Remove it").expect("the guide's Remove it");
+    fn the_remove_page_names_every_place_outside() {
+        let guide = include_str!("../../../../docs/remove.md");
         let shipped: SettingValue = serde_json::from_str(fleetd_infra::tree_text!(include_str!("../../fleetd-store/src/settings/shipped_fleet.json"))).unwrap();
         let default = |key: &str| shipped["keys"][key]["default"].clone();
         let rows = outside_rows(
@@ -1371,8 +1376,8 @@ mod tests {
             .iter()
             .map(|r| format!("| `{}` | {} | {}{} |", r.path, r.when, r.undo, r.off.map(|s| format!(" (to stop it: `{s}`)")).unwrap_or_default()))
             .collect();
-        let got: Vec<&str> = section.lines().filter(|l| l.starts_with("| `")).collect();
-        assert_eq!(got, want, "docs/install.md Remove it must hold these rows:\n{}", want.join("\n"));
+        let got: Vec<&str> = guide.lines().filter(|l| l.starts_with("| `")).collect();
+        assert_eq!(got, want, "docs/remove.md must hold these rows:\n{}", want.join("\n"));
     }
 
 }

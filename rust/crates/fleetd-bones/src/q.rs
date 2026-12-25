@@ -689,9 +689,19 @@ fn schedule(shared: &Shared, r: &Registration) -> String {
     }
 }
 
+const LOADED_UNITS_ARGS: [&str; 7] = [
+    "--user",
+    "list-units",
+    "--type=timer",
+    "--all",
+    "--plain",
+    "--no-legend",
+    "--no-pager",
+];
+
 fn loaded_units(timeout: Duration) -> Result<BTreeMap<String, String>, String> {
     let mut cmd = std::process::Command::new("systemctl");
-    cmd.args(["--user", "list-units", "--type=timer,service", "--all", "--plain", "--no-legend", "--no-pager"]);
+    cmd.args(LOADED_UNITS_ARGS);
     let out = fleetd_infra::child::bounded(&mut cmd, None, timeout)
         .map_err(|e| format!("systemctl could not be read ({e}): unit states are UNKNOWN"))?;
     let Some(status) = out.status else {
@@ -758,7 +768,6 @@ fn watch_enabled_setting(job_name: &str) -> Option<(&'static str, bool)> {
         "kernel:sub:keeper-lag" => Some(("bones.keeper_lag.enabled", true)),
         "kernel:tick:pressure-memory" => Some(("bones.pressure.enabled", true)),
         "release_follow" => Some((FOLLOW_ENABLED_KEY, true)),
-        "export_follow" => Some(("export.follow_enabled", false)),
         _ => None,
     }
 }
@@ -866,6 +875,13 @@ fn jobs(shared: &Shared, kernel: &Kernel, regs: &[Registration], args: &[String]
                 (Some(k), Some(on))
             }
             None => (None, None),
+        };
+        // `proxy.provider` stands above the fork check's own switch.
+        let provider = fleetd_infra::settings_until::over(&settings.values, fleetd_infra::parts::PROXY, now_s).and_then(Value::as_str);
+        let (enabled_setting, enabled) = if r.name() == "kernel:tick:proxyfork" && !fleetd_infra::parts::own_proxy(provider) {
+            (Some(fleetd_infra::parts::PROXY), Some(false))
+        } else {
+            (enabled_setting, enabled)
         };
         let interval_disabled = setting_disables_interval(shared, setting_key.map(String::as_str));
         let command = r.prior_source.as_deref().or(r.unit.as_deref()).unwrap_or("");
@@ -1121,6 +1137,16 @@ mod tests {
         assert!(
             fb_line.contains("editcheck-clippy x0 ~0B write ~0B (3 direct fallback (billed to the front's children: empty_slice))"),
             "{fb_line}"
+        );
+    }
+
+    /// danger: stuck: asking systemctl for all service units pulls ~90 KB per /health draw only to discard every .service line
+    #[test]
+    fn loaded_units_queries_only_timers() {
+        assert!(
+            super::LOADED_UNITS_ARGS.contains(&"--type=timer"),
+            "loaded_units must request only --type=timer: {:?}",
+            super::LOADED_UNITS_ARGS
         );
     }
 }

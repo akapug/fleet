@@ -1235,7 +1235,10 @@ pub fn summary(path: &Path, now: f64, enabled: bool) -> String {
 }
 
 pub fn reader_says(s: &Settings, now: f64) -> String {
-    summary(&crate::meters::expand(&s.text("planner.usage_record")), now, s.flag("usageread.enabled"))
+    match s.meter_off("usageread.enabled") {
+        Some(key) => format!("usage reader off ({key})"),
+        None => summary(&crate::meters::expand(&s.text("planner.usage_record")), now, true),
+    }
 }
 
 ///   fresh   read within `bound_s`
@@ -1404,7 +1407,7 @@ impl Body for Pass {
         ctx.wake_in(fleetd_infra::time::safe_duration_secs(
             s.and_then(|s| s.number("usageread.poll_s")).unwrap_or(60.0).max(1.0),
         ));
-        if s.is_some_and(|s| !s.flag("usageread.enabled")) {
+        if s.is_some_and(|s| s.meter_off("usageread.enabled").is_some()) {
             return Outcome::Unchanged;
         }
         let res = match loaded {

@@ -14,7 +14,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread::JoinHandle;
-use std::time::Duration;
 
 /// One round's reading: the inputs as they read at `at`, and the plan-pace reading over them.
 pub struct Held {
@@ -150,7 +149,6 @@ struct Shared {
     verdicts: Option<LiveReader>,
     /// Duty 2's count of the helpers fleet runs for a seat (None: none are started here).
     helpers: OnceLock<HelpersReader>,
-    native_writer: reading::NativeWriter,
 }
 
 impl Shared {
@@ -160,26 +158,7 @@ impl Shared {
         let held = Arc::new(Held::read(&self.root, at, &mut self.pace.lock().unwrap_or_else(|p| p.into_inner()), self.program.as_ref(), self.verdicts.as_ref()));
         *self.held.write().unwrap_or_else(|p| p.into_inner()) = Arc::clone(&held);
         self.rounds.fetch_add(1, Ordering::SeqCst);
-        self.publish_native(&held);
         held
-    }
-
-    fn publish_native(&self, held: &Arc<Held>) {
-        let state_dir = self.root.join(".state");
-        if !state_dir.is_dir() {
-            return;
-        }
-        let seats = reading::spawn_seats(&held.inputs, None);
-        if seats.is_empty() {
-            return;
-        }
-        let held = Arc::clone(held);
-        let root = self.root.clone();
-        if let Err(e) = self.native_writer.submit(Box::new(move || {
-            let _ = reading::publish_native_all(&held.inputs, &held.room, &root, &seats, held.at, &state_dir, 120.0, None);
-        })) {
-            eprintln!("fleetd: native-capacity writer did not start ({e})");
-        }
     }
 
     fn held(&self) -> Arc<Held> {
@@ -304,7 +283,6 @@ impl Resident {
             program,
             verdicts,
             helpers: OnceLock::new(),
-            native_writer: reading::NativeWriter::new(),
         });
         let (waker, thread, watch_why) = match waiter {
             Ok(waiter) => {
@@ -347,12 +325,6 @@ impl Resident {
     /// field parity to `capacity.read`.
     pub(crate) fn fact_for_capacity_note(&self, args: &Value, payload: &Value) -> Result<Value, String> {
         let held = self.held();
-        if let (Some(s), Some(dir)) = (
-            args.get("seat").and_then(Value::as_str),
-            args.get("from_native").and_then(Value::as_str),
-        ) {
-            return reading::read_native_capacity(Path::new(dir), s, now()).map(facts::capacity_note_read);
-        }
         let seat = args.as_str().unwrap_or_default();
         let at = now();
         let census = self.lanes_live(&held, seat, payload, None, at);
@@ -427,12 +399,6 @@ impl Resident {
             return Some(Ok(census(args.get("enough").and_then(Value::as_u64))));
         }
         if name == facts::READ {
-            if let (Some(s), Some(dir)) = (
-                args.get("seat").and_then(Value::as_str),
-                args.get("from_native").and_then(Value::as_str),
-            ) {
-                return Some(reading::read_native_capacity(Path::new(dir), s, at));
-            }
             return Some(Ok(reading::read(&held.inputs, &held.room, &self.shared.root, seat, &census(None), at)));
         }
         if name == facts::RESUMES {
@@ -536,7 +502,6 @@ impl Resident {
         if let Some(t) = self.thread.lock().unwrap_or_else(|p| p.into_inner()).take() {
             let _ = t.join();
         }
-        let _ = self.shared.native_writer.idle(Duration::from_secs(2));
     }
 }
 
@@ -728,7 +693,7 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::fs;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     /// A directory of this test's own. Named by a counter, never by the clock: the two tests start on two threads at
     /// once, and two reads of the f64 clock less than its step (about 0.24 us at today's epoch) apart named ONE directory,
@@ -1155,7 +1120,7 @@ mod tests {
         );
     }
 
-    /// danger: stuck: register_dir watch matching lock/log/tmp files wakes planner-resident and native-capacity-writer every 5s
+    /// danger: stuck: register_dir watch matching lock/log/tmp files wakes planner-resident every 5s
     #[test]
     fn register_dir_watch_ignores_locks_and_logs_while_matching_seat_records() {
         let root = root();

@@ -1,17 +1,6 @@
 #![forbid(unsafe_code)]
 
-use super::git::Expired;
 use std::collections::{BTreeMap, BTreeSet};
-
-/// Lander push-timeout reason line: whether the push ended waiting for a node or on its own wall.
-pub fn push_timeout_line(expired: Expired, queue_s: u64, wall_s: u64) -> String {
-    match expired {
-        Expired::Queue => format!(
-            "git push timed out after {queue_s} s waiting for its gate job to reach a node (land.run.push_queue_s); the tests never ran: fabd's queue is the blocker, not the push's budget"
-        ),
-        Expired::Wall => format!("git push timed out after {wall_s} s (land.run.push_timeout_s)"),
-    }
-}
 
 /// Minimum cores a module job may ask: 1 when `push.tests_cores_follow_seconds` is on, else `cores_min`.
 pub fn rung_least(cores_min: u32, follow_seconds: bool) -> u32 {

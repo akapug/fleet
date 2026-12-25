@@ -255,6 +255,8 @@ pub struct Settings {
     /// `work.trash_release_retry_h`: hours a trashed room the release pass refused stands back before it is tried again
     /// (`trash_release`); 0 tries it at every pass, after the rooms no pass tried yet.
     pub trash_release_retry_h: f64,
+    /// `work.trash_release_max_s`: seconds one release pass goes on starting proofs; at least one room is looked at.
+    pub trash_release_max_s: f64,
     /// `fabd_node.root`: the directory fabd runs from; the job outputs it holds are in its `state/artifacts`.
     pub fabd_root: String,
     /// `stalled_lanes.idle_hours`: hours a pushed lane whose lease ended stands untouched before its last holder is told of it.
@@ -267,6 +269,8 @@ pub struct Settings {
     pub gc_land_record: String,
     /// `work.gc_names_since`: from when a landed lane's branch goes with its room (an ISO time; empty keeps every name).
     pub gc_names_since: String,
+    /// `work.gc_pins_since`: from when a pin whose commit the trunk or another pin holds goes (an ISO time; empty only says).
+    pub gc_pins_since: String,
     /// `work.gc_names_remotes`: the remote URLs whose lane names the pass keeps (an idle lane's commits pushed, a landed
     /// lane's branch deleted). Empty writes to none.
     pub gc_names_remotes: Vec<String>,
@@ -389,15 +393,16 @@ pub struct Settings {
 
 /// The shipped `door.hook_homes` (fleetd-store shipped_fleet.json): homes under the fleet home, none of the user's own.
 const HOOK_HOMES: [&str; 4] = [
-    "{fleet_home}/fleet-demopb-claude-home",
+    "{fleet_home}/fleet-claude-home",
     "{fleet_home}/homes/*",
     "{fleet_home}/_global/seats/*/claude",
     "{fleet_home}/_global/seats/*/instances/*/claude",
 ];
 
-pub const WORK_GC_FAB_KEYS: [&str; 15] = [
+pub const WORK_GC_FAB_KEYS: [&str; 17] = [
     "work.gc_names_remotes",
     "work.gc_names_since",
+    "work.gc_pins_since",
     "work.gc_idle_s",
     "work.gc_landed_idle_s",
     "work.gc_trash_dir",
@@ -411,6 +416,7 @@ pub const WORK_GC_FAB_KEYS: [&str; 15] = [
     "work.reap.alarm_rooms",
     "work.reflog_only_cap",
     "work.trash_release_retry_h",
+    "work.trash_release_max_s",
 ];
 
 impl Settings {
@@ -467,15 +473,15 @@ impl Settings {
     /// file has moved.
     fn read(root: &Path) -> Result<Settings, String> {
         use std::os::unix::fs::MetadataExt;
-        type Stamp = (u64, u64, u64, i64, i64, i64, i64);
-        type CacheEntry = (std::path::PathBuf, (Stamp, Option<Stamp>), Settings);
+        use fleetd_infra::filecache::FileStamp;
+        type CacheEntry = (std::path::PathBuf, (FileStamp, Option<FileStamp>), Settings);
         static CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<CacheEntry>>> =
             std::sync::OnceLock::new();
         let path = root.join("settings.json");
         // A file's stamp, and whether it has stood long enough for the stamp to tell two writes apart.
         let stat_of = |path: &Path| match std::fs::metadata(path) {
             Ok(m) if m.is_file() => {
-                let stamp = (m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec());
+                let stamp = fleetd_infra::filecache::FileStamp::from_meta(&m);
                 let now = fleetd_infra::time::UtcTimestamp::now().map_or(0.0, fleetd_infra::time::UtcTimestamp::as_unix_f64);
                 let changed = (m.mtime() as f64 + m.mtime_nsec() as f64 * 1e-9).max(m.ctime() as f64 + m.ctime_nsec() as f64 * 1e-9);
                 Some((stamp, now - changed >= fleetd_infra::filecache::RACY_S))
@@ -492,7 +498,9 @@ impl Settings {
         let cache = CACHE.get_or_init(Default::default);
         if let Some((stamp, true)) = stat {
             let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(pos) = held.iter().position(|(p, s, st)| p == &path && s.0 == stamp && fab_stamp(&fab_file(&st.union_fab_home)) == Some(s.1)) {
+            if let Some(pos) = held.iter().position(|(p, s, st)| {
+                p == &path && s.0 == stamp && fab_stamp(&fab_file(&st.union_fab_home)) == Some(s.1)
+            }) {
                 let st = held[pos].2.clone();
                 fleetd_infra::filecache::touch(&mut held, pos);
                 return Ok(st);
@@ -632,11 +640,13 @@ impl Settings {
             exception_priorities: list(v, "bones.goal.ledger_exception_priorities", &["P3"])?,
             gc_trash_dir: text(v, "work.gc_trash_dir", "~/.fleet/_global/.state/work-trash")?,
             trash_release_retry_h: number(v, "work.trash_release_retry_h", 24.0, 0.0, 8760.0)?,
+            trash_release_max_s: number(v, "work.trash_release_max_s", 180.0, 0.0, 3600.0)?,
             fabd_root: text(v, "fabd_node.root", "{global}/fabd")?,
             gc_per_pass: count(v, "work.gc_per_pass", 32, 0, 10_000)? as usize,
             gc_trash_keep: count(v, "work.gc_trash_keep", 256, 0, 1_000_000)? as usize,
             gc_land_record: text(v, "work.gc_land_record", "~/.fleet/_global/land")?,
             gc_names_since: text(v, "work.gc_names_since", "")?,
+            gc_pins_since: text(v, "work.gc_pins_since", "")?,
             gc_names_remotes: list(v, "work.gc_names_remotes", &[])?,
             gc_landed_idle_s: count(v, "work.gc_landed_idle_s", 3_600, 0, 30 * 86_400)? as i64,
             gc_idle_s: count(v, "work.gc_idle_s", 259_200, 0, 365 * 86_400)? as i64,

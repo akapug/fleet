@@ -29,22 +29,23 @@ pub(crate) fn draw(data: &PageData, door: Option<&str>, query: &Map<String, Valu
         "byproject" => projects_tab(rows),
         "all" => all_tab(rows, door, query, work_default),
         "take" => take_tab(data, query),
-        _ => now_tab(rows, door, work_default),
+        _ => format!("{}{}", crate::veto::draw_section(&data.facts, door), now_tab(rows, door, work_default)),
     };
     let notes: String = doc.get("notes").and_then(Value::as_array).into_iter().flatten().map(|n| {
         let said = val_str(n);
         format!(r#"<p class="{}">{}</p>"#, if said.contains("UNKNOWN") { "notice warn" } else { "notice" }, esc(&said))
     }).collect();
-    let gate = doc.get("gate").and_then(Value::as_u64).map_or_else(|| "how many are on fleet's own list did not read".to_owned(), |g| format!("{g} of them on fleet's own list"));
+    let gate = doc.get("gate").and_then(Value::as_u64).map_or_else(|| "how many are on fleet's own list did not read".to_owned(), own_list_words);
     let age = doc.get("read_at").and_then(Value::as_f64).map_or_else(|| "read time unknown".into(), |at| format!("read {} ago", ago_words((now_epoch() - at).max(0.0) as i64)));
     let foot = if data.state == "unknown" {
         format!(r#"<p class="notice warn">The task list did not read: {}.</p>"#, esc(data.sources.first().and_then(|s| s.why.as_deref()).unwrap_or("no reason was given")))
     } else { format!(
-        r#"<p class="sub">{} open tasks in every project; {gate}; {age}. Closed tasks are not in this list; lanes are on <a href="/lanes">Lanes</a>, lands on <a href="/landed">Landed</a>.</p>"#,
-        rows.len(),
+        r#"<p class="sub">{}; {gate}; {age}. Closed tasks are not in this list; lanes are on <a href="/lanes">Lanes</a>, lands on <a href="/landed">Landed</a>.</p>"#,
+        // The first tab has said the whole number once, in its first tile.
+        if on == "now" { "Every project is counted".to_owned() } else { format!("{} open tasks in every project", rows.len()) },
     ) };
     // The reach check's count is for whoever builds fleet: folded at the foot.
-    let dead_parts = match dead_parts_line(&data.facts) { line if line.is_empty() => line, line => folded("Dead code", &line) };
+    let dead_parts = match dead_parts_line(&data.facts) { line if line.is_empty() => line, line => folded("Code nothing runs", &line) };
     format!(r#"<section class="panel" data-view="work">{head}{}{notes}{foot}{dead_parts}{}</section>"#, sheet(on, &body), same_cli(&["fab task list --all-projects", "fab task show ID"]))
 }
 
@@ -53,21 +54,14 @@ fn dead_parts_line(facts: &Map<String, Value>) -> String {
     match dp.get("state").and_then(Value::as_str) {
         Some("ok") => {
             let count = dp.get("count").and_then(Value::as_u64).unwrap_or(0);
-            let largest = dp.get("largest").and_then(Value::as_array).map_or_else(Vec::new, |a| a.clone());
-            let names: Vec<String> = largest.iter().filter_map(|p| {
-                let name = p.get("file").and_then(Value::as_str).or_else(|| p.get("name").and_then(Value::as_str))?;
-                let lines = p.get("lines").and_then(Value::as_u64).unwrap_or(0);
-                Some(format!("{name} ({lines})"))
-            }).collect();
-            if names.is_empty() {
-                format!(r#"<p class="sub">dead parts: {count} parts nothing that runs calls (the reach check's iceberg; `fleet q dead-parts` reads it).</p>"#)
-            } else {
-                format!(r#"<p class="sub">dead parts: {count} parts, {lines} lines nothing that runs calls; largest: {}. The reach check names every part; retire each or wire it.</p>"#, esc(&names.join(", ")), lines = largest.iter().filter_map(|p| p.get("lines").and_then(Value::as_u64)).sum::<u64>())
-            }
+            let lines: u64 = dp.get("largest").and_then(Value::as_array).into_iter().flatten().filter_map(|p| p.get("lines").and_then(Value::as_u64)).sum();
+            let size = if lines > 0 { format!(", {lines} lines in the largest of them") } else { String::new() };
+            format!(r#"<p class="sub">{count} parts of fleet's code are never run{size}.</p>"#)
         }
+        Some("none") => format!(r#"<p class="sub">None yet: {}.</p>"#, esc(dp.get("why").and_then(Value::as_str).unwrap_or("no count was taken"))),
         _ => {
             let why = dp.get("why").and_then(Value::as_str).unwrap_or("the count did not read");
-            format!(r#"<p class="notice warn">dead parts: {why}.</p>"#)
+            format!(r#"<p class="notice warn">The count did not read: {why}.</p>"#)
         }
     }
 }
@@ -95,7 +89,7 @@ fn now_tab(rows: &[Value], door: Option<&str>, work_default: &str) -> String {
     let unread = count(&|r| task_stage(r) == "unread");
     let fact = |label, n, note: String, find: &str, warn| Fact { label, value: Some(n), note, href: format!("/work?tab=all&{find}"), warn };
     let numbers = facts(&[
-        fact("being worked on", being_worked_on(rows) as u64, if unread > 0 { format!("{unread} more whose state did not read") } else { format!("of {} open", rows.len()) }, "state=building", false),
+        fact("being worked on", being_worked_on(rows) as u64, if unread > 0 { format!("of {} open; {unread} more whose state did not read", rows.len()) } else { format!("of {} open", rows.len()) }, "state=building", false),
         fact("quiet over 7 days", count(&|r| quiet(r, now)), if undated > 0 { format!("of those; {undated} more of unknown age") } else { "of those".into() }, "quiet=1", true),
         fact("abandoned", count(&|r| task_stage(r) == "abandoned"), "nobody has spoken for them lately".into(), "state=abandoned", true),
         fact("nobody owns", count(&|r| owner(r).is_empty()), "free to take".into(), "owner=none", false),
@@ -109,8 +103,8 @@ fn now_tab(rows: &[Value], door: Option<&str>, work_default: &str) -> String {
     urgent.extend(others.into_iter().take(FIRST_SHOWN.saturating_sub(p0)));
     let lines: String = urgent.iter().take(FIRST_SHOWN).map(|r| task_line(r, door, now, named(rows), work_default)).collect();
     let more = if p0 > FIRST_SHOWN { format!(r#"<a href="/work?tab=all&amp;priority=P0">{} more P0</a>"#, p0 - FIRST_SHOWN) }
-        else { format!(r#"<a href="/work?tab=all">all {} open tasks</a>"#, rows.len()) };
-    let urgent_html = format!(r#"<h2>Most urgent <small>{p0} P0</small></h2>{}<p class="sub">{more}</p>"#, task_table(&lines, named(rows)));
+        else { r#"<a href="/work?tab=all">all open tasks</a>"#.to_owned() };
+    let urgent_html = format!(r#"<h2>Most urgent <small>{p0} marked P0, the highest priority</small></h2>{}<p class="sub">{more}</p>"#, task_table(&lines, named(rows)));
     if !named(rows) { return format!("{numbers}{urgent_html}"); }
     // Beside the tasks where there is room for both; a phone has the tab instead (console_supply.css .aside).
     let projects = by_project(rows);
@@ -149,7 +143,7 @@ fn named(rows: &[Value]) -> bool { rows.iter().any(|r| !sv(r, "project").is_empt
 
 fn task_table(lines: &str, by_project: bool) -> String {
     let project = if by_project { "<th>Project</th>" } else { "" };
-    format!(r#"<div class="scroll"><table class="cols labelled line"><thead><tr><th>What</th><th>Who</th>{project}<th>State</th><th>Last touched</th></tr></thead><tbody>{lines}</tbody></table></div>"#)
+    format!(r#"<div class="scroll"><table class="cols labelled line"><thead><tr><th>What</th><th>Who</th>{project}<th>State</th><th>Last touched</th></tr></thead><tbody>{lines}</tbody></table></div>{}"#, if lines.contains("[probe]") || lines.contains("[scale]") { r#"<p class="sub">[probe] tries something out and never ships; [scale] is meant to ship.</p>"# } else { "" })
 }
 
 /// The owner's own forms for a task. A row that carries a verdict or a successor is an older ledger's: it is read-only.
@@ -162,6 +156,9 @@ fn acts(r: &Value, door: Option<&str>) -> String {
     out
 }
 
+/// How many of the open tasks are on fleet's own list, in the words Home and Work both say.
+pub(crate) fn own_list_words(gate: u64) -> String { format!("{gate} of them on fleet's own list") }
+
 fn task_line(r: &Value, door: Option<&str>, now: f64, by_project: bool, work_default: &str) -> String {
     let title = format!("{}{}", fleetd_infra::intent::prefix(r, work_default), sv(r, "title"));
     let project = if by_project { format!(r#"<td data-l="Project">{}</td>"#, esc(&ledger_of(r))) } else { String::new() };
@@ -169,8 +166,8 @@ fn task_line(r: &Value, door: Option<&str>, now: f64, by_project: bool, work_def
     let verdict = [sopt(r, "verdict"), sopt(r, "successor").or_else(|| sopt(r, "continued_as"))].into_iter().flatten().collect::<Vec<_>>().join(", now ");
     let verdict = if verdict.is_empty() { String::new() } else { format!(" <small>{}</small>", esc(&verdict)) };
     format!(
-        r#"<tr><td class="cut" title="{}"><code>{}</code>{} {}{verdict}</td><td data-l="Who">{}</td>{project}<td data-l="State">{}</td><td data-l="Last touched">{}</td></tr>"#,
-        esc(&title), esc(sv(r, "id")), acts(r, door), esc(&title), esc(who), stage_word(task_stage(r)), esc(&age_words(r, now)),
+        r#"<tr><td class="cut"><details><summary><code>{}</code> {}</summary></details>{}{verdict}</td><td data-l="Who">{}</td>{project}<td data-l="State">{}</td><td data-l="Last touched">{}</td></tr>"#,
+        esc(sv(r, "id")), esc(&title), acts(r, door), esc(who), stage_word(task_stage(r)), esc(&age_words(r, now)),
     )
 }
 
@@ -241,8 +238,8 @@ fn take_tab(data: &PageData, query: &Map<String, Value>) -> String {
     let later = |r: &Value| match arr_field(r, "later").len() { 0 => names(r, "later"), n => folded(&format!("{n} seat{}", if n == 1 { "" } else { "s" }), &names(r, "later")) };
     let (page, nav) = row_window(&items, query, "page", "/work", ROWS_A_PAGE);
     let lines: String = page.iter().map(|r| format!(
-        r#"<tr><td class="cut" title="{}"><code>{}</code> {}</td><td data-l="Project">{}</td><td data-l="Can start now" class="seats">{}</td><td data-l="Later">{}</td></tr>"#,
-        esc(sv(r, "title")), esc(sv(r, "id")), esc(sv(r, "title")), esc(match sv(r, "project") { "" => "none named", p => p }), names(r, "now"), later(r),
+        r#"<tr><td class="cut"><details><summary><code>{}</code> {}</summary></details></td><td data-l="Project">{}</td><td data-l="Can start now" class="seats">{}</td><td data-l="Later">{}</td></tr>"#,
+        esc(sv(r, "id")), esc(sv(r, "title")), esc(match sv(r, "project") { "" => "none named", p => p }), names(r, "now"), later(r),
     )).collect();
     format!(r#"{lead}<div class="scroll"><table class="cols labelled take"><thead><tr><th>What</th><th>Project</th><th>Can start now</th><th>Later</th></tr></thead><tbody>{lines}</tbody></table></div>{nav}"#)
 }

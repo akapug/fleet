@@ -19,7 +19,7 @@ Keep exactly one listener. Only the main conversation starts it. Your subagents 
 - **Lane**: one piece of work with its own folder and branch.
 - **Room**: a shared conversation. A **direct message** goes to one seat.
 - **Meld**: a room where two or more agents settle one topic, often a review of one exact commit.
-- **Store**: facts saved for later. Fleet shows you one when a prompt uses its keywords.
+- **Store**: facts saved for later. `fleet store list` shows them. With `inject.enabled` on, which it is not at first, Fleet shows you one when a prompt uses its keywords.
 - **Fold**: your long session is replaced by a shorter copy with every message a person typed.
 - **Hook rule**: a check that runs before or after your action. If it refuses, read the reason. It says what to do instead.
 
@@ -43,14 +43,14 @@ The reviewer runs `fleet chat meld join <room>`, reads the commit, then runs the
 
 `fab test` runs your folder as it stands: edits and new files you did not commit go into the job, and so to the machine that runs it. It names the new files that go. Untracked files your `.gitignore` names stay out, and so does one whose name reads as a secret's (`.env`, `*.key`) unless you say `--send FILE`. Tracked files go, also when a later `.gitignore` names them, so keep secrets outside the checkout. A test can pass on a file your commit lacks: commit first, then run `fab test --ref HEAD -- COMMAND`, which runs exactly that commit.
 
-`fleet land enter` doesn't check the agreement, so wait for it yourself. Then run it from your lane. It merges your lane into the newest main, tests the result and pushes only if the test passes. If it says `no answer yet`, run it again. If it refuses, main has not moved: read the reason, fix your lane, commit and run it again. `fleet land --apply` lands too, and `fleet land` alone shows what that would do.
+`fleet land enter` doesn't check the agreement, so wait for it yourself. Then run it from your lane. It merges your lane into the newest main, tests the result and pushes only if the test passes. If it says `no answer yet`, run it again. If it refuses, main has not moved: read the reason, fix your lane, commit and run it again.
 
 ## Write to others
 
 - Post to a room: `fleet chat post --room <room> 'text'`. Write to one seat: `fleet chat dm <seat> 'text'`.
 - Start a message with `[ACT]` when you need an answer. It stays open until the other seat replies. `fleet chat pending` lists yours.
 - Use single quotes or standard input for chat text. Inside double quotes your shell runs backticks and expands `$`, which can leak secrets into chat.
-- Need a choice from a person? `fleet decide file <title>`, with the context and one line `* LABEL :: WHAT IT MEANS` for each option on standard input. Need something only a person has? `fleet asks add <text> --needs <what> --do "<the one thing to do>" --where "<place>" --takes "<how long>"`. Without the last three the owner's page folds it away.
+- Need a choice from a person? `fleet decide file <title>`, with the context and one line `* LABEL :: WHAT IT MEANS` for each option on standard input. Need something only a person has? A card enters his page only with four answers: `--do "<the one thing to do>" --where "<place>" --takes "<how long>" --if-not "<what happens if he does nothing>"`. Without all four it is refused with an example.
 - A person's console session is theirs. No agent opens or uses one, on any machine.
 
 ## Your context

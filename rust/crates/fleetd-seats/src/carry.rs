@@ -17,6 +17,9 @@ const CARRY_MEMO_CAP: usize = 64;
 const CARRY_CACHE_MAX_BYTES: usize = 16 << 20;
 const CARRY_CACHE_MAX_ENTRY_BYTES: usize = 4 << 20;
 const CARRY_PROOF_BYTES: usize = 64;
+/// Progressive reverse-tail chunk sizes (1 MiB, +3 MiB = 4 MiB, +12 MiB = 16 MiB, then remaining up to `scan_bytes`)
+/// used by cold `--recover` scans so transcripts with a recent `compact_boundary` stop early instead of reading 40 MiB.
+const CARRY_RECOVER_STEPS: [u64; 3] = [1 << 20, 3 << 20, 12 << 20];
 
 pub struct CarryOptions<'a> {
     pub transcript: &'a Path, pub ring: Option<&'a Path>, pub seat: Option<&'a str>,
@@ -129,6 +132,7 @@ struct CarryMemoEntry {
     offset: u64,
     proof: Vec<u8>,
     rows: Vec<CachedCarryRow>,
+    covers_full_window: bool,
     bytes: usize,
 }
 
@@ -238,8 +242,10 @@ fn parse_carry_line(line: &[u8]) -> Option<CarryRow> {
 }
 
 /// Read carry rows from `path` bounded to at most `scan_bytes` of its tail, following appends incrementally by offset
-/// and serving unchanged files from memory with zero transcript bytes read.
-fn read_carry_rows(path: &Path, scan_bytes: u64) -> Result<Vec<CarryRow>, std::io::Error> {
+/// and serving unchanged files from memory with zero transcript bytes read. When `recover_only` is true on a cold
+/// miss, scans backwards from EOF in growing chunks (`1 -> 4 -> 16 -> scan_bytes` MiB) and stops as soon as a
+/// `compact_boundary` is reached; a later non-recover call upgrades the entry to the full tail window.
+fn read_carry_rows(path: &Path, scan_bytes: u64, recover_only: bool) -> Result<Vec<CarryRow>, std::io::Error> {
     let scan_bytes = scan_bytes.max(1);
     let key = (path.to_path_buf(), scan_bytes);
     let mut file = match fleetd_infra::transcript::open_own(path) {
@@ -268,11 +274,15 @@ fn read_carry_rows(path: &Path, scan_bytes: u64) -> Result<Vec<CarryRow>, std::i
         let seq = cache.seq.wrapping_add(1);
         cache.seq = seq;
         if let Some(entry) = cache.entries.get_mut(&key) {
-            if entry.stamp == stamp {
-                entry.seq = seq;
-                return Ok(entry.rows.iter().map(|r| r.row.clone()).collect());
+            if entry.covers_full_window || recover_only {
+                if entry.stamp == stamp {
+                    entry.seq = seq;
+                    return Ok(entry.rows.iter().map(|r| r.row.clone()).collect());
+                }
+                Some(entry.clone())
+            } else {
+                None
             }
-            Some(entry.clone())
         } else {
             None
         }
@@ -323,7 +333,139 @@ fn read_carry_rows(path: &Path, scan_bytes: u64) -> Result<Vec<CarryRow>, std::i
         }
     }
 
-    let start = file_len.saturating_sub(scan_bytes);
+    // Reverse-expanding cold tail scan for `--recover`: stops as soon as the newest `compact_boundary` is found.
+    let window_start = file_len.saturating_sub(scan_bytes);
+    if recover_only && file_len.saturating_sub(window_start) > CARRY_RECOVER_STEPS[0] {
+        let mut cursor_end = file_len;
+        let mut carry_tail: Vec<u8> = Vec::new();
+        let mut chunks: Vec<Vec<CachedCarryRow>> = Vec::new();
+        let mut step_idx = 0usize;
+        let mut tail_trimmed = false;
+        let mut committed_offset = file_len;
+        let mut unterminated: Option<CarryRow> = None;
+        let mut saw_record = false;
+        let mut found_boundary = false;
+        let mut reached_window_start = false;
+
+        while cursor_end > window_start {
+            let step = CARRY_RECOVER_STEPS.get(step_idx).copied().unwrap_or(cursor_end - window_start);
+            step_idx += 1;
+            let chunk_start = cursor_end.saturating_sub(step).max(window_start);
+            let to_read = (cursor_end - chunk_start) as usize;
+            let mut buf = Vec::with_capacity(to_read + carry_tail.len());
+            file.seek(SeekFrom::Start(chunk_start))?;
+            file.by_ref().take(to_read as u64).read_to_end(&mut buf)?;
+            buf.extend_from_slice(&carry_tail);
+            carry_tail.clear();
+
+            if !tail_trimmed {
+                if let Some(last_nl) = buf.iter().rposition(|&b| b == b'\n') {
+                    let trailing = &buf[last_nl + 1..];
+                    committed_offset = chunk_start.saturating_add((last_nl + 1) as u64);
+                    if !trailing.is_empty() {
+                        if let Some(row) = parse_carry_line(trailing) {
+                            if matches!(row, CarryRow::Boundary) {
+                                found_boundary = true;
+                            }
+                            unterminated = Some(row);
+                            saw_record = true;
+                        } else if matches!(fleetd_infra::json::decode::<Value>(trailing), Ok(Value::Object(_))) {
+                            saw_record = true;
+                        }
+                    }
+                    buf.truncate(last_nl + 1);
+                    tail_trimmed = true;
+                } else if chunk_start > window_start {
+                    carry_tail = buf;
+                    cursor_end = chunk_start;
+                    continue;
+                } else {
+                    reached_window_start = true;
+                    if window_start == 0 {
+                        committed_offset = 0;
+                        if let Some(row) = parse_carry_line(&buf) {
+                            unterminated = Some(row);
+                            saw_record = true;
+                        } else if matches!(fleetd_infra::json::decode::<Value>(&buf), Ok(Value::Object(_))) {
+                            saw_record = true;
+                        }
+                    } else {
+                        committed_offset = file_len;
+                    }
+                    break;
+                }
+            }
+
+            let body_start = if chunk_start > 0 {
+                let first_nl = buf.iter().position(|&b| b == b'\n').unwrap_or(buf.len());
+                if chunk_start > window_start && first_nl < buf.len() {
+                    carry_tail = buf[..=first_nl].to_vec();
+                }
+                first_nl.saturating_add(1).min(buf.len())
+            } else {
+                0
+            };
+
+            let mut chunk_rows = Vec::new();
+            let mut line_cursor = chunk_start.saturating_add(body_start as u64);
+            for raw_line in buf[body_start..].split_inclusive(|&b| b == b'\n') {
+                let line_start = line_cursor;
+                line_cursor = line_cursor.saturating_add(raw_line.len() as u64);
+                let line = raw_line.strip_suffix(b"\n").unwrap_or(raw_line);
+                if let Some(row) = parse_carry_line(line) {
+                    if matches!(row, CarryRow::Boundary) {
+                        found_boundary = true;
+                    }
+                    chunk_rows.push(CachedCarryRow { start: line_start, row });
+                    saw_record = true;
+                } else if !saw_record && matches!(fleetd_infra::json::decode::<Value>(line), Ok(Value::Object(_))) {
+                    saw_record = true;
+                }
+            }
+            chunks.push(chunk_rows);
+            cursor_end = chunk_start;
+            if chunk_start == window_start {
+                reached_window_start = true;
+            }
+            if found_boundary {
+                break;
+            }
+        }
+
+        let mut rows: Vec<CachedCarryRow> = chunks.into_iter().rev().flatten().collect();
+        if found_boundary && !reached_window_start {
+            if matches!(unterminated, Some(CarryRow::Boundary)) {
+                rows.clear();
+            } else if let Some(cut) = rows.iter().rposition(|r| matches!(r.row, CarryRow::Boundary)) {
+                rows.drain(..cut);
+            }
+        }
+        let proof_len = CARRY_PROOF_BYTES.min(committed_offset as usize);
+        let proof = read_proof(&mut file, committed_offset, proof_len).unwrap_or_default();
+        let mut out: Vec<CarryRow> = rows.iter().map(|r| r.row.clone()).collect();
+        if let Some(row) = unterminated {
+            out.push(row);
+        }
+        if reached_window_start && out.is_empty() && file_len > 0 && !saw_record {
+            evict_carry_entry(&key);
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "it holds no transcript record"));
+        }
+        store_carry_entry(
+            key,
+            CarryMemoEntry {
+                seq: 0,
+                stamp,
+                offset: committed_offset,
+                proof,
+                rows,
+                covers_full_window: reached_window_start,
+                bytes: 0,
+            },
+        );
+        return Ok(out);
+    }
+
+    let start = window_start;
     file.seek(SeekFrom::Start(start))?;
     let to_read = file_len.saturating_sub(start);
     let mut raw = Vec::with_capacity(to_read as usize);
@@ -362,7 +504,18 @@ fn read_carry_rows(path: &Path, scan_bytes: u64) -> Result<Vec<CarryRow>, std::i
         evict_carry_entry(&key);
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "it holds no transcript record"));
     }
-    store_carry_entry(key, CarryMemoEntry { seq: 0, stamp, offset: committed_offset, proof, rows, bytes: 0 });
+    store_carry_entry(
+        key,
+        CarryMemoEntry {
+            seq: 0,
+            stamp,
+            offset: committed_offset,
+            proof,
+            rows,
+            covers_full_window: true,
+            bytes: 0,
+        },
+    );
     Ok(out)
 }
 
@@ -382,7 +535,7 @@ pub fn render_block(opts: &CarryOptions<'_>) -> Result<String, String> {
 
 /// [`render_block`] bounded to at most `scan_bytes` of the transcript's tail (incremental follow on appends).
 pub fn render_block_bounded(opts: &CarryOptions<'_>, scan_bytes: u64) -> Result<String, String> {
-    let rows = read_carry_rows(opts.transcript, scan_bytes)
+    let rows = read_carry_rows(opts.transcript, scan_bytes, opts.recover)
         .map_err(|e| format!("transcript unreadable: {}: {e}", opts.transcript.display()))?;
     let cut = rows.iter().rposition(|r| matches!(r, CarryRow::Boundary)).unwrap_or(rows.len());
     let window = if opts.recover { if cut < rows.len() { &rows[cut + 1..] } else { &rows[..] } } else { &rows[..cut] };
@@ -1634,5 +1787,58 @@ mod carry_cache_bound_tests {
         );
 
         let _ = fs::remove_dir_all(&d);
+    }
+
+    /// danger: stuck: cold --recover on multi-GB transcripts reads the full 40 MiB tail instead of stopping at the last compact_boundary
+    #[test]
+    fn recover_reverse_scan_stops_at_boundary_and_upgrades_for_non_recover() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!(
+            "g5-carry-rev-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big.jsonl");
+        let pad = format!("{}\n", serde_json::json!({"type": "progress", "pad": "p".repeat(4000)}));
+        {
+            let mut f = std::fs::File::create(&path).unwrap();
+            f.write_all(b"{\"type\":\"user\",\"turnOrigin\":\"human\",\"message\":{\"content\":\"pre-boundary-owner\"}}\n").unwrap();
+            for _ in 0..1300 {
+                f.write_all(pad.as_bytes()).unwrap();
+            }
+            f.write_all(b"{\"type\":\"system\",\"subtype\":\"compact_boundary\"}\n").unwrap();
+            f.write_all(b"{\"type\":\"user\",\"turnOrigin\":\"human\",\"message\":{\"content\":\"post-boundary-owner\"}}\n").unwrap();
+            f.write_all(b"{\"type\":\"assistant\",\"message\":{\"content\":\"post-boundary-reply\"}}\n").unwrap();
+        }
+        let rec_opts = CarryOptions {
+            transcript: &path,
+            ring: None,
+            seat: Some("neon"),
+            recover: true,
+            git_exe: None,
+            git_budget_ms: 1000,
+        };
+        let budget = 8 * 1024 * 1024;
+
+        #[cfg(target_os = "linux")]
+        {
+            let b = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+            let block = render_block_bounded(&rec_opts, budget).unwrap();
+            let d = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(b);
+            assert!(block.contains("post-boundary-owner") && block.contains("post-boundary-reply"), "{block}");
+            assert!(!block.contains("pre-boundary-owner"), "{block}");
+            assert!(
+                d < 2 * 1024 * 1024,
+                "cold --recover with boundary near EOF must stop after initial reverse chunk (rchar={d})"
+            );
+        }
+
+        let pre_opts = CarryOptions { recover: false, ..rec_opts };
+        let pre_block = render_block_bounded(&pre_opts, budget).unwrap();
+        assert!(pre_block.contains("pre-boundary-owner"), "{pre_block}");
+        assert!(!pre_block.contains("post-boundary-owner"), "{pre_block}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

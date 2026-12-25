@@ -41,7 +41,7 @@ func localUsage(verb string) (usage string) {
 	case "fleet chat dm", "fleet dm":
 		usage = "usage: fleet chat dm SEAT TEXT...\n       fleet chat dm [SEAT] --read [--last N]\n" + askHowTo + "\n" + dmRepliesHowTo + "\nNothing is sent by help."
 	case "fleet chat pending":
-		usage = "usage: fleet chat pending [--seat SEAT]\nOutbound deliveries YOU SENT, not your inbox. Read your own inbox with fleet chat read --dm; list shared rooms with fleet chat rooms."
+		usage = "usage: fleet chat pending [--seat SEAT]\nBoth directions: OUTBOUND, the deliveries YOU SENT, and INBOUND, the rows you owe an answer to with their count and the oldest age. Read your whole inbox with fleet chat read --dm; list shared rooms with fleet chat rooms."
 	case "fleet chat join":
 		usage = "usage: fleet chat join [--seat S] [--room R]\nPuts this seat on the chat roster, and in ROOM when one is named. Nothing joins by help."
 	case "fleet chat rooms":

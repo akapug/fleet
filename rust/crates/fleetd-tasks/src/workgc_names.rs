@@ -67,12 +67,12 @@ pub(super) fn push_unpushed(root: &Path, common: Option<&Path>, trunk: Option<&s
     if ready.is_empty() { return out; }
     let paths: Vec<String> = ready.iter().map(|t| t.0.path.to_string_lossy().into_owned()).collect();
     let keys: Vec<&str> = paths.iter().map(String::as_str).collect();
-    let (found, complete) = crate::board::occupants(&keys);
-    if !complete {
+    let occupancy = crate::board::occupants(&keys);
+    if !occupancy.read {
         out.failed.push("no lane pushed: occupancy UNKNOWN (the process census is incomplete)".into());
         return out;
     }
-    let census = match panes() {
+    let panes = match panes() {
         Ok(c) => c,
         Err(why) => {
             out.failed.push(format!("no lane pushed: pane binding UNKNOWN ({why})"));
@@ -80,9 +80,8 @@ pub(super) fn push_unpushed(root: &Path, common: Option<&Path>, trunk: Option<&s
         }
     };
     for (r, branch, tip, _) in ready.into_iter().filter(|t| {
-        let key = t.0.path.to_string_lossy();
-        found.get(key.as_ref()).is_none_or(Vec::is_empty)
-            && census.at(&t.0.path).is_empty()
+        occupancy.why(&t.0.path.to_string_lossy()).is_none()
+            && panes.at(&t.0.path).is_empty()
             && !crate::retire::runs_from(&t.0.path)
     }).take(PUSHES_PER_PASS) {
         if !apply {

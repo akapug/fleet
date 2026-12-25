@@ -38,6 +38,8 @@ const CV_TIMEOUT: Duration = Duration::from_secs(10);
 const CV_MAX_BYTES: usize = 4 * 1024 * 1024;
 const TRANSCRIPT_MAX_BYTES: usize = 64 * 1024 * 1024;
 const HEAD_BYTES: u64 = 512 * 1024;
+const ZST_HEAD_INITIAL_BYTES: u64 = 32 * 1024;
+const TAIL_INITIAL_BYTES: u64 = 64 * 1024;
 const TAIL_BYTES: u64 = 512 * 1024;
 /// A last answer shorter than this is "done" or a late notice; the report stands before it.
 const REPORT_CHARS: usize = 200;
@@ -401,18 +403,19 @@ pub(super) fn run(place: &Place, who: &str, ask: &Ask) -> Got {
         }
         let Some(path) = hit["parent_id"].as_str().and_then(|parent| place.transcript(parent, &id)) else { continue };
         read += 1;
-        let Some((asked, ended)) = ends(&path) else { continue };
+        let Some(asked) = brief(&path) else { continue };
         // A helper of a seat that sits above the projects: its brief says which one it worked on.
         if place.project(cwd).is_none() && place.projects_of("", &asked).is_disjoint(&projects) {
             continue;
         }
         let same_row = named.iter().any(|r| rows(&asked).contains(r));
-        let brief: String = asked.chars().take(BRIEF_CHARS).collect();
-        let (about, old) = without_frame(place, &ask.text, &brief, least).unwrap_or_else(|| (own.clone(), weights(place, &brief, least)));
+        let brief_text: String = asked.chars().take(BRIEF_CHARS).collect();
+        let (about, old) = without_frame(place, &ask.text, &brief_text, least).unwrap_or_else(|| (own.clone(), weights(place, &brief_text, least)));
         let score = likeness(&about, &old, same_row, short) + if same_row { 0.15 } else { 0.0 };
         if score < place.least {
             continue;
         }
+        let Some(ended) = tail_answer(&path) else { continue };
         let (found, best) = findings(&about, &ended, same_row);
         if !found.is_empty() {
             let day = hit["created_at"].as_str().and_then(|t| t.get(5..10)).unwrap_or("?").to_owned();
@@ -499,9 +502,15 @@ fn subject(transcript: &Path) -> Option<String> {
 const ENDS_CACHE_MAX: usize = 512;
 const ENDS_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
 
+#[derive(Clone)]
+struct CachedEnds {
+    brief: Option<String>,
+    ended: Option<String>,
+}
+
 struct EndsEntry {
     stamp: fleetd_infra::filecache::FileStamp,
-    value: Option<(String, String)>,
+    value: CachedEnds,
     bytes: usize,
     tick: u64,
 }
@@ -514,7 +523,7 @@ struct EndsCache {
 }
 
 impl EndsCache {
-    fn get(&mut self, path: &Path, stamp: fleetd_infra::filecache::FileStamp) -> Option<Option<(String, String)>> {
+    fn get(&mut self, path: &Path, stamp: fleetd_infra::filecache::FileStamp) -> Option<CachedEnds> {
         let tick = self.tick.wrapping_add(1);
         let entry = self.entries.get_mut(path)?;
         if entry.stamp != stamp {
@@ -525,9 +534,10 @@ impl EndsCache {
         Some(entry.value.clone())
     }
 
-    fn put(&mut self, path: PathBuf, stamp: fleetd_infra::filecache::FileStamp, value: Option<(String, String)>) {
+    fn put(&mut self, path: PathBuf, stamp: fleetd_infra::filecache::FileStamp, value: CachedEnds) {
         let bytes = path.as_os_str().len()
-            + value.as_ref().map_or(0, |(a, b)| a.len() + b.len())
+            + value.brief.as_ref().map_or(0, String::len)
+            + value.ended.as_ref().map_or(0, String::len)
             + 128;
         if bytes > ENDS_CACHE_MAX_BYTES {
             return;
@@ -569,6 +579,105 @@ fn ends_cache() -> &'static Mutex<EndsCache> {
     })
 }
 
+fn brief_uncached(path: &Path) -> Option<String> {
+    if path.extension().is_some_and(|e| e == "zst") {
+        // fail-open-allow: a packed session that cannot decode is not told
+        let head = fleetd_infra::transcript::head(path, ZST_HEAD_INITIAL_BYTES).ok()?;
+        if let Some(first) = first_in(&head[..]) {
+            return Some(first.text);
+        }
+        if (head.len() as u64) < ZST_HEAD_INITIAL_BYTES {
+            return None;
+        }
+        // fail-open-allow: a packed session that cannot decode is not told
+        let full_head = fleetd_infra::transcript::head(path, HEAD_BYTES).ok()?;
+        return first_in(&full_head[..]).map(|f| f.text);
+    }
+    // fail-open-allow: a session that cannot be read is not told
+    let file = std::fs::File::open(path).ok()?;
+    first_in(std::io::BufReader::with_capacity(8192, file.take(HEAD_BYTES))).map(|f| f.text)
+}
+
+fn tail_uncached(path: &Path) -> Option<String> {
+    if path.extension().is_some_and(|e| e == "zst") {
+        // fail-open-allow: a packed session that cannot decode is not told
+        let (_, tail) = fleetd_infra::transcript::zst_head_and_tail(
+            path,
+            0,
+            TAIL_BYTES,
+            TRANSCRIPT_MAX_BYTES as u64,
+        )
+        .ok()?;
+        return Some(last_answer(&tail));
+    }
+    // fail-open-allow: a session that cannot be read is not told
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len > TAIL_INITIAL_BYTES {
+        file.seek(SeekFrom::Start(len - TAIL_INITIAL_BYTES)).ok()?;
+        let mut small = Vec::new();
+        // fail-open-allow: a session that cannot be read is not told
+        file.by_ref().take(TAIL_INITIAL_BYTES).read_to_end(&mut small).ok()?;
+        let ans = last_answer(&small);
+        if ans.len() >= REPORT_CHARS {
+            return Some(ans);
+        }
+    }
+    file.seek(SeekFrom::Start(len.saturating_sub(TAIL_BYTES))).ok()?;
+    let mut tail = Vec::new();
+    // fail-open-allow: a session that cannot be read is not told
+    file.take(TAIL_BYTES).read_to_end(&mut tail).ok()?;
+    Some(last_answer(&tail))
+}
+
+fn brief(path: &Path) -> Option<String> {
+    let stamp = fleetd_infra::filecache::FileStamp::of_file(path);
+    if let Some(st) = stamp {
+        if let Some(hit) = ends_cache().lock().unwrap_or_else(|e| e.into_inner()).get(path, st) {
+            return hit.brief;
+        }
+    }
+    let got = brief_uncached(path);
+    if let Some(st) = stamp {
+        if st.settled() && fleetd_infra::filecache::FileStamp::of_file(path) == Some(st) {
+            ends_cache().lock().unwrap_or_else(|e| e.into_inner()).put(
+                path.to_path_buf(),
+                st,
+                CachedEnds { brief: got.clone(), ended: None },
+            );
+        }
+    }
+    got
+}
+
+fn tail_answer(path: &Path) -> Option<String> {
+    let stamp = fleetd_infra::filecache::FileStamp::of_file(path);
+    let mut prior_brief = None;
+    if let Some(st) = stamp {
+        if let Some(hit) = ends_cache().lock().unwrap_or_else(|e| e.into_inner()).get(path, st) {
+            if let Some(ended) = hit.ended {
+                return Some(ended);
+            }
+            prior_brief = hit.brief;
+        }
+    }
+    let ended = tail_uncached(path)?;
+    if let Some(st) = stamp {
+        if st.settled() && fleetd_infra::filecache::FileStamp::of_file(path) == Some(st) {
+            if prior_brief.is_none() {
+                prior_brief = brief_uncached(path);
+            }
+            ends_cache().lock().unwrap_or_else(|e| e.into_inner()).put(
+                path.to_path_buf(),
+                st,
+                CachedEnds { brief: prior_brief, ended: Some(ended.clone()) },
+            );
+        }
+    }
+    Some(ended)
+}
+
+#[cfg(test)]
 fn ends_uncached(path: &Path) -> Option<(String, String)> {
     if path.extension().is_some_and(|e| e == "zst") {
         // fail-open-allow: a packed session that cannot decode is not told
@@ -582,29 +691,33 @@ fn ends_uncached(path: &Path) -> Option<(String, String)> {
         let first = first_in(&head[..])?;
         return Some((first.text, last_answer(&tail)));
     }
-    // fail-open-allow: a session that cannot be read is not told
-    let mut file = std::fs::File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
-    let first = first_in(std::io::BufReader::new((&file).take(HEAD_BYTES)))?;
-    file.seek(SeekFrom::Start(len.saturating_sub(TAIL_BYTES))).ok()?;
-    let mut tail = Vec::new();
-    file.take(TAIL_BYTES).read_to_end(&mut tail).ok()?;
-    Some((first.text, last_answer(&tail)))
+    let asked = brief_uncached(path)?;
+    let ended = tail_uncached(path)?;
+    Some((asked, ended))
 }
 
 /// A session's brief and its last real answer, reusing a bounded stat-keyed cache for settled regular files
 /// so repeated `start-history` searches do not re-read or re-decompress immutable archived helper transcripts.
+#[cfg(test)]
 pub(super) fn ends(path: &Path) -> Option<(String, String)> {
     let stamp = fleetd_infra::filecache::FileStamp::of_file(path);
     if let Some(st) = stamp {
         if let Some(hit) = ends_cache().lock().unwrap_or_else(|e| e.into_inner()).get(path, st) {
-            return hit;
+            return match (hit.brief, hit.ended) {
+                (Some(b), Some(e)) => Some((b, e)),
+                (None, _) => None,
+                (Some(b), None) => tail_answer(path).map(|e| (b, e)),
+            };
         }
     }
     let value = ends_uncached(path);
     if let Some(st) = stamp {
         if st.settled() && fleetd_infra::filecache::FileStamp::of_file(path) == Some(st) {
-            ends_cache().lock().unwrap_or_else(|e| e.into_inner()).put(path.to_path_buf(), st, value.clone());
+            let cached = match &value {
+                Some((b, e)) => CachedEnds { brief: Some(b.clone()), ended: Some(e.clone()) },
+                None => CachedEnds { brief: None, ended: None },
+            };
+            ends_cache().lock().unwrap_or_else(|e| e.into_inner()).put(path.to_path_buf(), st, cached);
         }
     }
     value

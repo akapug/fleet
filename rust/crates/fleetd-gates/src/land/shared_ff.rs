@@ -1,6 +1,6 @@
 
 use super::git::short;
-use super::lander::{now, over, override_doc};
+use super::shared::{now, over};
 use fleetd_infra::child::{capped, QUIET_GIT};
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -47,7 +47,7 @@ pub(super) enum Verdict {
 
 /// Read `shared_ff.follow_detached` from fleet settings (default `true`, matching `shipped_fleet.json`).
 pub(super) fn follow_detached(fleet_home: &Path) -> bool {
-    let doc = override_doc(fleet_home);
+    let doc = super::lead::cached_settings_doc(fleet_home);
     over(&doc, DETACHED_KEY, now())
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(true)

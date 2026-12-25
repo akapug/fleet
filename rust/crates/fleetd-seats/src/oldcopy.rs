@@ -60,8 +60,12 @@ fn last_moved(top: &Path) -> Option<String> {
 /// `release_root`; None when none names one.
 pub fn measured_repo(setting: &dyn Fn(&str) -> Option<Value>, release_root: Option<&Path>) -> Option<String> {
     let text = |v: Option<Value>| v.and_then(|v| v.as_str().filter(|s| !s.is_empty()).map(str::to_owned));
-    ["land.meter.repo", "keeper_lag.repo"].into_iter().find_map(|k| text(setting(k))).or_else(|| {
-        let raw = fleetd_infra::fs::read_regular(&release_root?.join("artifact-manifest.json")).ok()?;
-        text(serde_json::from_slice::<Value>(&raw).ok()?.get("home_repo").cloned())
-    })
+    ["land.meter.repo", "keeper_lag.repo"].into_iter().find_map(|k| text(setting(k))).or_else(|| home_repo(release_root))
+}
+
+/// The checkout the release at `release_root` serves, by its manifest.
+pub fn home_repo(release_root: Option<&Path>) -> Option<String> {
+    let raw = fleetd_infra::fs::read_regular(&release_root?.join("artifact-manifest.json")).ok()?;
+    let doc: Value = serde_json::from_slice(&raw).ok()?;
+    doc.get("home_repo")?.as_str().filter(|s| !s.is_empty()).map(str::to_owned)
 }

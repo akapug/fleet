@@ -106,10 +106,11 @@ func TestJobWaitingAndPriority(t *testing.T) {
 			return map[string]any{"ok": true, "said": "job_a waits as p0 now (it was normal)"}, true
 		}
 		return map[string]any{"ok": true, "queued": []any{map[string]any{"job_id": "job_a", "priority": "normal", "cpu_millicores": 4000,
-			"waited_s": 61, "submitted_by": "seat", "reason": "no node has\n4 cores free", "queue": map[string]any{"waiting_on": "pinned to n1"}}}}, true
+			"waited_s": 61, "submitted_by": "prn_bacbcf9eae8e0cf7fa5a1c46", "reason": "no node has\n4 cores free",
+			"queue": map[string]any{"waiting_on": "pinned to n1"}, "serves": map[string]any{"seat": "fleet", "lane": "lane/x"}}}}, true
 	})
 	code, out, errOut := captureRun([]string{"job", "list", "--waiting", "--client-root", rootDir})
-	if want := "job_a normal 4 cores waited 61s seat: waiting on the caller: pinned to n1; no node has 4 cores free\n"; code != 0 || out != want {
+	if want := "job_a normal 4 cores waited 61s fleet/lane/x: waiting on the caller: pinned to n1; no node has 4 cores free\n"; code != 0 || out != want {
 		t.Fatalf("waiting: code=%d out=%q err=%q, want %q", code, out, errOut, want)
 	}
 	code, out, errOut = captureRun([]string{"job", "priority", "job_a", "p0", "--client-root", rootDir})

@@ -33,6 +33,12 @@ pub enum Door {
 /// By (branch, tip), for the checkout at a path. None: nothing lands there by the door.
 pub type Doors<'a> = dyn Fn(&Path) -> Option<BTreeMap<(String, String), Door>> + 'a;
 
+/// By (checkout, tip).
+type Dull = HashMap<(PathBuf, String), f64>;
+
+/// How long a dull tip is not merged again. After it one that conflicted is judged against the trunk of the day.
+const DULL_S: f64 = 6.0 * 3600.0;
+
 #[derive(Clone)]
 struct Row {
     key: String,
@@ -44,8 +50,8 @@ struct Row {
 
 #[derive(Default)]
 struct State {
-    /// Tips that conflicted or held nothing the trunk lacks: not merged again while this process stands.
-    dull: HashSet<(PathBuf, String)>,
+    /// Tips that conflicted or held nothing the trunk lacks, and when: not merged again for [`DULL_S`].
+    dull: Dull,
     pending: BTreeMap<String, Vec<Row>>,
 }
 
@@ -64,6 +70,26 @@ struct Commit {
 
 fn book_path(root: &Path) -> PathBuf {
     root.join(".state/unhanded_said.json")
+}
+
+fn dull_path(root: &Path) -> PathBuf {
+    root.join(".state/unhanded_dull.json")
+}
+
+/// The dull tips the process before this one judged. A cache: one that is absent or does not read is empty, and the
+/// tips are merged again.
+fn kept_dull(root: &Path, now: f64) -> Dull {
+    let rows: Vec<(PathBuf, String, f64)> = fleetd_infra::fs::read_regular(&dull_path(root)).ok() // fail-open-allow: a cache
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default(); // fail-open-allow: a cache
+    rows.into_iter().filter(|r| (0.0..DULL_S).contains(&(now - r.2))).map(|(checkout, tip, at)| ((checkout, tip), at)).collect()
+}
+
+fn keep_dull(root: &Path, dull: &Dull) {
+    let mut rows: Vec<_> = dull.iter().map(|((checkout, tip), at)| (checkout, tip, at)).collect();
+    rows.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+    if let Ok(bytes) = serde_json::to_vec(&rows) {
+        let _ = fleetd_infra::fs::replace_unsynced(&dull_path(root), &bytes, fleetd_infra::fs::ReplaceOptions { mode: 0o600 });
+    }
 }
 
 /// The keys already said. An absent book is empty; one that does not read is an error, so nothing is said twice.
@@ -108,6 +134,14 @@ impl Unhanded {
         let settings = Settings::load(tasks.root())?;
         let mut found = BTreeMap::<String, Vec<Row>>::new();
         if settings.unhanded_h > 0.0 {
+            {
+                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                let now = fleetd_infra::time::UtcTimestamp::now().map_or(0.0, |t| t.as_unix_f64());
+                if state.dull.is_empty() {
+                    state.dull = kept_dull(tasks.root(), now);
+                }
+                state.dull.retain(|_, at| (0.0..DULL_S).contains(&(now - *at)));
+            }
             let grants = Book::open(tasks.root(), &settings).read()?;
             let mut held: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
             for (res, grant) in grants.all_live() {
@@ -212,7 +246,7 @@ impl Unhanded {
                 && seen.now - *at as f64 >= quiet
                 && !leased.contains(*lane)
                 && !seen.told.contains_key(&key(lane, tip))
-                && !dull.contains(&(root.to_path_buf(), (*tip).to_owned()))
+                && !dull.contains_key(&(root.to_path_buf(), (*tip).to_owned()))
                 && !own.iter().all(|c| on_main.contains(&c.authored))
                 && !own.iter().flat_map(|c| tasks_named(&c.subject)).any(|t| named_at.get(t).is_some_and(|last| last > at))
                 && !landed.iter().any(|other| cut_again(lane, other))
@@ -235,8 +269,11 @@ impl Unhanded {
             if status == "1" && tree != trunk_tree.trim() {
                 changes.insert(*lane);
             } else {
-                self.state.lock().unwrap_or_else(PoisonError::into_inner).dull.insert((root.to_path_buf(), (*tip).to_owned()));
+                self.state.lock().unwrap_or_else(PoisonError::into_inner).dull.insert((root.to_path_buf(), (*tip).to_owned()), seen.now);
             }
+        }
+        if changes.len() < mine.len() {
+            keep_dull(tasks.root(), &self.state.lock().unwrap_or_else(PoisonError::into_inner).dull);
         }
         mine.retain(|lane, _| changes.contains(lane));
         if mine.is_empty() {
@@ -307,9 +344,9 @@ struct Seen<'a> {
 fn line(rows: &[Row]) -> String {
     let names: Vec<String> = rows.iter().map(|r| r.refused.map_or_else(|| r.name.clone(), |why| format!("{} (refused: {why})", r.name))).collect();
     let came = if rows.iter().any(|r| r.refused.is_some()) { "never got in" } else { "never handed in" };
-    let enter = if rows.iter().all(|r| r.door) { "fleet land enter" } else { "fleet land --apply" };
+    let enter = if rows.iter().all(|r| r.door) { "`fleet land enter`" } else { "`fleet land enter` or the project's own way in" };
     let (are, merge, were, folder) = if rows.len() == 1 { ("is", "merges", "was", "its") } else { ("are", "merge", "were", "each one's") };
-    format!("{} {are} finished, {merge} clean and {were} {came}: in {folder} folder `{enter}`, or, one that will never land, `fab work release lane/NAME --superseded REASON --tip SHA --by SHA`", names.join(", "))
+    format!("{} {are} finished, {merge} clean and {were} {came}: in {folder} folder {enter}, or, one that will never land, `fab work release lane/NAME --superseded REASON --tip SHA --by SHA`", names.join(", "))
 }
 
 /// Who hears of a lane `seat` wrote or held: that seat under its name of today, and the project's lead for one that is

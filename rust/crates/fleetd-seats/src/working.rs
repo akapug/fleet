@@ -392,6 +392,20 @@ fn read_established_tcp(dir: &Path) -> Vec<(u16, u64)> {
     out
 }
 
+fn read_established_tcp_for_ns(proc_root: &Path, dir: &Path, net_ns: &std::ffi::OsStr) -> Vec<(u16, u64)> {
+    if proc_root == Path::new("/proc") {
+        let same_ns = std::fs::read_link("/proc/self/ns/net")
+            .ok()
+            .is_some_and(|mine| mine.as_os_str() == net_ns);
+        if same_ns {
+            if let Some(sockets) = fleetd_infra::proc::established_tcp_sockets() {
+                return sockets;
+            }
+        }
+    }
+    read_established_tcp(dir)
+}
+
 /// How many of `pid`'s sockets are ESTABLISHED to `port` (its own view of the TCP tables).
 pub fn open_requests(proc_root: &Path, pid: i64, port: u16) -> usize {
     let dir = proc_root.join(pid.to_string());
@@ -428,7 +442,7 @@ pub fn open_requests(proc_root: &Path, pid: i64, port: u16) -> usize {
                 }
             }
         }
-        let established = read_established_tcp(&dir);
+        let established = read_established_tcp_for_ns(proc_root, &dir, &net_ns);
         let ans = count_matching(&established);
         if let Ok(mut slot) = lock.lock() {
             *slot = Some(NetTcpSnap {
@@ -489,16 +503,21 @@ fn tool_shell(command: &str) -> bool {
 /// Every tool shell under `pid` and each process below it, with its start time. Claude Code ends them itself on /exit and
 /// SIGTERM; a SIGKILL of it leaves them running with nobody to read them (scripts/helper-resume-toy).
 pub fn tool_trees(proc_root: &Path, pid: i64) -> Vec<(i32, u64)> {
+    below(proc_root, pid, &|_| false).into_iter().filter(|(_, _, tool)| *tool).map(|(pid, born, _)| (pid, born)).collect()
+}
+
+/// Every process below `pid`, with its start time and whether it is, or runs under, a tool shell. One `stop_at` names is
+/// listed and nothing below it is read.
+pub(crate) fn below(proc_root: &Path, pid: i64, stop_at: &dyn Fn(i32) -> bool) -> Vec<(i32, u64, bool)> {
     let (mut todo, mut seen, mut found) = (vec![(pid, false)], BTreeSet::from([pid]), Vec::new());
     while let Some((at, inside)) = todo.pop() {
         if seen.len() > TREE_MAX { break; }
         for child in children(proc_root, at) {
             if !seen.insert(child) { continue; }
             let inside = inside || tool_shell(&argv(proc_root, child).join(" "));
-            if let (true, Ok(pid)) = (inside, i32::try_from(child)) {
-                if let Ok((_, born)) = crate::wake::relaunch::stat_info(proc_root, pid) { found.push((pid, born)); }
-            }
-            todo.push((child, inside));
+            let Ok(pid) = i32::try_from(child) else { continue };
+            if let Ok((_, born)) = crate::wake::relaunch::stat_info(proc_root, pid) { found.push((pid, born, inside)); }
+            if !stop_at(pid) { todo.push((child, inside)); }
         }
     }
     found

@@ -193,14 +193,123 @@ pub fn attach_old_orca_daemons(data: &mut PageData, report: Value) {
     }
 }
 
+pub fn read_chat_key_audit(state_root: &Path, now_s: f64) -> Value {
+    let path = state_root.join(fleetd_chat::keyaudit::STATE_REL);
+    let bytes = match fleetd_infra::fs::read_regular(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let has_keys = match std::fs::read_dir(state_root.join("chat-post-keys")) {
+                Ok(rd) => rd
+                    .flatten()
+                    .any(|e| e.path().extension().is_some_and(|x| x == "json")),
+                Err(de) if de.kind() == std::io::ErrorKind::NotFound => false,
+                Err(de) => {
+                    return json!({
+                        "status": "unread",
+                        "line": format!("daily keyed-post audit did not read chat-post-keys: {de}"),
+                    });
+                }
+            };
+            if has_keys {
+                return json!({
+                    "status": "pending",
+                    "line": "daily keyed-post audit has not run yet",
+                });
+            }
+            return json!({
+                "status": "none_yet",
+                "line": "no daily keyed-post audit yet (no keyed posts recorded)",
+            });
+        }
+        Err(e) => {
+            return json!({
+                "status": "unread",
+                "line": format!("daily keyed-post audit did not read: {e}"),
+            });
+        }
+    };
+    let doc: fleetd_chat::keyaudit::KeyAuditReport = match serde_json::from_slice(&bytes) {
+        Ok(d) => d,
+        Err(e) => {
+            return json!({
+                "status": "unread",
+                "line": format!("daily keyed-post audit malformed: {e}"),
+            });
+        }
+    };
+    let age_s = (now_s - doc.at).max(0.0);
+    let stale = age_s > fleetd_chat::keyaudit::STALE_AFTER_S;
+    let status = if doc.missing_recent > 0 || doc.unreadable > 0 {
+        "degraded"
+    } else if stale {
+        "stale"
+    } else {
+        "ok"
+    };
+    json!({
+        "status": status,
+        "at": doc.at,
+        "window_s": doc.window_s,
+        "age_s": round_s(age_s),
+        "stale": stale,
+        "checked_total": doc.checked_total,
+        "checked_recent": doc.checked_recent,
+        "uncommitted": doc.uncommitted,
+        "unreadable": doc.unreadable,
+        "missing_recent": doc.missing_recent,
+        "missing_older": doc.missing_older,
+        "missing_total": doc.missing_total,
+        "missing_samples": doc.missing_samples,
+        "line": doc.line,
+    })
+}
+
+/// Attach the daily keyed-post durability audit onto a `/health` [`PageData`]. Any missing new
+/// keyed post (`missing_recent > 0`) or unreadable key file degrades Health with an explicit
+/// reason; stale/unread/pending states appear as notes; 0 new missing keeps Health clean.
+pub fn attach_chat_key_audit(data: &mut PageData, report: Value) {
+    let status = report.get("status").and_then(Value::as_str).unwrap_or("unread").to_owned();
+    let line = report
+        .get("line")
+        .and_then(Value::as_str)
+        .unwrap_or("daily keyed-post audit did not read")
+        .to_owned();
+    data.facts.insert("chat_key_audit".into(), report);
+    if status == "degraded" {
+        let mut reasons = data
+            .facts
+            .get("reasons")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if data.state == "UNKNOWN" {
+            reasons.clear();
+        }
+        reasons.push(Value::String(line));
+        data.facts.insert("reasons".into(), Value::Array(reasons));
+        data.facts.insert("degraded".into(), json!(true));
+        data.facts.insert("status".into(), json!("degraded"));
+        data.state = "degraded".into();
+    } else if matches!(status.as_str(), "unread" | "stale" | "pending") {
+        let mut notes = data
+            .facts
+            .get("notes")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        notes.push(Value::String(line));
+        data.facts.insert("notes".into(), Value::Array(notes));
+    }
+}
+
 
 fn round_s(s: f64) -> f64 { (s * 10.0).round() / 10.0 }
 
 /// The note for a gauge with no sample in its window: the window and the newest sample's age, never its number.
 fn no_sample(gauge: &str, window_s: f64, newest_age_s: Option<f64>, held: String) -> String {
+    let Some(age) = newest_age_s else { return format!("{gauge}: nothing yet{held}") };
     let span = if window_s > 0.0 { format!("in the last {window_s:.0} s (console.page_window_s)") } else { "since start".to_string() };
-    let newest = newest_age_s.map_or_else(|| "none since start".to_string(), |age| format!("newest {age:.0} s ago"));
-    format!("{gauge} has no sample {span}: {newest}{held}")
+    format!("{gauge} has no sample {span}: newest {age:.0} s ago{held}")
 }
 
 /// How many unanswered calls a degraded reason names, newest first.
@@ -220,6 +329,126 @@ fn utc_clock(ts_ms: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// danger: lost-data: /health must show 0 for clean daily keyed-post audits and degrade loudly when any new keyed post is lost
+    #[test]
+    fn chat_key_audit_reads_zero_for_new_and_degrades_on_missing_new() {
+        let dir = std::env::temp_dir().join(format!("fleetd-console-keyaudit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = 1_798_156_800.0;
+
+        // Fresh home with no keys and no audit file -> none_yet, does not degrade Health.
+        let fresh = read_chat_key_audit(&dir, now);
+        assert_eq!(fresh["status"], "none_yet", "{fresh}");
+        let mut page = read_at(Some(&ok_gauges()), &PageMetrics::new(16), &ConsoleSettings::default(), now);
+        attach_chat_key_audit(&mut page, fresh);
+        assert_eq!(page.state, "ok");
+
+        // Saved audit reading with 0 new missing (1 historical) -> status ok, tile renders "0".
+        let audit_path = dir.join(fleetd_chat::keyaudit::STATE_REL);
+        std::fs::create_dir_all(audit_path.parent().unwrap()).unwrap();
+        let ok_doc = fleetd_chat::keyaudit::KeyAuditReport {
+            at: now - 600.0,
+            window_s: fleetd_chat::keyaudit::DEFAULT_WINDOW_S,
+            checked_total: 100,
+            checked_recent: 25,
+            uncommitted: 2,
+            unreadable: 0,
+            missing_recent: 0,
+            missing_older: 1,
+            missing_total: 1,
+            missing_samples: vec![fleetd_chat::keyaudit::MissingKeySample {
+                id: "c7b5066f0a7d".into(),
+                room: "ops".into(),
+                ts: "2026-12-23T19:11:01Z".into(),
+                recent: false,
+            }],
+            known_missing_ids: vec!["c7b5066f0a7d".into()],
+            line: "0 new keyed posts missing (25 new, 100 total checked; 1 historical)".into(),
+        };
+        std::fs::write(&audit_path, serde_json::to_vec(&ok_doc).unwrap()).unwrap();
+        let clean = read_chat_key_audit(&dir, now);
+        assert_eq!(clean["status"], "ok", "{clean}");
+        assert_eq!(clean["missing_recent"], 0);
+        let mut page_ok = read_at(Some(&ok_gauges()), &PageMetrics::new(16), &ConsoleSettings::default(), now);
+        attach_chat_key_audit(&mut page_ok, clean);
+        assert_eq!(page_ok.state, "ok");
+        let html_ok = crate::health_page::draw(&page_ok, &Map::new());
+        assert!(html_ok.contains("Keyed posts missing"), "{html_ok}");
+        assert!(html_ok.contains("<span class=\"big\">0</span>"), "{html_ok}");
+
+        // Saved audit reading with 1 new missing -> degrades Health and surfaces reason.
+        let mut bad_doc = ok_doc;
+        bad_doc.missing_recent = 1;
+        bad_doc.missing_total = 2;
+        bad_doc.line = "1 new keyed post missing (25 new, 100 total checked; 1 historical): aa0000000099".into();
+        std::fs::write(&audit_path, serde_json::to_vec(&bad_doc).unwrap()).unwrap();
+        let bad = read_chat_key_audit(&dir, now);
+        assert_eq!(bad["status"], "degraded", "{bad}");
+        let mut page_bad = read_at(Some(&ok_gauges()), &PageMetrics::new(16), &ConsoleSettings::default(), now);
+        attach_chat_key_audit(&mut page_bad, bad);
+        assert_eq!(page_bad.state, "degraded");
+        assert!(page_bad.facts["reasons"].to_string().contains("1 new keyed post missing"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// danger: secret: /health data for a visitor without a session must carry counts alone, with zero missing row IDs and zero room/DM names
+    #[test]
+    fn unsigned_health_hides_missing_row_ids_and_dm_room_names_keeping_counts() {
+        let dir = std::env::temp_dir().join(format!("fleetd-console-keyaudit-unsigned-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let audit_path = dir.join(fleetd_chat::keyaudit::STATE_REL);
+        std::fs::create_dir_all(audit_path.parent().unwrap()).unwrap();
+        let now = 1_798_156_800.0;
+        let doc = json!({
+            "at": now - 600.0,
+            "window_s": fleetd_chat::keyaudit::DEFAULT_WINDOW_S,
+            "checked_total": 100,
+            "checked_recent": 25,
+            "uncommitted": 2,
+            "unreadable": 0,
+            "missing_recent": 1,
+            "missing_older": 1,
+            "missing_total": 2,
+            "missing_samples": [
+                {"id": "aa0000000099", "room": "dm-seat-alpha", "ts": "2026-12-24T22:00:00Z", "recent": true},
+                {"id": "c7b5066f0a7d", "room": "ops", "ts": "2026-12-22T12:00:00Z", "recent": false}
+            ],
+            "line": "1 new keyed post missing (25 new, 100 total checked; 1 historical): aa0000000099"
+        });
+        std::fs::write(&audit_path, serde_json::to_vec(&doc).unwrap()).unwrap();
+
+        let report = read_chat_key_audit(&dir, now);
+        let mut signed = read_at(Some(&ok_gauges()), &PageMetrics::new(16), &ConsoleSettings::default(), now);
+        attach_chat_key_audit(&mut signed, report);
+        assert_eq!(signed.state, "degraded");
+        assert_eq!(signed.facts["chat_key_audit"]["missing_samples"][0]["id"], "aa0000000099");
+        assert_eq!(signed.facts["chat_key_audit"]["missing_samples"][0]["room"], "dm-seat-alpha");
+
+        // Unsigned visitor path (`signed::hide`): counts stay, missing row IDs and room/DM names are stripped.
+        let mut unsigned = signed.clone();
+        crate::signed::hide(&mut unsigned);
+        let ka = unsigned.facts["chat_key_audit"].as_object().expect("counts stay for tile");
+        assert_eq!(ka.get("status"), Some(&json!("degraded")));
+        assert_eq!(ka.get("missing_recent"), Some(&json!(1)));
+        assert_eq!(ka.get("missing_older"), Some(&json!(1)));
+        assert_eq!(ka.get("missing_total"), Some(&json!(2)));
+        assert_eq!(ka.get("checked_recent"), Some(&json!(25)));
+        assert_eq!(ka.get("checked_total"), Some(&json!(100)));
+        assert!(ka.get("missing_samples").is_none(), "unsigned /health data must not carry missing_samples: {ka:?}");
+        assert!(ka.get("line").is_none(), "unsigned /health data must not carry line with row IDs: {ka:?}");
+        let dumped = serde_json::to_string(&unsigned.facts).unwrap();
+        for secret in ["aa0000000099", "c7b5066f0a7d", "dm-seat-alpha", "\"ops\""] {
+            assert!(!dumped.contains(secret), "unsigned /health facts leaked {secret}: {dumped}");
+        }
+
+        // Tile HTML still renders the count cleanly from the redacted data.
+        let html = crate::health_page::draw(&unsigned, &Map::new());
+        assert!(html.contains("<span class=\"big\">1</span>"), "{html}");
+        assert!(!html.contains("aa0000000099") && !html.contains("dm-seat-alpha"), "{html}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     struct FixedHealth(FrontGaugesSnapshot);
     impl FrontHealth for FixedHealth {
@@ -293,6 +522,26 @@ mod tests {
         assert!(crate::health_page::draw(&page, &serde_json::from_value(json!({"tab": "speed"})).unwrap()).contains("Listener refusals"), "the count must be drawn, not only in facts");
     }
 
+    /// danger: false-green: a gauge never sampled is not "not known"; one that had a sample and lost it still is.
+    #[test]
+    fn a_new_front_lists_no_unsampled_gauge_as_not_known() {
+        let metrics = PageMetrics::new(32);
+        let mut g = ok_gauges();
+        (g.0.hook_samples_ms, g.0.total_calls, g.0.hook_calls) = (Vec::new(), 0, 0);
+        let mut page = read_at(Some(&g), &metrics, &ConsoleSettings::default(), metrics.started_at_s() + 1.0);
+        assert_eq!(page.facts["status"], "UNKNOWN", "{:?}", page.facts);
+        // The one line left is the readiness check, which this bare page has not bound.
+        assert_eq!(crate::health_page::counts(&page), (0, 1), "{:?}", page.facts);
+        assert!(crate::health_page::draw(&page, &Map::new()).contains("none yet</span></small>"));
+        // Hooks were called and none was timed: a missing reading, still told.
+        let mut deaf = page.clone();
+        deaf.facts.insert("gauges".into(), json!({"hook_calls": 3}));
+        assert_eq!(crate::health_page::counts(&deaf), (0, 2));
+        page.facts.insert("reasons".into(), json!(["hook latency has no sample in the last 1800 s: newest 1801 s ago"]));
+        assert_eq!(crate::health_page::counts(&page), (0, 2));
+        assert!(!crate::health_page::draw(&page, &Map::new()).contains("none yet</span></small>"));
+    }
+
     #[test]
     fn a_hook_gauge_with_no_sample_names_the_window_and_whether_anything_is_held() {
         let metrics = PageMetrics::new(32);
@@ -304,8 +553,8 @@ mod tests {
         assert_eq!(
             page.facts["notes"],
             json!([
-                "hook latency has no sample in the last 1800 s (console.page_window_s): none since start",
-                "chat page latency has no sample in the last 1800 s (console.page_window_s): none since start",
+                "hook latency: nothing yet",
+                "chat page latency: nothing yet",
             ]),
             "{:?}",
             page.facts
@@ -339,7 +588,7 @@ mod hardening_tests {
 
         let mut partial_facts = Map::new();
         partial_facts.insert("status".into(), json!("degraded"));
-        partial_facts.insert("gauges".into(), json!({"pid": 42}));
+        partial_facts.insert("gauges".into(), json!({"total_calls": 42}));
         let missing_bars = PageData {
             state: "degraded".into(),
             sources: Vec::new(),
@@ -352,7 +601,7 @@ mod hardening_tests {
         );
         assert!(
             html_partial.contains("42"),
-            "expected pid in partial draw: {html_partial}"
+            "expected the calls in partial draw: {html_partial}"
         );
     }
 

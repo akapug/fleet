@@ -1,5 +1,6 @@
 
 use crate::pages_b2::qenc;
+use crate::sensors::one_line;
 use crate::render::{ago_words, esc};
 use serde_json::Value;
 use std::fmt::Write as _;
@@ -35,12 +36,91 @@ pub(crate) struct Line<'a> {
     pub doing: (String, bool),
     pub said: &'a Value,
     pub helpers: String,
+    /// Its free places and why they stand free, where they read beside these helpers ([`places`]).
+    pub places: Option<Places>,
     /// The model its record names; empty when none is read.
     pub model: &'a str,
     pub last: String,
     pub held: bool,
     /// Its mood icon's cell, the row's first column.
     pub mood: String,
+}
+
+/// An agent's helpers in words, as the signed-in reader has them: "5 of 8 helpers", "1 helper", "helpers not read".
+fn helpers_said(numbers: &str) -> String {
+    if numbers == "not read" { return "helpers not read".into(); }
+    if let Some((run, limit)) = numbers.split_once(", limit ") { return format!("{run} helpers, limit {limit}"); }
+    format!("{numbers} helper{}", if numbers == "1" || numbers.ends_with("of 1") { "" } else { "s" })
+}
+
+/// Why an agent's helper places stand free, in words.
+pub(crate) struct Places {
+    /// The clause beside its helpers; empty where it did not read.
+    pub said: String,
+    /// Tasks wait, and the board asks it for more helpers.
+    pub warn: bool,
+    /// What only its own page adds: the places held back beside those free now, or what did not read.
+    pub more: String,
+}
+
+/// `read` (fleetd-planner board.rs `free_places`) in words; it judges nothing itself. No account is named: its account is
+/// "its account". `running`: the helpers the row beside it says; a board of another moment is not told beside them.
+pub(crate) fn places(read: &Value, running: Option<u64>, now: f64, zone: &fleetd_infra::time::Zone) -> Option<Places> {
+    if let Some(what) = read["unread"].as_str() { return Some(Places { said: String::new(), warn: false, more: format!("free places not read: {what} did not read") }); }
+    if read["running"].as_u64() != running { return None; }
+    let n = |v: &Value| v.as_u64().unwrap_or(0);
+    let some = |n: u64, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
+    let (free, tasks, start, held) = (n(&read["free"]), n(&read["tasks"]), n(&read["start"]), &read["held"]);
+    let most = held["most"].as_u64().map(|most| format!("{} at most now", some(most, "helper")));
+    let why = held.is_object().then(|| {
+        let reason = match held["why"].as_str().unwrap_or("") {
+            "empty" => "its account is empty",
+            "walled" => "its account takes no more requests",
+            "reserve" => "the rest of its account is kept back",
+            "pace" => "its account must last until it refills",
+            "past-pace" => "its account is used up faster than it should be",
+            "rest" => "it rests",
+            "machine" => "its helpers wait for a machine",
+            "unreachable" => "it cannot be woken now",
+            "fresh-start" => "it ends its work for a fresh start",
+            _ => "its model takes no more at once",
+        };
+        let until = held["until"].as_f64().filter(|at| *at > now).map_or_else(String::new, |at| format!(" until {}", zone.day_clock(at as i64, zone.date_at(now as i64))));
+        format!("{reason}{until}")
+    });
+    // Its helpers and its free places add up to its limit only without these.
+    let parked = Some(n(&read["parked"])).filter(|n| *n > 0).map(|n| format!("{n} of its helpers only wait{} for a machine and take{} no place", if n == 1 { "s" } else { "" }, if n == 1 { "s" } else { "" }));
+    let told = |parts: [Option<String>; 3]| parts.into_iter().flatten().collect::<Vec<_>>().join(", ");
+    if free == 0 {
+        return why.map(|why| Places { said: format!("{} held: {why}", some(n(&held["places"]), "place")), warn: false, more: told([None, most, parked]) });
+    }
+    let work = match (tasks, start) {
+        (0, _) => "no task waiting".to_owned(),
+        (1, 0) => "its waiting task cannot start yet".to_owned(),
+        (_, 0) => format!("none of its {tasks} waiting tasks can start yet"),
+        _ => format!("{} waiting", some(start, "task")),
+    };
+    Some(Places {
+        said: format!("{} free{}, {work}", some(free, "place"), if why.is_some() { " now" } else { "" }),
+        warn: read["idle"] == true && start > 0,
+        more: told([why.map(|why| format!("{} more held: {why}", n(&held["places"]))), most, parked]),
+    })
+}
+
+/// The helpers of one agent, and beside them the press that opens its limit's form on this page (crate::owner_forms).
+/// `own`: the page is that agent's own. Without a sign-in the numbers stand alone.
+fn helpers_cell(l: &Line<'_>, own: bool, hand: Hand<'_>) -> String {
+    if !hand.signed_in { return esc(&l.helpers); }
+    let mut said = esc(&helpers_said(&l.helpers));
+    if let Some(p) = &l.places {
+        let comma = |s: &str| if s.is_empty() { "" } else { ", " };
+        if !p.said.is_empty() { let _ = write!(said, r#"<span class="fp{}"><i>, </i>{}</span>"#, if p.warn { " warn" } else { "" }, esc(&p.said)); }
+        if own { let _ = write!(said, "{}{}", comma(&p.more), esc(&p.more)); }
+    }
+    if hand.door.is_none() { return said; }
+    let seat = qenc(l.seat);
+    let page = if own { format!("seat={seat}&amp;") } else { String::new() };
+    format!(r##"{said} <a class="pill" href="?{page}cap={seat}#form">Change</a>"##)
 }
 
 /// "no agent is working", "1 agent is working", "3 agents are working"; without a noun, "none is", "1 is", "3 are".
@@ -54,9 +134,11 @@ pub(crate) fn counted(n: usize, one: &str, many: &str, rest: &str) -> String {
 }
 
 /// The agent's newest words cut to "cap" characters, and their age; or why there are none. "fresh" words are its own.
-pub(crate) fn words(said: &Value, now: f64, cap: usize) -> (String, String, bool) {
+/// Cut to one line they read as [`one_line`] has them; whole, only words that are one line do.
+pub(crate) fn words(said: &Value, face: &str, now: f64, cap: usize) -> (String, String, bool) {
     if let Some(text) = said.get("text").and_then(Value::as_str) {
-        let age = said.get("at").and_then(Value::as_f64).map_or_else(|| "time not read".into(), |at| format!("{} ago", ago_words((now - at).max(0.0) as u64)));
+        let age = said.get("at").and_then(Value::as_f64).map_or_else(|| "time not read".into(), |at| ago_words((now - at).max(0.0) as u64));
+        let text = if cap < usize::MAX || !text.trim().contains('\n') { one_line(text, face) } else { text };
         let flat = if cap < usize::MAX { text.split_whitespace().collect::<Vec<_>>().join(" ") } else { text.to_owned() };
         let shown = match flat.char_indices().nth(cap) {
             Some((end, _)) => format!("{}…", flat[..end].trim_end()),
@@ -154,7 +236,7 @@ pub(crate) fn now_rows(lines: &[Line<'_>], now: f64, hand: Hand<'_>) -> String {
     let (plain, told) = if hand.signed_in { ("", "<span>Doing now</span><span>Last words</span>") } else { (" plain", "") };
     let mut out = format!(r#"<div class="now{plain}"><div class="nowh"><span title="Mood"></span><span>Agent</span><span>State</span>{told}<span class="hp">Helpers</span><span>Last turn</span><span></span></div>"#);
     for l in lines {
-        let (said, age, own) = words(l.said, now, 260);
+        let (said, age, own) = words(l.said, l.face, now, 260);
         let href = format!("?seat={}", qenc(l.seat));
         let face = if l.face.is_empty() { String::new() } else { format!("<i>{}</i> ", esc(l.face)) };
         // Why it is stuck comes before the work it holds up.
@@ -179,8 +261,8 @@ pub(crate) fn now_rows(lines: &[Line<'_>], now: f64, hand: Hand<'_>) -> String {
             esc(l.seat),
             l.mood,
             esc(l.seat),
-            esc(&l.helpers),
-            esc(&l.last),
+            helpers_cell(l, false, hand),
+            esc(l.last.trim_end_matches(" ago")),
             acts(l.seat, l.state, l.held, hand),
         );
     }
@@ -207,15 +289,15 @@ fn lane_row(row: &str) -> (&str, &str) {
 
 /// One agent's page: its last words whole, its work, his lane with it and the box to answer in; "setup" stays folded.
 pub(crate) fn pane(l: &Line<'_>, work: &str, lane: &Value, setup: &str, now: f64, hand: Hand<'_>) -> String {
-    let (said, age, own) = if hand.signed_in { words(l.said, now, usize::MAX) } else { ("Hidden until you sign in.".into(), String::new(), false) };
+    let (said, age, own) = if hand.signed_in { words(l.said, l.face, now, usize::MAX) } else { ("Hidden until you sign in.".into(), String::new(), false) };
     let face = if l.face.is_empty() { String::new() } else { format!("<i>{}</i> ", esc(l.face)) };
     let state = match &l.stuck {
         Some(why) => format!(r#"<b class="bad">Stuck: {}</b>"#, esc(why)),
         None => state_words(l),
     };
     let mut out = format!(
-        r#"<div class="pane" data-seat="{}"><div class="ph"><h2>{face}{} <small>{state} {} · last turn {} · helpers {}</small></h2><span class="ag-act">{}{}</span></div><div class="pg"><div><h3>Last words{}</h3>"#,
-        esc(l.seat), esc(l.seat), if l.model.is_empty() { String::new() } else { format!(" · {}", esc(l.model)) }, esc(&l.last), esc(&l.helpers),
+        r#"<div class="pane" data-seat="{}"><div class="ph"><h2>{face}{} <small>{state} {} · last turn {} · {}{}</small></h2><span class="ag-act">{}{}</span></div><div class="pg"><div><h3>Last words{}</h3>"#,
+        esc(l.seat), esc(l.seat), if l.model.is_empty() { String::new() } else { format!(" · {}", esc(l.model)) }, esc(&l.last), if hand.signed_in { "" } else { "helpers " }, helpers_cell(l, true, hand),
         // Its box is on this page, so no Message link here.
         acts(l.seat, l.state, l.held, Hand { can_dm: false, ..hand }), if l.state == fleetd_seats::state::ELSEWHERE { String::new() } else { model_act(l.seat, l.model, hand) },
         if age.is_empty() { String::new() } else { format!(" <small>{}</small>", esc(&age)) },
@@ -300,16 +382,16 @@ mod tests {
     #[test]
     fn words_are_cut_on_a_character_and_a_missing_value_gives_its_reason() {
         let said = serde_json::json!({"text": "\u{00e9}t\u{00e9}  \n fini", "at": 100.0});
-        assert_eq!(words(&said, 160.0, 5), ("\u{00e9}t\u{00e9} f…".into(), "1m ago".into(), true));
-        assert_eq!(words(&serde_json::json!({"why": "sealed"}), 0.0, 5), ("sealed".into(), String::new(), false));
-        assert_eq!(words(&Value::Null, 0.0, 5).0, "its words were not read");
+        assert_eq!(words(&said, "", 160.0, 5), ("\u{00e9}t\u{00e9} f…".into(), "1m".into(), true));
+        assert_eq!(words(&serde_json::json!({"why": "sealed"}), "", 0.0, 5), ("sealed".into(), String::new(), false));
+        assert_eq!(words(&Value::Null, "", 0.0, 5).0, "its words were not read");
     }
 
     #[test]
     fn an_unreadable_lane_is_never_drawn_as_empty() {
         let line = Line {
             seat: "seat-a", face: "", state: "Working", stuck: None, heard: String::new(), rest: String::new(), doing: (String::new(), false),
-            said: &Value::Null, helpers: "0".into(), model: "", last: "1m".into(), held: false, mood: String::new(),
+            said: &Value::Null, helpers: "0".into(), places: None, model: "", last: "1m".into(), held: false, mood: String::new(),
         };
         let unread = serde_json::json!({"name": "dm-seat-a", "not_read": true, "lines": []});
         let html = pane(&line, "", &unread, "", 100.0, Hand { door: None, can_dm: true, can_picture: false, signed_in: true, missing: None });

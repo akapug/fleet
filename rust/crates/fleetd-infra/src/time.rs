@@ -823,17 +823,28 @@ impl Deadline {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn thread_cpu() -> Option<Duration> {
+    cpu_clock(libc::CLOCK_THREAD_CPUTIME_ID)
+}
+
+/// The CPU time this process has run, its ended threads too and its children not (`CLOCK_PROCESS_CPUTIME_ID`).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn process_cpu() -> Option<Duration> {
+    cpu_clock(libc::CLOCK_PROCESS_CPUTIME_ID)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[allow(
     unsafe_code,
     reason = "clock_gettime is a syscall std does not wrap; it writes one timespec through a valid out-pointer"
 )]
-pub fn thread_cpu() -> Option<Duration> {
+fn cpu_clock(clock: libc::clockid_t) -> Option<Duration> {
     let mut ts = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
     };
     // SAFETY: `ts` is a valid, exclusive out-pointer for the duration of the call.
-    if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) } != 0 {
+    if unsafe { libc::clock_gettime(clock, &mut ts) } != 0 {
         return None;
     }
     Some(Duration::new(
@@ -845,6 +856,12 @@ pub fn thread_cpu() -> Option<Duration> {
 /// No thread CPU clock off Linux/macOS: every caller sees it cannot be read.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn thread_cpu() -> Option<Duration> {
+    None
+}
+
+/// No process CPU clock off Linux/macOS either.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn process_cpu() -> Option<Duration> {
     None
 }
 

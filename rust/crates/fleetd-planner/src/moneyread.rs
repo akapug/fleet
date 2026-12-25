@@ -7,6 +7,7 @@ use crate::vendorread::provider_blocks;
 use fleetd_bones::clock::{Body, Ctx, Outcome};
 use fleetd_infra::child::capped;
 use fleetd_infra::crypto::{hex_encode, random_bytes, sha256_hex};
+use fleetd_infra::filecache::FileStamp;
 use fleetd_infra::fs::{read_no_follow, read_no_follow_meta};
 use fleetd_infra::heap::{HeapSize, Reading};
 use fleetd_infra::json::py_eq_int;
@@ -333,38 +334,9 @@ struct FreeSource {
     gzip: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct GzStamp {
-    dev: u64,
-    ino: u64,
-    len: u64,
-    mtime_sec: i64,
-    mtime_nsec: i64,
-}
-
-impl GzStamp {
-    #[cfg(unix)]
-    fn from_meta(meta: &std::fs::Metadata) -> Self {
-        use std::os::unix::fs::MetadataExt;
-        Self {
-            dev: meta.dev(),
-            ino: meta.ino(),
-            len: meta.len(),
-            mtime_sec: meta.mtime(),
-            mtime_nsec: meta.mtime_nsec(),
-        }
-    }
-
-    #[cfg(not(unix))]
-    fn from_meta(meta: &std::fs::Metadata) -> Self {
-        let (mtime_sec, mtime_nsec) = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map_or((0, 0), |d| (d.as_secs() as i64, i64::from(d.subsec_nanos())));
-        Self { dev: 0, ino: 0, len: meta.len(), mtime_sec, mtime_nsec }
-    }
-}
+/// The one workspace stamp ([`FileStamp`]) of a gzip log: dev, ino, len, mtime and ctime all carried, so a
+/// rewrite inside one mtime tick, or an inode swap, misses the held tail instead of serving it.
+type GzStamp = FileStamp;
 
 #[derive(Clone, Copy, Debug)]
 struct GzCacheEntry {
@@ -399,7 +371,7 @@ impl GzCache {
     fn store(&mut self, path: PathBuf, stamp: GzStamp, latest: Option<(f64, f64)>, now: f64) {
         if !self.entries.contains_key(&path) && self.entries.len() >= GZ_CACHE_MAX {
             if now.is_finite() && now > 0.0 {
-                self.entries.retain(|_, e| (now - e.stamp.mtime_sec as f64) <= DEVIN_FREE_EVIDENCE_S);
+                self.entries.retain(|_, e| (now - e.stamp.changed_ns() as f64 * 1e-9) <= DEVIN_FREE_EVIDENCE_S);
             }
             while self.entries.len() >= GZ_CACHE_MAX {
                 let Some(oldest) = self.entries.iter().min_by_key(|(_, e)| e.last_used).map(|(k, _)| k.clone()) else {
@@ -441,7 +413,7 @@ fn gz_tail_with_meta(path: &Path, max_decompressed: usize) -> Option<(Vec<String
     let (bytes, _, meta) = read_no_follow_meta(path, DEVIN_GZ_MAX as u64, false).ok()?;
     let tail = gz::decompress_tail(&bytes, DEVIN_LOG_TAIL as usize, max_decompressed).ok()?;
     let lines = String::from_utf8_lossy(&tail).lines().map(str::to_owned).collect();
-    Some((lines, GzStamp::from_meta(&meta)))
+    Some((lines, FileStamp::from_meta(&meta)))
 }
 
 fn gz_tail(path: &Path) -> Option<Vec<String>> {
@@ -468,7 +440,7 @@ fn gz_scan_cached(path: &Path, now: f64) -> Option<Option<(f64, f64)>> {
     if !meta.file_type().is_file() {
         return None;
     }
-    let stamp = GzStamp::from_meta(&meta);
+    let stamp = FileStamp::from_meta(&meta);
     if let Ok(mut cache) = gz_cache().lock() {
         if let Some(cached) = cache.lookup(path, stamp) {
             return Some(cached);
@@ -1026,7 +998,7 @@ impl Body for Pass {
         };
         let interval = safe_interval(&s);
         let poll = safe_poll(&s);
-        if !s.flag("moneyread.enabled") {
+        if s.meter_off("moneyread.enabled").is_some() {
             ctx.wake_in(interval);
             return Outcome::Unchanged;
         }

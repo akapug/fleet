@@ -5,7 +5,7 @@ use crate::gate_ledger;
 use crate::gate_reuse;
 use crate::gate_shards;
 use crate::land::git;
-use crate::land::lander::{over, override_doc};
+use crate::land::shared::{over, override_doc};
 use fleetd_infra::duty::CliAnswer;
 use fleetd_infra::fs::{chain, open_no_follow, read_regular};
 use serde_json::{json, Map, Value};
@@ -222,7 +222,7 @@ pub fn answer(ctx: &Ctx<'_>, args: &[String]) -> CliAnswer {
         "import" => cmd_import_path(ctx, rest),
         "reconcile" => cmd_reconcile(ctx, rest),
         "--join-shards" => CliAnswer::refuse(2, "fab gate --join-shards: no sharded gate runs in fleet 0.1 (no authored gate declares shards), so there is no shard run to join".into()),
-        "audits" => CliAnswer::refuse(2, "fab gate audits: not served in fleet 0.1; the land's own selection is `fleet land check`".into()),
+        "audits" => CliAnswer::refuse(2, "fab gate audits: not served in fleet 0.1; `fleet land enter` picks the tests of a change itself".into()),
         word if word.is_empty() || word.starts_with('-') => cmd_run(ctx, args.to_vec()),
         word => match CUT.iter().find(|(w, _)| *w == word) {
             Some((w, serves)) => CliAnswer::refuse(2, format!("fab gate {w}: not ported (no call in the measured window); what serves it: {serves}")),

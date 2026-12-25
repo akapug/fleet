@@ -561,7 +561,7 @@ pub fn decide_strategy(k: &Knobs, row: &Map<String, Value>, repo: Option<&str>, 
 }
 
 pub fn session_out_dir(global: &Path) -> PathBuf {
-    let claude_home = global.parent().unwrap_or(global).join("fleet-demopb-claude-home");
+    let claude_home = global.parent().unwrap_or(global).join("fleet-claude-home");
     if claude_home.is_dir() { claude_home.join("projects") } else { global.join("experts-sessions") }
 }
 
@@ -575,7 +575,7 @@ pub fn claude_config_dir_for(global: &Path, transcript: Option<&str>) -> Option<
             }
         }
     }
-    let candidate = global.parent().unwrap_or(global).join("fleet-demopb-claude-home");
+    let candidate = global.parent().unwrap_or(global).join("fleet-claude-home");
     candidate.is_dir().then(|| candidate.display().to_string())
 }
 
@@ -2480,9 +2480,9 @@ printf '{"session_id":"s-built","path":"%s/slug/s-built.jsonl","tokens":91234}\n
     }
 
     /// A session's transcript under a scratch fleet home's Claude config home, whose last line is a record the author is
-    /// still writing. Answers (fleet-demopb-claude-home, transcript, the epoch second of its last request).
+    /// still writing. Answers (fleet-claude-home, transcript, the epoch second of its last request).
     fn author_session(global: &Path, sid: &str) -> (PathBuf, PathBuf, f64) {
-        let home = global.parent().unwrap().join("fleet-demopb-claude-home");
+        let home = global.parent().unwrap().join("fleet-claude-home");
         let project = home.join("projects").join("-w");
         std::fs::create_dir_all(&project).unwrap();
         let cwd = global.parent().unwrap().join("w");

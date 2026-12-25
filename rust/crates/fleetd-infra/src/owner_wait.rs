@@ -4,9 +4,11 @@
 //! The task record already carries the words: a row parked on the owner's decision says so in its `next`, its `note`
 //! or the `because` of its last `clock_move`. A row waits on the owner when any of those says one of the phrases
 //! (`console.owner_wait_phrases`, `{owner}` standing for the owner's name), compared casefolded. No new field is added.
+//!
+//! Once he has answered the row it is his again only when such words are written after his answer ([`answered`]).
 
 use crate::regex::{python, Regex};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 /// The one-word label marking a row whose next step waits on the owner (`fab task update ID --add-label waits:owner`).
 const WAIT_LABEL: &str = "waits:owner";
@@ -33,7 +35,9 @@ pub fn is_wait_marker(word: &str) -> bool {
 
 /// Whether `row` explicitly marks that its next step waits on the owner: a `waits:owner` (or `owner-only` /
 /// `needs-person`) label or ref, or top-level `"waits": "owner"`.
-pub fn marked_waits_on_owner(row: &Value) -> bool {
+pub fn marked_waits_on_owner(row: &Value) -> bool { row.as_object().is_some_and(marked) }
+
+fn marked(row: &Map<String, Value>) -> bool {
     let has_word = |field: &str| {
         row.get(field)
             .and_then(Value::as_array)
@@ -48,8 +52,8 @@ pub fn marked_waits_on_owner(row: &Value) -> bool {
 }
 
 /// The text a row's wait is said in: its next step, its note, and why its clock last moved.
-fn words_of(row: &Value) -> [&str; 3] {
-    ["/next", "/note", "/clock_move/because"].map(|p| row.pointer(p).and_then(Value::as_str).unwrap_or(""))
+fn words_of(row: &Map<String, Value>) -> [&str; 3] {
+    [row.get("next"), row.get("note"), row.get("clock_move").and_then(|c| c.get("because"))].map(|v| v.and_then(Value::as_str).unwrap_or(""))
 }
 
 // Match names as words, not prefixes of another person's name. Reject direct negations
@@ -74,17 +78,79 @@ fn affirmative(text: &str, phrase: &str) -> bool {
 /// A missing owner name disables name phrases only; an empty phrase list disables phrase matches.
 /// An explicit owner-wait marker (`waits:owner` label/ref, `owner-only`, `needs-person`, or `waits: "owner"`) always holds.
 pub fn waits_on_owner(row: &Value, owner: &str, phrases: &[String]) -> bool {
-    if marked_waits_on_owner(row) {
-        return true;
-    }
+    row.as_object().is_some_and(|row| asking(row, owner, phrases).contains(&true))
+}
+
+/// Which of the places [`Written`] times hand him the row.
+fn asking(row: &Map<String, Value>, owner: &str, phrases: &[String]) -> [bool; 4] {
     let owner = owner.trim().to_lowercase();
     let texts = words_of(row).map(str::to_lowercase);
-    phrases.iter().any(|p| {
+    let mut asks = [false, false, false, marked(row)];
+    for p in phrases {
         let p = p.trim().to_lowercase();
-        if p.is_empty() || (p.contains("{owner}") && owner.is_empty()) { return false; }
+        if p.is_empty() || (p.contains("{owner}") && owner.is_empty()) { continue; }
         let p = p.replace("{owner}", &owner);
-        texts.iter().any(|t| affirmative(t, &p))
-    })
+        for (ask, text) in asks.iter_mut().zip(&texts) { *ask |= affirmative(text, &p); }
+    }
+    asks
+}
+
+/// When a row's next step, its note, its clock's reason and its owner-wait marker were each written as they now read; None
+/// for one it does not carry, or whose time is not known.
+pub type Written = [Option<f64>; 4];
+
+/// The member a task row carries its [`Written`] under when the task record hands it out.
+pub const WRITTEN: &str = "words_at";
+
+/// The [`Written`] of `row`, given the row it replaces: what reads as it did keeps its time, whatever else the write touched.
+pub fn written(row: &Map<String, Value>, before: Option<(&Map<String, Value>, &Written)>) -> Written {
+    let at = row.get("at").and_then(Value::as_f64);
+    let now = words_of(row);
+    let was = before.map(|(row, _)| words_of(row));
+    let mut out: Written = [None; 4];
+    for (n, text) in now.iter().enumerate().filter(|(_, text)| !text.is_empty()) {
+        out[n] = before.zip(was).filter(|(_, was)| was[n] == *text).map_or(at, |((_, times), _)| times[n]);
+    }
+    // A clock move's note says its reason again.
+    if !now[2].is_empty() && now[1].ends_with(now[2]) { out[1] = out[2]; }
+    if marked(row) { out[3] = before.filter(|(row, _)| marked(row)).map_or(at, |(_, times)| times[3]); }
+    out
+}
+
+/// When the newest words that hand him `row` were written, or None. A row no record timed says it of its clock and its label.
+pub fn last_asked(row: &Value, owner: &str, phrases: &[String]) -> Option<f64> {
+    let row = row.as_object()?;
+    let mut times: Written = [None; 4];
+    if let Some(known) = row.get(WRITTEN).and_then(Value::as_array) {
+        for (time, known) in times.iter_mut().zip(known) { *time = known.as_f64(); }
+    } else {
+        times[2] = row.get("clock_move").and_then(|c| c.get("at")).and_then(Value::as_f64);
+        times[3] = row.get("label_update").and_then(|l| added(l, "")).and_then(|l| l.get("at")).and_then(Value::as_f64);
+    }
+    asking(row, owner, phrases).into_iter().zip(times).filter_map(|(asks, at)| at.filter(|_| asks)).reduce(f64::max)
+}
+
+/// The label edit `update`, when it added `label` or an owner-wait marker.
+fn added<'a>(update: &'a Value, label: &str) -> Option<&'a Value> {
+    update.get("added").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str)
+        .any(|l| (!label.is_empty() && l == label) || is_wait_marker(l)).then_some(update)
+}
+
+/// What On You titles his answer about a row with, before the row's id (assets/console_decide.js).
+const ANSWER_ABOUT: &str = "My answer about ";
+
+/// The row a request card of his answers.
+pub fn answers_row(title: &str) -> Option<&str> { title.strip_prefix(ANSWER_ABOUT).map(str::trim) }
+
+/// His newest answer about the row `id` among his request `cards`, whatever became of the card, unless words that ask him were
+/// written after it (`asked`: [`last_asked`]): with one, the row is not his to move. A time that does not read asks nothing new.
+pub fn answered<'c>(id: &str, asked: Option<f64>, cards: impl IntoIterator<Item = &'c Map<String, Value>>) -> Option<&'c Map<String, Value>> {
+    let text = |card: &'c Map<String, Value>, key: &str| card.get(key).and_then(Value::as_str);
+    let sent = |card: &'c Map<String, Value>| ["rev_ts", "ts"].iter().filter_map(|k| text(card, k)).find_map(crate::time::UtcTimestamp::parse_rfc3339)
+        .map_or(f64::NEG_INFINITY, crate::time::UtcTimestamp::as_unix_f64);
+    let newest = cards.into_iter().filter(|card| text(card, "title").and_then(answers_row) == Some(id)).max_by(|a, b| sent(a).total_cmp(&sent(b)))?;
+    let at = sent(newest);
+    (!asked.is_some_and(|asked| at.is_finite() && asked > at)).then_some(newest)
 }
 
 /// What a card's first line opens on when it says what he does. A question needs none of them.
@@ -95,33 +161,190 @@ const HIS_VERBS: &[&str] = &[
     "try", "turn", "type", "unlock", "unplug", "update", "upload", "use", "watch", "write",
 ];
 
-/// What is wrong with `line` as the first line the owner reads on a card, told to its writer at once. It is a note: the
-/// card is written either way.
-pub fn card_line_note(line: &str) -> Option<String> {
-    let line = line.trim().lines().next().unwrap_or("");
-    let words: Vec<&str> = line.split_whitespace()
-        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '/' && c != '~' && c != '#'))
-        .filter(|w| !w.is_empty()).collect();
-    let row_number = |w: &str| w.strip_prefix("task/").or_else(|| w.strip_prefix("goal/")).or_else(|| w.strip_prefix('#'))
-        .is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()));
-    let commit = |w: &str| (7..=40).contains(&w.len()) && w.bytes().all(|b| b.is_ascii_hexdigit())
-        && w.bytes().any(|b| b.is_ascii_digit()) && w.bytes().any(|b| b.is_ascii_alphabetic());
-    let path = |w: &str| !row_number(w) && !w.contains("://") && (w.starts_with("~/") || w.matches('/').count() > 1
-        // One slash alone is a choice ("yes/no") or a program's own command ("/login").
-        || w.rsplit_once('.').is_some_and(|(_, end)| matches!(end, "rs" | "md" | "json" | "jsonl" | "toml" | "py" | "sh" | "ts" | "yaml" | "db")));
+/// The four answers a card must carry before it enters the owner's page, in the order his page reads them, each with
+/// the plain name he reads it under: what he does, where, how long it takes, and what happens if he does nothing.
+/// One set of names for every door that puts a card on his page (`fleet decide file`, `fleet asks add`,
+/// `fab task update`, `fab goal revise`), each spelled `--<key>` on the line and stored on the row under `<key>`.
+pub const CARD_ANSWERS: [(&str, &str); 4] = [
+    ("do", "what to do"),
+    ("where", "where"),
+    ("takes", "how long"),
+    ("if_not", "what happens if he does nothing"),
+];
+
+/// How long the what-to-do sentence may be, in words.
+const DO_MAX_WORDS: usize = 25;
+
+/// The flag a door spells an answer under: the field name with its underscores as dashes, prefixed `--`.
+pub fn card_flag(key: &str) -> String {
+    format!("--{}", key.replace('_', "-"))
+}
+
+/// A filled-in card, shown to a writer whose card was refused so he can see the shape of a good one.
+const EXAMPLE: [(&str, &str); 4] = [
+    ("do", "Plug in the new backup disk"),
+    ("where", "the computer in the kitchen, any free port"),
+    ("takes", "about 5 minutes"),
+    ("if_not", "the copy fails again tonight"),
+];
+
+/// What [`judge_card`] says about a card. `faults` keep it out of his page; `notes` are what the judge was unsure of,
+/// and the card enters with them.
+#[derive(Default, Debug)]
+pub struct CardJudged {
+    pub faults: Vec<String>,
+    pub notes: Vec<String>,
+}
+
+impl CardJudged {
+    /// Whether the card enters the owner's page.
+    pub fn enters(&self) -> bool { self.faults.is_empty() }
+}
+
+/// The words of `text` as the judge reads them: punctuation kept only where it is part of a word.
+fn words(text: &str) -> Vec<&str> {
+    text.split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '/' && c != '~' && c != '#' && c != '.' && c != ':'))
+        .filter(|w| !w.is_empty()).collect()
+}
+
+/// A row or goal number (`task/5674`, `goal/3`, `#12`).
+fn row_number(w: &str) -> bool {
+    w.strip_prefix("task/").or_else(|| w.strip_prefix("goal/")).or_else(|| w.strip_prefix('#'))
+        .is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// A commit id or a chat id: a run of hex of a length neither word nor address has.
+fn commit_or_chat_id(w: &str) -> bool {
+    (7..=40).contains(&w.len()) && w.bytes().all(|b| b.is_ascii_hexdigit())
+        && w.bytes().any(|b| b.is_ascii_digit()) && w.bytes().any(|b| b.is_ascii_alphabetic())
+}
+
+/// A settings key (`console.owner_wait_phrases`): a lowercase name over a dot over a name that carries its own underscore.
+fn setting_key(w: &str) -> bool {
+    let Some((before, after)) = w.split_once('.') else { return false };
+    before.chars().all(|c| c.is_ascii_lowercase()) && before.len() >= 3
+        && after.chars().all(|c| c.is_ascii_lowercase() || c == '_' || c == '.') && after.contains('_')
+}
+
+/// A file path. One slash alone is a choice ("yes/no") or a program's own command ("/login"), and a web address is
+/// not a path.
+fn file_path(w: &str) -> bool {
+    !row_number(w) && !w.contains("://") && (w.starts_with("~/") || w.matches('/').count() > 1
+        || w.rsplit_once('.').is_some_and(|(_, end)| matches!(end, "rs" | "md" | "json" | "jsonl" | "toml" | "py" | "sh" | "ts" | "yaml" | "db")))
+}
+
+/// Whether `line` opens on what he does or decides. "In that window, type ..." says it after where.
+fn opens_on_his_act(line: &str) -> bool {
+    let words = words(line);
     let asks = line.ends_with('?') || words.first().is_some_and(|w| ["may", "should"].iter().any(|q| w.eq_ignore_ascii_case(q)));
-    // "In that window, type ..." says it after where.
     let led = words.first().is_some_and(|w| ["after", "at", "before", "from", "in", "on", "when", "with"].iter().any(|p| w.eq_ignore_ascii_case(p)));
-    let tells = words.iter().take(if led { 8 } else { 1 }).any(|w| HIS_VERBS.iter().any(|v| w.eq_ignore_ascii_case(v)));
-    let faults: Vec<&str> = [
-        (words.iter().any(|w| row_number(w)), "has a row number"),
-        (words.iter().any(|w| commit(w)), "has a commit id"),
-        (words.iter().any(|w| path(w)), "has a file path"),
-        (!asks && !tells, "does not open on what he does or decides"),
-    ].into_iter().filter_map(|(is, said)| is.then_some(said)).collect();
-    (!faults.is_empty()).then(|| format!(
-        "note: the owner reads this first on the card, and it {}: \"{}\". Say what he does in plain words, like \"Revoke the two old Cursor keys, or say they are already dead.\"",
-        faults.join(" and "), line.chars().take(100).collect::<String>()))
+    asks || words.iter().take(if led { 8 } else { 1 }).any(|w| HIS_VERBS.iter().any(|v| w.eq_ignore_ascii_case(v)))
+}
+
+/// The ONE judge every door runs before a card enters the owner's page. It reads the four answers off `row`, each its
+/// own field, and a card missing any of the four does not enter.
+///
+/// Wrong is a row number, a commit id, a chat id, a setting key, or a file path; a what-to-do longer than
+/// [`DO_MAX_WORDS`] words; and the single word "decide". A plain web address, or a command he must type, is allowed
+/// in `where`. What the judge is unsure of is a [`CardJudged::notes`], and the card enters with it.
+pub fn judge_card(row: &Value) -> CardJudged {
+    let mut faults: Vec<String> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+    let fault = |faults: &mut Vec<String>, said: String| { if !faults.contains(&said) { faults.push(said); } };
+    let do_ = row.get("do").and_then(Value::as_str).unwrap_or("");
+    for (key, plain) in CARD_ANSWERS {
+        let value = row.get(key).and_then(Value::as_str).unwrap_or("").trim();
+        if value.is_empty() {
+            fault(&mut faults, format!("says nothing about {plain}"));
+            continue;
+        }
+        for w in words(value) {
+            if row_number(w) {
+                fault(&mut faults, "names a row number".into());
+            } else if commit_or_chat_id(w) {
+                fault(&mut faults, "names a commit id or a chat id".into());
+            } else if setting_key(w) {
+                fault(&mut faults, "names a setting key".into());
+            } else if file_path(w) && key == "where" {
+                notes.push("names a file path in where".into());
+            } else if file_path(w) {
+                fault(&mut faults, "names a file path".into());
+            }
+        }
+    }
+    let do_words = words(do_).len();
+    if do_words > DO_MAX_WORDS {
+        fault(&mut faults, format!("says what to do in {do_words} words, more than {DO_MAX_WORDS}"));
+    }
+    if do_words == 1 && do_.trim().eq_ignore_ascii_case("decide") {
+        fault(&mut faults, "says only \"decide\"".into());
+    }
+    if !do_.trim().is_empty() && !opens_on_his_act(do_) {
+        notes.push("does not open on what he does".into());
+    }
+    CardJudged { faults, notes }
+}
+
+/// Whether `row` already stands on the owner's page: a wait marker or `owner-ask` among its labels or refs.
+pub fn on_the_page(row: &serde_json::Map<String, Value>) -> bool {
+    ["labels", "refs"].iter().any(|field| row.get(*field).and_then(Value::as_array).is_some_and(|arr| arr.iter()
+        .filter_map(Value::as_str).any(|l| is_wait_marker(l) || l.eq_ignore_ascii_case("owner-ask"))))
+}
+
+/// Whether this change is asked for the four answers: the card joins his page by it, or one of its answers is given.
+/// Taking a card off his page, and any other change of one that stands there already, never is.
+pub fn asked_for_answers(before: &serde_json::Map<String, Value>, after: &serde_json::Map<String, Value>, opts: &serde_json::Map<String, Value>) -> bool {
+    on_the_page(after)
+        && (!on_the_page(before) || CARD_ANSWERS.iter().any(|(key, _)| opts.get(*key).and_then(Value::as_str).is_some_and(|v| !v.trim().is_empty())))
+}
+
+/// Put the four answers a card carries (`--do --where --takes --if-not`) on `row`, each its own field. A flag not
+/// given leaves the field as it was, so a card already standing on his page is never judged again by a change to
+/// another field of it.
+pub fn card_answers_on(row: &serde_json::Map<String, Value>, opts: &serde_json::Map<String, Value>) -> serde_json::Map<String, Value> {
+    let mut new = row.clone();
+    for (key, _) in CARD_ANSWERS {
+        if let Some(value) = opts.get(key).and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty()) {
+            new.insert(key.to_owned(), Value::from(value));
+        }
+    }
+    new
+}
+
+/// The card as his page would draw it from these four answers: the what-to-do as its title, then where, how long, and
+/// "If you do nothing: ..." as a quiet last line.
+pub fn card_look(four: &[(&str, &str)]) -> String {
+    let at = |key: &str| four.iter().find(|(k, _)| *k == key).map(|(_, v)| *v).unwrap_or("");
+    format!("{}\nWhere: {}\nHow long: {}\nIf you do nothing: {}", at("do"), at("where"), at("takes"), at("if_not"))
+}
+
+/// The refusal a door gives when [`judge_card`] keeps a card out: a short text that names ONLY what is missing or
+/// wrong, with one filled-in example and the card as it would look. A door gives it with an exit code that is not 0.
+pub fn card_refusal(door: &str, row: &Value, judged: &CardJudged) -> String {
+    // His own words stand where he gave them; the example fills in what he left out.
+    let filled: Vec<(String, String)> = CARD_ANSWERS.iter().map(|(key, _)| {
+        let given = row.get(key).and_then(Value::as_str).unwrap_or("").trim().to_owned();
+        let model = EXAMPLE.iter().find(|(k, _)| k == key).map(|(_, v)| *v).unwrap_or("");
+        (card_flag(key), if given.is_empty() { model.to_owned() } else { given })
+    }).collect();
+    let look = CARD_ANSWERS.iter().map(|(key, _)| (*key, filled.iter().find(|(k, _)| k == &card_flag(key)).map(|(_, v)| v.as_str()).unwrap_or("")))
+        .collect::<Vec<_>>();
+    let flags = filled.iter().map(|(k, v)| format!("{k} \"{}\"", v.replace('"', "'"))).collect::<Vec<_>>().join(" ");
+    format!(
+        "{door}: REFUSED — the card does not enter his page: {}. File it as: {door} <title...> {flags}\nIt will look like:\n{}",
+        judged.faults.join("; "),
+        card_look(&look))
+}
+
+/// The note a door gives when [`judge_card`] was unsure: the card enters, and its writer is told. None when there is
+/// nothing to say or the card was refused. A card the judge is sure of says nothing at all, so the door never prints
+/// "note — " with no words behind it.
+pub fn card_note(door: &str, judged: &CardJudged) -> Option<String> {
+    judged.enters()
+        .then(|| judged.notes.join("; "))
+        .filter(|note| !note.trim().is_empty())
+        .map(|note| format!("{door}: note — {note}"))
 }
 
 /// How far before a question a word that turns it ("no question for him") is looked for, in characters.
@@ -187,10 +410,8 @@ pub fn owner_name(values: &serde_json::Map<String, Value>) -> String {
 /// When the row became one of the owner's asks (or marked `waits:owner`): the instant its `label` or wait marker was
 /// added, else when it was created. None when the row records neither.
 pub fn asked_at(row: &Value, label: &str) -> Option<f64> {
-    let added = row.pointer("/label_update/added").and_then(Value::as_array)
-        .is_some_and(|a| a.iter().filter_map(Value::as_str).any(|l| (!label.is_empty() && l == label) || is_wait_marker(l)));
     let from = |v: Option<&Value>| v.and_then(Value::as_f64).filter(|t| t.is_finite() && *t > 0.0);
-    added.then(|| from(row.pointer("/label_update/at"))).flatten().or_else(|| from(row.get("created")))
+    row.get("label_update").and_then(|l| added(l, label)).and_then(|l| from(l.get("at"))).or_else(|| from(row.get("created")))
 }
 
 #[cfg(test)]
@@ -224,23 +445,71 @@ mod tests {
         assert!(waits("Not waiting on Quinn for A; waiting on Quinn for B."));
     }
 
+    /// A card with all four answers; `skip` names the one taken away.
+    fn card(skip: &str) -> Value {
+        let all = json!({"do": "Plug in the new backup disk", "where": "the computer in the kitchen, any free port",
+                         "takes": "about 5 minutes", "if_not": "the copy fails again tonight"});
+        all.as_object().unwrap().iter()
+            .filter(|(k, _)| *k != skip)
+            .fold(serde_json::Map::new(), |mut m, (k, v)| { m.insert(k.clone(), v.clone()); m }).into()
+    }
+
+    /// A full card whose `do` is `over`.
+    fn with_do(over: &str) -> Value {
+        let mut row = card("").as_object().unwrap().clone();
+        row.insert("do".into(), json!(over));
+        row.into()
+    }
+
     #[test]
-    fn a_card_first_line_that_he_cannot_act_on_is_named_to_its_writer() {
-        let note = |line: &str| card_line_note(line).unwrap_or_default();
-        for (line, fault) in [
-            ("task/5674", "a row number and does not open"),
+    fn an_old_card_leaves_his_page_without_the_four_answers_and_none_comes_onto_it() {
+        let row = |v: serde_json::Value| v.as_object().unwrap().clone();
+        let (on, off, none) = (row(json!({"labels": ["waits:owner"]})), row(json!({"labels": []})), row(json!({})));
+        assert!(!asked_for_answers(&on, &off, &none), "taking it off");
+        assert!(!asked_for_answers(&on, &on, &none), "another change of it");
+        assert!(asked_for_answers(&off, &on, &none), "coming onto it");
+        assert!(asked_for_answers(&on, &on, &row(json!({"do": "Pick the tag"}))), "an answer given");
+    }
+
+    // danger: refusal: without it a card with no what-to-do, where, how long or if-not enters the owner's page and he cannot act on it.
+    /// The one table: a card missing any one of the four does not enter, a full one does, and what is wrong is named.
+    #[test]
+    fn a_card_enters_his_page_only_with_all_four_answers() {
+        for (missing, said) in [("do", "what to do"), ("where", "where"), ("takes", "how long"), ("if_not", "what happens if he does nothing")] {
+            let judged = judge_card(&card(missing));
+            assert!(!judged.enters(), "{missing} missing must not enter: {:?}", judged.faults);
+            assert!(judged.faults.iter().any(|f| f.contains(said)), "{missing} missing: {:?}", judged.faults);
+        }
+        assert!(judge_card(&card("")).enters(), "a full card enters: {:?}", judge_card(&card("")));
+        // What is wrong is named, and the refusal shows one filled-in example and the card as it would look.
+        for (over, said) in [
+            ("task/5674", "a row number"),
             ("Read what f570787b18 changed", "a commit id"),
-            ("Delete /srv/old/notes when you can", "a file path"),
-            ("Devin sessions.db 9.6 GB: fold the old session", "a file path and does not open"),
-            ("The dead seat folder still holds two keys", "does not open on what he does"),
+            ("Decide console.owner_wait_phrases", "a setting key"),
+            ("decide", "says only \"decide\""),
+            ("Plug in the disk and then also sign in to the router page and then say whether the old one stays or goes and finally write down what you chose", "more than 25"),
         ] {
-            assert!(note(line).contains(fault), "{line}: {}", note(line));
+            let judged = judge_card(&with_do(over));
+            assert!(!judged.enters(), "{over}: {:?}", judged.faults);
+            assert!(judged.faults.iter().any(|f| f.contains(said)), "{over}: {:?}", judged.faults);
+            let refusal = card_refusal("fleet decide", &with_do(over), &judged);
+            assert!(refusal.contains("--do \"") && refusal.contains("If you do nothing:"), "{refusal}");
         }
-        for line in ["Revoke the two old Cursor keys, or say they are dead.", "May the new rule publish one test repository?",
-                     "Look at Settings, Usage at https://example.org/a/b and pick a plan", "Say yes/no: keep the old defaced logo",
-                     "In that window type /login and follow the page"] {
-            assert_eq!(card_line_note(line), None, "{line}");
+        // A file path is wrong away from where, and a plain web address or a command he must type is allowed there.
+        assert!(!judge_card(&json!({"do": "Delete it", "where": "Settings", "takes": "/srv/old/notes", "if_not": "it stays"})).enters());
+        for where_ in ["/srv/old/notes", "https://example.org/a/b", "type /login in that window"] {
+            let judged = judge_card(&json!({"do": "Look at Settings, Usage and pick a plan", "where": where_, "takes": "5 minutes", "if_not": "it stays"}));
+            assert!(judged.enters(), "{where_}: {:?}", judged.faults);
         }
+        // Unsure is a note, and the card enters with it.
+        let unsure = judge_card(&json!({"do": "The dead seat folder still holds two keys", "where": "Settings", "takes": "5 minutes", "if_not": "it stays"}));
+        assert!(unsure.enters(), "{unsure:?}");
+        assert!(card_note("fleet decide", &unsure).unwrap().contains("does not open on what he does"), "{unsure:?}");
+        // A card the judge is sure of says nothing: no door prints "note — " with no words behind it.
+        let sure = judge_card(&json!({"do": "Pick the tag for the gate", "where": "the Settings page", "takes": "about a minute", "if_not": "the gate stays untagged"}));
+        assert!(sure.enters(), "{sure:?}");
+        assert_eq!(card_note("fleet decide", &sure), None, "a sure card says nothing: {sure:?}");
+        assert_eq!(card_note("fleet decide", &judge_card(&json!({"do": "decide"}))), None, "a refused card says nothing");
     }
 
     #[test]

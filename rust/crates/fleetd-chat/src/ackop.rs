@@ -57,6 +57,84 @@ pub(crate) struct ReactAck {
     pub warn: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AckAccess {
+    Allowed,
+    PrivateDm,
+    Foreign(String),
+    Unaddressed,
+}
+
+pub(crate) struct AckGate<'a> {
+    store: &'a ChatStore,
+    pub(crate) mine: Vec<String>,
+    pub(crate) aliases: BTreeSet<String>,
+    pub(crate) my_lanes: BTreeSet<String>,
+    pub(crate) keys: BTreeMap<String, String>,
+    pub(crate) roster_failed: bool,
+}
+
+impl<'a> AckGate<'a> {
+    pub(crate) fn for_seat(store: &'a ChatStore, seat: &str) -> Self {
+        let mine = mine_names(store, seat);
+        let (known, roster_failed) = roster::roster_checked(store);
+        let now = crate::readop::now_epoch();
+        let mut keys: BTreeMap<String, String> = known
+            .keys()
+            .filter_map(|k| canonical(k).map(|c| (c, k.clone())))
+            .collect();
+        for k in known.keys() {
+            for old in roster::alias_names(k, &known, now) {
+                if let Some(c) = canonical(&old) {
+                    keys.entry(c).or_insert(old);
+                }
+            }
+        }
+        let aliases = roster::aliases_for(store, seat);
+        for alias in &aliases {
+            if let Some(c) = canonical(alias) {
+                keys.entry(c).or_insert_with(|| alias.clone());
+            }
+        }
+        let my_lanes: BTreeSet<String> = aliases.iter().map(|n| dm_room(n)).collect();
+        Self { store, mine, aliases, my_lanes, keys, roster_failed }
+    }
+
+    pub(crate) fn check(&self, room: &str, m: &Row) -> AckAccess {
+        let my_lane = room.starts_with(DM_PREFIX)
+            && crate::readop::dm_lane_allowed_for(self.store, &self.my_lanes, room);
+        if room.starts_with(DM_PREFIX)
+            && !my_lane
+            && !crate::readop::is_dm_sender(&self.aliases, m)
+            && !crate::readop::is_dm_recipient(&self.aliases, m)
+        {
+            return AckAccess::PrivateDm;
+        }
+        let recips = recipients(m, &self.keys, false);
+        if crate::pending::foreign(&recips, &self.mine) {
+            let label = recips
+                .iter()
+                .map(|(_, shown)| seat_label(shown))
+                .collect::<Vec<_>>()
+                .join("/");
+            return AckAccess::Foreign(label);
+        }
+        if recips.is_empty() {
+            let lane_owned = my_lane
+                && !truthy(m.get("dm"))
+                && !(truthy(m.get("ack")) || truthy(m.get("react")) || truthy(m.get("ambient")));
+            if !lane_owned {
+                return AckAccess::Unaddressed;
+            }
+        }
+        AckAccess::Allowed
+    }
+
+    pub(crate) fn allows(&self, room: &str, m: &Row) -> bool {
+        self.check(room, m) == AckAccess::Allowed
+    }
+}
+
 pub struct Acker<'a> {
     pub store: &'a ChatStore,
     pub settings: &'a Settings,
@@ -449,6 +527,9 @@ pub fn tell_ask_state(
 
 /// `ack.py _tell_asker`: post one keyed, signed `ask-close` machine row telling the asker their ask was closed with `words`.
 fn tell_asker(store: &ChatStore, seat: &str, room: &str, ask: &Row, words: &str, wake: Option<&WakePlane>) -> Option<String> {
+    if crate::deliverable::is_helper_dm(ask) {
+        return None;
+    }
     let (aid, asker) = (row_id(ask), rstr_or(ask, "from", ""));
     let text = format!("{} closed your ask {aid}: {words}", seat_label(seat));
     let target_room = if room.starts_with(DM_PREFIX) { dm_room(asker) } else { room.to_string() };
@@ -562,7 +643,8 @@ impl Acker<'_> {
             }
         }
         if let Some(reply) = ev_get(ev, "reply") {
-            match crate::locate::locate_rows(self.store, &[reply.to_string()], "ack").into_iter().next() {
+            let seat_hint = mine.first().map(String::as_str).unwrap_or("");
+            match crate::locate::locate_rows_for_seat(self.store, &[reply.to_string()], "ack", seat_hint).into_iter().next() {
                 Some(Ok((rid, room))) => {
                     let from = self.row_of(&rid, &room).and_then(|m| rstr(&m, "from").map(str::to_string)).unwrap_or_default();
                     if !mine.iter().any(|n| recipient_matches(n, &from)) {
@@ -635,52 +717,26 @@ impl Acker<'_> {
         evidence: EvidencePairs, wake: Option<&WakePlane>, shadow: Option<&ShadowTap>,
     ) -> Result<(Vec<(String, Vec<Row>, Vec<String>, Vec<String>)>, Vec<Skip>, Vec<String>), String> {
         let mut note = note.map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
-        let (scf, mine) = (canonical(seat).unwrap_or_default(), mine_names(self.store, seat));
-        let (known, rfailed) = roster::roster_checked(self.store);
-        let now = crate::readop::now_epoch();
-        let mut keys: BTreeMap<String, String> = known.keys().filter_map(|k| canonical(k).map(|c| (c, k.clone()))).collect();
-        for k in known.keys() {
-            for old in roster::alias_names(k, &known, now) {
-                if let Some(c) = canonical(&old) {
-                    keys.entry(c).or_insert(old);
-                }
-            }
-        }
+        let scf = canonical(seat).unwrap_or_default();
+        let gate = AckGate::for_seat(self.store, seat);
         let (mut rooms, mut skipped): (Vec<(String, Vec<Row>)>, Vec<Skip>) = (Vec::new(), Vec::new());
-        let aliases = roster::aliases_for(self.store, seat);
-        for alias in &aliases {
-            if let Some(c) = canonical(alias) {
-                keys.entry(c).or_insert_with(|| alias.clone());
-            }
-        }
-        let my_lanes: BTreeSet<String> = aliases.iter().map(|n| dm_room(n)).collect();
-        for got in crate::locate::locate_rows(self.store, tids, "ack") {
+        for got in crate::locate::locate_rows_for_seat(self.store, tids, "ack", seat) {
             let (rid, room) = got?;
             let Some(m) = self.row_of(&rid, &room) else {
                 return Err(format!("no message matches id {} (fleet chat read)", py_repr(&json!(rid))));
             };
-            let my_lane = room.starts_with(DM_PREFIX)
-                && crate::readop::dm_lane_allowed_for(self.store, &my_lanes, &room);
-            if room.starts_with(DM_PREFIX)
-                && !my_lane
-                && !crate::readop::is_dm_sender(&aliases, &m)
-                && !crate::readop::is_dm_recipient(&aliases, &m)
-            {
-                push_skip(&mut skipped, rid, "foreign", String::new(), true);
-                continue;
-            }
-            let recips = recipients(&m, &keys, false);
-            if crate::pending::foreign(&recips, &mine) {
-                let label = recips.iter().map(|(_, shown)| seat_label(shown)).collect::<Vec<_>>().join("/");
-                push_skip(&mut skipped, rid, "foreign", label, false);
-                continue;
-            }
-            if recips.is_empty() {
-                let lane_owned = my_lane
-                    && !truthy(m.get("dm"))
-                    && !(truthy(m.get("ack")) || truthy(m.get("react")) || truthy(m.get("ambient")));
-                if !lane_owned {
-                    if rfailed {
+            match gate.check(&room, &m) {
+                AckAccess::Allowed => {}
+                AckAccess::PrivateDm => {
+                    push_skip(&mut skipped, rid, "foreign", String::new(), true);
+                    continue;
+                }
+                AckAccess::Foreign(label) => {
+                    push_skip(&mut skipped, rid, "foreign", label, false);
+                    continue;
+                }
+                AckAccess::Unaddressed => {
+                    if gate.roster_failed {
                         return Err(format!("cannot prove {} is addressed to no one — the roster could not be read, and a mention of you would hide there; repair that and retry", short_id(&rid)));
                     }
                     let from = rstr_or(&m, "from", "?");
@@ -693,6 +749,7 @@ impl Acker<'_> {
                 None => rooms.push((room, vec![m])),
             }
         }
+        let mine = gate.mine;
         if rooms.is_empty() {
             let (s, short) = (&skipped[0], short_id(&skipped[0].tid));
             return Err(if s.private_dm {
@@ -779,7 +836,7 @@ impl Acker<'_> {
                 }
                 for (ask_room, m) in &blocked_asks {
                     let aid = row_id(m);
-                    if *ask_room == room && (fresh.contains(&aid) || already.contains(&aid)) {
+                    if *ask_room == room && !crate::deliverable::is_helper_dm(m) && (fresh.contains(&aid) || already.contains(&aid)) {
                         let asker = rstr_or(m, "from", "");
                         let change = AskStateChange {
                             ask_id: &aid,

@@ -4,18 +4,18 @@ const on=D.addEventListener.bind(D),cap={capture:true,passive:true},ds=e=>e?.dat
 const pn=()=>$("[data-live]"),rm=()=>$(".room[data-room]"),tx=()=>$("form.post textarea"),ro=id=>$(R+' [data-id="'+CSS.escape(id)+'"]');
 const kp=(k,v)=>{try{return v===undefined?localStorage[k]:(localStorage[k]=v);}catch{}};
 const lp=location.pathname,dec=decodeURIComponent;
-if(pn()&&!lp.startsWith("/chat/dm-"))kp("fleet.chat.room",dec(lp.slice(6)));
+if(pn())kp("fleet.chat.room",dec(lp.slice(6)));
 else if($(".room>.notice.warn"))kp("fleet.chat.room","");
 else if(!pn()&&!location.search&&$(".raildrag")?.offsetWidth){
   // His last room may be on another tab, so it is opened by its name; a room that is gone is forgotten above.
   const n=kp("fleet.chat.room")||ds($(".items")).first;
   if(n&&!$(".notice.warn"))location.replace("/chat/"+encodeURIComponent(n));
 }
-$("#new")?.scrollIntoView();
+$("#new:not(.room:has(.exchanges) *)")?.scrollIntoView();
 const low=r=>r.scrollHeight-r.scrollTop-r.clientHeight<40;
 let end,top=0;
 const sized=new ResizeObserver(()=>{lt();if(end)bottom();});
-const lt=()=>{const r=$(R),b=$(".jump");if(b)b.hidden=end=low(r)||end&&r.scrollTop>=top;top=r?.scrollTop;};
+const lt=()=>{const r=$(R),b=$(".jump");if(b){b.hidden=end=low(r)||end&&r.scrollTop>=top;if(end)b.textContent="Latest";}top=r?.scrollTop;};
 on("scroll",lt,cap);
 on("click",async ev=>{
   const t=ev.target,row=cl(t,"article");
@@ -27,9 +27,10 @@ on("click",async ev=>{
   }else if(cl(t,".quote,[data-to]")){
     const id=ds(cl(t,"[data-to]"))?.to||ds(row)?.reply,to=id&&ro(id);
     if(!row)ev.preventDefault();
-    if(to){to.scrollIntoView({block:"center"});const c=to.classList;c.add("flash");setTimeout(()=>c.remove("flash"),1500);}
+    if(to){show(to);to.scrollIntoView({block:"center"});const c=to.classList;c.add("flash");setTimeout(()=>c.remove("flash"),1500);}
   }
 });
+const show=a=>{while(a=cl(a.parentNode,"details"))a.open=true;};
 const flip=(a,o)=>{a.classList.toggle("open",o);a.classList.toggle("shut",!o);$(".whole",a).textContent=o?"Show less":"Show more";};
 // The whole text of messages the page carries only the start of; false when one could not be had.
 const full=async rows=>{
@@ -64,15 +65,25 @@ const rl=()=>{
   };
 };
 const load=async url=>{try{return new DOMParser().parseFromString(await(await fetch(url,{headers:win?.headers()})).text(),"text/html");}catch{}};
-const fl=new Set();
+const fl=new Set(),B="article:is([data-id],[data-t])",idOf=e=>ds(e)?.t||ds(e)?.id,fold=d=>ds(d).t||idOf($(B,d));
+// The agent's newest words on the page.
+const newest=()=>idOf(all(".exchanges>[data-t^=said]").pop());
+let held;
+// Words he marked in the agent's own turns, which a draw makes anew: it waits until he lets go. Marks in a row are kept (draw).
+const marks=()=>{const s=getSelection();return !s.isCollapsed&&[s.anchorNode,s.focusNode].some(n=>cl(n?.nodeType===1?n:n?.parentNode,R+" .turn"));};
+on("selectionchange",()=>{if(held&&!marks()){held=0;pull();}});
 async function draw(){
   const was=win,arr=[...fl].filter(a=>a.done),pg=await load(location.href),now=pn(),next=pg&&$("[data-live]",pg),r=$(R);
   if(was!==win)return draw();
   if(!now||!next)return;
-  if(!$("form.post",next)!==!tx())return location.reload();
+  if(marks()){held=1;return;}
+  if(!$("form.post",next)!==!tx()||!fl.size&&renew(pg))return location.reload();
   arr.forEach(a=>fl.delete(a));
   lt();
-  const stay=end&&!$(".reacts:hover"),edge=topOf(r),mark=all(A,r).find(a=>a.getBoundingClientRect().bottom>edge),y=mark&&topOf(mark);
+  const stay=end&&!$(".reacts:hover"),edge=topOf(r),views=all(B,r).filter(a=>!cl(a,"details:not([open])")&&a.getBoundingClientRect().bottom>edge&&topOf(a)<edge+r.clientHeight),tops=new Map(views.map(a=>[idOf(a),topOf(a)]));
+  const said=newest(),folds=new Map(all("details",r).map(d=>[fold(d),d.open])),long=new Set(all("[data-t].open",r).map(idOf));
+  // Moving a row drops the words he has marked in it, and with them the Quote button.
+  const m=getSelection(),sel=!m.isCollapsed&&[m.anchorNode,m.anchorOffset,m.focusNode,m.focusOffset];
   const old=new Map(all(A,r).map(a=>[ds(a).id,a])),news=$("#new"),after=ds(news?.nextElementSibling)?.id;
   r.replaceChildren(...$(R,pg).children,...fl);
   for(const a of all(A,r)){
@@ -80,17 +91,32 @@ async function draw(){
     if(o)for(const k of["tone","same"])if(k in ds(a))ds(o)[k]=ds(a)[k];else delete ds(o)[k];
     if(o&&$(".rx",o)?.innerHTML===$(".rx",a)?.innerHTML&&[".meta small",o.matches(".open")?"b":".txt"].every(s=>$(s,o)?.textContent===$(s,a)?.textContent))a.replaceWith(o);
   }
+  for(const d of all("details",r))d.open=folds.get(fold(d))??d.open;
+  for(const a of all("[data-t].long",r))if(long.has(idOf(a)))flip(a,true);
   if(after&&!$("#new"))ro(after)?.before(news);
   $("h2",now).replaceWith($("h2",next));
   $(".items").replaceChildren(...$(".items",pg).childNodes);
   const side=$(".side",pg);if(side){$(".side")?.remove();$(".chat").append(side);}
-  for(const k of["gen","unread"])if(ds(next)[k])ds(now)[k]=ds(next)[k];else delete ds(now)[k];
+  for(const k of["gen","unread","live"])if(ds(next)[k])ds(now)[k]=ds(next)[k];else delete ds(now)[k];
   D.title=pg.title;$("link[rel=icon]").href=$("link[rel=icon]",pg).href;
   settle();
-  const same=mark&&ro(ds(mark).id);
+  if(sel&&sel[0].isConnected&&sel[2].isConnected)m.setBaseAndExtent(...sel);
+  const seen=new Map(views.map(a=>[idOf(a),a])),kept=stay?[]:all(B,r).filter(a=>seen.has(idOf(a))),same=kept[0];
   if(stay)bottom();
-  else{end=false;if(same)r.scrollTop+=topOf(same)-y;}
+  else{
+    end=false;
+    // What he reads stays as he reads it, also once it is an earlier remark: open, and whole.
+    for(const a of kept){
+      const o=seen.get(idOf(a)),words=$(".txt",o);
+      show(a);
+      if(!a.matches(".turn"))continue;
+      if(words.textContent.length>$(".txt",a).textContent.length)$(".txt",a).replaceWith(words);
+      if(a.matches(".long")&&!o.matches(".long:not(.open)"))flip(a,true);
+    }
+    if(same)r.scrollTop+=topOf(same)-tops.get(idOf(same));
+  }
   lt();wide();
+  if(!end&&said&&newest()!==said)$(".jump").textContent="New answer";
   D.dispatchEvent(new Event("fleet:chat-drawn"));
 }
 let line=Promise.resolve(),qd;
@@ -117,6 +143,10 @@ const key=ds(D.body).key;
 if(!key||wrOn)return;
 wrOn=1;
 let rp=null,ak="",ac=[],aci=0,told,ans;
+// What he typed and did not send waits for him in this room's box, whatever he does in between.
+const dk="fleet.draft."+lp;
+if(tx())tx().value||=kp(dk)||"";
+for(const k of["visibilitychange","pagehide"])addEventListener(k,()=>tx()&&kp(dk,tx().value),true);
 const send=async(path,body)=>{
   try{
     const r=await fetch("/api/owner/"+path,{method:"POST",headers:{"Content-Type":"application/json","X-Fleet-Page":key,...win?.headers()},body:JSON.stringify(body)});
@@ -152,8 +182,7 @@ on("click",ev=>{
   if(p){const r=cl(p,A);if(r&&rm())rx(r,ds(p).emoji);return;}
   if(!cl(ev.target,"button")&&cl(ev.target,".meta"))sb(cl(ev.target,RA));
 });
-// Reply on the agent's own answer: his words go to its lane, with the line they answer quoted above them. The card that
-// carries it is the exchange's newest turn, or the one answer alone when console.chat_exchanges is 0.
+// Reply on the agent's newest answer: his words go to its lane, with the line they answer quoted above them.
 on("click",ev=>{
   const a=cl(ev.target,".exchanges .reply,.answer .reply")&&cl(ev.target,"article"),t=tx();
   if(!a||!t)return;

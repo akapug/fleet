@@ -8,6 +8,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 /// So long it is said that a test names a danger no more: it may have been meant.
 const LEFT_MS: u64 = 86_400_000;
 
+/// A row that drops a named undo ([crate::desk::withdraw]): the landing system's own name, which every reader of a `Stays`
+/// row already leaves alone, an older process too, and this beginning of its words.
+pub(crate) const WITHDRAWN: &str = "withdrawn by ";
+
+pub(crate) fn is_withdrawal(by: &str, why: &str) -> bool {
+    by == crate::engine::FALL_WORD && why.starts_with(WITHDRAWN)
+}
+
 #[derive(Debug, Default)]
 pub struct Bad {
     read_to: u64,
@@ -57,6 +65,7 @@ impl Bad {
                     let by = self.seq.get(commit).copied().unwrap_or(u64::MAX);
                     self.goes(change, by);
                 }
+                Event::Stays { change, by, why, .. } if is_withdrawal(by, why) => drop(self.named.remove(change)),
                 Event::Stays { change, by, since_ms, why } => {
                     // A machine notice (e.g. repair-forward) is tracked by its red test. One that is out already is no longer to go.
                     if !crate::engine::is_own_word(by) && self.landed.iter().any(|(n, l)| l.change == *change && l.undoes.is_none() && !self.gone.contains(n)) {

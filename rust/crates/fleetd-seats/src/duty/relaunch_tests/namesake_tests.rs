@@ -133,13 +133,15 @@ fn front_holds(env: &Env) -> String {
     }
 }
 
-/// The wall park's freeze, tried before it closes a pane.
+/// The wall door's freeze, tried before it closes a pane.
 fn park_holds(env: &Env) -> String {
     over_the_fake_kernel(env);
-    let (register, now) = (env.duty.register(), crate::record::now_epoch());
-    let seams = super::super::ParkSeams::new(&env.duty, &register, None, None, None, now);
-    let process = crate::wallpark::Birth { pid: i64::from(OLD_PID), starttime: 50 };
-    crate::wallpark::Seams::freeze(&seams, "me", now + 600.0, "a dated wall", now, &record(env), process).map_or_else(|why| why, |()| "froze".to_owned())
+    let now = crate::record::now_epoch();
+    match (env.duty.door_freezer().freeze)("me", now + 600.0, "a dated wall", now) {
+        Ok(true) => "froze".to_owned(),
+        Ok(false) => "no target".to_owned(),
+        Err(why) => why,
+    }
 }
 
 #[test]
@@ -190,9 +192,8 @@ fn a_wall_park_never_stops_a_namesakes_pane() {
     for home in [ELSEWHERE, UNREAD] {
         let env = only_a_namesake("namesake-park", home, "pane-1", LEADER, json!({}));
         *env.panes.lock().unwrap() = vec![PaneInfo { handle: "pane-1".into(), alive: true, leader: Some(LEADER), title: None }];
-        let register = env.duty.register();
-        let seams = super::super::ParkSeams::new(&env.duty, &register, None, None, None, crate::record::now_epoch());
-        let answer = crate::wallpark::Seams::stop_pane(&seams, "me", &record(&env));
+        let _ = env.duty.park_stop("me");
+        let answer = super::super::lifecycle::end_seat_pane(&env.duty, "me", &record(&env), "park", &|| Ok(()));
         assert!(env.events().is_empty(), "{home}: nothing may be closed: {:?}", env.events());
         let why = answer.expect_err("a park over a namesake's pane is refused");
         assert!(why.contains(&NAMESAKE.to_string()), "{home}: the refusal names the process: {why}");

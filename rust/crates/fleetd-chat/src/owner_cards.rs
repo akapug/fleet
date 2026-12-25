@@ -2021,7 +2021,7 @@ impl Cards {
             .map(|r| {
                 json!({
                     "id": sk(r, "id"), "title": sk(r, "title"), "context": sk(r, "context"), "to": sk(r, "to"),
-                    "status": sk(r, "status"), "ts": sk(r, "ts"), "rev": rev(r),
+                    "status": sk(r, "status"), "ts": sk(r, "ts"), "rev": rev(r), "rev_ts": sk(r, "rev_ts"),
                     "options": options(r).iter().map(|o| json!({"key": sk(o, "key"), "label": sk(o, "label")})).collect::<Vec<_>>(),
                     "answer": or_none(r.get("answer")), "withdrawn": or_none(r.get(WITHDRAWN)), "comments": count(r, "comments"),
                 })

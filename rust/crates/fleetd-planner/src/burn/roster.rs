@@ -303,7 +303,7 @@ pub(super) fn serve_certify(call: &Verb, args: &[String], now: f64) -> Read {
     }
     let mine = register.get(by).and_then(registered_family);
     let theirs = register.get(seat.as_str()).and_then(registered_family);
-    // Two words can name one trainer (`demojb`, `demolb`): the naming canon's own table says which.
+    // Two words can name one trainer (`demokb`, `demomb`): the naming canon's own table says which.
     // A keyed setting: its override names the words it changes, the shipped ones stay under it.
     let mut words = fleetd_seats::record::name_families_of(None);
     words.extend(fleetd_seats::record::name_families_of(Some(&settings.get(fleetd_seats::record::NAME_FAMILIES_KEY))));

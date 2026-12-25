@@ -542,6 +542,8 @@ fn isdir(path: &str) -> bool {
     fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false)
 }
 
+/// Left as it is on purpose: this returns the newest timestamp *value* (max of mtime/ctime in
+/// seconds) for a quota age comparison, not a file-stamp copy.
 fn meta_stamp(st: &fs::Metadata) -> f64 {
     let m = st.mtime() as f64 + st.mtime_nsec() as f64 * 1e-9;
     let c = st.ctime() as f64 + st.ctime_nsec() as f64 * 1e-9;

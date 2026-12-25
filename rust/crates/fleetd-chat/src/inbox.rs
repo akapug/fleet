@@ -39,6 +39,37 @@ pub struct OpenAsk {
 /// The oldest owed row's time and id.
 pub(crate) type Oldest = Option<(f64, String)>;
 
+/// One seat's batch owed reading: its count, its oldest row, and — when asked — the rows themselves; or why it did not read.
+type Batched = Result<(i64, Oldest, Vec<OwedRow>), String>;
+
+/// One seat's comms owed reading: how many addressed rows it owes and its oldest one's time and id; or why it did not read.
+pub(crate) type CommsOwed = Result<Option<(i64, f64, String)>, String>;
+
+/// What one batch pass owes its caller: which filter to run, and whether to hand the rows back too.
+#[derive(Clone, Copy)]
+struct BatchWant {
+    /// Hand back the owed rows themselves (the INBOUND half of `fleet chat pending`), oldest first.
+    rows: bool,
+    /// A row with no readable timestamp is a fault, never a silent skip.
+    require_age: bool,
+    /// The Layer-7 comms filter: service senders, closed melds and seen non-ask mentions drop out.
+    comms_liveness: bool,
+}
+
+/// One row a seat owes an answer to, as the comms batch read it: the id `fleet chat ack` ends it by, the room it stands
+/// in, its sender, its stamp and its first line when the index loaded the row (every ask, and the edge cases the owed
+/// index reads whole). `text` is None for a row the index counted without reading: the line still names its room.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwedRow {
+    pub id: String,
+    pub room: String,
+    pub from: String,
+    /// The age clock this pass named for the row: the owed span for an ask, the row's own stamp otherwise, and None
+    /// when neither reads (a fault the caller already carries when `require_age` stands).
+    pub at: Option<i64>,
+    pub text: Option<String>,
+}
+
 /// A name of this seat the roster no longer holds (its DM lane from before a rename) is this seat: judged under the old name
 /// it has no cursor and no last beat, so no read ever discharged its rows.
 fn on_roster(rc: String, me: &str, keys: &BTreeMap<String, String>) -> String {
@@ -221,7 +252,7 @@ impl Pending<'_> {
             let m = &owe.row;
             let room = owe.room.clone();
             let is_dm = crate::store::slug(&room).starts_with(crate::store::DM_PREFIX);
-            if names_match(get(m, "from"), &names) {
+            if names_match(get(m, "from"), &names) && !crate::deliverable::is_helper_dm(m) {
                 continue;
             }
             let Some(rc) = recipient_for(m, is_dm, &me, &names, &keys).map(|rc| on_roster(rc, &me, &keys)) else { continue };
@@ -266,7 +297,7 @@ impl Pending<'_> {
             items.push(Item {
                 id: id.clone(),
                 r#where: if is_dm { "dm".into() } else { format!("#{room}") },
-                from: format!("← {}", seat_label(get(m, "from"))),
+                from: format!("← {}", crate::render::helper_sender_label(m).unwrap_or_else(|| seat_label(get(m, "from")))),
                 state,
                 ts: m.get("ts").cloned(),
                 text: body,
@@ -295,7 +326,9 @@ impl Pending<'_> {
     }
 
     /// Batch pass over `owedindex::query_batch` returning `(count, oldest_epoch)` per seat, or `Err(why)` on any fault.
-    fn owed_batch(&self, seats: &[String], require_age: bool, comms_liveness: bool) -> BTreeMap<String, Result<(i64, Oldest), String>> {
+    /// `rows` also hands back the owed rows themselves, oldest first, and asks the index to load each row's text.
+    fn owed_batch(&self, seats: &[String], want: BatchWant) -> BTreeMap<String, Batched> {
+        let BatchWant { rows: want_rows, require_age, comms_liveness } = want;
         if seats.is_empty() {
             return BTreeMap::new();
         }
@@ -324,7 +357,8 @@ impl Pending<'_> {
             seat_meta.push((seat.clone(), names, my_lanes));
         }
         let mut batch_faults = Vec::new();
-        let owed_batches = crate::owedindex::query_batch_meta_with(self.store, &queries, comms_liveness, &mut batch_faults);
+        let owed_batches =
+            crate::owedindex::query_batch_meta_with(self.store, &queries, comms_liveness, want_rows, &mut batch_faults);
         let keys = roster_keys(&rows);
         let owners = comms_liveness.then(|| self.owner_names());
         let ask_after = self.settings.int("chat.owed_ask_after_s");
@@ -356,10 +390,11 @@ impl Pending<'_> {
             let me = canonical(&seat).unwrap_or_else(|| seat.clone());
             let mut count = 0i64;
             let mut oldest: Option<(f64, &str)> = None;
+            let mut owed: Vec<OwedRow> = Vec::new();
             for owe in &owes {
                 let room = &owe.room;
                 let is_dm = crate::store::slug(room).starts_with(crate::store::DM_PREFIX);
-                if names_match(&owe.frm, &names) {
+                if names_match(&owe.frm, &names) && !owe.helper_dm {
                     continue;
                 }
                 if comms_liveness {
@@ -445,9 +480,25 @@ impl Pending<'_> {
                 } else if require_age {
                     seat_faults.push(crate::pending::Fault { kind: "timestamp".into(), r#where: room.clone(), reason: "owed row has no readable timestamp".into() });
                 }
+                if want_rows {
+                    owed.push(OwedRow {
+                        id: owe.rid.clone(),
+                        room: room.clone(),
+                        from: owe
+                            .row
+                            .as_ref()
+                            .and_then(crate::render::helper_sender_label)
+                            .unwrap_or_else(|| owe.frm.clone()),
+                        at: at.map(|a| a as i64).or(owe.ts_epoch),
+                        text: owe.row.as_ref().map(|m| get(m, "text").to_string()),
+                    });
+                }
+            }
+            if want_rows {
+                owed.sort_by_key(|r| (r.at.unwrap_or(i64::MAX), r.id.clone()));
             }
             let res = if seat_faults.is_empty() {
-                Ok((count, oldest.map(|(at, id)| (at, id.to_string()))))
+                Ok((count, oldest.map(|(at, id)| (at, id.to_string())), owed))
             } else {
                 Err(seat_faults.iter().map(|f| format!("{}: {}", f.r#where, f.reason)).collect::<Vec<_>>().join("; "))
             };
@@ -460,20 +511,38 @@ impl Pending<'_> {
     /// [`Self::owed_items`]'s recipient, DM-privacy, ack, and seen-FYI rules. Returns `None` for any
     /// seat whose roster, owed index, ack file, or cursor read hit a fault (fail-closed: never `Some(0)`).
     pub fn owed_counts(&self, seats: &[String]) -> BTreeMap<String, Option<i64>> {
-        self.owed_batch(seats, false, false).into_iter().map(|(s, r)| (s, r.ok().map(|(c, _)| c))).collect()
+        let want = BatchWant { rows: false, require_age: false, comms_liveness: false };
+        self.owed_batch(seats, want).into_iter().map(|(s, r)| (s, r.ok().map(|(c, _, _)| c))).collect()
     }
 
     /// Oldest unanswered owed inbox row timestamp (epoch seconds) per seat in one batch pass, or `Err(why)` on fault.
     #[cfg(test)]
     pub(crate) fn oldest_owed_at(&self, seats: &[String]) -> BTreeMap<String, Result<Option<f64>, String>> {
-        self.owed_batch(seats, true, false).into_iter().map(|(s, r)| (s, r.map(|(_, oldest)| oldest.map(|(at, _)| at)))).collect()
+        let want = BatchWant { rows: false, require_age: true, comms_liveness: false };
+        self.owed_batch(seats, want).into_iter().map(|(s, r)| (s, r.map(|(_, oldest, _)| oldest.map(|(at, _)| at)))).collect()
     }
 
-    /// Oldest unanswered Layer-7 A2A comms row, its timestamp (epoch seconds) and id, per seat in one batch pass, or `Err(why)` on fault.
+    /// How many addressed rows each seat owes, and its oldest one's time and id, in one batch pass, or `Err(why)` on fault.
     /// Excludes baselined rows, machine/service broadcasts, closed melds, and already-seen non-ask mentions, while keeping
-    /// unread (`sent`) peer/owner addressed rows and unanswered peer/owner `[ACT]`/`[MELD-INVITE]` rows.
-    pub fn oldest_comms_owed_at(&self, seats: &[String]) -> BTreeMap<String, Result<Option<(f64, String)>, String>> {
-        self.owed_batch(seats, true, true).into_iter().map(|(s, r)| (s, r.map(|(_, oldest)| oldest))).collect()
+    /// unread (`sent`) peer/owner addressed rows and unanswered peer/owner `[ACT]`/`[MELD-INVITE]` rows. Layer 7 names this
+    /// count and that age; `fleet chat pending` lists the rows [`Self::comms_owed_rows`] reads from the same pass.
+    pub fn comms_owed(&self, seats: &[String]) -> BTreeMap<String, CommsOwed> {
+        let want = BatchWant { rows: false, require_age: true, comms_liveness: true };
+        self.owed_batch(seats, want)
+            .into_iter()
+            .map(|(s, r)| (s, r.map(|(count, oldest, _)| oldest.map(|(at, id)| (count, at, id)))))
+            .collect()
+    }
+
+    /// The rows `seat` owes an answer to, oldest first: the INBOUND half of `fleet chat pending`. The count and the rows
+    /// come from ONE pass under [`Self::comms_owed`]'s filter, so the verb and Layer 7 cannot name two numbers.
+    pub fn comms_owed_rows(&self, seat: &str) -> Result<(i64, Vec<OwedRow>), String> {
+        let want = BatchWant { rows: true, require_age: true, comms_liveness: true };
+        match self.owed_batch(std::slice::from_ref(&seat.to_string()), want).remove(seat) {
+            Some(Ok((count, _, rows))) => Ok((count, rows)),
+            Some(Err(why)) => Err(why),
+            None => Err("the owed rows did not read".into()),
+        }
     }
 
     /// The asks another seat or the owner put to `seat` that it has neither answered nor acked, the owner's first, then the
@@ -523,13 +592,18 @@ impl Pending<'_> {
         Ok(open)
     }
 
-    /// The newest row the inbox lists UNREAD for `seat`, with its room (None for its DM lane) and its stamp: what the beacon
-    /// pass types a pane seat's read for (beaconpass `rearm_pass`), so the pane wake and `fleet chat read --dm` name one set.
-    /// `may` says which of them count (the row, its room).
+    /// The newest row the inbox lists UNREAD for `seat`, with its room (None for its DM lane) and its stamp: what the beacon pass types a pane seat's read for (beaconpass `rearm_pass`), so the pane wake and `fleet chat read --dm` name one set.
     pub(crate) fn newest_unread(&self, seat: &str, may: &dyn Fn(&Row, Option<&str>) -> bool) -> Option<(Row, Option<String>, f64)> {
         let v = Verifier::new(self.store);
         let (items, _faults, _now) = self.owed_items(seat, &BTreeMap::new(), &v);
-        let it = items.into_iter().filter(|it| it.state == "unread" && may(&it.row, it.r#where.strip_prefix('#'))).max_by_key(|it| commit_key(&it.row).unwrap_or(0))?;
+        let it = items
+            .into_iter()
+            .filter(|it| it.state == "unread" && may(&it.row, it.r#where.strip_prefix('#')))
+            .max_by_key(|it| {
+                let proven_console = crate::wake::speaker_header(&it.row, self.settings).starts_with(crate::names::OWNER_HEADER);
+                let is_dm = it.r#where.strip_prefix('#').is_none();
+                (proven_console, proven_console && is_dm, commit_key(&it.row).unwrap_or(0))
+            })?;
         let room = it.r#where.strip_prefix('#').map(str::to_owned);
         let at = epoch(it.ts.as_ref()).map_or(0.0, |s| s as f64);
         Some((it.row, room, at))
@@ -894,7 +968,7 @@ mod tests {
     }
 
     #[test]
-    fn oldest_comms_owed_at_filters_noise_and_catches_real_a2a_breaks() {
+    fn comms_owed_filters_noise_and_catches_real_a2a_breaks() {
         use std::os::unix::fs::MetadataExt;
         let root = std::env::temp_dir().join(format!(
             "fleetd-chat-comms-owed-{}",
@@ -1010,8 +1084,8 @@ mod tests {
             .iter()
             .map(|s| (*s).to_string())
             .collect();
-        let got = pending.oldest_comms_owed_at(&seats);
-        let renamed = pending.oldest_comms_owed_at(&["renamed".to_string(), "renamed-asked".to_string()]);
+        let got = pending.comms_owed(&seats);
+        let renamed = pending.comms_owed(&["renamed".to_string(), "renamed-asked".to_string()]);
         // The ask the pace pass puts to a seat at its pace rest: the same rows, named, and none once it is past the horizon.
         let noon = fleetd_infra::time::strict_ts_epoch("2026-12-12T00:00:30Z").unwrap() as i64;
         let ask = |seat: &str, now: i64| pending.open_asks_at(seat, now).unwrap().into_iter().next().map(|a| (a.id, a.from));
@@ -1033,18 +1107,18 @@ mod tests {
 
         assert_eq!(got.get("clean-seat"), Some(&Ok(None)), "clean-seat must have no comms debt: {got:?}");
         assert_eq!(got.get("cc-only"), Some(&Ok(None)), "seen CC bystander on another seat's [ACT] must not owe: {got:?}");
-        let of = |map: &BTreeMap<String, Result<Oldest, String>>, seat: &str| {
-            map.get(seat).map(|r| r.clone().map(|o| o.map(|(at, id)| (at as i64, id))))
+        let of = |map: &BTreeMap<String, CommsOwed>, seat: &str| {
+            map.get(seat).map(|r| r.clone().map(|o| o.map(|(n, at, id)| (n, at as i64, id))))
         };
-        let want = |at: i64, id: &str| Some(Ok(Some((at, id.to_string()))));
-        assert_eq!(of(&got, "unread-peer"), want(ts_unread as i64, "m7"), "unread peer row must break Layer 7: {got:?}");
-        assert_eq!(of(&got, "seen-act"), want(ts_act as i64, "m6"), "seen peer [ACT] must break Layer 7: {got:?}");
-        assert_eq!(of(&got, "seen-invite"), want(ts_invite as i64, "m8"), "seen peer [MELD-INVITE] in open room must break Layer 7: {got:?}");
+        let want = |n: i64, at: i64, id: &str| Some(Ok(Some((n, at, id.to_string()))));
+        assert_eq!(of(&got, "unread-peer"), want(1, ts_unread as i64, "m7"), "unread peer row must break Layer 7: {got:?}");
+        assert_eq!(of(&got, "seen-act"), want(1, ts_act as i64, "m6"), "seen peer [ACT] must break Layer 7: {got:?}");
+        assert_eq!(of(&got, "seen-invite"), want(1, ts_invite as i64, "m8"), "seen peer [MELD-INVITE] in open room must break Layer 7: {got:?}");
         assert_eq!(of(&renamed, "renamed"), Some(Ok(None)), "a plain row in the old name's lane, read since, is no debt: {renamed:?}");
-        assert_eq!(of(&renamed, "renamed-asked"), want(ts_unread as i64, "old-asked"), "an ask left in the old name's lane stays owed: {renamed:?}");
+        assert_eq!(of(&renamed, "renamed-asked"), want(1, ts_unread as i64, "old-asked"), "an ask left in the old name's lane stays owed: {renamed:?}");
     }
 
-    /// The chat/global fixture the comms `oldest_comms_owed_at` tests share: catalog-default settings and a
+    /// The chat/global fixture the comms `comms_owed` tests share: catalog-default settings and a
     /// `.roster.json` whose `last_seen` predates the rows each test writes, so every seat's consume state is
     /// "sent". Callers write room rows, `warm_index`, then read.
     fn comms_fixture(tag: &str, seats: &[&str]) -> (std::path::PathBuf, ChatStore, Settings) {
@@ -1063,7 +1137,7 @@ mod tests {
 
     /// A row that declares itself [FYI] is no comms debt in ANY consume state — unread ("sent") included.
     #[test]
-    fn oldest_comms_owed_at_never_counts_a_declared_fyi_row() {
+    fn comms_owed_never_counts_a_declared_fyi_row() {
         let (root, store, settings) = comms_fixture("fyi", &["fyi-seat", "act-seat", "peer-a"]);
 
         std::fs::write(
@@ -1078,17 +1152,17 @@ mod tests {
 
         crate::owedindex::warm_index(&store);
         let pending = Pending { store: &store, settings: &settings };
-        let got = pending.oldest_comms_owed_at(&["fyi-seat".to_string(), "act-seat".to_string()]);
+        let got = pending.comms_owed(&["fyi-seat".to_string(), "act-seat".to_string()]);
         let _ = std::fs::remove_dir_all(&root);
 
-        let of = |seat: &str| got.get(seat).map(|r| r.clone().map(|o| o.map(|(at, id)| (at as i64, id))));
+        let of = |seat: &str| got.get(seat).map(|r| r.clone().map(|o| o.map(|(n, at, id)| (n, at as i64, id))));
         assert_eq!(of("fyi-seat"), Some(Ok(None)), "an old [FYI] row alone is no comms debt, unread included: {got:?}");
         let ts_act = fleetd_infra::time::strict_ts_epoch("2026-12-23T13:28:51Z").unwrap() as i64;
-        assert_eq!(of("act-seat"), Some(Ok(Some((ts_act, "a1".to_string())))), "an old [ACT] row stays red: {got:?}");
+        assert_eq!(of("act-seat"), Some(Ok(Some((1, ts_act, "a1".to_string())))), "an old [ACT] row stays red: {got:?}");
     }
 
     #[test]
-    fn oldest_comms_owed_at_measures_a_due_named_ask_from_its_due() {
+    fn comms_owed_measures_a_due_named_ask_from_its_due() {
         let (root, store, settings) = comms_fixture("due", &["seat-due", "seat-plain", "peer-a"]);
 
         std::fs::write(
@@ -1103,20 +1177,20 @@ mod tests {
 
         crate::owedindex::warm_index(&store);
         let pending = Pending { store: &store, settings: &settings };
-        let got = pending.oldest_comms_owed_at(&["seat-due".to_string(), "seat-plain".to_string()]);
+        let got = pending.comms_owed(&["seat-due".to_string(), "seat-plain".to_string()]);
         let _ = std::fs::remove_dir_all(&root);
 
-        let of = |seat: &str| got.get(seat).map(|r| r.clone().map(|o| o.map(|(at, id)| (at as i64, id))));
+        let of = |seat: &str| got.get(seat).map(|r| r.clone().map(|o| o.map(|(n, at, id)| (n, at as i64, id))));
         let want_due = fleetd_infra::time::strict_ts_epoch("2026-12-25T02:00:00Z").unwrap() as i64 - 1800;
-        assert_eq!(of("seat-due"), Some(Ok(Some((want_due, "d1".to_string())))),
+        assert_eq!(of("seat-due"), Some(Ok(Some((1, want_due, "d1".to_string())))),
             "a due-named ask's comms clock must start at its due, not 30 minutes after send: {got:?}");
         let ts_plain = fleetd_infra::time::strict_ts_epoch("2026-12-24T09:00:00Z").unwrap() as i64;
-        assert_eq!(of("seat-plain"), Some(Ok(Some((ts_plain, "p1".to_string())))),
+        assert_eq!(of("seat-plain"), Some(Ok(Some((1, ts_plain, "p1".to_string())))),
             "a due-less ask keeps its send ts: {got:?}");
     }
 
     #[test]
-    fn oldest_comms_owed_at_gives_a_seen_worked_ask_the_seen_span() {
+    fn comms_owed_gives_a_seen_worked_ask_the_seen_span() {
         let (root, store, settings) = comms_fixture("seen", &["seat-engaged", "seat-idle", "seat-unseen", "peer-a"]);
 
         let ts = fleetd_infra::time::strict_ts_epoch("2026-12-24T08:33:27Z").unwrap() as i64;
@@ -1131,18 +1205,18 @@ mod tests {
 
         crate::owedindex::warm_index(&store);
         let pending = Pending { store: &store, settings: &settings };
-        let got = pending.oldest_comms_owed_at(&["seat-engaged".to_string(), "seat-idle".to_string(), "seat-unseen".to_string()]);
+        let got = pending.comms_owed(&["seat-engaged".to_string(), "seat-idle".to_string(), "seat-unseen".to_string()]);
         let _ = std::fs::remove_dir_all(&root);
 
-        let of = |seat: &str| got.get(seat).map(|r| r.clone().map(|o| o.map(|(at, id)| (at as i64, id))));
+        let of = |seat: &str| got.get(seat).map(|r| r.clone().map(|o| o.map(|(n, at, id)| (n, at as i64, id))));
         // owed_from(e1) = ts + 7200; minus chat.owed_ask_after_s (1800) so needs.rs's 1800 s bar
         // breaks exactly at ts + 2 h — pending's OWED instant for the same ask.
         let want_eng = ts + 5400;
-        assert_eq!(of("seat-engaged"), Some(Ok(Some((want_eng, "e1".to_string())))),
+        assert_eq!(of("seat-engaged"), Some(Ok(Some((1, want_eng, "e1".to_string())))),
             "a seen ask its seat worked past must carry the 2 h span: {got:?}");
-        assert_eq!(of("seat-idle"), Some(Ok(Some((ts, "i1".to_string())))),
+        assert_eq!(of("seat-idle"), Some(Ok(Some((1, ts, "i1".to_string())))),
             "a seen ask whose seat stands still keeps the 30-minute span: {got:?}");
-        assert_eq!(of("seat-unseen"), Some(Ok(Some((ts, "u1".to_string())))),
+        assert_eq!(of("seat-unseen"), Some(Ok(Some((1, ts, "u1".to_string())))),
             "an unseen ask keeps the 30-minute span: {got:?}");
     }
 }

@@ -16,7 +16,7 @@ use std::thread;
 use std::time::Instant;
 
 use fleetd_infra::text::launder;
-use serde_json::Value as JsonValue;
+use serde_json::{Map as JsonMap, Value as JsonValue};
 
 use crate::settings::catalog::Catalog;
 use crate::settings::products::Product;
@@ -45,9 +45,8 @@ use wordindex::WORD_CHARS;
 /// `fleetd-console`'s map page prints each source's header line through the crate root.
 pub use render::header;
 
-/// `fleetd_tasks::json::Value` -> serde_json::Value: the routed union hands whole task rows as
-/// JSON; every field the fold reads is a scalar or an array of objects either way (module doc).
-pub(super) type TaskValue = JsonValue;
+/// A whole task row as the routed union holds it; every field the fold reads is a scalar or an array of objects.
+pub(super) type TaskValue = JsonMap<String, JsonValue>;
 
 /// A section candidate's rank tuple: (exact?, score), start line, head, body line numbers.
 pub(super) type SectionBest = ((bool, usize), usize, String, Vec<usize>);
@@ -76,8 +75,8 @@ pub(super) fn canon(v: &JsonValue) -> String {
 
 pub struct MapTaskRow {
     pub rid: String,
-    /// The row's whole JSON object.
-    pub whole: TaskValue,
+    /// The row's whole JSON object: the task fold's own, never a copy of it.
+    pub whole: Arc<JsonMap<String, JsonValue>>,
 }
 
 pub struct TaskUnion {
@@ -147,6 +146,8 @@ pub(super) const REGION_KINDS: [&str; 2] = ["project", "lanes"];
 pub const STATE_BUILDING: &str = "building";
 pub const STATE_TIMED_OUT: &str = "timed out";
 pub const STATE_UNREADABLE: &str = "unreadable";
+/// A source nobody has pointed fleet at: said as that, never as one that did not read.
+pub const STATE_NOT_SET_UP: &str = "not set up";
 pub const BUILDING: &str = "index building";
 
 pub(super) const TERM_PUNCT: &str = "_./#:@+-";
@@ -370,7 +371,10 @@ pub(super) fn now_ns() -> i64 {
 }
 
 /// A source file's full stat signature (dev, inode, size, mtime ns, ctime ns), the one the kept stop cursors stand
-/// on: any write, rename-over, truncate or chmod moves at least one of these.
+/// on: any write, rename-over, truncate or chmod moves at least one of these. Left as its own stamp on purpose:
+/// times are ns-only (i128-style `mtime_ns`/`ctime_ns`) and it carries a git-style `racy(seen_ns, racy_ns)` check
+/// against a caller-supplied clock, which the canonical `FileStamp`'s internal-clock `settled()` cannot express; it
+/// is also serialized into the keep file.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StatSig {
     dev: u64,
@@ -734,6 +738,18 @@ impl MapIndex {
         }
         // Serving already; the copy is taken under the refresh lock, so no fold moves while it is written.
         self.keep_save();
+    }
+
+    /// What the index holds for the heap census, one reading a source. Task rows are the task fold's own and counted there.
+    pub(crate) fn census(&self) -> Vec<fleetd_infra::heap::Reading> {
+        let text = String::capacity;
+        vec![
+            self.journals.words.weigh("store.map.journals", "map_index/folds.rs:FilesFold::words", text),
+            self.docs.words.weigh("store.map.docs", "map_index/folds.rs:FilesFold::words", text),
+            self.rooms.words.weigh("store.map.rooms", "map_index/folds.rs:RoomsFold::words", |_| 0),
+            self.tasks.words.weigh("store.map.tasks", "map_index/folds.rs:TasksFold::words", text),
+            self.commits.words.weigh("store.map.commits", "map_index/folds.rs:CommitsFold::words", folds::CommitKey::text_bytes),
+        ]
     }
 
     /// Stops the index: no warm or refresh thread starts after it, and a refresh not yet past its start returns at once.

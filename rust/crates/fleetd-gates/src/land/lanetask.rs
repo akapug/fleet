@@ -16,27 +16,6 @@ pub struct LaneTask {
 }
 
 impl LaneTask {
-    /// The one task the lane serves, or why none is read: no binding and no citation, or a binding and a citation
-    /// that disagree. The after-land attach reads this answer.
-    pub fn resolve(&self, lane: &str) -> (Option<String>, Option<String>) {
-        match (&self.recorded, &self.cited) {
-            (Some(stored), Some(lit)) if lit != stored => (
-                None,
-                Some(format!(
-                    "lane {lane} records {stored} and its name cites {lit}, so which task it serves is contradictory"
-                )),
-            ),
-            (Some(stored), _) => (Some(stored.clone()), None),
-            (None, Some(lit)) => (Some(lit.clone()), None),
-            (None, None) => (
-                None,
-                Some(format!(
-                    "lane {lane} records no task and its name cites none (a name cites one as a literal `task/N`, or by leading with its 5-6 digit number: `lane/12023-preview-retire`); a land attaches to its row when the lane records one (fab work claim LANE --task task/N, or git config branch.LANE.fabTask task/N) or its name cites one"
-                )),
-            ),
-        }
-    }
-
     /// Every row the lane is bound to, the recorded one first, each once. A binding and a citation that disagree are
     /// both returned: a reader that refuses on a row measures each, so a contradiction never clears a tip.
     pub fn rows(&self) -> Vec<String> {
@@ -118,18 +97,15 @@ mod tests {
         assert_eq!(lane_task(&d, "ns-work").rows(), vec!["task/71001".to_owned()], "the recorded binding");
         assert_eq!(lane_task(&d, "lane/72023-preview").rows(), vec!["task/72023".to_owned()], "the cited number");
         assert!(lane_task(&d, "ns-free").rows().is_empty(), "a lane bound to nothing names no row");
-        assert_eq!(lane_task(&d, "ns-work").resolve("ns-work"), (Some("task/71001".to_owned()), None));
         let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
-    fn a_contradictory_lane_names_both_rows_and_resolves_to_none() {
+    fn a_contradictory_lane_names_both_rows() {
         let d = repo("contra");
         bind(&d, "lane/72023-x", "task/71002");
         let lt = lane_task(&d, "lane/72023-x");
         assert_eq!(lt.rows(), vec!["task/71002".to_owned(), "task/72023".to_owned()], "both are measured");
-        let (tid, why) = lt.resolve("lane/72023-x");
-        assert!(tid.is_none() && why.is_some_and(|w| w.contains("contradictory")));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

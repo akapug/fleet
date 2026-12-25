@@ -2023,24 +2023,13 @@ impl HooksDuty {
             Some(kind) => hook_call.with_adapter(kind.name()),
             None => hook_call.with_surface("claude"),
         };
+        // The front's key proof, read once: the seat's name and the session its identity is enrolled under. Everything
+        // downstream reads the proved seat from this binding (Call::bound), never from the caller row again.
         let proved = call.seat();
-        let plan_bindings = if canonical_event == Event::PreToolUse {
-            let tool = norm_payload.get("tool_name").and_then(Value::as_str);
-            let cwd = norm_payload.get("cwd").and_then(Value::as_str);
-            match (proved, tool) {
-                (Some(seat), Some(t)) if crate::plancases::is_spawn_tool(t) => {
-                    self.host.resolve_plan_bindings(seat, cwd)
-                }
-                _ => Ok(Vec::new()),
-            }
-        } else {
-            Ok(Vec::new())
-        };
         let hook_call = hook_call.with_bound(proved.map(|seat| {
             crate::Bound {
                 seat: seat.to_string(),
                 session: call.session_id().filter(|s| !s.is_empty()).map(str::to_string),
-                plan_bindings,
             }
         }));
         // The front's peer-credential pid: the root of the caller's pid tree (`caller.lineage`).
@@ -2256,7 +2245,7 @@ impl HooksDuty {
             }
         }
 
-        if canonical_event == Event::PreCompact && !norm_payload.contains_key("family") && !norm_payload.contains_key("harness") {
+        if matches!(canonical_event, Event::PreCompact | Event::PostCompact) && !norm_payload.contains_key("family") && !norm_payload.contains_key("harness") {
             let harness = adapter.map(|k| k.name().to_string()).or_else(|| {
                 call.request.get("env").and_then(|e| e.get("FLEET_AGENT_HARNESS")).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string)
             });
@@ -2463,6 +2452,7 @@ impl HooksDuty {
             }
         };
         let outcome = self.run_after_work(settlement, seat);
+        let marking = fleetd_infra::time::thread_cpu();
         // The terminal mark is a shared journal append: a compaction (exclusive) never drops it between its read and its
         // replace, and marks of other calls never wait on this one.
         let apply = self.afterfx_journal.read().unwrap_or_else(|e| e.into_inner());
@@ -2547,8 +2537,10 @@ impl HooksDuty {
         // The seat's measured mood is noted once per delivered answer, whatever the after-work's
         // outcome or retry — it is the answer's own fact, not the journaled work's (a drain replay
         // carries no seat and notes none).
+        fleetd_infra::dutyio::book("settle:mark", None, marking);
         if let Some(seat) = seat {
             let env = self.record_env();
+            let _mood = fleetd_infra::dutyio::Part::new("settle:mood");
             crate::facts::mood::note_measured_mood(env.global_dir, env.settings, seat, settlement.event.as_str(), refused, &settlement.call_id, settlement.at);
         }
     }
@@ -2557,10 +2549,7 @@ impl HooksDuty {
         let key = crate::settle::settle_key(&settlement.call_id, &settlement.payload);
         let mut conflicts = 0u64;
         if !settlement.after.is_empty() {
-            match self
-                .host
-                .apply_after(&key, &settlement.after, &crate::settle::owns)
-            {
+            match fleetd_infra::dutyio::spent("settle:effects", || self.host.apply_after(&key, &settlement.after, &crate::settle::owns)) {
                 Err(why) => return AfterOutcome::Failed(why),
                 Ok(ran) => {
                     if ran.failed > 0 {
@@ -2582,14 +2571,19 @@ impl HooksDuty {
                 }
             }
         }
+        let part = fleetd_infra::dutyio::Part::new("settle:turn");
         self.slice_turn(settlement);
         self.aftlog_stop(settlement, seat);
         self.second_time_stop(settlement);
+        drop(part);
         // The live settings, not the start's: a key set while the front runs reaches the records of the next call.
         let live_settings = self.host.live_settings();
         let env = crate::settle::record::Env { settings: &live_settings, ..self.record_env() };
+        let part = fleetd_infra::dutyio::Part::new("settle:after");
         crate::settle::after(&env, settlement);
+        drop(part);
         crate::settle::notary::record(env.global_dir, &live_settings, settlement, seat);
+        let part = fleetd_infra::dutyio::Part::new("settle:record");
         let record = crate::settle::record::with_git_bin(
             self.host.config().git_bin.as_deref(),
             || {
@@ -2618,6 +2612,7 @@ impl HooksDuty {
                 }
             },
         );
+        drop(part);
         let reset_conv = match settlement.event {
             Event::SessionStart if settlement.after.iter().any(|e| e.op == "sessionstart_boundary") => true,
             Event::PostCompact | Event::PreCompact => !crate::settle::blocks(&settlement.action, settlement.exit),
@@ -2800,9 +2795,9 @@ impl HooksDuty {
             out.insert("heap_census".into(), crate::quickjs::hooks_heap_census(self.host.engine_heap_census()));
             out.insert("synced_replaces".into(), json!(fleetd_infra::fs::synced_replaces()));
             out.insert("memory_duplicates_cache".into(), crate::facts::memory::cache_stats());
-            let (bodies, bytes) = fleetd_store::settings_ops::settings_doc_read_stats();
+            let (bodies, bytes) = fleetd_store::settings::products::settings_doc_read_stats();
             let (global_bodies, global_bytes) =
-                fleetd_store::settings_ops::settings_doc_read_stats_for(&self.host.config().global_dir);
+                fleetd_store::settings::products::settings_doc_read_stats_for(&self.host.config().global_dir);
             out.insert(
                 "settings_doc_reads".into(),
                 json!({"bodies": bodies, "bytes": bytes, "global_bodies": global_bodies, "global_bytes": global_bytes}),
@@ -2854,6 +2849,7 @@ impl HooksDuty {
                         settings: &map,
                         name: call.seat(),
                         session: text("session").or_else(|| call.session_id()),
+                        agent: helper_agent(call.request),
                         cwd: text("cwd"),
                         now,
                     };
@@ -3186,6 +3182,15 @@ impl Duty for HooksDuty {
 
     fn verbs(&self) -> &[&'static str] {
         &crate::verbs::VERBS
+    }
+
+    /// `fleet friction record` reads the ONE caller-env name that can name an agent inside the caller's session: `FLEET_HELPER_AGENT`, the mark a headless helper's own start carries (fleetd-seats launch_headless_helper; the hooks duty already promotes it to `agent_id` on hook calls).
+    fn caller_env(&self, request: &Map<String, Value>) -> &'static [&'static str] {
+        let words = fleetd_infra::duty::words(request).unwrap_or_default();
+        match (words.first().map(String::as_str), words.get(1).map(String::as_str)) {
+            (Some("friction"), Some("record")) => &["FLEET_HELPER_AGENT"],
+            _ => &[],
+        }
     }
 
     fn call(&self, call: &DutyCall<'_>) -> Result<Value, Refusal> {
@@ -4754,6 +4759,90 @@ export function judge(_facts: any, host: any) {
             existing_stderr.contains("id=sub-99 type=Explore"),
             "explicit subagent agent_id/agent_type must not be overwritten; got: {existing}"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // danger: secret: the peer env read must stay narrowed to the one name the verb needs, never wider.
+    #[test]
+    fn friction_record_is_the_one_verb_reading_the_helper_agent_mark() {
+        let root = std::env::temp_dir().join(format!("g5-hooks-caller-env-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let duty = crate::rulewall::open(&root).expect("open HooksDuty");
+        let request = |doc: Value| doc.as_object().unwrap().clone();
+        assert_eq!(
+            duty.caller_env(&request(json!({"words": ["friction", "record", "edit-checks"]}))),
+            &["FLEET_HELPER_AGENT"]
+        );
+        for words in [
+            json!(["friction"]),
+            json!(["friction", "dial"]),
+            json!(["friction", "autopilot"]),
+            json!(["hooks", "status"]),
+        ] {
+            assert!(
+                duty.caller_env(&request(json!({"words": words}))).is_empty(),
+                "{words} reads no caller env"
+            );
+        }
+        // A hook op's request carries no `words`: the mark admission is cli.run's alone (hook calls
+        // already read the peer env whole, bind_hook_caller).
+        assert!(duty.caller_env(&request(json!({"event": "PreToolUse", "payload": {}}))).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // danger: refusal: a helper's first refusal counted as the session's fifth stops it before it ever retried.
+    #[test]
+    fn a_friction_record_call_counts_the_helper_agent_mark_apart_from_the_session() {
+        let root = std::env::temp_dir().join(format!("g5-hooks-friction-agent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let duty = crate::rulewall::open(&root).expect("open HooksDuty");
+        let tree = root.join("tree");
+        std::fs::create_dir_all(tree.join(".git")).unwrap();
+        let cwd = tree.to_string_lossy().into_owned();
+        let record = |env: Option<&str>| {
+            std::fs::write(tree.join(".git").join("FAB_REFUSAL_WHY"), b"edit-checks\tsome reason\n").unwrap();
+            let mut req = json!({
+                "words": ["friction", "record", "edit-checks", "--reason", "pre-commit"],
+                "session": "sess-9",
+                "cwd": cwd,
+            });
+            if let Some(agent) = env {
+                req["env"] = json!({"FLEET_HELPER_AGENT": agent});
+            }
+            let req = req.as_object().unwrap().clone();
+            duty.call(&DutyCall {
+                op: WORDS_OP,
+                request: &req,
+                caller: None,
+                roster: &NoRoster,
+                deadline: Instant::now() + Duration::from_secs(10),
+            })
+            .unwrap()
+        };
+        let lines = |answer: &Value| {
+            answer["lines"].as_array().unwrap().iter().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>()
+        };
+
+        // helper-x's own three tries stop it under ITS name.
+        for _ in 0..2 {
+            assert!(lines(&record(Some("helper-x"))).is_empty());
+        }
+        let said = lines(&record(Some("helper-x")));
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("helper-x") && said[0].contains("3 times"), "{said:?}");
+
+        // helper-y's first try in the same session is a first try, not helper-x's fourth.
+        assert!(lines(&record(Some("helper-y"))).is_empty());
+
+        // No mark: the session's own count, and its STOP line names the helpers it includes.
+        assert!(lines(&record(None)).is_empty());
+        assert!(lines(&record(None)).is_empty());
+        let said = lines(&record(None));
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("this session, its helpers included"), "{said:?}");
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

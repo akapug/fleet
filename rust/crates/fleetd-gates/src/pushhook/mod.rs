@@ -54,16 +54,7 @@ fn handle_push_tests(req: &Value) -> Value {
         .and_then(Value::as_str)
         .unwrap_or("refs/heads/main")
         .to_owned();
-    let land = req
-        .get("land")
-        .and_then(Value::as_bool)
-        .or_else(|| std::env::var(pushtests::LAND_ENV).ok().map(|v| v == "1"))
-        .unwrap_or(false);
-    let train = req
-        .get("train")
-        .and_then(Value::as_bool)
-        .or_else(|| std::env::var(pushtests::TRAIN_ENV).ok().map(|v| v == "1"))
-        .unwrap_or(false);
+    let land = req.get("land").and_then(Value::as_bool).unwrap_or(false);
     let at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
@@ -82,7 +73,7 @@ fn handle_push_tests(req: &Value) -> Value {
     } else {
         String::new()
     };
-    let said = pushtests::push_tests(&Push { root: root.as_path(), trunk_ref: &trunk_ref, land, train }, &refs, &settings);
+    let said = pushtests::push_tests(&Push { root: root.as_path(), trunk_ref: &trunk_ref, land }, &refs, &settings);
     let mut lines = said.lines;
     if !warm.is_empty() {
         lines.insert(0, format!("{} {warm}", pushtests::TEST_RUNG));

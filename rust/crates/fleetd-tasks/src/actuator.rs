@@ -2172,10 +2172,18 @@ fn row_ready(row: &Value, seat: &str, moving: bool) -> Result<(), Refused> {
 }
 
 pub fn row_reason(row: &Value, seat: &str) -> Result<Option<(String, bool)>, &'static str> {
-    if let Some(hold) = row_hold(row, Some(seat))? {
+    match row.as_object() {
+        Some(map) => row_reason_map(map, seat),
+        None => Ok(Some(("owned by nobody".to_owned(), false))),
+    }
+}
+
+/// Same as [`row_reason`], reading a row map in place without cloning into a `Value`.
+pub fn row_reason_map(row: &Map<String, Value>, seat: &str) -> Result<Option<(String, bool)>, &'static str> {
+    if let Some(hold) = row_hold_map(row, Some(seat))? {
         return Ok(Some(hold));
     }
-    let owner = py_str(&row["owner"]);
+    let owner = row.get("owner").map(py_str).unwrap_or_default();
     if !owner.eq_ignore_ascii_case(seat) {
         return Ok(Some((format!("owned by {}", if owner.is_empty() { "nobody" } else { owner.as_str() }), false)));
     }
@@ -2185,14 +2193,15 @@ pub fn row_reason(row: &Value, seat: &str) -> Result<Option<(String, bool)>, &'s
 /// Why no seat may be offered the row, None when one may. The lead checks work before proposing an owner: no claim (even the
 /// current holder's) can be reused, and an unread blocker is not evidence of readiness.
 pub fn offer_hold(row: &Value) -> Option<String> {
-    match row_hold(row, None) {
+    let map = row.as_object()?;
+    match row_hold_map(map, None) {
         Ok(hold) => hold.map(|(why, _)| why),
         Err(why) => Some(why.to_owned()),
     }
 }
 
-fn row_hold(row: &Value, seat: Option<&str>) -> Result<Option<(String, bool)>, &'static str> {
-    let refs: Vec<&str> = row["refs"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+fn row_hold_map(row: &Map<String, Value>, seat: Option<&str>) -> Result<Option<(String, bool)>, &'static str> {
+    let refs: Vec<&str> = row.get("refs").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
     for &r in &refs {
         if let Some(holder) = r.strip_prefix("claimed:") {
             if !seat.is_some_and(|name| holder.eq_ignore_ascii_case(name)) {
@@ -2200,13 +2209,15 @@ fn row_hold(row: &Value, seat: Option<&str>) -> Result<Option<(String, bool)>, &
             }
         }
     }
-    let dispatched = matches!(row["plan_outbox"]["state"].as_str(), Some("pending" | "accepted"))
-        || refs.iter().any(|r| r.starts_with("dispatch:"));
+    let dispatched = matches!(
+        row.get("plan_outbox").and_then(|o| o.get("state")).and_then(Value::as_str),
+        Some("pending" | "accepted")
+    ) || refs.iter().any(|r| r.starts_with("dispatch:"));
     if dispatched {
         return Ok(Some(("dispatch already carries it".into(), false)));
     }
     // A seat's own word that it started (a ledger row's status), never a native record's clock (record::work_status).
-    if row.as_object().and_then(crate::record::work_status) == Some("in_progress") {
+    if crate::record::work_status(row) == Some("in_progress") {
         return Ok(Some(("in progress".into(), false)));
     }
     for &r in &refs {
@@ -2214,7 +2225,7 @@ fn row_hold(row: &Value, seat: Option<&str>) -> Result<Option<(String, bool)>, &
             return Ok(Some((format!("waiting on lane {lane}"), false)));
         }
     }
-    if let Some((why, unknown)) = row_block(row).map_err(|()| "row ownership or blocker schema unread")? {
+    if let Some((why, unknown)) = row_block_map(row).map_err(|()| "row ownership or blocker schema unread")? {
         return Ok(Some((format!("blocked ({why})"), unknown)));
     }
     Ok(None)
@@ -2226,10 +2237,25 @@ pub fn row_blocker(row: &Value) -> Option<(String, bool)> {
 }
 
 pub(crate) fn row_block(row: &Value) -> Result<Option<(String, bool)>, ()> {
-    row_block_in(row, crate::archive::home_dir)
+    match row.as_object() {
+        Some(map) => row_block_map(map),
+        None => Ok(None),
+    }
 }
 
+fn row_block_map(row: &Map<String, Value>) -> Result<Option<(String, bool)>, ()> {
+    row_block_map_in(row, crate::archive::home_dir)
+}
+
+#[cfg(test)]
 fn row_block_in(row: &Value, archives: impl FnOnce() -> Option<PathBuf>) -> Result<Option<(String, bool)>, ()> {
+    match row.as_object() {
+        Some(map) => row_block_map_in(map, archives),
+        None => Ok(None),
+    }
+}
+
+fn row_block_map_in(row: &Map<String, Value>, archives: impl FnOnce() -> Option<PathBuf>) -> Result<Option<(String, bool)>, ()> {
     let empty = Vec::new();
     let blockers = match row.get("operation_blockers") {
         None | Some(Value::Null) => &empty,
@@ -2264,14 +2290,12 @@ fn row_block_in(row: &Value, archives: impl FnOnce() -> Option<PathBuf>) -> Resu
             }));
         }
     }
-    if let Some(found) = row["next"].as_str().and_then(|act| blocked_line(act.lines().next().unwrap_or(""))) {
+    if let Some(found) = row.get("next").and_then(Value::as_str).and_then(|act| blocked_line(act.lines().next().unwrap_or(""))) {
         return Ok(Some((format!("blocked: {found}"), false)));
     }
-    if row["comment_archives"]
-        .as_array()
-        .is_some_and(|a| !a.is_empty())
-    {
-        let read = archives().ok_or_else(String::new).and_then(|dir| crate::archive::archived(row, &dir, blocked_comment));
+    if row.get("comment_archives").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) {
+        let as_value = Value::Object(row.clone());
+        let read = archives().ok_or_else(String::new).and_then(|dir| crate::archive::archived(&as_value, &dir, blocked_comment));
         match read {
             Ok(None) => {}
             Ok(Some(found)) => return Ok(Some((format!("blocked: {found}"), false))),
@@ -2279,11 +2303,7 @@ fn row_block_in(row: &Value, archives: impl FnOnce() -> Option<PathBuf>) -> Resu
             Err(why) => return Ok(Some((format!("task comment archives unread: {why}"), true))),
         }
     }
-    for comment in row["comments"]
-        .as_array()
-        .into_iter()
-        .flat_map(|a| a.iter())
-    {
+    for comment in row.get("comments").and_then(Value::as_array).into_iter().flat_map(|a| a.iter()) {
         let text = comment["text"].as_str().unwrap_or("");
         if let Some(found) = blocked_comment(text) {
             return Ok(Some((format!("blocked: {found}"), false)));

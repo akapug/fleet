@@ -1,7 +1,7 @@
 
 use crate::settings::catalog;
-use crate::settings_catalog::SettingsCatalog;
-use crate::settings_ops::SettingsEngine;
+use crate::settings::products::Product;
+use crate::settings::val;
 use fleetd_infra::fs::{read_regular, replace_atomic, HeldDirectory, ReplaceError, ReplaceOptions};
 use serde_json::{Map, Value};
 use std::ffi::OsStr;
@@ -284,11 +284,8 @@ fn compose(
 ) -> Result<(String, Option<PathBuf>), String> {
     let mut existing = existing.map_or_else(|| Ok(Vec::new()), parse_yaml)?;
 
-    let mut cat = SettingsCatalog::new();
-    cat.load_doc("shipped_fleet.json", fleetd_infra::json::compiled_in(catalog::shipped_fleet_json()))
-        .map_err(|e| format!("shipped fleet catalog did not load: {e}"))?;
-    let engine = SettingsEngine::new(global_dir, cat);
-    let settings = Settings(&engine, crate::time::now());
+    let product = Product::fleet(global_dir, None, catalog::Catalog::shipped_fleet_arc());
+    let settings = Settings(&product, crate::time::now());
 
     if let Some(key) = seed {
         seed_openai_key(record, global_dir, &settings, &mut existing, key)?;
@@ -404,14 +401,14 @@ fn seed_openai_key(
     Ok(())
 }
 
-struct Settings<'a>(&'a SettingsEngine, f64);
+struct Settings<'a>(&'a Product, f64);
 
 impl Settings<'_> {
     fn raw(&self, key: &str) -> Result<Value, String> {
         self.0
-            .get(key, None, self.1)
-            .map(|r| r.value)
-            .map_err(|e| format!("setting {key} did not read: {e:?}"))
+            .lookup_at(key, None, self.1)
+            .map(|(v, _)| val::to_serde(&v))
+            .ok_or_else(|| format!("setting {key} did not read"))
     }
 
     fn bool(&self, key: &str) -> Result<bool, String> {

@@ -1,5 +1,5 @@
 
-use crate::settings_ops::SettingsEngine;
+use crate::settings::products::Product;
 use crate::store_act;
 use fleetd_infra::json;
 use fleetd_infra::pyjson::{self, PyJson};
@@ -103,7 +103,7 @@ pub(crate) fn tool_words(reader: &Reader) -> String {
 }
 
 /// First reader standing in a route cell, nearest first.
-pub(crate) fn nearest_cell<'a>(readers: &'a [Reader], settings: &SettingsEngine, now: f64) -> Option<(String, &'a Reader)> {
+pub(crate) fn nearest_cell<'a>(readers: &'a [Reader], settings: &Product, now: f64) -> Option<(String, &'a Reader)> {
     readers.iter().find_map(|r| store_act::act_cell(&r.tool, &r.input, settings, now).map(|cell| (cell, r)))
 }
 

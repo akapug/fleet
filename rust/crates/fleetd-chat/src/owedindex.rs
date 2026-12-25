@@ -353,6 +353,7 @@ struct FoldRow {
     addressees: Option<Value>,
     origin: Option<String>,
     foreign: bool,
+    helper: Option<String>,
     mentions: TextMentions,
     tagged: Option<Value>,
 }
@@ -388,6 +389,7 @@ impl<'de> serde::Deserialize<'de> for FoldRow {
                         "addressees" => r.addressees = Some(map.next_value()?),
                         "origin" => r.origin = as_opt_str(map.next_value()?),
                         "foreign" => r.foreign = map.next_value::<Option<IgnoredAny>>()?.is_some(),
+                        "helper" => r.helper = as_opt_str(map.next_value()?),
                         "tagged" => r.tagged = Some(map.next_value()?),
                         "text" => r.mentions = map.next_value()?,
                         _ => { map.next_value::<IgnoredAny>()?; }
@@ -552,13 +554,18 @@ impl FoldRow {
             to.extend(self.mentions.recip_canon.iter().cloned());
             if let Some(rf) = self.rfrom.as_ref().and_then(Value::as_str).and_then(canonical) { to.insert(rf); }
         }
-        if let Some(a) = &author {
-            to.remove(a);
-            if let Some(group) = ctx.policy.groups.get(a) {
-                for alias in group { to.remove(alias); }
+        if !self.is_helper_dm() {
+            if let Some(a) = &author {
+                to.remove(a);
+                if let Some(group) = ctx.policy.groups.get(a) {
+                    for alias in group { to.remove(alias); }
+                }
             }
         }
         Some(to)
+    }
+    fn is_helper_dm(&self) -> bool {
+        self.helper.as_deref().is_some_and(|s| !s.trim().is_empty()) && truthy(self.dm.as_ref())
     }
     fn is_review_ask(&self) -> bool {
         if truthy(self.ack.as_ref()) || self.react || self.ambient {
@@ -610,6 +617,7 @@ const SLOT_DECLARED_FYI_ONLY: u8 = 1 << 3;
 const SLOT_NEEDS_ROW_RECIPIENT: u8 = 1 << 4;
 const SLOT_EXPLICIT_ASK: u8 = 1 << 5;
 const SLOT_CLOSED_MELD_OUTCOME: u8 = 1 << 6;
+const SLOT_HELPER_DM: u8 = 1 << 7;
 
 struct OweSlot {
     room: u32, start: u64, end: u64,
@@ -627,6 +635,7 @@ impl OweSlot {
     fn needs_row_recipient(&self) -> bool { (self.flags & SLOT_NEEDS_ROW_RECIPIENT) != 0 }
     fn explicit_ask(&self) -> bool { (self.flags & SLOT_EXPLICIT_ASK) != 0 }
     fn closed_meld_outcome(&self) -> bool { (self.flags & SLOT_CLOSED_MELD_OUTCOME) != 0 }
+    fn is_helper_dm(&self) -> bool { (self.flags & SLOT_HELPER_DM) != 0 }
 }
 
 struct FoldRoomCtx<'a> {
@@ -756,7 +765,7 @@ impl OwedIndex {
         let key = row.commit_key();
         let (ids, named) = row.answer_of();
         let mut answered_any = false;
-        if !who.is_empty() && (!ids.is_empty() || !named.is_empty()) {
+        if !row.is_helper_dm() && !who.is_empty() && (!ids.is_empty() || !named.is_empty()) {
             answered_any = true;
             let who_id = self.strings.intern(&who);
             self.said.add_parts(&mut self.strings, who_id, &ids, &named, key, place, end);
@@ -900,6 +909,7 @@ impl OwedIndex {
         if needs_row_recipient { flags |= SLOT_NEEDS_ROW_RECIPIENT; }
         if row.mentions.explicit_ask || row.has_paged_ask() { flags |= SLOT_EXPLICIT_ASK; }
         if row.mentions.closed_meld_outcome { flags |= SLOT_CLOSED_MELD_OUTCOME; }
+        if row.is_helper_dm() { flags |= SLOT_HELPER_DM; }
         let idx = self.slots.len() as u32;
         self.slots.push(OweSlot {
             room: room_id, start, end,
@@ -1112,11 +1122,15 @@ impl OwedIndex {
     fn collect_slots(&self, query: &Query<'_>) -> Vec<usize> {
         let mut picked = BTreeSet::new();
         match query {
-            Query::From(names) => {
+            Query::From(names) | Query::AsksFrom(names) => {
+                let asks = matches!(query, Query::AsksFrom(_));
                 for scf in names {
                     if let Some(fid) = self.strings.get(scf) {
                         if let Some(sids) = self.by_from.get(&fid) {
-                            picked.extend(sids.iter().map(|&s| s as usize).filter(|&s| !self.slots[s].to.is_empty()));
+                            picked.extend(sids.iter().map(|&s| s as usize).filter(|&s| {
+                                let sl = &self.slots[s];
+                                !sl.to.is_empty() && (!asks || sl.explicit_ask())
+                            }));
                         }
                     }
                 }
@@ -1156,6 +1170,8 @@ impl OwedIndex {
 
 pub(crate) enum Query<'a> {
     From(BTreeSet<String>),
+    /// [`Query::From`]'s rows that can be an ask: `pending::is_ask` is true of no other.
+    AsksFrom(BTreeSet<String>),
     FromRid { names: BTreeSet<String>, rid: &'a str },
     To { names: BTreeSet<String>, only_from_fold: Option<&'a str> },
 }
@@ -1249,42 +1265,20 @@ fn open_log(store: &ChatStore, room: &str) -> std::io::Result<(File, std::fs::Me
 
 type OpenFiles = HashMap<String, Result<(u64, u64, u64, bool, File), &'static str>>;
 
-/// One store, one chat.owed_row_cache_bytes LRU. Reach reads the line even for a latched row;
-/// a hook asking what its seat is owed may then keep a projection containing the same text.
-#[derive(Clone, Eq, PartialEq, Hash)]
-pub(crate) enum CacheKey {
-    /// `(dev, ino, room_gen, start, end)`: survives append-only growth on the same inode while
-    /// invalidating immediately on rotation, replacement, truncation, or non-incremental refold.
-    Line(u64, u64, u64, u64, u64),
-    Projection(u64, String, Option<usize>),
-}
+/// `(dev, ino, room_gen, start, end)` of one room line: survives append-only growth on the same inode while
+/// invalidating immediately on rotation, replacement, truncation, or non-incremental refold.
+type LineKey = (u64, u64, u64, u64, u64);
 
-pub(crate) enum Cached {
-    Line(Vec<u8>),
-    Projection(Box<crate::pending::CachedProjection>),
-}
-
-impl fleetd_infra::heap::HeapSize for CacheKey {
-    fn heap_bytes(&self) -> usize {
-        match self { Self::Line(..) => 0, Self::Projection(_, seat, _) => seat.capacity() }
-    }
-}
-
-impl fleetd_infra::heap::HeapSize for Cached {
-    fn heap_bytes(&self) -> usize {
-        match self { Self::Line(buf) => buf.len(), Self::Projection(p) => p.bytes }
-    }
-}
-
+/// One store's room lines, in one chat.owed_row_cache_bytes LRU.
 #[derive(Default)]
 pub(crate) struct RowCache {
-    held: crate::statkey::Lru<CacheKey, (usize, Cached)>,
+    held: crate::statkey::Lru<LineKey, (usize, Vec<u8>)>,
     bytes: usize,
     limit: usize,
 }
 
 impl RowCache {
-    // Charge both LRU keys and map nodes as well as the payload, so tiny lines stay bounded too.
+    // Charge the LRU keys and map nodes as well as the line, so tiny lines stay bounded too.
     const OVERHEAD: usize = 224;
 
     fn trim(&mut self, limit: usize) {
@@ -1299,27 +1293,18 @@ impl RowCache {
         self.trim(limit);
     }
 
-    pub(crate) fn get(&mut self, key: &CacheKey) -> Option<&Cached> {
-        self.held.get_mut(key).map(|(_, value)| &*value)
+    fn get(&mut self, key: &LineKey) -> Option<&[u8]> {
+        self.held.get_mut(key).map(|(_, line)| line.as_slice())
     }
 
-    pub(crate) fn insert(&mut self, key: CacheKey, value: Cached) {
-        use fleetd_infra::heap::HeapSize;
-        let cost = Self::OVERHEAD + 2 * key.heap_bytes() + value.heap_bytes();
+    fn insert(&mut self, key: LineKey, line: Vec<u8>) {
+        let cost = Self::OVERHEAD + line.len();
         if let Some((old, _)) = self.held.remove_val(&key) { self.bytes -= old; }
         if cost > self.limit { return; }
         self.trim(self.limit - cost);
-        self.held.insert(key, (cost, value), usize::MAX);
+        self.held.insert(key, (cost, line), usize::MAX);
         self.bytes += cost;
     }
-}
-
-/// Never run pending_at under this lock: it queries the index itself.
-pub(crate) fn with_row_cache<T>(store: &ChatStore, limit: usize, f: impl FnOnce(&mut RowCache) -> T) -> T {
-    let index = store_index(&store.chat_dir);
-    let mut idx = index.lock().unwrap_or_else(|e| e.into_inner());
-    idx.cache.resize(limit);
-    f(&mut idx.cache)
 }
 
 fn decode_line(buf: &[u8]) -> Result<Row, &'static str> {
@@ -1365,9 +1350,9 @@ fn read_row_span(
     let len = (end - start) as usize;
     let cost = len.saturating_add(RowCache::OVERHEAD);
     let can_cache = *head_ok && cost <= cache.limit;
-    let key = CacheKey::Line(dev, ino, room_gen, start, end);
+    let key = (dev, ino, room_gen, start, end);
     if can_cache {
-        if let Some(Cached::Line(line)) = cache.get(&key) {
+        if let Some(line) = cache.get(&key) {
             return decode_line(line);
         }
     }
@@ -1375,7 +1360,7 @@ fn read_row_span(
     fh.seek(SeekFrom::Start(start)).and_then(|_| fh.read_exact(&mut buf)).map_err(|_| ROTATED)?;
     let row = decode_line(&buf)?;
     if can_cache && fh.metadata().is_ok_and(|m| m.dev() == dev && m.ino() == ino && m.size() >= end) {
-        cache.insert(key, Cached::Line(buf));
+        cache.insert(key, buf);
     }
     Ok(row)
 }
@@ -1759,7 +1744,7 @@ pub(crate) fn warm_index(store: &ChatStore) {
 }
 
 /// Lightweight in-memory owed slot metadata for batch count/age queries (`owed_counts`, `oldest_owed_at`,
-/// `oldest_comms_owed_at`). Populates `row` from disk ONLY for rare edge-case slots that need full JSON
+/// `comms_owed`). Populates `row` from disk ONLY for rare edge-case slots that need full JSON
 /// inspection (custom `dm_display`, non-alnum `@` mentions, non-DM rows carrying `dm`, multi-alias mentions
 /// of the same seat in one row, or open explicit asks in Layer-7 comms mode).
 pub(crate) struct OweMeta {
@@ -1776,6 +1761,7 @@ pub(crate) struct OweMeta {
     pub explicit_ask: bool,
     pub closed_meld_outcome: bool,
     pub room_meld_closed: bool,
+    pub helper_dm: bool,
     pub row: Option<Row>,
 }
 
@@ -1800,11 +1786,14 @@ fn room_meld_closed(store: &ChatStore, idx: &mut OwedIndex, room: &str) -> bool 
 /// Execute one or more queries against one caught-up snapshot of the incremental owed index, returning
 /// in-memory [`OweMeta`] without disk span reads or JSON decoding for standard rows. With `comms_mode`,
 /// also resolves closed minted meld rooms (cached per room generation on [`RoomState`]) and loads full
-/// row JSON for open explicit asks (`[ACT]`/`[MELD-INVITE]`).
+/// row JSON for open explicit asks (`[ACT]`/`[MELD-INVITE]`); `need_row_text` loads it for every owed row,
+/// which is the one caller that shows the rows and not only counts them.
 pub(crate) fn query_batch_meta_with(
     store: &ChatStore,
     queries: &[Query<'_>],
     comms_mode: bool,
+    // Load each owed row's JSON so its text can be shown, not only counted: `fleet chat pending`'s INBOUND half.
+    need_row_text: bool,
     faults: &mut Vec<Fault>,
 ) -> Vec<Vec<OweMeta>> {
     let idx_arc = store_index(&store.chat_dir);
@@ -1817,7 +1806,7 @@ pub(crate) fn query_batch_meta_with(
     let mut results = Vec::with_capacity(queries.len());
     for q in queries {
         let extra_from = match q {
-            Query::From(names) | Query::FromRid { names, .. } => Some(names),
+            Query::From(names) | Query::AsksFrom(names) | Query::FromRid { names, .. } => Some(names),
             Query::To { .. } => None,
         };
         let to_filter = match q {
@@ -1840,6 +1829,7 @@ pub(crate) fn query_batch_meta_with(
                 needs_row_flag,
                 explicit_ask,
                 closed_meld_outcome,
+                helper_dm,
                 rid_owned,
             ) = {
                 let sl = &idx.slots[s];
@@ -1854,6 +1844,7 @@ pub(crate) fn query_batch_meta_with(
                     sl.needs_row_recipient(),
                     sl.explicit_ask(),
                     sl.closed_meld_outcome(),
+                    sl.is_helper_dm(),
                     sl.rid.to_string(),
                 )
             };
@@ -1869,7 +1860,7 @@ pub(crate) fn query_batch_meta_with(
                 |st| (st.dev, st.ino, st.room_gen, st.seen_size, st.head_probe.clone()),
             );
             let need_comms_ask_row = comms_mode && explicit_ask && !closed_meld_outcome && !meld_closed;
-            let row = if needs_row_flag || multi_alias || need_comms_ask_row {
+            let row = if needs_row_flag || multi_alias || need_comms_ask_row || need_row_text {
                 match read_row_span(
                     store,
                     &mut files,
@@ -1906,6 +1897,7 @@ pub(crate) fn query_batch_meta_with(
                 explicit_ask,
                 closed_meld_outcome,
                 room_meld_closed: meld_closed,
+                helper_dm,
                 row,
             });
         }
@@ -1933,7 +1925,7 @@ pub(crate) fn query_batch(store: &ChatStore, queries: &[Query<'_>], faults: &mut
     let mut results = Vec::with_capacity(queries.len());
     for q in queries {
         let extra_from = match q {
-            Query::From(names) | Query::FromRid { names, .. } => Some(names),
+            Query::From(names) | Query::AsksFrom(names) | Query::FromRid { names, .. } => Some(names),
             Query::To { .. } => None,
         };
         let mut out = Vec::new();

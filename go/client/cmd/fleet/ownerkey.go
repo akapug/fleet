@@ -39,21 +39,29 @@ func withoutOwnerKey(env []string) []string {
 var agentMarks = []string{"FLEET_CHAT_NAME", "CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "FLEET_SEAT_HARNESS",
 	"FLEET_AGENT_HARNESS"}
 
-// ownerKey is the owner's key file for a process that is plainly his terminal, or "". cgroup is /proc/self/cgroup's text,
-// global the fleet global dir (where seat places are recorded), stateRoot the front's state root, terminal whether stdin is one.
-func ownerKey(cgroup, global, stateRoot string, getenv func(string) string, terminal bool) string {
-	if getenv("FLEETD_KEY_FILE") != "" || !terminal || stateRoot == "" {
-		return ""
+// notAPersons is the fact that says this process is no person's terminal, or "".
+func notAPersons(cgroup, global string, getenv func(string) string, terminal bool) string {
+	if !terminal {
+		return "it has no terminal"
 	}
 	for _, mark := range agentMarks {
 		if getenv(mark) != "" {
-			return ""
+			return mark + " is set, as in an agent's shell"
 		}
 	}
 	if unitOf(cgroup) != "" || movedScopeOf(cgroup) != "" {
-		return ""
+		return "a service runs it"
 	}
 	if place := seatPlace(cgroup); place != "" && (strings.HasPrefix(place, seatSlicePrefix) || len(placeSeats(global, place)) > 0) {
+		return "it is a seat's place"
+	}
+	return ""
+}
+
+// ownerKey is the owner's key file for a process that is plainly his terminal, or "". cgroup is /proc/self/cgroup's text,
+// global the fleet global dir (where seat places are recorded), stateRoot the front's state root, terminal whether stdin is one.
+func ownerKey(cgroup, global, stateRoot string, getenv func(string) string, terminal bool) string {
+	if getenv("FLEETD_KEY_FILE") != "" || stateRoot == "" || notAPersons(cgroup, global, getenv, terminal) != "" {
 		return ""
 	}
 	path := filepath.Join(stateRoot, ownerKeyFile)

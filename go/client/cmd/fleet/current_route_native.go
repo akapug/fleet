@@ -18,16 +18,15 @@ func serveFabLand(args []string, call routeCall) routeOutcome {
 
 func landNotServed(args []string, call routeCall) routeOutcome {
 	fmt.Fprintf(os.Stderr, "%s %s: REFUSED, nothing ran: this land form is not served here. "+
-		"Served: %s [--apply] [--repo DIR] and its check, revert, withdraw, batch and on-main (the land service); "+
-		"report and trains (read here); --fix, --via-fabd, --json and --past-jam on a land are not supported: a cure lands as an "+
-		"ordinary lane (fleet land enter). Usage: %s --help\n", call.verb, strings.Join(args, " "), call.verb, call.verb)
+		"--fix, --via-fabd, --json and --past-jam on a land are not supported: a cure lands as an "+
+		"ordinary lane (fleet land enter). Usage: %s --help\n", call.verb, strings.Join(args, " "), call.verb)
 	return routeOutcome{served: true, exit: landUsageRC}
 }
 
 const trainUsage = "usage: fab train land [fleet land's words]   (the land service, as fleet land)\n" +
 	"fab train read and fab train status are not served: no read gates a land, and fleet keeps no land read ledger. " +
 	"Ask for and answer a read in the pair's meld room " +
-	"(fleet chat meld); read a lane's lands with fleet land report."
+	"(fleet chat meld); count landings with fleet q lands."
 
 // serveTrain answers fab train: land is fleet land's; every other word refuses by name.
 func serveTrain(args []string, call routeCall) routeOutcome {

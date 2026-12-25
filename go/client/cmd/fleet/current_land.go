@@ -20,8 +20,8 @@ import (
 )
 
 var (
-	landServiceSubs           = []string{"check", "revert", "withdraw", "batch", "on-main"}
-	landServiceElsewhere      = []string{"report", "trains", "-h", "--help", "help"}
+	landServiceSubs           = []string{"check", "revert", "withdraw", "batch", "on-main", "report", "trains"}
+	landServiceElsewhere      = []string{"-h", "--help", "help"}
 	landServiceElsewhereFlags = []string{"--fix", "--via-fabd", "--json", "--past-jam"}
 )
 
@@ -35,6 +35,13 @@ func serveLandService(args []string, call routeCall) routeOutcome {
 	}
 	logs := landLogs()
 	answer, err := landServiceCall(socket, append([]string{"land"}, args...))
+	if err == nil && answer.Ask != nil {
+		if why := landAsk(*answer.Ask, landShellIsNoPersons(), os.Stdin, os.Stdout); why != "" {
+			fmt.Fprintln(os.Stderr, "fleet land yes: "+why)
+			return routeOutcome{served: true, exit: 1}
+		}
+		answer, err = landServiceCall(socket, append(append([]string{"land"}, args...), "--code", answer.Ask.Code))
+	}
 	var lost *landLost
 	if errors.As(err, &lost) {
 		return routeOutcome{served: true, exit: lost.finish(args, logs)}
@@ -51,7 +58,7 @@ func serveLandService(args []string, call routeCall) routeOutcome {
 	}
 	if err != nil {
 		// The call may have reached the service: what it did is in its land record, never guessed here.
-		fmt.Fprintf(os.Stderr, "fleet land: the land service's answer did not arrive: %v; what this land did is UNKNOWN here: read `fleet land report` before landing again\n", err)
+		fmt.Fprintf(os.Stderr, "fleet land: the land service's answer did not arrive: %v; what this land did is UNKNOWN here: read `fleet land heads` before landing again\n", err)
 		landAnnounceExit(1, call.verb)
 		return routeOutcome{served: true, exit: 1}
 	}
@@ -139,7 +146,7 @@ func landServiceCall(socket string, words []string) (cliAnswer, error) {
 }
 
 // landNextWords are the words whose work an engine of its own does (fleetd-land), so it goes on when the front changes.
-var landNextWords = []string{"enter", "undo", "read", "heads"}
+var landNextWords = []string{"enter", "undo", "read", "heads", "yes"}
 
 // How long the next front is waited for, and the pause between two looks. A new version answers after 2 to 5 s.
 var (

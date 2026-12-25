@@ -50,6 +50,10 @@ pub struct Book {
     last_landed: HashMap<TestId, (u64, bool)>,
     /// The newest landing on which each test failed.
     red_at: HashMap<TestId, usize>,
+    /// When each test last failed on main, in ms. A test the door has asked is retired once this is older than the door's
+    /// `proof_retire_ms`, so a door that asked it forever goes out again. This state did not exist before: the counting was
+    /// cumulative and had no time window.
+    red_ms: HashMap<TestId, u64>,
     /// The tests that a hunt found a change guilty of that stayed on main.
     guilty: HashMap<ChangeId, BTreeSet<TestId>>,
     /// Bounded buffer of pre-land test proofs keyed by candidate commit, promoted on `Event::Landed`.
@@ -280,7 +284,13 @@ impl Book {
 
     fn answered(&mut self, p: &Proof) {
         match &p.check {
-            Check::Test(test) => self.record_test_proof(test, &p.place.commit, &p.answer, p.core_ms),
+            Check::Test(test) => {
+                self.record_test_proof(test, &p.place.commit, &p.answer, p.core_ms);
+                // A red sets the test's last-red time, which the door's retirement window counts from.
+                if p.answer == Answer::Failed {
+                    self.red_ms.insert(test.clone(), p.ended_ms);
+                }
+            }
             // Only a pass stands: a red that was the box's fault must not hold its author at the door.
             check if p.answer == Answer::Passed => {
                 if matches!(check, Check::Types(_)) {
@@ -343,6 +353,11 @@ impl Book {
         red && !self.last_landed.get(test).is_some_and(|&(_, passed)| passed)
     }
 
+    /// Whether this test is retired: the door's window has passed since its last red with no red since. 0 is never.
+    pub fn proof_retired(&self, test: &TestId, now_ms: u64, window_ms: u64) -> bool {
+        window_ms > 0 && self.red_ms.get(test).is_some_and(|&red| now_ms.saturating_sub(red) >= window_ms)
+    }
+
     /// The landings that are out, the newest first.
     pub fn outs(&self) -> impl Iterator<Item = &Stay> {
         self.stays.iter().rev().filter(|s| s.out.is_some() && s.landed.undoes.is_none())
@@ -395,6 +410,7 @@ mod tests {
                     asked_at_ms: c * 10,
                     waited: vec![],
                     undoes: None,
+                    unread: false,
                 }),
             ));
             seq += 1;
@@ -440,6 +456,7 @@ mod tests {
                     asked_at_ms: seq,
                     waited: vec![],
                     undoes: None,
+                    unread: false,
                 }),
             )
         };

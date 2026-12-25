@@ -51,7 +51,7 @@ fn tokens(word: &str) -> Vec<String> {
 }
 
 /// The record whose meter word is a run of whole tokens of any of `names` (so "morph" is the pool
-/// "x-morph-ultra-y" and the family "morph-ultra-k31", never a pool that merely contains the letters).
+/// "x-morph-alpha-y" and the family "morph-alpha-k31", never a pool that merely contains the letters).
 pub fn hit<'a>(offs: &'a [Off], names: &[&str]) -> Option<&'a Off> {
     let named: Vec<Vec<String>> = names.iter().map(|n| tokens(n)).collect();
     offs.iter().find(|o| {

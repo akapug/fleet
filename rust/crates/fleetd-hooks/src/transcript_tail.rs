@@ -118,6 +118,10 @@ struct TailCache {
     order: BTreeMap<u64, PathBuf>,
 }
 
+/// Suffix size retained when trimming oversized multi-MiB entries under `punt.tail_hold_bytes`
+/// pressure before evicting active seats to 0 bytes (29 seats x 256 KiB = 7.4 MiB << 128 MiB cap).
+const TRIM_SUFFIX_BYTES: usize = 256 << 10;
+
 impl TailCache {
     fn prune_idle(&mut self, now: Instant, idle: Option<Duration>) {
         self.last_idle = idle;
@@ -168,7 +172,40 @@ impl TailCache {
         }
     }
 
+    /// Shrink oldest oversized entries (`> TRIM_SUFFIX_BYTES`) down to their trailing 256 KiB
+    /// suffix before evicting whole seats to 0 bytes, keeping 29+ active seats warm inside the
+    /// 128 MiB `punt.tail_hold_bytes` cap while preserving full 8 MiB windows when headroom exists.
+    fn trim_oversized_to(&mut self, target_bytes: usize) {
+        if target_bytes == 0 || self.total_bytes <= target_bytes {
+            return;
+        }
+        for path in self.order.values() {
+            if self.total_bytes <= target_bytes {
+                break;
+            }
+            let Some((_, entry)) = self.entries.get_mut(path) else {
+                continue;
+            };
+            let old_cap = entry.heap_bytes();
+            if old_cap <= TRIM_SUFFIX_BYTES {
+                continue;
+            }
+            let keep = TRIM_SUFFIX_BYTES.min(entry.bytes.len());
+            let cut = entry.bytes.len() - keep;
+            let mut trimmed = Vec::with_capacity(keep);
+            trimmed.extend_from_slice(&entry.bytes[cut..]);
+            let new_cap = trimmed.capacity();
+            entry.bytes = Arc::new(trimmed);
+            entry.file_start = entry.file_start.saturating_add(cut as u64);
+            self.total_bytes = self
+                .total_bytes
+                .saturating_sub(old_cap)
+                .saturating_add(new_cap);
+        }
+    }
+
     fn evict_to(&mut self, budget: usize) {
+        self.trim_oversized_to(budget);
         while self.total_bytes > budget || self.entries.len() > MAX_ENTRIES {
             let Some((_, oldest_path)) = self.order.pop_first() else {
                 break;
@@ -187,6 +224,9 @@ impl TailCache {
         if budget == 0 || cap > max_entry(budget) {
             self.evict_to(budget);
             return;
+        }
+        if self.total_bytes.saturating_add(cap) > budget {
+            self.trim_oversized_to(budget.saturating_sub(cap));
         }
         while self.total_bytes.saturating_add(cap) > budget || self.entries.len() >= MAX_ENTRIES {
             let Some((_, oldest_path)) = self.order.pop_first() else {
@@ -357,6 +397,22 @@ fn is_settled(mtime_ns: Option<i64>, ctime_ns: Option<i64>, now_ns: Option<i64>)
         return false;
     };
     i128::from(now) - i128::from(m.max(c)) > i128::from(RACY_NS)
+}
+
+/// Byte range `(begin, end)` of complete `\n`-terminated lines inside a tail buffer, dropping a
+/// truncated leading fragment and any unterminated trailing partial line.
+pub(crate) fn complete_line_bounds(raw: &[u8], truncated: bool) -> (usize, usize) {
+    let begin = if truncated {
+        raw.iter().position(|&b| b == b'\n').map_or(raw.len(), |p| p + 1)
+    } else {
+        0
+    };
+    let end = if raw.ends_with(b"\n") {
+        raw.len()
+    } else {
+        raw.iter().rposition(|&b| b == b'\n').map_or(begin, |p| p + 1).max(begin)
+    };
+    (begin, end)
 }
 
 /// Read the last `limit` bytes of `path` using `settings`'s `punt.tail_hold_bytes`,

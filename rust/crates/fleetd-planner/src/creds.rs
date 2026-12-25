@@ -98,7 +98,7 @@ pub fn read_accounts(path: &Path) -> Result<(Vec<Account>, Value), String> {
 }
 
 pub fn reader_stalled(path: &Path, s: &Settings, now: f64) -> Option<String> {
-    if !s.flag("usageread.enabled") { return None; }
+    if s.meter_off("usageread.enabled").is_some() { return None; }
     // fail-open-allow: the same record's read failure is already the header's reason (read_accounts on this path)
     let doc: Value = fleetd_infra::json::decode(&fleetd_infra::filecache::read_bounded(path, 8 << 20).ok()?).ok()?;
     let at = fnum(&doc["tick_at"])?;

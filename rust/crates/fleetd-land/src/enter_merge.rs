@@ -198,6 +198,25 @@ pub trait Before: Send + Sync {
     }
     /// Called right before each try to make it main.
     fn going(&self, _merged: &Merged) {}
+    /// What makes it main in place of our push. It goes alone, onto main itself, and nobody else moves main meanwhile.
+    fn call(&self) -> Option<&dyn Call> {
+        None
+    }
+}
+
+/// Another hand that makes a merge main: a forge, for its own pull request.
+pub trait Call: Send + Sync {
+    /// An error: nobody knows whether it is main.
+    fn call(&self, merged: &Merged) -> Said<Called>;
+}
+
+pub enum Called {
+    /// As this commit, which is not the one that was merged here.
+    In(Merged),
+    /// Main is another one, and nothing was done.
+    Again,
+    /// Whoever was asked says why.
+    Red,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -213,7 +232,7 @@ pub enum Went {
     Unknown(String),
 }
 
-pub(crate) type Said<T> = Result<T, String>;
+pub type Said<T> = Result<T, String>;
 
 pub const USAGE: &str = "usage: fleet land merge REPO.json TIP\nA rehearsal: TIP is merged and swapped in on a trial branch of the store that starts at main and is deleted after. Main does not move, and no type check or test runs.\nREPO.json: {\"store\": a bare repository that holds TIP, \"remote\": where main lives or null, \"trunk\", \"joins\": {pattern: \"append\", \"generated\", {\"rows\": key field}, {\"lines\": [pattern]} or {\"json\": {\"open\": [place], \"rows\": {place: key field}, \"larger\": [place]}}}, \"name\", \"email\", \"swaps\"}";
 
@@ -560,7 +579,7 @@ impl Merger {
                 let mut split = false;
                 loop {
                     let (head, on_its_way) = self.end_of(&mut line, &merged.place.parent)?;
-                    if let Some(load) = on_its_way.as_ref().filter(|_| line.full()) {
+                    if let Some(load) = on_its_way.as_ref().filter(|_| line.full() || before.call().is_some()) {
                         line = self.settled(line, &me, load).0;
                         continue;
                     }
@@ -603,6 +622,15 @@ impl Merger {
                         break;
                     }
                     before.going(&merged);
+                    if let Some(call) = before.call() {
+                        let (guard, called) = self.called(line, || call.call(&merged));
+                        match called? {
+                            Called::In(merged) => return Ok(Went::In { merged, lost, behind_ms }),
+                            Called::Again => (line, split) = (guard, false),
+                            Called::Red => return Ok(Went::Red(String::new())),
+                        }
+                        continue;
+                    }
                     let (guard, sent) = self.stand(line, &me, &merged.place.commit);
                     match sent {
                         Sent::In => return Ok(Went::In { merged, lost, behind_ms }),
@@ -1092,15 +1120,15 @@ impl Merger {
         let commit = oid(String::from_utf8_lossy(&self.run(make, None)?).trim())?;
         // Before the push, so that no commit is on main and its record nowhere.
         if let Some((_, record)) = parted {
-            self.note(&commit, record)?;
+            self.note(squash::NOTES, &commit, record)?;
         }
         Ok(Merge::Clean(Merged { place: Place { commit, tree, parent: head.clone() }, paths, stale, chosen }))
     }
 
-    fn note(&self, commit: &Oid, record: &str) -> Said<()> {
+    pub(crate) fn note(&self, notes: &str, commit: &Oid, record: &str) -> Said<()> {
         // Two at once would both write the one ref of the notes.
         let _one = held(&self.noting);
-        let notes = format!("--ref={}", squash::NOTES);
+        let notes = format!("--ref={notes}");
         let mut add = self.command(&["notes", &notes, "add", "-f", "-F", "-", commit.as_str()]);
         // The repository's own name can be empty, which stands for the change's author.
         for who in ["AUTHOR", "COMMITTER"] {
@@ -1524,6 +1552,24 @@ impl Merger {
         }
     }
 
+    /// Main as the store knows it is `old`: the hooks look for what is new against that. The folder they run in: a hook may look at
+    /// the repository it stands in, and not at the one Git names to it.
+    fn ready_for_hooks(&self, old: &str) -> Said<&Path> {
+        let known = format!("option no-deref\nupdate HEAD {old}\nupdate refs/remotes/origin/{} {old}\n", self.repo.trunk);
+        self.run(self.command(&["update-ref", "--stdin"]), Some(known.as_bytes()))?;
+        let store = self.store();
+        Ok(if store.ends_with(".git") { store.parent().unwrap_or(store) } else { store })
+    }
+
+    /// [Self::hook_says], of a commit that is about to be main and that no push of ours brings there.
+    pub(crate) fn hooks_say(&self, old: &Oid, new: &Oid) -> Said<Option<String>> {
+        self.guard()?.map_or(Ok(None), |_| self.hook_says(old, new, self.ready_for_hooks(old.as_str())?))
+    }
+
+    pub(crate) fn store(&self) -> &Path {
+        &self.repo.store
+    }
+
     /// In: this commit is main now. Again: main is another one. Split: main is as it was and does not take this. What Git
     /// said decides nothing: main itself is read.
     fn swap(&self, old: &Oid, new: &Oid) -> Said<(Sent, String)> {
@@ -1534,12 +1580,7 @@ impl Merger {
             Some(remote) => {
                 let mut push = self.command(&["push", "--quiet", &format!("--force-with-lease={trunk}:{old}"), remote, &format!("{new}:{trunk}")]);
                 if let Some(guard) = self.guard()? {
-                    // The hooks look for what is new against main as the store knows it.
-                    let known = format!("option no-deref\nupdate HEAD {old}\nupdate refs/remotes/origin/{} {old}\n", self.repo.trunk);
-                    self.run(self.command(&["update-ref", "--stdin"]), Some(known.as_bytes()))?;
-                    // A hook may look at the repository it stands in, and not at the one Git names to it.
-                    let store = &self.repo.store;
-                    push.current_dir(if store.ends_with(".git") { store.parent().unwrap_or(store) } else { store });
+                    push.current_dir(self.ready_for_hooks(old)?);
                     push.env_remove("GIT_CONFIG_PARAMETERS").env("GIT_CONFIG_COUNT", "1").env("GIT_CONFIG_KEY_0", "core.hooksPath").env("GIT_CONFIG_VALUE_0", guard);
                 }
                 self.run(push, None).map(drop)
@@ -1592,7 +1633,11 @@ impl Merger {
         let out = child::bounded(&mut cmd, input, limit).map_err(|e| RunErr::Other(format!("{what} does not start: {e}")))?;
         match out.status {
             Some(status) if status.success() => Ok(out.out),
-            Some(status) => Err(RunErr::Other(format!("{what} {status}: {}", out.err_text().trim()))),
+            Some(status) => {
+                // A command of the project can say why on either.
+                let (err, said) = (out.err_text(), String::from_utf8_lossy(&out.out));
+                Err(RunErr::Other(format!("{what} {status}: {}", if err.trim().is_empty() { said.trim() } else { err.trim() })))
+            }
             None => Err(RunErr::TimedOut(format!("{what} did not end in {} s", limit.as_secs()))),
         }
     }

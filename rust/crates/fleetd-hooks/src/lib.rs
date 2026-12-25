@@ -244,6 +244,8 @@ pub struct Call {
     asked_at: Option<f64>,
     /// The helper this call speaks for where its program's payload names none ([`helper::of`]).
     helper: Option<String>,
+    /// The vendor adapter that normalized this call (`"devin"`, `"agy"`, ...), or `None` for canonical Claude spellings.
+    adapter: Option<&'static str>,
     /// This call's own number, process-wide ([`Call::seq`]).
     seq: u64,
 }
@@ -255,7 +257,6 @@ pub struct Call {
 pub struct Bound {
     pub seat: String,
     pub session: Option<String>,
-    pub plan_bindings: Result<Vec<fleetd_tasks::PlanAssignment>, String>,
 }
 
 #[derive(Clone)]
@@ -284,6 +285,7 @@ impl Call {
             harness_words: PeerEnviron(BTreeMap::new()),
             stop_reads: None,
             helper: None,
+            adapter: None,
             staged: Default::default(),
             bound: None,
             deadline: None,
@@ -341,12 +343,17 @@ impl Call {
 
     /// The vendor adapter that spoke the call names its harness when the caller's environment did not
     /// or carried only the generic `vendor-cli` transport label.
-    pub(crate) fn with_adapter(mut self, name: &str) -> Self {
+    pub(crate) fn with_adapter(mut self, name: &'static str) -> Self {
+        self.adapter = Some(name);
         let cur = self.harness_words.0.get("FLEET_AGENT_HARNESS").map(|h| h.trim());
         if cur.is_none_or(|h| h.is_empty() || h.eq_ignore_ascii_case("vendor-cli")) {
             self.harness_words.0.insert("FLEET_AGENT_HARNESS".to_owned(), name.to_owned());
         }
         self
+    }
+
+    pub(crate) fn adapter(&self) -> Option<&'static str> {
+        self.adapter
     }
 
     /// For canonical Claude Code hook spellings (`UserPromptSubmit`), replace the generic `vendor-cli`
@@ -401,6 +408,17 @@ impl Call {
 
     /// The call with the instant its answer is due by: every wait its chain makes is bounded by it (crate::apart).
     pub fn with_deadline(mut self, deadline: Option<std::time::Instant>) -> Self { self.deadline = deadline; self }
+
+    /// The call with `tool_input.command` replaced for pre-judge rewrite evaluation (every rung still judges it).
+    pub(crate) fn with_command(&self, command: String) -> Self {
+        let mut next = self.clone();
+        let mut map = (*self.payload).clone();
+        if let Some(input) = map.get_mut("tool_input").and_then(serde_json::Value::as_object_mut) {
+            input.insert("command".into(), serde_json::Value::String(command));
+        }
+        next.payload = map.into();
+        next
+    }
     pub(crate) fn deadline(&self) -> Option<std::time::Instant> { self.deadline }
     pub(crate) fn with_caller_pid(mut self, pid: Option<i32>) -> Self { self.caller_pid = pid.filter(|p| *p > 0); self }
     pub(crate) fn caller_pid(&self) -> Option<i32> { self.caller_pid }

@@ -37,6 +37,8 @@ pub struct Guard {
     moved: u64,
     /// Named scopes judged clean, so a later look with the same processes does not re-read them.
     clean: BTreeMap<String, (u64, u64, BTreeSet<u32>)>,
+    /// Last `tierguard.agent_env` key set `clean` was evaluated against; any change clears `clean`.
+    last_marks: BTreeSet<String>,
     rounds: BTreeMap<String, u32>,
     started: f64,
 }
@@ -55,9 +57,23 @@ impl Guard {
             proc_root: proc_root.into(),
             moved: 0,
             clean: BTreeMap::new(),
+            last_marks: BTreeSet::new(),
             rounds: BTreeMap::new(),
             started: crate::unix_now_f64(),
         }
+    }
+
+    pub(crate) fn matches_roots(&self, manager: &Path, proc_root: &Path) -> bool {
+        self.manager == manager && self.proc_root == proc_root
+    }
+
+    pub(crate) fn set_settings(&mut self, settings: SettingsRef) {
+        self.settings = settings;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clean_len(&self) -> usize {
+        self.clean.len()
     }
 
     /// How many units this look moved.
@@ -65,7 +81,8 @@ impl Guard {
         if self.piece_off().is_some() {
             return 0;
         }
-        let names = match fs::read_dir(self.watched_dir()) {
+        let watched_dir = self.watched_dir();
+        let names = match fs::read_dir(&watched_dir) {
             Ok(rd) => rd
                 .flatten()
                 .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
@@ -73,9 +90,18 @@ impl Guard {
                 .collect::<Vec<_>>(),
             Err(_) => return 0,
         };
+        let prefixes = self.prefixes();
+        let marks: BTreeSet<String> = self.words("tierguard.agent_env").into_iter().collect();
+        if marks != self.last_marks {
+            self.clean.clear();
+            self.last_marks = marks.clone();
+        }
+        let live: BTreeSet<&str> = names.iter().map(String::as_str).collect();
+        self.clean.retain(|name, _| live.contains(name.as_str()));
+        self.rounds.retain(|name, _| live.contains(name.as_str()));
         let mut got = 0u32;
         for name in &names {
-            if self.wanted(name) && self.adopt(name, run) == Some(true) {
+            if self.wanted_with(name, &watched_dir, &prefixes, &marks) && self.adopt(name, run) == Some(true) {
                 got += 1;
             }
         }
@@ -165,21 +191,26 @@ impl Guard {
         self.words("tierguard.prefixes").into_iter().filter(|p| !p.is_empty()).collect()
     }
 
-    fn wanted(&mut self, name: &str) -> bool {
+    fn wanted_with(
+        &mut self,
+        name: &str,
+        watched_dir: &Path,
+        prefixes: &[String],
+        marks: &BTreeSet<String>,
+    ) -> bool {
         if !is_unit(name) {
             return false;
         }
-        if self.prefixes().iter().any(|p| name.starts_with(p)) {
+        if prefixes.iter().any(|p| name.starts_with(p)) {
             return true;
         }
-        name.ends_with(".scope") && self.marked(name)
+        name.ends_with(".scope") && self.marked_with(name, watched_dir, marks)
     }
 
     /// A named scope whose first processes carry `tierguard.agent_env`. A service is the
     /// manager's child and is never judged this way.
-    fn marked(&mut self, name: &str) -> bool {
-        let marks: BTreeSet<String> = self.words("tierguard.agent_env").into_iter().collect();
-        let path = self.watched_dir().join(name);
+    fn marked_with(&mut self, name: &str, watched_dir: &Path, marks: &BTreeSet<String>) -> bool {
+        let path = watched_dir.join(name);
         let pids = members(&path);
         if marks.is_empty() || pids.is_empty() {
             return false;

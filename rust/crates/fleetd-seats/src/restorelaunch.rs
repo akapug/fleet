@@ -190,7 +190,7 @@ pub(crate) fn vendor_session_of(words: &[String]) -> crate::lifecycle::ShimQuest
         if matches!(word, "-p" | "--print") {
             return crate::lifecycle::ShimQuestion { session: None, other: Vec::new() };
         }
-        if FLAGS.contains(&word) {
+        if FLAGS.contains(&word) || (word == "resume" && session.is_none()) {
             if let Some(value) = words.get(at).filter(|v| !v.starts_with('-') && !v.trim().is_empty()) {
                 session = Some(value.clone());
                 at += 1;

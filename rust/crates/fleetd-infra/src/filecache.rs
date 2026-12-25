@@ -28,7 +28,9 @@ const RACY_NS: i64 = 2_000_000_000;
 /// proves nothing about its contents, so no catalog key may move it.
 pub const RACY_S: f64 = 2.0;
 /// Distinct `(path, slice)` entries the cache holds; past it the least recently read goes.
-const CACHE_MAX_ENTRIES: usize = 4096;
+/// Live hub hits >4096 small JSON files (panes, helper metas, custody records) while using <14 MiB of
+/// the 64 MiB byte cap, so 16384 prevents entry-count eviction thrash under the same 64 MiB ceiling.
+const CACHE_MAX_ENTRIES: usize = 16_384;
 /// Heap bytes the cache may hold across all entries (counted as path + bytes + overhead).
 const CACHE_MAX_BYTES: usize = 64 << 20;
 /// One entry's ceiling: the largest tail slice a reader asks for today is the end of a landing's log
@@ -474,5 +476,34 @@ mod tests {
         let (all, zero) = read_tail(&path, 100).expect("whole-as-tail");
         assert_eq!(zero, 0);
         assert_eq!(all.len(), 100);
+    }
+
+    /// danger: stuck: live infra.filecache hit its 4096-entry cap at only ~13 MiB of its 64 MiB byte budget,
+    /// evicting small JSON files on every sweep and re-reading them from disk.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn filecache_holds_over_4096_small_files_within_byte_budget_without_eviction_thrash() {
+        let s = Scratch::new("cap-16k");
+        let n = 5000usize;
+        let paths: Vec<PathBuf> = (0..n)
+            .map(|i| {
+                let p = s.path(&format!("f-{i:05}.json"));
+                fs::write(&p, format!(r#"{{"i":{i},"pad":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}"#)).unwrap();
+                p
+            })
+            .collect();
+        let _clk = settle();
+        for p in &paths {
+            let _ = read_bounded(p, 4096).unwrap();
+        }
+        let r0 = crate::proc::thread_read_bytes().expect("thread_read_bytes");
+        for p in &paths {
+            let _ = read_bounded(p, 4096).unwrap();
+        }
+        let rchar = crate::proc::thread_read_bytes().unwrap().saturating_sub(r0);
+        assert!(
+            rchar < 4096,
+            "second sweep over {n} tiny settled files read {rchar} B (expected < 4 KiB; eviction thrash reads ~254 KiB)"
+        );
     }
 }

@@ -10,7 +10,7 @@ Fleet has two programs and a command line:
 - The **`fleet`** and **`fab`** commands are one Go program, `fleetc`, in `go/client`.
 - **Hook rules** are TypeScript files in `rules/`. Cultures, skills and the Claude Code plugin are under `culture/`, `contrib/` and `plugins/`.
 
-`docs/install.md` installs it by hand, step by step. `CONTRIBUTING.md` explains where a change goes and how to build and test it.
+`docs/install.md` installs a release, and `docs/build-from-source.md` builds one. `CONTRIBUTING.md` explains where a change goes and how to build and test it.
 
 ## First steps
 

@@ -2588,6 +2588,30 @@ fn ssh_control_dir(data_dir: &Path) -> Option<PathBuf> {
     fs::DirBuilder::new().recursive(true).mode(0o700).create(&here).ok()?;
     Some(here)
 }
+/// The shared ssh masters of this state root that still run, by the title OpenSSH gives them (`ssh: SOCKET [mux]`): a master
+/// detaches from the call that opened it, so it is no child of fabd's. Each was asked to leave (SharedMasters::drain) and
+/// does once its last channel closes; one that has not is sent SIGTERM. -> how many were.
+pub(crate) fn end_ssh_masters(data_dir: &Path) -> usize {
+    let title = format!("ssh: {}/", data_dir.join("run").join("ssh").display());
+    let running = || -> Vec<(u32, u64)> {
+        fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|e| { // fail-open-allow: what cannot be read is gone or not ours; the service manager ends what is left
+            let pid: u32 = e.file_name().to_str()?.parse().ok()?;
+            let line = fs::read(e.path().join("cmdline")).ok()?; // fail-open-allow: a process that ended while it is read is gone
+            let line = String::from_utf8_lossy(&line);
+            (line.starts_with(&title) && line.contains(" [mux]")).then_some(())?;
+            Some((pid, u64::try_from(fleetd_infra::proc::process_starttime(pid)?).ok()?))
+        }).collect()
+    };
+    let pids = |of: &[(u32, u64)]| of.iter().map(|(pid, _)| *pid).collect::<Vec<_>>();
+    let half = fleetd_infra::proc::EXIT_TAIL / 2;
+    if fleetd_infra::proc::gone_within(&pids(&running()), half).is_empty() { return 0; }
+    let late = running();
+    for (pid, started) in &late { let _ = fleetd_infra::proc::signal_verified(*pid, *started, 15); }
+    let left = fleetd_infra::proc::gone_within(&pids(&late), half);
+    if !left.is_empty() { eprintln!("fabd: stop: shared ssh masters {left:?} still run after SIGTERM"); }
+    late.len()
+}
+
 const DEFAULT_TARGET_SLOTS_MAX: u64 = 4;
 const DEFAULT_TARGET_SLOT_POLL_MS: u64 = 500;
 const DEFAULT_TARGET_SLOT_WAIT_MAX_S: u64 = 30;
@@ -2689,20 +2713,23 @@ const DOOR_ASK_MAX_BYTES: usize = 4096;
 pub(crate) const INTERNAL_SCRATCH_VOLUME_ENV: &str = "FAB_INTERNAL_SCRATCH_VOLUME";
 /// INTERNAL_SCRATCH_VOLUME_ENV's one value.
 pub(crate) const SCRATCH_VOLUME_OVERFLOW: &str = "overflow";
-/// The hub's word for a spilled land gate's warm target (engine SpillTarget): `in_place <wait s> <min held bytes>` (a slot
+/// The hub's word for a spilled job's warm target (engine SpillTarget): a land gate's `in_place <wait s> <min held bytes>` (a slot
 /// holding at least that much on the hot store, else one on the overflow volume) or `overflow <wait s>`, the wait
-/// placement.spill_warm_wait_s. Read only beside INTERNAL_SCRATCH_VOLUME_ENV and a Warm target; never forwarded to the job.
+/// placement.spill_warm_wait_s; any other job's `idle <min held bytes>` (0: none on the hot store), which waits for no slot
+/// and makes none. Read only beside INTERNAL_SCRATCH_VOLUME_ENV and a Warm target; never forwarded to the job.
 pub(crate) const INTERNAL_SPILL_TARGET_ENV: &str = "FAB_INTERNAL_SPILL_TARGET";
 
-/// (Minimum bytes already held in place, wait s). Zero means overflow, including old in-place words without a minimum.
-fn spill_target_word(req: &ExecutionRequest) -> Option<(u64, u64)> {
+/// (Minimum bytes already held in place, wait s, only a slot that is there). Zero means overflow, including old in-place
+/// words without a minimum.
+fn spill_target_word(req: &ExecutionRequest) -> Option<(u64, u64, bool)> {
     if req.env.get(INTERNAL_SCRATCH_VOLUME_ENV).map(String::as_str) != Some(SCRATCH_VOLUME_OVERFLOW) { return None; }
     let (arm, rest) = req.env.get(INTERNAL_SPILL_TARGET_ENV)?.split_once(' ')?;
     let (wait, minimum) = rest.split_once(' ').unwrap_or((rest, ""));
     let wait = wait.parse().ok()?;
     match arm {
-        "in_place" => Some((minimum.parse().unwrap_or(0), wait)),
-        "overflow" => Some((0, wait)),
+        "in_place" => Some((minimum.parse().unwrap_or(0), wait, false)),
+        "overflow" => Some((0, wait, false)),
+        "idle" => Some((rest.parse().ok()?, 0, true)),
         _ => None,
     }
 }
@@ -3454,14 +3481,15 @@ if [ -n "$WDIR" ]; then
 fi
 # The Cargo target (CargoTarget): CT="<mode> <repo key> <slots max> <slots reserve> <slot max GiB> <its setting>
 # <wait max s> <poll ms> <measure s> <floor MB> <keep per crate> <generations> <stamp> <spill wait s|-> <min held bytes|0>"; mode
-# warm|room|none|own. A spill wait is a spilled land gate's (engine SpillTarget): _ct_lease keeps it a warm slot.
-read -r CTM CTK CTN CTR CTG CTS CTW CTP CTX CTF CTU CTV CTH CTO CTI _ <<< "$CT"
+# warm|room|none|own. A spill wait is a spilled job's (engine SpillTarget): _ct_lease finds it a warm slot.
+read -r CTM CTK CTN CTR CTG CTS CTW CTP CTX CTF CTU CTV CTH CTO CTI CTE _ <<< "$CT"
 case "$CTN:$CTR:$CTG:$CTW:$CTP:$CTX:$CTF:$CTU:$CTV:$CTH" in *[!0-9:]*|*::*|:*|*:) CTM=room;; esac
 case "$CTO" in ''|-) CTO=;; *[!0-9]*) CTO=; CTM=room;; esac
 case "$CTI" in ''|*[!0-9]*) CTI=0;; esac
+[ "$CTE" = 1 ] || CTE=0
 # WTV: the volume of the leased slot, empty on the hot store; a slot on the overflow volume is no slot the hot store's
 # readings name (its .lease and .slot records), so placement never nets a hot store's need over it.
-WTFD=; WTN=; WTS=; WTL=-; WTT=; WTH=; WTM=; WTV=; CUST=; CG=; CTT="$_NR/hot/target"; CT_STAMP_TIMES=16
+WTFD=; WTN=; WTS=; WTL=-; WTT=; WTH=; WTM=; WTV=; WTC=; WTCR=0; _SW_BUILT=; _SW_OLD=; CUST=; CG=; CTT="$_NR/hot/target"; CT_STAMP_TIMES=16
 _ct_bytes() {  # allocated bytes under $1 (du counts a hard link once), or - when unread within $CTX s (0: unbounded)
   local B=
   if [ "${CTX:-0}" -gt 0 ] 2>/dev/null; then B=$(timeout "$CTX" du -sxB1 -- "$1" 2>/dev/null) || B=; else B=$(du -sxB1 -- "$1" 2>/dev/null) || B=; fi
@@ -3507,23 +3535,27 @@ _ct_near() {  # stdin: "M<commit>:<manifest>:<line>" of the project's own manife
 }
 # _ORD: the $2 slots under target root $1 in the order this job tries them, the lock still deciding. First the ones whose last checkout is
 # closest to this job's: the fewest of the project's own crates to rebuild (_ct_near), then the fewest files a git diff of the
-# two trees names, among slots whose last release left at least $_CT_CLOSEST_PCT % of the most any left (a near tree that built one crate is no warm slot); then the rest, lowest first.
-# A lease keeps "<commit> <dev:inode of the slot>" on its second line. Every diff together gets $_CT_CLOSEST_S s, and one it
-# does not reach, a commit this node no longer has, or a slot directory made again reads nothing: the lowest first.
+# two trees names, among slots whose last release left at least $_CT_CLOSEST_PCT % of the most any left (a near tree that built one crate is no warm slot); then any other warm slots (holding at least $_CT_CLOSEST_PCT % when _CTC is empty, a commit is missing, or git diff-tree times out); then the rest, lowest first.
+# A lease keeps "<commit> <dev:inode of the slot>" on its second line (the last commit that built units in it). Every diff together gets $_CT_CLOSEST_S s, and one it
+# does not reach, a commit this node no longer has, or a slot directory made again still stays ahead of empty slots when its .bytes qualifies.
 _ct_order() {
-  local root=$1 cap=$2 n c id b S most=0 near=() rest=() ask=(); local -A tree=() held=()
+  local root=$1 cap=$2 n c id b S most=0 near=() warm=() rest=() ask=(); local -A tree=() held=()
   _ORD=(); _CTD0=
   for ((n = 0; n < cap; n++)); do rest+=("$n"); done
-  if [ -z "$_CTC" ] || [ "$cap" -lt 2 ]; then _ORD=("${rest[@]}"); return; fi
+  if [ "${_CT_CLOSEST_S:-0}" -le 0 ] || [ "$cap" -lt 2 ]; then _ORD=("${rest[@]}"); return; fi
   for n in "${rest[@]}"; do
     S="$root/$CTK"; [ "$n" = 0 ] || S="$S.$n"
-    [ -f "$root/.lease/$CTK.$n" ] && [ -f "$root/.lease/$CTK.$n.bytes" ] || continue
-    c=; id=; { read -r b; read -r c id; } < "$root/.lease/$CTK.$n" 2>/dev/null
+    [ -f "$root/.lease/$CTK.$n.bytes" ] && [ ! -L "$root/.lease/$CTK.$n.bytes" ] && [ -d "$S" ] && [ ! -L "$S" ] || continue
     b=; read -r b < "$root/.lease/$CTK.$n.bytes" 2>/dev/null
     case "$b" in ''|0|*[!0-9]*) continue;; esac
-    [[ "$c" =~ ^[0-9a-f]{40,64}$ ]] && [ "$id" = "$(stat -c '%d:%i' -- "$S" 2>/dev/null)" ] || continue
-    tree[$n]=$c; held[$n]=$b; [ "$b" -le "$most" ] || most=$b
-    [ -n "${_CTD[$c]+x}" ] || { _CTD[$c]=; ask+=("$c"); }
+    held[$n]=$b; [ "$b" -le "$most" ] || most=$b
+    if [ -n "$_CTC" ] && [ -f "$root/.lease/$CTK.$n" ]; then
+      c=; id=; { read -r _; read -r c id; } < "$root/.lease/$CTK.$n" 2>/dev/null
+      if [[ "$c" =~ ^[0-9a-f]{40,64}$ ]] && [ "$id" = "$(stat -c '%d:%i' -- "$S" 2>/dev/null)" ]; then
+        tree[$n]=$c
+        [ -n "${_CTD[$c]+x}" ] || { _CTD[$c]=; ask+=("$c"); }
+      fi
+    fi
   done
   if [ "${#ask[@]}" -gt 0 ]; then
     # The time bounds what git reads; every tree it had read whole by then is ranked.
@@ -3534,11 +3566,15 @@ _ct_order() {
   fi
   rest=()
   for ((n = 0; n < cap; n++)); do
-    c="${tree[$n]:-}"
-    if [ -n "$c" ] && [ -n "${_CTD[$c]}" ] && [ $((${held[$n]} * 100)) -ge $((most * _CT_CLOSEST_PCT)) ]; then near+=("${_CTD[$c]} $n"); else rest+=("$n"); fi
+    if [ -n "${held[$n]:-}" ] && [ $((${held[$n]} * 100)) -ge $((most * _CT_CLOSEST_PCT)) ]; then
+      c="${tree[$n]:-}"
+      if [ -n "$c" ] && [ -n "${_CTD[$c]:-}" ]; then near+=("${_CTD[$c]} $n"); else warm+=("$n"); fi
+    else
+      rest+=("$n")
+    fi
   done
   [ "${#near[@]}" = 0 ] || while read -r b c n; do [ -n "$_CTD0" ] || _CTD0="$c files from it, $b of the project's crates to rebuild"; _ORD+=("$n"); done < <(printf '%s\n' "${near[@]}" | sort -k1,1n -k2,2n -k3,3n)
-  _ORD+=("${rest[@]}")
+  _ORD+=("${warm[@]}" "${rest[@]}")
 }
 _ct_cap() {  # _CAP: the warm slots under target root $1 ($2 names its disk): job.target_slots_max, fewer when that many at
   # the slot max do not fit the disk above its placement floor, less job.target_slots_reserve for a job that is no gate
@@ -3558,8 +3594,8 @@ _ct_cap() {  # _CAP: the warm slots under target root $1 ($2 names its disk): jo
   fi
 }
 _ct_try() {  # one pass, no wait, over the $2 slots under target root $1: lease the first free one in _ct_order (CTT becomes $1). With $3
-  # positive, only an existing hot slot holding at least that many bytes as we take it.
-  local root=$1 cap=$2 minimum=$3 n L H S held
+  # positive, only an existing slot holding at least that many bytes as we take it.
+  local root=$1 cap=$2 minimum=$3 n L H C ID S held sid
   mkdir -p "$root/.lease" 2>/dev/null && chmod 700 "$root/.lease" 2>/dev/null || return 1
   _ct_order "$root" "$cap"
   for n in "${_ORD[@]}"; do
@@ -3567,7 +3603,7 @@ _ct_try() {  # one pass, no wait, over the $2 slots under target root $1: lease 
     : >> "$L" 2>/dev/null
     if [ -f "$L" ] && [ ! -L "$L" ] && exec {WTFD}>>"$L"; then
       if "$_GH_LOCK" -xn "$WTFD" 2>/dev/null; then
-        H=; read -r H < "$L" 2>/dev/null
+        H=; C=; ID=; { read -r H; read -r C ID; } < "$L" 2>/dev/null
         # A holder keeps its slot past its payload until its .exit (its finish copies target artifacts).
         if [ -z "$H" ] || [ "$H" = "$ATT" ] || [ ! -e "$_LOG/$H.spec" ] || [ -e "$_LOG/$H.exit" ] || [ -e "$_LOG/$H.orphaned" ]; then
           if [ "$minimum" != 0 ]; then
@@ -3585,10 +3621,17 @@ _ct_try() {  # one pass, no wait, over the $2 slots under target root $1: lease 
             # The last release's reading when nothing built in it since, else measured.
             if [ -f "$L.bytes" ] && ! [ "$S" -nt "$L.bytes" ]; then read -r WTL < "$L.bytes"; WTL=${WTL%%[!0-9]*}; WTL=${WTL:--}; else WTL=$(_ct_bytes "$S"); fi
           fi
-          WTH=$H; printf '%s\n' "$ATT" > "$L"
-          CTT=$root; WTN=$n; WTS=$S
-          rm -f -- "$L.bytes" "$L.census" "$L.plan"*; WTT=${EPOCHSECONDS:-$(date +%s)}; touch -- "$WTS"  # WTT: the lease start the release sweep reads
-          [ -z "$_CTC" ] || printf '%s\n%s %s\n' "$ATT" "$_CTC" "$(stat -c '%d:%i' -- "$WTS" 2>/dev/null)" > "$L"
+          WTH=$H; CTT=$root; WTN=$n; WTS=$S; WTC=${_CTC:-}
+          sid=$(stat -c '%d:%i' -- "$WTS" 2>/dev/null)
+          # Keep the prior built commit on line 2 until _ct_finish proves this run compiled units into the slot:
+          # non-Cargo or failed-before-compiling runs must not poison _ct_order for the next job.
+          if [[ "$C" =~ ^[0-9a-f]{40,64}$ ]] && [ -n "$sid" ] && [ "$ID" = "$sid" ]; then
+            printf '%s\n%s %s\n' "$ATT" "$C" "$ID" > "$L"
+          else
+            printf '%s\n' "$ATT" > "$L"
+          fi
+          rm -f -- "$L.bytes" "$L.census" "$L.plan"*
+          WTT=$(LC_ALL=C find "$L" -maxdepth 0 -printf '%T@' 2>/dev/null); WTT=${WTT:-${EPOCHSECONDS:-$(date +%s)}}; touch -- "$WTS"  # WTT: the lease start the release sweep reads
           [ -z "$_CTD0" ] || [ "$n" != "${_ORD[0]}" ] || echo "fabd-node: warm target slot $n leased: its last checkout is the closest to this commit, $_CTD0 (job.target_slot_closest_s)"
           return 0
         fi
@@ -3601,8 +3644,10 @@ _ct_try() {  # one pass, no wait, over the $2 slots under target root $1: lease 
 _ct_lease() {  # lease a warm target slot: the first free one in _ct_order, a new one up to the cap, else wait, else build cold. A spilled
   # land gate (CTO: placement.spill_warm_wait_s, engine SpillTarget) keeps one: a slot of its repo already holding bytes on
   # the hot store, leased in place (CTI minimum bytes), else a slot beside its room on the overflow volume (<volume>/fab-spill/.target,
-  # hidden from every job as the rooms there are), leased or made up to the same cap; else it waits up to CTO s, then cold
-  local HT=$CTT OT= hcap ocap=0 wait=$CTW start now waited= _LLOST= _LA= _CTC= _CTD0= _ORD=(); local -A _CTD=()
+  # hidden from every job as the rooms there are), leased or made up to the same cap; else it waits up to CTO s, then cold.
+  # Any other spilled job (CTE 1, CTO 0) takes one of those that already holds bytes and is free now, else builds cold
+  local HT=$CTT OT= hcap ocap=0 wait=$CTW start now waited= who="this spilled land gate" said="placement.spill_warm_wait_s $CTO" _LLOST= _LA= _CTC= _CTD0= _ORD=(); local -A _CTD=()
+  [ "$CTE" != 1 ] || { who="this spilled job"; said="it waits for none"; }
   if [ "${_CT_CLOSEST_S:-0}" -gt 0 ] && [ -n "$WDIR" ] && [ "$WDIR" = "$SCRATCH/wt" ] && [ -f "$WDIR/.git/HEAD" ]; then
     read -r _CTC < "$WDIR/.git/HEAD"; [[ "$_CTC" =~ ^[0-9a-f]{40,64}$ ]] || _CTC=  # fab ships a detached commit
   fi
@@ -3611,9 +3656,9 @@ _ct_lease() {  # lease a warm target slot: the first free one in _ct_order, a ne
     wait=$CTO
     OT=$(readlink -- "$SCRATCH" 2>/dev/null) || OT=
     case "$OT" in /*/fab-spill/"$ATT") OT="${OT%/*}/.target"; mkdir -p -- "$OT" 2>/dev/null && chmod 700 -- "$OT" 2>/dev/null || OT=;; *) OT=;; esac
-    [ -n "$OT" ] || echo "fabd-node: this spilled land gate's room is no room on the overflow volume, so it has no warm target root there"
+    [ -n "$OT" ] || echo "fabd-node: $who's room is no room on the overflow volume, so it has no warm target root there"
     if [ "$CTI" = 0 ] && [ -z "$OT" ]; then
-      echo "fabd-node: no warm target root is usable for $CTK; this spilled land gate builds cold in its own target"
+      echo "fabd-node: no warm target root is usable for $CTK; $who builds cold in its own target"
       return 1
     fi
     [ -z "$OT" ] || { _ct_cap "$OT" "overflow volume"; ocap=$_CAP; }
@@ -3627,12 +3672,12 @@ _ct_lease() {  # lease a warm target slot: the first free one in _ct_order, a ne
       if _ct_try "$HT" "$hcap" 0; then [ -n "$waited" ] && { rm -f -- "$_LOG/$ATT.wait" 2>/dev/null; echo "fabd-node: warm target $WTN free after $((now - start))s"; }; return 0; fi
     elif [ "$CTI" != 0 ] && _ct_try "$HT" "$hcap" "$CTI"; then
       [ -z "$waited" ] || rm -f -- "$_LOG/$ATT.wait" 2>/dev/null
-      echo "fabd-node: this spilled land gate leases warm target slot $WTN of $CTK in place on the hot store after $((now - start))s; its room is on the overflow volume"
+      echo "fabd-node: $who leases warm target slot $WTN of $CTK in place on the hot store after $((now - start))s; its room is on the overflow volume"
       return 0
-    elif [ -n "$OT" ] && _ct_try "$OT" "$ocap" 0; then
+    elif [ -n "$OT" ] && _ct_try "$OT" "$ocap" "$CTE"; then
       [ -z "$waited" ] || rm -f -- "$_LOG/$ATT.wait" 2>/dev/null
       WTV=overflow
-      echo "fabd-node: this spilled land gate leases warm target slot $WTN of $CTK on the overflow volume after $((now - start))s, beside its room"
+      echo "fabd-node: $who leases warm target slot $WTN of $CTK on the overflow volume after $((now - start))s, beside its room"
       return 0
     fi
     # The hub's lifeline closed: a cancel (its kill-intent) ends the wait now, a lost session once
@@ -3652,7 +3697,7 @@ _ct_lease() {  # lease a warm target slot: the first free one in _ct_order, a ne
     fi
     if [ -n "$CTO" ] && { [ "$wait" -le 0 ] || { [ -n "$waited" ] && [ $((now - start)) -ge "$wait" ]; }; }; then
       [ -z "$waited" ] || rm -f -- "$_LOG/$ATT.wait" 2>/dev/null
-      echo "fabd-node: no warm target of $CTK came free in place on the hot store or on the overflow volume in $((now - start))s (placement.spill_warm_wait_s $CTO); this spilled land gate builds cold in its own target"
+      echo "fabd-node: no warm target of $CTK came free in place on the hot store or on the overflow volume in $((now - start))s ($said); $who builds cold in its own target"
       return 1
     fi
     if [ -z "$CTO" ] && [ -n "$waited" ] && [ "$CTW" -gt 0 ] && [ $((now - start)) -ge "$CTW" ]; then
@@ -3664,7 +3709,7 @@ _ct_lease() {  # lease a warm target slot: the first free one in _ct_order, a ne
       waited=1
       if [ -n "$CTO" ]; then
         printf 'spill-warm-target\n' > "$_LOG/$ATT.wait" 2>/dev/null || true
-        echo "fabd-node: no warm target of $CTK is free in place on the hot store or on the overflow volume; this spilled land gate waits up to $CTO s for one (placement.spill_warm_wait_s)"
+        echo "fabd-node: no warm target of $CTK is free in place on the hot store or on the overflow volume; $who waits up to $CTO s for one (placement.spill_warm_wait_s)"
       else
         printf 'warm-target\n' > "$_LOG/$ATT.wait" 2>/dev/null || true
         echo "fabd-node: all $hcap warm targets of $CTK are leased (job.target_slots_max); waiting for one"
@@ -3798,7 +3843,7 @@ _ct_stamp() {  # 0: this checkout's times are the slot's to trust; 1: they could
        ! find "$WTS" -xdev -mindepth 1 -maxdepth 1 -exec rm -rf --one-file-system -- {} + 2>/dev/null; then
       echo "fabd-node: warm target slot $WTN is not used: $stale, and it could not be emptied"; rm -f -- "$M".*; return 1
     fi
-    WTL=0; why=$stale; echo "fabd-node: warm target slot $WTN emptied: $stale; cargo takes such a unit as it was"
+    WTL=0; why=$stale; [ ! -f "$CTT/.lease/$CTK.$WTN" ] || printf '%s\n' "$ATT" > "$CTT/.lease/$CTK.$WTN"; echo "fabd-node: warm target slot $WTN emptied: $stale; cargo takes such a unit as it was"
   fi
   if [ "$scanned" = 0 ]; then
     rm -f -- "$M" "$M".*
@@ -3822,7 +3867,7 @@ _ct_stamp() {  # 0: this checkout's times are the slot's to trust; 1: they could
     nt=$(cut -f1 -- "$M.back" | LC_ALL=C sort -u | wc -l)
     if [ "$nt" -gt "$CT_STAMP_TIMES" ]; then
       F=$(find "$WTS" -xdev -type f -printf '%T@\n' 2>/dev/null | awk -v now="$now" 'NR == 1 || $1 + 0 < m { m = $1 + 0 } END { if (NR) printf "%d\n", m; else print now }')
-      lo=$(cut -f1 -- "$M.back" | LC_ALL=C sort -n | head -n 1)
+      lo=$(cut -f1 -- "$M.back" | LC_ALL=C awk 'NR == 1 || $1 + 0 < m { m = $1 + 0; v = $1 } END { if (NR) print v }')
       awk -F '\t' -v OFS='\t' -v F="$F" -v lo="$lo" '$1 + 0 < F + 0 { $1 = lo } 1' "$M.back" > "$M.back2" && mv -f -- "$M.back2" "$M.back"
       awk -F '\t' -v OFS='\t' -v F="$F" -v lo="$lo" '$1 != "l" && $3 + 0 < F + 0 && $3 != now { $3 = lo } 1' now="$now" "$M.new" > "$M.new2" && mv -f -- "$M.new2" "$M.new"
     fi
@@ -4182,8 +4227,9 @@ _ct_cargo_locks() {  # $1 a build folder, then what find does with each lock: ne
 }
 _ct_cargo_ran() {  # .cargo: 1 when cargo used the folder this job was given, else 0
   local D=${WTS:-$SCRATCH/target} F
+  WTCR=0
   [ -n "${CARGO_TARGET_DIR:-}" ] && [ -d "$D" ] && [ ! -L "$D" ] && F=$(_ct_cargo_locks "$D" -print -quit) || return 0
-  if [ -n "$F" ]; then echo 1; else echo 0; fi > "$_LOG/$ATT.cargo"
+  if [ -n "$F" ]; then WTCR=1; echo 1 > "$_LOG/$ATT.cargo"; else echo 0 > "$_LOG/$ATT.cargo"; fi
 }
 _ct_finish() {  # write resources, trim leased slot, and write slot record before .exit
   local RM RB SB=- SW=0 OUT=- TOT=-
@@ -4223,6 +4269,22 @@ _ct_finish() {  # write resources, trim leased slot, and write slot record befor
   # after the release sweep: the lease less what it swept (those units were there as leased), so exit - lease is still
   # this run's growth, and exit (and the room + slot total above) is what the slot settles at, the next run's credit.
   if [ "$SW" = - ]; then WTL=-; elif [ "$WTL" != - ]; then WTL=$((WTL > SW ? WTL - SW : 0)); fi
+  if [ "$OUT" = emptied ]; then
+    printf '%s\n' "$ATT" > "$CTT/.lease/$CTK.$WTN"
+  elif [ -n "${WTC:-}" ] && [ "${WTCR:-0}" = 1 ]; then
+    local _built=0 _hit=
+    if [ "${_SW_BUILT:-0}" -gt 0 ] 2>/dev/null; then
+      _built=1
+    elif { [ -z "${_SW_BUILT:-}" ] || [ "${_SW_OLD:-0}" -gt 0 ]; } 2>/dev/null && [ -f "$CTT/.lease/$CTK.$WTN" ]; then
+      if [ "${CTX:-0}" -gt 0 ] 2>/dev/null; then
+        _hit=$(timeout "$CTX" find "$WTS" -xdev -mindepth 2 -type f ! -name '.cargo*lock' ! -name 'invoked.timestamp' -newer "$CTT/.lease/$CTK.$WTN" -print -quit 2>/dev/null)
+      else
+        _hit=$(find "$WTS" -xdev -mindepth 2 -type f ! -name '.cargo*lock' ! -name 'invoked.timestamp' -newer "$CTT/.lease/$CTK.$WTN" -print -quit 2>/dev/null)
+      fi
+      [ -z "$_hit" ] || _built=1
+    fi
+    [ "$_built" != 1 ] || printf '%s\n%s %s\n' "$ATT" "$WTC" "$(stat -c '%d:%i' -- "$WTS" 2>/dev/null)" > "$CTT/.lease/$CTK.$WTN"
+  fi
   [ -n "$WTV" ] || printf '%s %s %s %s\n' "$WTN" "$WTL" "$SB" "$OUT" > "$_LOG/$ATT.slot"
   case "$OUT" in emptied) printf '0\n' > "$CTT/.lease/$CTK.$WTN.bytes";; kept) [ "$SB" = - ] || printf '%s\n' "$SB" > "$CTT/.lease/$CTK.$WTN.bytes";; esac
 }
@@ -4433,8 +4495,9 @@ if [ "$UNM" = docker ]; then
   [ -n "$BOX" ] || [ "$WAIT" != - ] || WAIT=docker
 fi
 # A process of it that waits for a file lock none of them holds waits for work elsewhere. One they hold themselves is a hang.
+# Three reads, each judged alone: one read can miss a row that stands (fleetd_infra::fs::lock_table_reads).
 [ "$WAIT" != - ] || ! awk -v pids="$(echo $PIDS)" 'BEGIN {n = split(pids, p, " "); for (i = 1; i <= n; i++) own[p[i]] = 1}
-  $2 != "->" {held[$1] = $5; next} ($6 in own) && !(held[$1] in own) {found = 1; exit} END {exit !found}' /proc/locks 2>/dev/null || WAIT=file-lock
+  FNR == 1 {split("", held)} $2 != "->" {held[$1] = $5; next} ($6 in own) && !(held[$1] in own) {found = 1; exit} END {exit !found}' /proc/locks /proc/locks /proc/locks 2>/dev/null || WAIT=file-lock
 [ "$WAIT" != - ] || [ -z "$SVC" ] || WAIT=service
 # Its hot-disk reading (WRITTEN_SH): room KiB, target KiB, seconds since the sample, target kind, the slot's bytes as
 # leased, the target path. The engine's one claim function (disk_claim_of) credits it only under its own conditions.
@@ -4640,7 +4703,7 @@ function trim(   u, i, j, nd, no, dd, ow, x, w, bi, bw, bt, t, got, n, nr) {
   printf "# %d of %d units, least recently used first, %d of them this run used\n", n, NU, nr
   for (i = 1; i <= n; i++) { print OUT[i] "/fingerprint"; print OUT[i] }
 }
-BEGIN { LS = "\001"; DEPRE = "\\[[0-9]+,\"[^\"]*\",(true|false),[0-9]+\\]"; NK = split("rustc profile target features declared_features path rustflags config compile_kind", KEYS, " ") }
+BEGIN { T0 += 0; LS = "\001"; DEPRE = "\\[[0-9]+,\"[^\"]*\",(true|false),[0-9]+\\]"; NK = split("rustc profile target features declared_features path rustflags config compile_kind", KEYS, " ") }
 {
   t = $1; m = $2 + 0; a = $3 + 0; p = substr($0, length($1) + length($2) + length($3) + 4); n = split(p, s, "/")
   if (t == "F") { if (n >= 2 && s[n] == ".fingerprint") { pp = s[1]; for (j = 2; j < n; j++) pp = pp "/" s[j]; OLD[pp] = 1 }; next }
@@ -4690,8 +4753,10 @@ END {
     if (!(fid in FN)) { FN[fid] = MT[u]; CFG[cid] = CFG[cid] LS fid } else if (MT[u] > FN[fid]) FN[fid] = MT[u]
   }
   for (u in RUN) { KEEP[u] = 1; NRUN++ }
+  for (u in C) if (MT[u] >= T0) NBUILT++
   for (b in BAD) { NB++; why = BAD[b] }
   for (o in OLD) NO++
+  if (B != "") { printf "%d %d\n", NBUILT + 0, NO + 0 > B; close(B) }
   if (!NRUN && NEED <= 0) { printf "# skip: this run left no unit in the slot (%d units)\n", NU; exit 0 }
   for (c in CFG) top(CFG[c], G, FN, LIVE)
   for (fid in LIVE) top(MEM[fid], K, MT, KEEP)
@@ -4714,7 +4779,8 @@ END {
   for (u in GO) { print u "/fingerprint"; print u }
 }'
 _sw_plan() {
-  local fa=(. -xdev -mindepth 2 -maxdepth 7 '(' -name .fingerprint -prune -printf 'F 0 0 %P\n' ')' -o '(' -path './*/build/*' -printf '%y %T@ %A@ %P\n' ')') rc head= need=${7:-0} c=${8:-$6.census} live=
+  local fa=(. -xdev -mindepth 2 -maxdepth 7 '(' -name .fingerprint -prune -printf 'F 0 0 %P\n' ')' -o '(' -path './*/build/*' -printf '%y %T@ %A@ %P\n' ')') rc head= need=${7:-0} c=${8:-$6.census} live= bf=
+  [ "$need" != 0 ] || { _SW_BUILT=; _SW_OLD=; bf="$6.built"; }
   if [ ! -d "$1" ] || [ -L "$1" ]; then printf '# skip: the slot is not a directory\n' > "$6"; return 1; fi
   # A census a trim may follow ($8, kept for it) also reads what each unit holds, however deep (S: 512-byte blocks).
   [ -z "$8" ] || fa=(. -xdev -mindepth 2 '(' -name .fingerprint -prune -printf 'F 0 0 %P\n' ')' -o '(' -path './*/build/*' -printf '%y %T@ %A@ %P\nS %b 0 %P\n' ')')
@@ -4726,10 +4792,11 @@ _sw_plan() {
     live="$6.live"; ( cd -- "$1" && find . -xdev -mindepth 4 -maxdepth 5 -path './*/build/*' -type d -printf 'X 0 0 %P\n' ) > "$live" 2>/dev/null
   fi
   if [ "$rc" = 0 ]; then
-    if [ "$5" -gt 0 ] 2>/dev/null; then timeout "$5" awk -v S="$1" -v T0="$2" -v K="$3" -v G="$4" -v NEED="$need" -v SPARE="${9:-}" "$_SW_AWK" ${live:+"$live"} "$c" > "$6"
-    else awk -v S="$1" -v T0="$2" -v K="$3" -v G="$4" -v NEED="$need" -v SPARE="${9:-}" "$_SW_AWK" ${live:+"$live"} "$c" > "$6"; fi
+    if [ "$5" -gt 0 ] 2>/dev/null; then timeout "$5" awk -v S="$1" -v T0="$2" -v K="$3" -v G="$4" -v NEED="$need" -v SPARE="${9:-}" -v B="$bf" "$_SW_AWK" ${live:+"$live"} "$c" > "$6"
+    else awk -v S="$1" -v T0="$2" -v K="$3" -v G="$4" -v NEED="$need" -v SPARE="${9:-}" -v B="$bf" "$_SW_AWK" ${live:+"$live"} "$c" > "$6"; fi
     rc=$?; [ "$rc" = 0 ] || printf '# skip: the plan did not finish (awk exit %s)\n' "$rc" > "$6"
   else printf '# skip: the census did not finish (find exit %s)\n' "$rc" > "$6"; rm -f -- "$c"; fi
+  [ -n "$bf" ] && { [ -r "$bf" ] && read -r _SW_BUILT _SW_OLD < "$bf" 2>/dev/null; rm -f -- "$bf"; }
   rm -f -- "$6.census" "$6.live"
   read -r head < "$6" 2>/dev/null
   case "$head" in '# skip'*|'') return 1;; esac
@@ -4974,13 +5041,21 @@ pub(crate) fn slots_max_in(words: &BTreeMap<String, u32>, host: &str) -> u64 {
     words.get(host).or_else(|| words.get(crate::LAND_RESERVE_WILDCARD_HOST)).map_or(DEFAULT_TARGET_SLOTS_MAX, |n| u64::from(*n))
 }
 
+/// job.target_slot_closest_min_pct, at most 100.
+pub(crate) fn slot_closest_min_pct(config: &FabConfig) -> u64 {
+    extra_u64(config, "job.target_slot_closest_min_pct", DEFAULT_TARGET_SLOT_CLOSEST_MIN_PCT).min(100)
+}
+
+/// Whether a lease tries the free slots by how close their last checkout is (_ct_order), not lowest first.
+pub(crate) fn slots_go_closest_first(config: &FabConfig) -> bool { SlotSettings::from_fab_config(config).closest_s > 0 }
+
 impl SlotSettings {
     fn slots_max(&self, host: &str) -> u64 { slots_max_in(&self.slots_max, host) }
 
     fn from_fab_config(config: &FabConfig) -> Self {
         Self {
             closest_s: extra_u64(config, "job.target_slot_closest_s", DEFAULT_TARGET_SLOT_CLOSEST_S),
-            closest_min_pct: extra_u64(config, "job.target_slot_closest_min_pct", DEFAULT_TARGET_SLOT_CLOSEST_MIN_PCT).min(100),
+            closest_min_pct: slot_closest_min_pct(config),
             settle_s: extra_u64(config, "job.target_slot_settle_s", DEFAULT_TARGET_SLOT_SETTLE_S).min(60),
             slots_max: slots_max_words(config),
             reserve: config.target_slots_reserve,
@@ -4995,9 +5070,9 @@ impl SlotSettings {
     }
 
     /// The run script's CT word: `<mode> <repo key> <slots max> <reserve> <slot max GiB> <setting> <wait s> <poll ms>
-    /// <measure s> <floor MB> <keep per crate> <generations> <stamp 1|0> <spill wait s|-> <min held bytes|0>` (REMOTE_RUN_SH). A
-    /// key or setting is one plain word (CargoTarget::for_job); `spill` a spilled land gate's arm (spill_target_word).
-    fn run_word(&self, host: &str, target: &CargoTarget, spill: Option<(u64, u64)>) -> String {
+    /// <measure s> <floor MB> <keep per crate> <generations> <stamp 1|0> <spill wait s|-> <min held bytes|0> <only a slot that is there 1|0>` (REMOTE_RUN_SH).
+    /// A key or setting is one plain word (CargoTarget::for_job); `spill` a spilled job's arm (spill_target_word).
+    fn run_word(&self, host: &str, target: &CargoTarget, spill: Option<(u64, u64, bool)>) -> String {
         let (mode, key, gb, setting) = match target {
             CargoTarget::Warm { repo_key, slot_max_gb, slot_max_setting } => ("warm", repo_key.as_str(), *slot_max_gb, slot_max_setting.as_str()),
             CargoTarget::Room => ("room", "-", 0, "-"),
@@ -5006,8 +5081,8 @@ impl SlotSettings {
         };
         let plain = |w: &str| !w.is_empty() && w.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
         let (mode, key, setting) = if plain(key) && plain(setting) { (mode, key, setting) } else { ("room", "-", "-") };
-        let (spill_wait, min_held) = match spill.filter(|_| mode == "warm") { Some((minimum, w)) => (w.to_string(), minimum), None => ("-".to_owned(), 0) };
-        format!("{mode} {key} {} {} {gb} {setting} {} {} {} {} {} {} {} {spill_wait} {min_held}", self.slots_max(host), self.reserve, self.wait_max_s, self.poll_ms,
+        let (spill_wait, min_held, only) = match spill.filter(|_| mode == "warm") { Some((minimum, w, only)) => (w.to_string(), minimum, u8::from(only)), None => ("-".to_owned(), 0, 0) };
+        format!("{mode} {key} {} {} {gb} {setting} {} {} {} {} {} {} {} {spill_wait} {min_held} {only}", self.slots_max(host), self.reserve, self.wait_max_s, self.poll_ms,
             self.measure_s, self.floor_mb, self.keep_per_crate, self.keep_generations, u8::from(self.stamp_mtimes))
     }
 }
@@ -5114,6 +5189,7 @@ impl SharedMasters {
             .then_some((m.dev(), m.ino()))
     }
 
+    // writes: fleet's own
     fn drain(&self, start: Instant) {
         use std::os::unix::fs::FileTypeExt;
         // The handoff fence is up. Let calls already in flight finish opening their
@@ -5149,6 +5225,11 @@ impl SharedMasters {
             let mut cmd = Command::new("ssh");
             cmd.args(["-F", "/dev/null", "-S"]).arg(&path).args(["-O", "stop", "--", "localhost"]);
             if !capped(&mut cmd, None, timeout, 1024).is_ok_and(|r| r.ok()) {
+                // Nobody listens there: a master that was killed left its socket behind.
+                if fleetd_infra::accept::connect(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused) && socket(&path) == Some(id) {
+                    let _ = fs::remove_file(&path);
+                    continue;
+                }
                 eprintln!("fabd: ssh master stop not confirmed at {}", path.display());
             }
         }
@@ -8581,6 +8662,12 @@ mod er_disk_io_writes_tests {
     use std::os::unix::fs::PermissionsExt;
     use super::*;
 
+    /// One shell function of REMOTE_RUN_SH, whole: the tests run the node's own text, not a copy of it.
+    fn nr_fn(name: &str) -> &str {
+        let rest = &REMOTE_RUN_SH[REMOTE_RUN_SH.find(&format!("{name}() {{")).unwrap()..];
+        &rest[..rest.find("\n}\n").unwrap() + 3]
+    }
+
     #[test]
     fn sandbox_sh_routes_ephemeral_caches_to_ram_tmpfs_when_unoverridden() {
         let root = std::env::temp_dir().join(format!("fleetd-fab-nr-cache-tmpfs-{}", std::process::id()));
@@ -8856,17 +8943,12 @@ mod er_disk_io_writes_tests {
         let (hot, logs, vol) = (root.join("hot/target"), root.join("logs"), root.join("vol"));
         for d in [&hot, &logs, &vol.join("fab-spill/att_g"), &root.join("hot/jobs")] { fs::create_dir_all(d).unwrap(); }
         std::os::unix::fs::symlink(vol.join("fab-spill/att_g"), root.join("hot/jobs/att_g")).unwrap();
-        let extract = |name: &str| {
-            let start = REMOTE_RUN_SH.find(&format!("{name}() {{")).unwrap();
-            let rest = &REMOTE_RUN_SH[start..];
-            &rest[..rest.find("\n}\n").unwrap() + 3]
-        };
-        let funcs = ["_ct_bytes", "_ct_near", "_ct_order", "_ct_cap", "_ct_try", "_ct_lease"].map(extract).concat();
+        let funcs = ["_ct_bytes", "_ct_near", "_ct_order", "_ct_cap", "_ct_try", "_ct_lease"].map(nr_fn).concat();
         // One lease: prints the slot, its volume and the root it was leased under, or cold, then what _ct_lease said.
         let lease = |spill_wait: &str, min_held: &str, slots: u32| {
             let script = format!(
                 "{funcs}_fab_tl_drop() {{ :; }}\n_GH_LOCK={GATE_LOCK_CMD}; _NR={r}; _LOG={r}/logs; ATT=att_g; GATE=; AGRACE=9999\n\
-                 CTK=repo; CTN={slots}; CTR=0; CTG=0; CTS=job.target_slot_max_gb; CTW=30; CTP=100; CTX=5; CTF=0; CTO={spill_wait}; CTI={min_held}; _CT_CLOSEST_S=5; _CT_CLOSEST_PCT=50\n\
+                 CTK=repo; CTN={slots}; CTR=0; CTG=0; CTS=job.target_slot_max_gb; CTW=30; CTP=100; CTX=5; CTF=0; CTO={spill_wait}; CTI={min_held}; CTE=0; _CT_CLOSEST_S=5; _CT_CLOSEST_PCT=50\n\
                  WTFD=; WTN=; WTS=; WTL=-; WTT=; WTH=; WTV=; CTT={r}/hot/target; SCRATCH={r}/hot/jobs/$ATT; WDIR=$SCRATCH/wt\n\
                  exec 3</dev/null\nif _ct_lease; then echo \"LEASED $WTS|$WTV|$CTT\"; else echo COLD; fi\n",
                 r = shell_quote(root.to_str().unwrap()));
@@ -8968,7 +9050,7 @@ mod er_disk_io_writes_tests {
             let out = lease(wait, min_held, 2);
             assert!(out.contains(&format!("LEASED {}/repo.1|", slots.display())), "wait {wait:?} minimum {min_held}: {out}");
             assert!(out.contains("closest to this commit, 1 files from it"), "{out}");
-            assert_eq!(fs::read_to_string(slots.join(".lease/repo.1")).unwrap(), format!("att_g\n{tip} {}\n", id("repo.1")));
+            assert_eq!(fs::read_to_string(slots.join(".lease/repo.1")).unwrap(), format!("att_g\n{near} {}\n", id("repo.1")));
             free();
         }
         // Many changed files in a crate nothing is built on are nearer than one in a crate the others are built on.
@@ -9014,16 +9096,11 @@ mod er_disk_io_writes_tests {
         let (hot, logs, vol) = (root.join("hot/target"), root.join("logs"), root.join("vol"));
         for d in [&hot, &logs, &vol.join("fab-spill/att_g"), &root.join("hot/jobs")] { fs::create_dir_all(d).unwrap(); }
         std::os::unix::fs::symlink(vol.join("fab-spill/att_g"), root.join("hot/jobs/att_g")).unwrap();
-        let extract = |name: &str| {
-            let start = REMOTE_RUN_SH.find(&format!("{name}() {{")).unwrap();
-            let rest = &REMOTE_RUN_SH[start..];
-            &rest[..rest.find("\n}\n").unwrap() + 3]
-        };
-        let funcs = ["_ct_bytes", "_ct_near", "_ct_order", "_ct_cap", "_ct_try", "_ct_lease"].map(extract).concat();
+        let funcs = ["_ct_bytes", "_ct_near", "_ct_order", "_ct_cap", "_ct_try", "_ct_lease"].map(nr_fn).concat();
         let run = |spill_wait: &str, min_held: &str, scratch_expr: &str, extra: &str| {
             let script = format!(
                 "{funcs}_fab_tl_drop() {{ :; }}\n_GH_LOCK={GATE_LOCK_CMD}; _NR={r}; _LOG={r}/logs; ATT=att_g; GATE=; AGRACE=9999\n\
-                 CTK=repo; CTN=1; CTR=0; CTG=0; CTS=job.target_slot_max_gb; CTW=30; CTP=100; CTX=5; CTF=0; CTO={spill_wait}; CTI={min_held}\n\
+                 CTK=repo; CTN=1; CTR=0; CTG=0; CTS=job.target_slot_max_gb; CTW=30; CTP=100; CTX=5; CTF=0; CTO={spill_wait}; CTI={min_held}; CTE=0\n\
                  WTFD=; WTN=; WTS=; WTL=-; WTT=; WTH=; WTV=; CTT={r}/hot/target; SCRATCH={scratch_expr}\n\
                  exec 3</dev/null\n{extra}\nif _ct_lease; then echo \"LEASED $WTS|$WTV|$CTT\"; else echo COLD; fi\n\
                  if [ -e \"$_LOG/$ATT.wait\" ]; then echo WAIT_STALE; else echo WAIT_CLEAN; fi\n",
@@ -9050,10 +9127,153 @@ mod er_disk_io_writes_tests {
         assert!(!out.contains("waits up to 3 s"), "impossible overflow-only wait must fall back immediately: {out}");
 
         // (c) While actually waiting (CTO=1), $_LOG/$ATT.wait must record the warm-target wait and be cleaned up on exit.
-        let watch = "( for _ in 1 2 3 4 5 6 7 8 9 10; do [ -r \"$_LOG/$ATT.wait\" ] && { echo \"SAW_WAIT=$(cat \"$_LOG/$ATT.wait\")\"; break; }; sleep 0.05; done ) &";
+        let watch = "( for _ in $(seq 200); do [ -r \"$_LOG/$ATT.wait\" ] && { echo \"SAW_WAIT=$(cat \"$_LOG/$ATT.wait\")\"; break; }; sleep 0.05; done ) &";
         let out = run("1", "1", &format!("{}/hot/jobs/$ATT", shell_quote(root.to_str().unwrap())), watch);
         assert!(out.contains("SAW_WAIT=spill-warm-target"), "seat/observer wait marker must be written during wait: {out}");
         assert!(out.contains("WAIT_CLEAN"), "wait marker must be removed when _ct_lease returns: {out}");
+
+        // A spilled ordinary job (CTE=1, engine SpillTarget::Idle) takes such a slot on either volume; it makes none,
+        // waits for none, and leaves the last one to a gate (CTR=1, job.target_slots_reserve).
+        let ovf = vol.join("fab-spill/.target");
+        let slot = |dir: PathBuf| { fs::create_dir_all(&dir).unwrap(); fs::write(dir.join("unit.rlib"), vec![7u8; 2 << 20]).unwrap(); dir };
+        let idle = |set: &str| run("0", "1048576", &format!("{}/hot/jobs/$ATT", shell_quote(root.to_str().unwrap())), &format!("CTN=3; CTR=1; CTE=1; {set}"));
+        let out = idle("");
+        assert!(out.contains("COLD") && !out.contains("land gate") && !hot.join("repo.1").exists() && !ovf.join("repo.1").exists(), "{out}");
+        for want in [slot(hot.join("repo.1")), slot(ovf.join("repo.1"))] {
+            let out = idle("");
+            assert!(out.contains(&format!("LEASED {}|", want.display())) && !out.contains("land gate"), "{out}");
+            fs::write(want.parent().unwrap().join(".lease/repo.1"), "att_other\n").unwrap();
+        }
+        let last = slot(hot.join("repo.2"));
+        assert!(idle("").contains("COLD"));
+        assert!(idle("CTE=0; GATE=1").contains(&format!("LEASED {}|", last.display())));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// danger: stuck: every job on a node fails at once when _ct_order falls back to unmade slot 0 on empty _CTC, missing commit, or diff-tree timeout despite surely_warm charging a warm slot.
+    #[test]
+    fn ct_order_keeps_warm_slots_ahead_of_unmade_slot_zero_without_diff_ranking() {
+        let root = std::env::temp_dir().join(format!("fleetd-fab-nr-ct-order-warm-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let hot = root.join("hot/target");
+        fs::create_dir_all(hot.join(".lease")).unwrap();
+        for (n, dir, bytes) in [(1, "repo.1", 2000), (2, "repo.2", 300), (3, "repo.3", 1000)] {
+            fs::create_dir_all(hot.join(dir)).unwrap();
+            fs::write(hot.join(format!(".lease/repo.{n}.bytes")), format!("{bytes}\n")).unwrap();
+        }
+        let funcs = ["_ct_near", "_ct_order"].map(nr_fn).concat();
+        let order = |setup: &str| {
+            let script = format!(
+                "{funcs}CTK=repo; _CT_CLOSEST_S=2; _CT_CLOSEST_PCT=50; _CTC=; WDIR={r}/no-git; declare -A _CTD=()\n\
+                 {setup}\n_ct_order {h} 4\necho \"ORD=${{_ORD[*]}}|CTD0=$_CTD0\"\n",
+                r = shell_quote(root.to_str().unwrap()), h = shell_quote(hot.to_str().unwrap()));
+            let out = Command::new("bash").args(["-c", &script]).output().unwrap();
+            assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        // (a) Empty _CTC (custom workdir / no git checkout): warm slots 1 and 3 stay ahead of unmade 0 and cold 2.
+        assert_eq!(order(""), "ORD=1 3 0 2|CTD0=");
+        // (b) _CTC set, but .lease files have no line-2 commit/inode: warm slots 1 and 3 still stay ahead of 0 and 2.
+        for n in [1, 2, 3] { fs::write(hot.join(format!(".lease/repo.{n}")), "att_done\n").unwrap(); }
+        assert_eq!(order("_CTC=0123456789abcdef0123456789abcdef01234567"), "ORD=1 3 0 2|CTD0=");
+        // (c) _CTC set and .lease has commit+inode, but git diff-tree fails/times out (missing git dir): warm slots 1 and 3 still stay ahead of 0 and 2.
+        for (n, dir) in [(1, "repo.1"), (3, "repo.3")] {
+            let m = fs::metadata(hot.join(dir)).unwrap();
+            fs::write(hot.join(format!(".lease/repo.{n}")), format!("att_done\nfedcba9876543210fedcba9876543210fedcba98 {}:{}\n", m.dev(), m.ino())).unwrap();
+        }
+        assert_eq!(order("_CTC=0123456789abcdef0123456789abcdef01234567"), "ORD=1 3 0 2|CTD0=");
+        // (d) _CT_CLOSEST_S=0 (closest-first disabled): lowest-first 0 1 2 3 stands.
+        assert_eq!(order("_CT_CLOSEST_S=0"), "ORD=0 1 2 3|CTD0=");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ct_lease_keeps_prior_commit_when_run_builds_no_units_and_advances_when_it_does() {
+        use std::os::unix::fs::MetadataExt;
+        let root = std::env::temp_dir().join(format!("fleetd-fab-nr-lease-poison-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (hot, logs, wt) = (root.join("hot/target"), root.join("logs"), root.join("hot/jobs/att_run/wt"));
+        for d in [&hot.join(".lease"), &logs, &wt] { fs::create_dir_all(d).unwrap(); }
+        let git = |args: &[&str]| {
+            let out = Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"]).args(args).current_dir(&wt).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        git(&["init", "-q"]);
+        for (dir, m) in [("low", "[package]\nname = \"low\"\n"), ("mid", "[package]\nname = \"mid\"\n[dependencies]\nlow = { path = \"../low\" }\n")] {
+            fs::create_dir_all(wt.join(dir).join("src")).unwrap();
+            fs::write(wt.join(dir).join("Cargo.toml"), m).unwrap();
+            fs::write(wt.join(dir).join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+        }
+        fs::write(wt.join("script.py"), "print(0)\n").unwrap();
+        git(&["add", "."]); git(&["commit", "-q", "-m", "base"]);
+        let commit = |f: &str, body: &str| { fs::write(wt.join(f), body).unwrap(); git(&["add", "."]); git(&["commit", "-q", "-m", f]); git(&["rev-parse", "HEAD"]) };
+        let (c_far, c_near, c_tip) = (commit("low/src/lib.rs", "pub fn f() -> u32 { 1 }\n"), commit("low/src/lib.rs", "pub fn f() -> u32 { 2 }\n"), commit("script.py", "print(1)\n"));
+        git(&["checkout", "-q", "--detach", &c_tip]);
+        let id = |slot: &str| { let m = fs::metadata(hot.join(slot)).unwrap(); format!("{}:{}", m.dev(), m.ino()) };
+        for (n, slot, last, h) in [(0, "repo", &c_far, "1111111111111111"), (1, "repo.1", &c_near, "2222222222222222")] {
+            let fp = hot.join(slot).join(format!("debug/build/low/{h}/fingerprint"));
+            fs::create_dir_all(&fp).unwrap();
+            fs::write(fp.join("lib-low.json"), r#"{"rustc":1,"profile":1,"target":1,"deps":[]}"#).unwrap();
+            fs::write(fp.join("lib-low"), format!("{h}\n")).unwrap();
+            assert!(Command::new("touch").args(["-d", "@1700000000", fp.join("lib-low.json").to_str().unwrap(), fp.join("lib-low").to_str().unwrap(), fp.to_str().unwrap()]).status().unwrap().success());
+            fs::write(hot.join(format!(".lease/repo.{n}")), format!("att_seed{n}\n{last} {}\n", id(slot))).unwrap();
+            fs::write(hot.join(format!(".lease/repo.{n}.bytes")), "4096\n").unwrap();
+        }
+        let (id0, id1) = (id("repo"), id("repo.1"));
+        let funcs = format!("{SLOT_SWEEP_SH}{}", ["_ct_bytes", "_ct_near", "_ct_order", "_ct_cap", "_ct_try", "_ct_lease", "_ct_cargo_locks", "_ct_cargo_ran", "_ct_sweep", "_ct_trim", "_fab_resources", "_ct_finish"].map(nr_fn).concat());
+        let run_job = |att: &str, ctu: u32, extra: &str, payload: &str| {
+            let script = format!(
+                "{funcs}_ct_settle() {{ :; }}; _fab_tl_drop() {{ :; }}\n_GH_LOCK={GATE_LOCK_CMD}; _NR={r}; _LOG={r}/logs; ATT={att}; GATE=; AGRACE=9999; _MJ_MIN=3; _BOXED=\n\
+                 CTK=repo; CTN=2; CTR=0; CTG=0; CTS=job.target_slot_max_gb; CTW=5; CTP=100; CTX=5; CTF=0; CTU={ctu}; CTV=2; CTO=; CTI=0; CTE=0; _CT_CLOSEST_S=5; _CT_CLOSEST_PCT=50\n\
+                 WTFD=; WTN=; WTS=; WTL=-; WTT=; WTH=; WTM=; WTV=; WTC=; WTCR=0; _SW_BUILT=; _SW_OLD=; CUST=leased-slot; CG=; CTT={r}/hot/target; SCRATCH={r}/hot/jobs/att_run; WDIR=$SCRATCH/wt\n\
+                 exec 3</dev/null\n_ct_lease || exit 11\nCARGO_TARGET_DIR=\"$WTS\"\n_ct_cargo_locks \"$WTS\" -exec rm -f -- {{}} +\n{payload}\n{extra}\n_ct_finish\n[ -n \"$WTFD\" ] && exec {{WTFD}}>&-\n",
+                r = shell_quote(root.to_str().unwrap()));
+            let out = Command::new("bash").args(["-c", &script]).output().unwrap();
+            assert!(out.status.success(), "{att} stdout={} stderr={}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        // Any size ranks: a run writes what its slot holds as the file system counts it, and one that charges for folders (a
+        // job's tmp on disk, not in memory) reads slot 0 past twice the 4096 the other was given.
+        let order_now = || {
+            let s = format!("{funcs}CTK=repo; _CT_CLOSEST_S=5; _CT_CLOSEST_PCT=1; _CTC={c_tip}; WDIR={w}; declare -A _CTD=()\n_ct_order {h} 2\necho \"ORD=${{_ORD[*]}}\"\n",
+                w = shell_quote(wt.to_str().unwrap()), h = shell_quote(hot.to_str().unwrap()));
+            String::from_utf8_lossy(&Command::new("bash").args(["-c", &s]).output().unwrap().stdout).trim().to_owned()
+        };
+        let hold1 = |busy: bool| {
+            if busy { fs::write(logs.join("att_busy.spec"), "").unwrap(); fs::write(hot.join(".lease/repo.1"), format!("att_busy\n{c_near} {id1}\n")).unwrap(); }
+            else { let _ = fs::remove_file(logs.join("att_busy.spec")); fs::write(hot.join(".lease/repo.1"), format!("att_seed1\n{c_near} {id1}\n")).unwrap(); }
+        };
+
+        // (a) Non-Cargo job leaves no unit: slot 0 stays at c_far and _ct_order still prefers slot 1 (c_near).
+        hold1(true);
+        assert!(run_job("att_py", 2, "", "true").contains("this run left no unit in the slot"));
+        assert_eq!(fs::read_to_string(hot.join(".lease/repo.0")).unwrap(), format!("att_py\n{c_far} {id0}\n"));
+        hold1(false);
+        assert_eq!(order_now(), "ORD=1 0");
+
+        // (b) Cargo locks target but fails before completing any unit (only invoked.timestamp): slot 0 stays at c_far.
+        hold1(true);
+        run_job("att_fail", 2, "", r#"mkdir -p "$WTS/debug/build/low/aaaaaaaaaaaaaaaa/fingerprint" && : > "$WTS/debug/.cargo-lock" && : > "$WTS/debug/build/low/aaaaaaaaaaaaaaaa/fingerprint/invoked.timestamp""#);
+        assert_eq!(fs::read_to_string(hot.join(".lease/repo.0")).unwrap(), format!("att_fail\n{c_far} {id0}\n"));
+
+        // (c) Cargo compiles a completed unit: slot 0 advances to c_tip and beats slot 1 in _ct_order.
+        run_job("att_build", 2, "", r#"mkdir -p "$WTS/debug/build/low/bbbbbbbbbbbbbbbb/fingerprint" && : > "$WTS/debug/.cargo-lock" && printf '{"rustc":1,"profile":1,"target":1,"deps":[]}' > "$WTS/debug/build/low/bbbbbbbbbbbbbbbb/fingerprint/lib-low.json" && printf 'bbbbbbbbbbbbbbbb\n' > "$WTS/debug/build/low/bbbbbbbbbbbbbbbb/fingerprint/lib-low""#);
+        assert_eq!(fs::read_to_string(hot.join(".lease/repo.0")).unwrap(), format!("att_build\n{c_tip} {id0}\n"));
+        hold1(false);
+        assert_eq!(order_now(), "ORD=0 1");
+
+        // (d) Sweep disabled (CTU=0): lock-only run keeps c_tip; writing build output advances to c_far.
+        git(&["checkout", "-q", "--detach", &c_far]);
+        hold1(true);
+        run_job("att_nosweep_nobuild", 0, "", r#"mkdir -p "$WTS/debug" && : > "$WTS/debug/.cargo-lock""#);
+        assert_eq!(fs::read_to_string(hot.join(".lease/repo.0")).unwrap(), format!("att_nosweep_nobuild\n{c_tip} {id0}\n"));
+        run_job("att_nosweep_build", 0, "", r#"mkdir -p "$WTS/debug/deps" && : > "$WTS/debug/.cargo-lock" && sleep 0.02 && echo rlib > "$WTS/debug/deps/liblow.rlib""#);
+        assert_eq!(fs::read_to_string(hot.join(".lease/repo.0")).unwrap(), format!("att_nosweep_build\n{c_far} {id0}\n"));
+
+        // (e) Emptying a slot at exit clears line 2.
+        run_job("att_empty", 0, "CTG=1; _ct_bytes() { echo 2147483648; }; _ct_trim() { return 1; }", "true");
+        assert_eq!(fs::read_to_string(hot.join(".lease/repo.0")).unwrap(), "att_empty\n");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -9065,8 +9285,7 @@ mod er_disk_io_writes_tests {
         let (jobs, vol) = (root.join("hot/jobs"), root.join("vol/fab-spill"));
         for d in [&jobs, &vol.join("att_s"), &root.join("logs")] { fs::create_dir_all(d).unwrap(); }
         fs::write(vol.join("att_s/written"), vec![7u8; 3 << 20]).unwrap();
-        let extract = |name: &str| { let rest = &REMOTE_RUN_SH[REMOTE_RUN_SH.find(&format!("{name}() {{")).unwrap()..]; &rest[..rest.find("\n}\n").unwrap() + 3] };
-        let funcs = ["_ct_bytes", "_fab_resources", "_ct_finish"].map(extract).concat();
+        let funcs = ["_ct_bytes", "_fab_resources", "_ct_finish"].map(nr_fn).concat();
         for (att, read) in [("att_s", true), ("att_other", false)] {
             std::os::unix::fs::symlink(vol.join("att_s"), jobs.join(att)).unwrap();
             let script = format!("{funcs}_ct_settle() {{ :; }}\nATT={att}; _LOG={r}/logs; SCRATCH={r}/hot/jobs/{att}; CUST=cold-room; CTX=5; _MJ_MIN=3; WTM=; WTS=; WTN=; _BOXED=\n_ct_finish\n",
@@ -9095,13 +9314,7 @@ mod er_disk_io_writes_tests {
         fs::write(&spy_touch, format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\nexec {real_touch} \"$@\"\n", log_path.display())).unwrap();
         fs::set_permissions(&spy_touch, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let extract = |name: &str| {
-            let start = REMOTE_RUN_SH.find(&format!("{name}() {{")).unwrap();
-            let rest = &REMOTE_RUN_SH[start..];
-            let end = rest.find("\n}\n").unwrap() + 3;
-            &rest[..end]
-        };
-        let funcs = format!("{}\n{}\n{}\n", extract("_ct_scan"), extract("_ct_stamp"), extract("_ct_settle"));
+        let funcs = format!("{}\n{}\n{}\n", nr_fn("_ct_scan"), nr_fn("_ct_stamp"), nr_fn("_ct_settle"));
         let path_env = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
 
         let run_stamp = |att: &str, prev_holder: &str| {
@@ -9130,17 +9343,43 @@ mod er_disk_io_writes_tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// The oldest kept time of a large checkout, read by the shell _ct_stamp itself uses: a stage that reads one line and
+    /// leaves must not close the pipe under the stage still writing it, which leaves `sort: write failed: 'standard output':
+    /// Broken pipe` in the job log (job_3e7065ee51cb8ca1c9d41cf0). pipefail is the tooth: it turns a stage killed by that
+    /// early close into a non-zero code here, on any coreutils.
+    #[test]
+    fn the_oldest_kept_time_is_found_without_closing_a_pipe() {
+        let root = std::env::temp_dir().join(format!("fleetd-fab-nr-oldest-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let (back, stem) = (root.join("stamps.back"), root.join("stamps")); // the shell reads "$M.back": M is the stem
+        let mut oldest = u64::MAX;
+        let mut rows = String::new();
+        for i in 0..200_000u64 {
+            let t = 1_700_000_000 + (i * 7919) % 400_000_000; // whole seconds, as a kept time reads
+            oldest = oldest.min(t);
+            rows.push_str(&format!("{t}\tsome/deep/path/file_number_{i}.txt\n"));
+        }
+        fs::write(&back, rows).unwrap();
+        let line = REMOTE_RUN_SH.lines().find(|l| l.trim_start().starts_with("lo=$(")).unwrap();
+        // M is the record's stem: the shell reads "$M.back", so M names the file without its suffix.
+        let script = format!("set -o pipefail\nM={}\n{line}\nrc=$?\nprintf '%s|%s' \"$lo\" \"$rc\"\n", shell_quote(stem.to_str().unwrap()));
+        let out = Command::new("bash").args(["-c", &script]).output().unwrap();
+        let all = String::from_utf8_lossy(&out.stdout).into_owned();
+        let (got, rc) = all.rsplit_once('|').unwrap_or(("", ""));
+        assert_eq!(rc, "0", "a stage of the oldest-time shell died (code {rc}): lo={got} stderr={}",
+            String::from_utf8_lossy(&out.stderr));
+        assert_eq!(got, oldest.to_string(), "the oldest kept time is not the oldest one");
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// A process the command left behind has job.target_slot_settle_s to end before the slot's record is judged: one that
     /// ends within it leaves the record settled, one that does not is waited for that long and no longer, and 0 waits none.
     #[test]
     fn a_job_end_waits_a_bounded_time_for_its_last_processes_before_it_settles() {
         let root = std::env::temp_dir().join(format!("fleetd-fab-settle-wait-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        let extract = |name: &str| {
-            let rest = &REMOTE_RUN_SH[REMOTE_RUN_SH.find(&format!("{name}() {{")).unwrap()..];
-            &rest[..rest.find("\n}\n").unwrap() + 3]
-        };
-        let funcs = [extract("_ct_scan"), extract("_ct_stamp"), extract("_ct_settle")].join("\n");
+        let funcs = [nr_fn("_ct_scan"), nr_fn("_ct_stamp"), nr_fn("_ct_settle")].join("\n");
         // `ends`: when the last process leaves the job's cgroup, a folder outside /sys/fs/cgroup here.
         let settle = |name: &str, wait: u64, ends: &str| {
             let dir = root.join(name);
@@ -9313,7 +9552,7 @@ mod work_volume_probe_tests {
         let (lease, rm) = (shell_fn(REMOTE_RUN_SH, "_ct_lease"), ROOM_RM_SH);
         let out = shell_in_home("lease", &format!(
             "_ct_cap() {{ _CAP=1; }}; _ct_try() {{ return 1; }}; _fab_tl_drop() {{ :; }}\n{rm}{lease}\
-             _LOG=$H/fab/logs; _NR=$H/n; ATT=att_l; SCRATCH=$_NR/hot/jobs/$ATT; DURABLE=$_NR/cold/jobs/$ATT; CTT=$H/t; CTW=60; CTP=50; CTO=; CTI=0; CTK=k; AGRACE=0; WDIR=\n\
+             _LOG=$H/fab/logs; _NR=$H/n; ATT=att_l; SCRATCH=$_NR/hot/jobs/$ATT; DURABLE=$_NR/cold/jobs/$ATT; CTT=$H/t; CTW=60; CTP=50; CTO=; CTI=0; CTE=0; CTK=k; AGRACE=0; WDIR=\n\
              mkdir -p $SCRATCH/wt/src $DURABLE $_NR/claims/$ATT; echo cancel > $_LOG/$ATT.kill-intent; exec 3</dev/null\n\
              ( _ct_lease ) >/dev/null; echo \"rc $? exit $(cat $_LOG/$ATT.exit)\"; cd $_NR && find . -name att_l"));
         assert_eq!(out, "rc 125 exit 125");

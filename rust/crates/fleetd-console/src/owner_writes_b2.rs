@@ -34,6 +34,8 @@ const OWNER_REST_LABEL: &str = "the owner door's rest";
 pub(crate) fn handle_post(store: &DecisionStore, path: &str, payload: &Map<String, Value>) -> Option<(u16, Value)> {
     let res = match path {
         "/api/owner/break-glass" => store.break_glass("press", payload.clone()).map_err(|why| e400(format!("Not done: {why}."))),
+        "/api/owner/land/keep" => crate::veto::post_keep(store, payload),
+        "/api/owner/land/take-out" => crate::veto::post_take_out(store, payload),
         "/api/owner/modules/loo" => post_modules_loo(store, payload),
         "/api/owner/modules/preset" => post_modules_preset(store, payload),
         "/api/owner/modules/switch" => post_modules_switch(store, payload),

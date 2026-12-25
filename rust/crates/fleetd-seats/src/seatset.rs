@@ -6,10 +6,10 @@ use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-pub(super) const USAGE: &str = "usage: fleet seat set <seat> --project NAME | --node ALIAS | --family WORD | --role WORD | --cwd PATH [--move] | --directory PATH \
+pub(super) const USAGE: &str = "usage: fleet seat set <seat> --project NAME | --node ALIAS | --family WORD | --role WORD | --effort LEVEL|none | --cwd PATH [--move] | --directory PATH \
 | --external-proxy-port PORT [--unit UNIT] | --pane-host NAME | --qualified N --why TEXT [--until T] [--pool ID] \
 | --until T|none | --repo PATH | --model M | --launcher PATH|none | --engine-held TEXT|none [--until T] \
-| (--env KEY=VALUE | --unset-env KEY)...\n\
+| --chats-to-training TEXT|true|false|none | (--env KEY=VALUE | --unset-env KEY)...\n\
 --cwd PATH moves the seat's working folder everywhere its record spells it: worktree, the cwd and\n\
 room_worktree it carries, minted_home.cwd, and a wall park's binding, re-bound so a parked seat still wakes.\n\
 --cwd NEW --move also moves the room itself: `git worktree move` in the repository that owns it, `git worktree\n\
@@ -48,8 +48,8 @@ same assignment (KEY with the same old value). KEY is [A-Z_][A-Z0-9_]*; a VALUE 
 it and may hold no NUL or line break. A KEY naming KEY, TOKEN, SECRET, PASS or AUTH has its values printed as\n\
 <redacted>. A record with no agent_cmd refuses.";
 
-const LEGS: [&str; 13] = ["--project", "--node", "--family", "--cwd", "--directory", "--external-proxy-port", "--pane-host",
-    "--qualified", "--repo", "--model", "--launcher", "--engine-held", "--role"];
+const LEGS: [&str; 15] = ["--project", "--node", "--family", "--cwd", "--directory", "--external-proxy-port", "--pane-host",
+    "--qualified", "--repo", "--model", "--launcher", "--engine-held", "--role", "--effort", "--chats-to-training"];
 
 pub(super) fn unchanged(subject: &str, state: &str) -> CliAnswer {
     CliAnswer::out(0, vec![format!("{subject}: already {state}: nothing was written and nobody was told")])
@@ -119,6 +119,7 @@ pub(super) fn serve(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAn
         "--node" => set_node(duty, call, seat, &val("--node")),
         "--family" => set_family(duty, call, seat, &val("--family")),
         "--role" => set_role(duty, call, seat, &val("--role")),
+        "--effort" => set_effort(duty, call, seat, &val("--effort")),
         "--cwd" if has("--move") => move_cwd(duty, call, seat, &val("--cwd")),
         "--cwd" => set_cwd(duty, call, seat, &val("--cwd")),
         "--directory" => set_directory(duty, call, seat, &val("--directory")),
@@ -127,6 +128,7 @@ pub(super) fn serve(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAn
         "--pane-host" => set_pane_host(duty, call, seat, &val("--pane-host")),
         "--launcher" => set_launcher(duty, call, seat, &val("--launcher")),
         "--engine-held" => set_engine_held(duty, call, seat, &flags),
+        "--chats-to-training" => set_chats_to_training(duty, call, seat, &val("--chats-to-training")),
         "--env" => set_env(duty, call, seat, &env),
         _ => set_project(duty, call, seat, &val("--project")),
     }
@@ -258,6 +260,27 @@ fn set_role(duty: &SeatsDuty, call: &Call<'_>, seat: &str, role: &str) -> CliAns
     answer
 }
 
+fn set_effort(duty: &SeatsDuty, call: &Call<'_>, seat: &str, level: &str) -> CliAnswer {
+    if let Some(no) = denied(duty, call, seat) { return no; }
+    let word = level.trim().to_lowercase();
+    if word == "none" {
+        return put_one_checked(duty, seat, "effort", "effort", Value::Null, Map::new(), |rec| {
+            if rec.get("effort").is_none_or(Value::is_null) {
+                return Err(unchanged(&format!("fleet seat set {seat}"), "its effort, none"));
+            }
+            Ok(())
+        });
+    }
+    if !fleetd_infra::role_traits::valid_effort(&word) {
+        return refuse(format!(
+            "--effort {} is none of {}, none",
+            crate::pytext::py_repr(level),
+            fleetd_infra::role_traits::EFFORT_LEVELS.join(", ")
+        ));
+    }
+    put_one(duty, seat, "effort", "effort", json!(word), Map::new())
+}
+
 /// A path leg's value: absolute, no NUL, and an existing directory on the host this verb runs on.
 fn path_refused(path: &str, flag: &str) -> Option<CliAnswer> {
     if !is_abs_path(path) { return Some(refuse(format!("{flag} {} is not an absolute path", crate::pytext::py_repr(path)))); }
@@ -303,22 +326,12 @@ fn cwd_fields(seat: &str, rec: &Map<String, Value>, path: &str) -> Result<(Map<S
         moved.insert("cwd".into(), to.clone());
         fields.insert("minted_home".into(), Value::Object(moved));
     }
-    match crate::lifecycle::rebind_episode(rec, "worktree", path) {
-        Ok(Some(held)) => { fields.insert(crate::lifecycle::PARK_FIELD.into(), Value::Object(held)); }
-        Ok(None) => {}
-        Err(why) => return Err(refuse(format!("{seat} cannot move: {why}"))),
-    }
     let moved: Vec<&String> = fields.iter().filter(|(k, want)| rec.get(*k) != Some(*want)).map(|(k, _)| k).collect();
     if moved.is_empty() {
         return Err(unchanged(&format!("fleet seat set {seat}"), &format!("its cwd, {path}, everywhere its record spells it")));
     }
     let said = moved.into_iter().map(|key| match key.as_str() {
         "minted_home" => format!("minted_home.cwd (was {})", was(rec.get("minted_home").and_then(|s| s.get("cwd")))),
-        k if k == crate::lifecycle::PARK_FIELD => {
-            let old = rec.get(k).and_then(|p| p.get("binding")).and_then(|b| b.get("worktree"));
-            format!("wall_park.binding.worktree (was {}; its {} episode re-bound as {})", was(old),
-                crate::pytext::py_str(fields[k].get("phase")), crate::pytext::py_str(fields[k].get("id")))
-        }
         k => format!("{k} (was {})", was(rec.get(k))),
     }).collect();
     Ok((fields, said))
@@ -863,6 +876,33 @@ fn set_engine_held(duty: &SeatsDuty, call: &Call<'_>, seat: &str, flags: &BTreeM
     match done {
         Ok(_) => CliAnswer::out(0, vec![format!("fleet seat set: {seat}'s engine holds its turn ({because}{}): it reads Cut off naming this, never Stuck, and pages no seat-stall; \
 nothing is stopped; `fleet seat set {seat} --engine-held none` ends it", until.as_f64().map(|u| format!(", until {}", fleetd_infra::time::epoch_ts(u as i64))).unwrap_or_default())]),
+        Err(answer) => answer,
+    }
+}
+
+fn set_chats_to_training(duty: &SeatsDuty, call: &Call<'_>, seat: &str, raw: &str) -> CliAnswer {
+    if let Some(no) = denied(duty, call, seat) { return no; }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() { return refuse("--chats-to-training wants TEXT, true, false or none"); }
+    let low = trimmed.to_lowercase();
+    let key = record::CHATS_TO_TRAINING_FIELD;
+    let value = if low == "false" || NEVER.contains(&low.as_str()) {
+        Value::Null
+    } else if low == "true" {
+        Value::Bool(true)
+    } else {
+        Value::String(trimmed.to_owned())
+    };
+    let done = fenced_put(duty, seat, |rec| {
+        if rec.get(key).unwrap_or(&Value::Null) == &value {
+            let state = if value.is_null() { "not marked chats_to_training".to_owned() } else { format!("marked chats_to_training ({trimmed})") };
+            return Err(unchanged(&format!("fleet seat set {seat}"), &state));
+        }
+        Ok(Map::from_iter([(key.to_owned(), value.clone())]))
+    });
+    match done {
+        Ok(_) if value.is_null() => CliAnswer::out(0, vec![format!("fleet seat set: {seat}'s chats_to_training cleared; every other field of its record is unchanged")]),
+        Ok(_) => CliAnswer::out(0, vec![format!("fleet seat set: {seat} marked chats_to_training ({trimmed}): it will never take another project's row; every other field of its record is unchanged")]),
         Err(answer) => answer,
     }
 }

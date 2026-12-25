@@ -153,7 +153,7 @@ fn reading(label: &str, value: Value, ok: Value, basis: &str, why: Option<String
         r["bar"] = json!(b);
     }
     if r["value"].is_null() {
-        r["why"] = json!(why.unwrap_or_else(|| "unread".into()));
+        r["why"] = json!(why.unwrap_or_else(|| "no reason was given".into()));
     }
     r
 }
@@ -356,7 +356,6 @@ fn read_hub_psi(src: &Sources) -> Value {
 fn job_enabled_setting<'a>(j: &'a Value, name: &str) -> Option<(&'a str, Option<bool>)> {
     if let Some(k) = j.get("enabled_setting").and_then(Value::as_str) {
         let default_on = match k {
-            "export.follow_enabled" => Some(false),
             FOLLOW_ENABLED_KEY => Some(true),
             _ => None,
         };
@@ -372,7 +371,6 @@ fn job_enabled_setting<'a>(j: &'a Value, name: &str) -> Option<(&'a str, Option<
         "kernel:tick:sensors" | "kernel:sub:sensor-disagree" => Some(("sensors.enabled", Some(true))),
         "kernel:sub:unearned" | "kernel:sub:drift-bar" => Some(("heal.enabled", Some(true))),
         "release_follow" => Some((FOLLOW_ENABLED_KEY, Some(true))),
-        "export_follow" => Some(("export.follow_enabled", Some(false))),
         _ => None,
     }
 }
@@ -621,6 +619,98 @@ fn main_day(line: &str) -> Option<(u32, u32)> {
     (covered <= 1440 && red.checked_add(unknown)? <= covered).then_some((red, covered))
 }
 
+/// What `fleet q main` says, one project at a time: its name ("" where the answer gives none) and its lines. The answer puts
+/// the worst project first, so whoever is first changes from one minute to the next.
+fn mains(lines: &[String]) -> Vec<(&str, &[String])> {
+    let named = |head: &'_ str| -> Option<(usize, usize)> {
+        [(" test(s) of ", ","), ("no test of ", " is red"), ("the landing system of ", " stands still")].iter().find_map(|(before, after)| {
+            let from = head.find(before)? + before.len();
+            Some((from, from + head[from..].find(after)?))
+        })
+    };
+    let heads: Vec<usize> = lines.iter().enumerate().filter(|(_, l)| l.starts_with("main ")).map(|(i, _)| i).collect();
+    heads.iter().enumerate().map(|(n, &at)| {
+        let end = heads.get(n + 1).copied().unwrap_or(lines.len());
+        (named(&lines[at]).map_or("", |(a, b)| &lines[at][a..b]), &lines[at..end])
+    }).collect()
+}
+
+/// The one project the Land record speaks of: fleet's own, which the shipped land.next.projects names. The settings file
+/// merges its rows into that list by name, in any order, so its first row is any project. Where fleet's own does not answer,
+/// the first the file names; where none of those does, the first by name. So the page stays with it whichever main is worst.
+fn own_main<'a>(lines: &'a [String], settings: Option<&Map<String, Value>>) -> (&'a str, &'a [String]) {
+    const KEY: &str = "land.next.projects";
+    let all = mains(lines);
+    let shipped = fleetd_store::settings::catalog::Catalog::shipped_fleet_arc().default_of(KEY).map(fleetd_store::settings::val::to_serde);
+    let mut order = [shipped.as_ref(), settings.and_then(|m| m.get(KEY))].into_iter().flatten()
+        .filter_map(Value::as_array).flatten().filter_map(|row| Some(row.as_str()?.split_once('=')?.0.trim()));
+    order.find_map(|own| all.iter().find(|(name, _)| *name == own)).or_else(|| all.iter().min_by_key(|(name, _)| *name)).copied().unwrap_or(("", lines))
+}
+
+/// What `fleet q main` says of one project while it is red: how many tests fail, since when, and which. Their
+/// names go under a name that a reader without a session never gets (crate::signed).
+fn failing_on_main(lines: &[String], now: f64) -> Option<Map<String, Value>> {
+    let (_, rest) = lines.first()?.strip_prefix("main RED since ")?.split_once(" (")?;
+    let (minutes, rest) = rest.split_once(" min): ")?;
+    let (tests, _) = rest.split_once(" test(s) of ")?;
+    let names: Vec<&str> = lines[1..].iter().take_while(|l| !l.starts_with("main "))
+        .filter_map(|l| Some(l.trim_start().strip_prefix("RED ")?.split_once(" for ")?.0)).collect();
+    json!({"tests": tests.parse::<u64>().ok()?, "since": now - minutes.parse::<f64>().ok()? * 60.0, "detail": names}).as_object().cloned()
+}
+
+/// " of fleet": whose main a reading is of; nothing where the answer named no project.
+fn of_project(r: &Value) -> String { match s(r, "project") { "" => String::new(), name => format!(" of {name}") } }
+
+/// Whether main is red, since when, whom that stops, and what the day's red minutes count, said before the readings.
+/// The way in keeps a change out only for a test that does not already fail on main (fleetd-land enter/returns.rs), and the
+/// suites run behind it, so a red main turns nobody away.
+pub(crate) fn main_in_words(readings: &[Value], withheld: bool, now: f64, zone: &fleetd_infra::time::Zone) -> String {
+    let row = |key: &str| readings.iter().find(|r| r["bar_key"] == json!(key));
+    let mut out = String::new();
+    if let Some((tests, since, r)) = readings.iter().find_map(|r| Some((r["tests"].as_u64()?, r["since"].as_f64()?, r))) {
+        let _ = write!(out, "<p class=\"lead\"><b>{tests} test{}{}</b> now fail{} on main, the first of them since {}. Nobody is stopped from landing by it.</p>", if tests == 1 { "" } else { "s" }, esc(&of_project(r)), if tests == 1 { "s" } else { "" }, crate::look_feed::stamp(since, now, zone));
+        let names: String = r["detail"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|t| format!("<li><code>{}</code></li>", esc(t))).collect();
+        if !names.is_empty() { let _ = write!(out, "<details><summary>Which tests</summary><ul class=\"lines\">{names}</ul></details>"); }
+        else if withheld { let _ = write!(out, "<p class=\"sub\">Which tests: {}.</p>", crate::signed::SIGN_IN); }
+        let landed = row("goal.main.lands_per_day_min").and_then(|r| r["value"].as_u64()).map_or_else(String::new, |n| format!(": {n} did in the last 24 hours, all projects together"));
+        let _ = write!(out, "<p>The whole test run comes after a change is on main. A test that fails there keeps no other change from landing{landed}. Fleet looks for the change that broke it, and a new version of fleet can wait until few enough fail. Home and Health do not count this among what is wrong.</p>");
+    } else if let Some(r) = readings.iter().find(|r| r["project"].is_string() && r["value"] == "GREEN") {
+        let _ = write!(out, "<p class=\"lead\">No test{} fails on main now.</p>", esc(&of_project(r)));
+    }
+    if let Some((red, r)) = row("goal.main.red_minutes_24h_max").and_then(|r| Some((r["value"].as_u64()?, r))) {
+        let of = r["of_minutes"].as_u64().map_or_else(String::new, |n| format!(" of the {n} that were watched"));
+        let goal = r["bar_value"].as_f64().map_or_else(String::new, |n| format!(" The goal is at most {n}."));
+        let _ = write!(out, "<p>In the last 24 hours at least one test{} was failing on main for {red} minutes{of}.{goal}</p>", esc(&of_project(r)));
+    }
+    out
+}
+
+/// A reading's name in words a stranger knows; its own name is the cell's title.
+fn plain_label(label: &str) -> Option<&'static str> {
+    const PLAIN: [(&str, &str); 19] = [
+        ("main now", "Does every test pass on main"),
+        ("recovery p50", "How long a failing test on main takes to mend, all projects: half of them, and nine of ten"),
+        ("main red minutes", "Minutes of the last 24 hours with a failing test on main"),
+        ("ask to main", "From asking to land to being on main, for half of the changes"),
+        ("lands on main", "Changes that reached main in the last 24 hours, all projects"),
+        ("app.slice cpu PSI", "Time programs waited for a processor, in % of the last 5 minutes"),
+        ("app.slice memory PSI", "Time programs waited for memory, in % of the last 5 minutes"),
+        ("task births", "Programs started each second"),
+        ("resident memory growth", "How fast the memory in use grows"),
+        ("due jobs with no run", "Timed jobs that were due and did not run"),
+        ("enabled watches not mounted", "Watchers switched on that are not running"),
+        ("live release", "How far the running version is from the newest code"),
+        ("staging proof", "The running version was tried on a copy first"),
+        ("console walk", "A program opened every page of this console and found no fault"),
+        ("a drain before", "The work was put away before the last power-off"),
+        ("hands-free hub boot", "This computer last started with nobody's help"),
+        ("reboot-acceptance", "Everything was checked after a restart"),
+        ("the release boots", "The running version starts on an empty computer"),
+        ("every live seat", "Every running agent has all of fleet's instructions"),
+    ];
+    PLAIN.iter().find(|(start, _)| label.starts_with(start)).map(|(_, plain)| *plain)
+}
+
 fn red_budget(summary: Result<Option<&str>, &str>, bar_map: &Value) -> Value {
     let max = bar(Some(bar_map), "goal.main.red_minutes_24h_max");
     let cover_pct = bar(Some(bar_map), "goal.bar.main_cover_min_pct");
@@ -644,21 +734,40 @@ fn red_budget(summary: Result<Option<&str>, &str>, bar_map: &Value) -> Value {
     )
 }
 
-/// Main and land delivery readings owned by `/landed` (moved from Gate 5).
-pub(crate) fn read_land_readings(src: &Sources, op: Option<&LocalOp>, now: f64) -> Vec<Value> {
+/// Main and land delivery readings owned by `/landed` (moved from Gate 5). `listed` are the landings the page lists, which
+/// call a project by its folder's name; the readings say that same name.
+pub(crate) fn read_land_readings(src: &Sources, op: Option<&LocalOp>, now: f64, listed: &[Value]) -> Vec<Value> {
     let settings = load_settings(src).ok();
     let bar_map = Value::Object(bars(settings.as_ref(), now));
     let mut out = Vec::new();
 
-    let main_q = query_lines(op, &["q", "main"]);
-    let red = red_budget(main_q.as_ref().map(|(_, day)| day.as_deref()).map_err(String::as_str), &bar_map);
-    let main_head = main_q.map(|(head, _)| head);
+    let lands = query_lines(op, &["q", "lands", "--json"]).and_then(|(line, _)| {
+        let v: Value = serde_json::from_str(&line).map_err(|e| format!("invalid lands JSON: {e}"))?;
+        if v["hours"].as_f64() != Some(24.0) {
+            return Err("expected a 24 h lands window".into());
+        }
+        // It answers 0 landed until its first look after a start, and says so beside the number (fleetd-gates watch/stand.rs).
+        match v["unread_why"].as_str() { Some(why) => Err(why.to_owned()), None => Ok(v) }
+    });
+    let main_all = query_all_lines(op, &["q", "main"]);
+    let mut project = String::new();
+    let main_q = main_all.map(|lines| {
+        let (name, own) = own_main(&lines, settings.as_ref());
+        let shown = listed.iter().rev().find(|r| s(r, "land_project") == name).map(|r| s(r, "project")).filter(|n| !n.is_empty());
+        project = shown.unwrap_or(name).to_owned();
+        own.to_vec()
+    });
+    let mut red = red_budget(main_q.as_ref().map(|lines| lines.get(1).map(String::as_str)).map_err(String::as_str), &bar_map);
+    if let Some(day) = main_q.as_ref().ok().and_then(|lines| main_day(lines.get(1)?)) { red["of_minutes"] = json!(day.1); }
+    let failing = main_q.as_ref().ok().and_then(|lines| failing_on_main(lines, now));
+    let main_head = main_q.and_then(|lines| lines.into_iter().next().filter(|s| !s.is_empty()).ok_or_else(|| "empty query answer".into()));
     let (state, ok) = match main_head.as_deref() {
         Ok(line) if line.starts_with("main green at ") => (json!("GREEN"), json!(true)),
         Ok(line) if line.starts_with("main RED since ") => (json!("RED"), json!(false)),
         _ => (Value::Null, Value::Null),
     };
     let main_green = ok.clone();
+    if !project.is_empty() { red["project"] = json!(project); }
     out.push(leg(reading(
         "main now (fleet q main)",
         state,
@@ -667,14 +776,9 @@ pub(crate) fn read_land_readings(src: &Sources, op: Option<&LocalOp>, now: f64) 
         Some(clip(&main_head.unwrap_or_else(|why| why), 200)),
         Some("green"),
     )));
+    if let (Some(row), Some(failing)) = (out.last_mut().and_then(Value::as_object_mut), failing) { row.extend(failing); }
+    if let Some(row) = out.last_mut().filter(|_| !project.is_empty()) { row["project"] = json!(project); }
 
-    let lands = query_lines(op, &["q", "lands", "--json"]).and_then(|(line, _)| {
-        let v: Value = serde_json::from_str(&line).map_err(|e| format!("invalid lands JSON: {e}"))?;
-        if v["hours"].as_f64() != Some(24.0) {
-            return Err("expected a 24 h lands window".into());
-        }
-        Ok(v)
-    });
     let doc = lands.as_ref().unwrap_or(&Value::Null);
     let rec = &doc["recovery"];
     let minutes = |v: &Value| v.as_f64().filter(|m| m.is_finite() && *m >= 0.0);
@@ -1197,7 +1301,7 @@ fn read_reboot_acceptance_reading(src: &Sources, now: f64) -> Value {
         Err(ReadError::NotFound) => {
             let mut r = leg(reading("reboot-acceptance", Value::Null, Value::Null, &path_str, Some(format!("reboot-acceptance receipt missing at {path_str}")), Some(BAR)));
             if path.parent().is_some_and(absent) {
-                r["value"] = json!("not set up: scripts/reboot-acceptance never ran here");
+                r["value"] = json!("not set up: nothing has checked a restart on this computer yet");
                 r["unset"] = json!(true);
             }
             return r;
@@ -1297,33 +1401,39 @@ fn read_release_vs_main_reading(repo: Option<&Path>, live_release: Option<&str>,
         return keyed(reading("live release vs main", Value::Null, Value::Null, "git rev-list", Some("origin/main unread".into()), Some(&bar_txt)), "goal.bar.release_ahead_max", json!(max_ahead));
     };
     let range = format!("{main_sha}...{rel}");
-    match run_git(repo, &["rev-list", "--left-right", "--count", &range]) {
-        Ok((Some(0), text)) => {
-            let mut parts = text.split_whitespace();
-            let behind = parts.next().and_then(|x| x.parse::<u64>().ok());
-            let ahead = parts.next().and_then(|x| x.parse::<u64>().ok());
-            match (behind, ahead) {
-                (Some(b), Some(a)) => keyed(
-                    reading(
-                        &format!("live release {}: behind / ahead of main", clip(rel, 12)),
-                        Value::from(format!("{b} / {a}")),
-                        Value::from(a as f64 <= max_ahead),
-                        &basis,
-                        None,
-                        Some(&bar_txt),
-                    ),
-                    "goal.bar.release_ahead_max",
-                    json!(max_ahead),
-                ),
-                _ => keyed(reading("live release vs main", Value::Null, Value::Null, &basis, Some("malformed rev-list output".into()), Some(&bar_txt)), "goal.bar.release_ahead_max", json!(max_ahead)),
+    match fleetd_infra::revlist_cache::count_left_right(repo, &main_sha, rel, || {
+        match run_git(repo, &["rev-list", "--left-right", "--count", &range]) {
+            Ok((Some(0), text)) => {
+                let mut parts = text.split_whitespace();
+                match (
+                    parts.next().and_then(|x| x.parse::<u64>().ok()),
+                    parts.next().and_then(|x| x.parse::<u64>().ok()),
+                ) {
+                    (Some(b), Some(a)) => Ok((b, a)),
+                    _ => Err("malformed rev-list output".to_owned()),
+                }
             }
+            Ok((code, text)) => Err(format!("rev-list exited {code:?}: {}", clip(text.trim(), 120))),
+            Err(why) => Err(why),
         }
-        Ok((code, text)) => keyed(
-            reading("live release vs main", Value::Null, Value::Null, &basis, Some(format!("rev-list exited {code:?}: {}", clip(text.trim(), 120))), Some(&bar_txt)),
+    }) {
+        Ok((b, a)) => keyed(
+            reading(
+                &format!("live release {}: behind / ahead of main", clip(rel, 12)),
+                Value::from(format!("{b} / {a}")),
+                Value::from(a as f64 <= max_ahead),
+                &basis,
+                None,
+                Some(&bar_txt),
+            ),
             "goal.bar.release_ahead_max",
             json!(max_ahead),
         ),
-        Err(why) => keyed(reading("live release vs main", Value::Null, Value::Null, &basis, Some(why), Some(&bar_txt)), "goal.bar.release_ahead_max", json!(max_ahead)),
+        Err(why) => keyed(
+            reading("live release vs main", Value::Null, Value::Null, &basis, Some(why), Some(&bar_txt)),
+            "goal.bar.release_ahead_max",
+            json!(max_ahead),
+        ),
     }
 }
 
@@ -1334,7 +1444,6 @@ pub(crate) fn read_release_readings(src: &Sources, seats: Option<&PageData>, now
     let bar_map = Value::Object(bars(settings.as_ref(), now));
     let live_rel = live_release_sha(src);
     let repo = resolve_repo_path(src, settings.as_ref(), now);
-    let main_sha = repo.as_deref().and_then(|r| origin_main(r).ok().map(|(s, _)| s));
 
     let mut out = Vec::new();
     // 1. Live release vs main & staging proof (from Gate 5)
@@ -1357,22 +1466,7 @@ pub(crate) fn read_release_readings(src: &Sources, seats: Option<&PageData>, now
     // 2. Console walk (from Gate 8)
     out.push(read_console_pass_reading(src, repo.as_deref(), live_rel.as_deref(), settings.as_ref()));
 
-    // 3. Export follow, naive-agent review, public flip (from Gate 9)
-    let (export_follow, naive_review) = crate::console_board_g9::read_gate9(
-        src,
-        repo.as_deref(),
-        None,
-        live_rel.as_deref(),
-        main_sha.as_deref(),
-        &[],
-        now,
-    );
-    let mut g9_map = Map::new();
-    g9_map.insert("export".into(), export_follow);
-    g9_map.insert("naive_review".into(), naive_review);
-    out.extend(crate::console_board_g9::gate9_readings(&g9_map));
-
-    // 4. Whole-hub drain, hands-free boot, reboot-acceptance, VM boot, seat culture (from Gate 10)
+    // 3. Whole-hub drain, hands-free boot, reboot-acceptance, VM boot, seat culture (from Gate 10)
     let hub_drain = crate::console_board_g10::read_hub_drain(&src.global, &src.proc_root);
     let node_drain = crate::console_board_g10::read_node_drain(&src.global);
     let mut drain = crate::console_board_g10::gate10_drain_reading(&hub_drain, &node_drain);
@@ -1410,56 +1504,85 @@ pub(crate) fn read_release_readings(src: &Sources, seats: Option<&PageData>, now
 
 // ------------------------------------------------------------------ Shared HTML table renderer
 
-fn short_val(v: &Value) -> String {
-    match v {
-        Value::Null => "unread".into(),
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
-    }
-}
-
 /// Render a list of operational readings as one phone-friendly HTML table:
-/// Reading, Status pill (`PASS`/`FAIL`/`UNKNOWN`/`OWNER'S CALL`), Value, Bar (with setting key).
-pub(crate) fn draw_readings_table(readings: &[Value]) -> String {
+/// Reading, Status pill (`PASS`/`FAIL`/`UNKNOWN`/`OWNER'S CALL`), Value, Bar (with setting key). `withheld` is whether
+/// the page took texts off for a reader without a session (crate::signed).
+pub(crate) fn draw_readings_table(readings: &[Value], withheld: bool) -> String {
+    use crate::signed::{said, Column, SIGN_IN};
     if readings.is_empty() {
         return "<p class=\"sub\">No readings bound.</p>".into();
     }
+    // A value as it was read; else why there is none, which may itself be withheld; else nothing.
+    let value = |r: &Value| match r.get("value") {
+        Some(Value::String(v)) => Some(v.clone()),
+        Some(v) if !v.is_null() => Some(v.to_string()),
+        Some(_) => said(withheld, r, &["why"]).map(str::to_owned),
+        None => said(withheld, r, &["value"]).map(str::to_owned),
+    };
+    let values: Vec<Option<String>> = readings.iter().map(value).collect();
+    let bar = |r| said(withheld, r, &["bar"]);
+    let (value_col, bar_col) = (Column::of("Value", values.iter().map(|v| Some(v.as_deref().unwrap_or("not read")))), Column::of("Bar", readings.iter().map(bar)));
     let mut rows = String::new();
-    for r in readings {
+    for (r, value) in readings.iter().zip(&values) {
         let label = s(r, "label");
         let owners_act = r.get("owner") == Some(&Value::Bool(true));
         let (tone, word) = match r.get("ok").and_then(Value::as_bool) {
+            // No value and no reason is no verdict.
+            _ if value.is_none() => ("warn", "UNKNOWN"),
             None if r.get("unset") == Some(&Value::Bool(true)) => ("", "NOT SET UP"),
             Some(true) => ("ok", "PASS"),
             Some(false) => ("bad", "FAIL"),
             None if owners_act => ("", "OWNER'S CALL"),
             None => ("warn", "UNKNOWN"),
         };
-        let val = if r["value"].is_null() {
-            r.get("why").and_then(Value::as_str).unwrap_or("unread").to_owned()
-        } else {
-            short_val(&r["value"])
+        let val = match value.as_deref() {
+            None => "not read, and no reason was given".to_owned(),
+            Some(v) if v != SIGN_IN && word == "UNKNOWN" && r["value"].is_null() && !v.starts_with("not read") => format!("not read: {v}"),
+            Some(v) => v.to_owned(),
         };
-        let bar_text = match (r.get("bar_key"), r.get("bar").and_then(Value::as_str)) {
-            (Some(Value::String(k)), Some(b)) if !b.is_empty() => format!("{b} ({k})"),
-            (Some(Value::String(k)), _) => k.clone(),
-            (_, Some(b)) if !b.is_empty() => b.to_owned(),
-            _ => "—".into(),
+        let bar_text = match (r.get("bar_key"), bar(r)) {
+            (Some(Value::String(k)), Some(b)) => format!("{b} ({k})"),
+            (Some(Value::String(k)), None) => k.clone(),
+            (_, b) => b.unwrap_or("none").to_owned(),
         };
-        let _ = write!(
-            rows,
-            "<tr><td data-l=\"Reading\"><b>{}</b></td><td data-l=\"State\"><span class=\"pill {tone}\">{word}</span></td><td data-l=\"Value\">{}</td><td data-l=\"Bar\">{}</td></tr>",
-            esc(label),
-            esc(&clip(&val, 260)),
-            esc(&clip(&bar_text, 180)),
-        );
+        let cells = vec![
+            plain_label(label).map_or_else(|| format!("<td data-l=\"Reading\"><b>{}</b></td>", esc(label)), |plain| format!("<td data-l=\"Reading\" title=\"{}\"><b>{plain}{}</b></td>", esc(label), esc(&of_project(r)))),
+            format!("<td data-l=\"State\"><span class=\"pill {tone}\">{word}</span></td>"),
+            format!("<td data-l=\"Value\">{}</td>", esc(&clip(&val, 260))),
+            format!("<td data-l=\"Bar\">{}</td>", esc(&clip(&bar_text, 180))),
+        ];
+        let _ = write!(rows, "<tr>{}</tr>", value_col.row(bar_col.row(cells, 3), 2).concat());
     }
-    format!("<div class=\"scroll\"><table class=\"readings\"><thead><tr><th>Reading</th><th>State</th><th>Value</th><th>Bar</th></tr></thead><tbody>{rows}</tbody></table></div>")
+    let heads = value_col.row(bar_col.row(vec!["<th>Reading</th>", "<th>State</th>", "<th>Value</th>", "<th>Bar</th>"], 3), 2).concat();
+    format!("{}{}<div class=\"scroll\"><table class=\"readings\"><thead><tr>{heads}</tr></thead><tbody>{rows}</tbody></table></div>", value_col.line(), bar_col.line())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A value taken off for a reader without a session says so, and is neither a value nobody read nor a verdict.
+    /// danger: false-green: a row nobody read, or one that hides its value, reads as PASS
+    #[test]
+    fn a_withheld_value_never_reads_as_a_verdict() {
+        let rows = json!([{"label": "kept", "value": 3, "ok": true, "bar": "under 5"}, {"label": "hidden", "value": "main is red, says a seat", "ok": false, "bar": "a green main"},
+            {"label": "dark", "value": null, "ok": null, "why": "the log did not read", "bar": "a log"}, {"label": "bare", "value": null, "ok": true, "why": null, "bar": null}]);
+        let draw = |rows: &Value, signed_in: bool| {
+            let mut data = crate::backing::PageData::ready(Vec::new(), Map::from_iter([("release_readings".to_owned(), rows.clone())]));
+            if !signed_in { crate::signed::hide(&mut data); }
+            draw_readings_table(data.facts["release_readings"].as_array().unwrap(), crate::signed::withheld(&data))
+        };
+        let row = |html: &str, label: &str| html.split("<tr>").find(|r| r.contains(&format!("<b>{label}</b>"))).unwrap().to_owned();
+        let (stranger, owner) = (draw(&rows, false), draw(&rows, true));
+        for (label, says) in [("kept", ["PASS", ">3<"]), ("hidden", ["FAIL", "sign in to read it"]), ("dark", ["UNKNOWN", "sign in to read it"]), ("bare", ["UNKNOWN", "not read, and no reason was given"])] {
+            assert!(says.iter().all(|w| row(&stranger, label).contains(w)), "{label}: {stranger}");
+        }
+        assert!(row(&owner, "dark").contains("not read: the log did not read") && row(&owner, "bare").contains("UNKNOWN"), "{owner}");
+        assert!(!row(&stranger, "hidden").contains("not read") && !owner.contains("sign in"), "{stranger}{owner}");
+        // A column with nothing left to show goes, and one line above the table says why.
+        let gone = draw(&json!([rows[1].clone()]), false);
+        assert!(gone.starts_with("<p class=\"sub\">Value: sign in to read it.</p>") && !gone.contains("<th>Value</th>"), "{gone}");
+    }
 
     #[test]
     fn health_readings_report_psi_and_jobs_against_their_bars() {
@@ -1500,7 +1623,7 @@ mod tests {
         assert_eq!(find("app.slice memory PSI some avg300 %")["ok"], json!(true));
         assert_eq!(find("due jobs with no run")["ok"], json!(true));
         assert_eq!(find("enabled watches not mounted")["ok"], json!(true));
-        let html = draw_readings_table(&rows);
+        let html = draw_readings_table(&rows, false);
         assert!(html.contains("app.slice cpu PSI some avg300 %") && html.contains("PASS") && html.contains("goal.bar.app_psi_max_pct"), "{html}");
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1539,7 +1662,7 @@ mod tests {
         for r in read() {
             assert!(r["ok"].is_null() && r["unset"] == json!(true), "a fresh box: {r}");
         }
-        assert!(draw_readings_table(&read()).contains("NOT SET UP"));
+        assert!(draw_readings_table(&read(), false).contains("NOT SET UP"));
 
         // Set up and late or failed: a proof file with no row for this release, an old drain receipt and no latest one,
         // a boot that once was hands-free, a reboot-acceptance directory that lost its receipt.
@@ -1600,7 +1723,7 @@ mod tests {
             Err(format!("unbound {words}"))
         });
         let now = 1_800_000_000.0;
-        let rows = read_land_readings(&src, Some(&op), now);
+        let rows = read_land_readings(&src, Some(&op), now, &[]);
         let find = |lbl: &str| rows.iter().find(|r| r["label"] == json!(lbl)).unwrap_or_else(|| panic!("missing {lbl} in {rows:?}"));
         assert_eq!(find("main now (fleet q main)")["ok"], json!(true));
         assert_eq!(find("main red minutes, last 24 h (covered 1440 of 1440 min)")["ok"], json!(true));
@@ -1641,12 +1764,111 @@ mod tests {
                 _ => Err(format!("unbound {words}")),
             }
         });
-        let rows = read_land_readings(&src, Some(&op), 1_800_000_000.0);
+        let rows = read_land_readings(&src, Some(&op), 1_800_000_000.0, &[]);
         let find = |lbl: &str| rows.iter().find(|r| r["label"] == json!(lbl)).unwrap_or_else(|| panic!("missing {lbl} in {rows:?}"));
         let count = find("lands on main, last 24 h");
         assert_eq!(count["value"], json!(37), "{count}");
         assert_eq!(count["ok"], json!(true), "{count}");
         assert!(s(count, "basis").contains("fleet q lands"), "{count}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// danger: release: uncached git rev-list on every /health draw stalls the health page and burns CPU/IO
+    #[test]
+    fn release_vs_main_uses_revlist_cache_on_repeat_draws() {
+        let root = std::env::temp_dir().join(format!(
+            "ops-readings-revlist-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(["-C"]).arg(&root)
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.com")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.com")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        git(&["init", "-b", "main"]);
+        std::fs::write(root.join("a"), "1\n").unwrap();
+        git(&["add", "a"]);
+        git(&["commit", "-m", "base"]);
+        let main_sha = git(&["rev-parse", "HEAD"]);
+        std::fs::create_dir_all(root.join(".git/refs/remotes/origin")).unwrap();
+        std::fs::write(root.join(".git/refs/remotes/origin/main"), format!("{main_sha}\n")).unwrap();
+        std::fs::write(root.join("a"), "2\n").unwrap();
+        git(&["add", "a"]);
+        git(&["commit", "-m", "ahead"]);
+        let rel_sha = git(&["rev-parse", "HEAD"]);
+
+        let first = read_release_vs_main_reading(Some(&root), Some(&rel_sha), 0.0);
+        assert_eq!(first["value"], json!("0 / 1"), "{first}");
+        assert_eq!(first["ok"], json!(false), "{first}");
+
+        // Delete object store so any uncached git rev-list spawn fails; revlist_cache must serve the immutable count.
+        std::fs::remove_dir_all(root.join(".git/objects")).unwrap();
+        let second = read_release_vs_main_reading(Some(&root), Some(&rel_sha), 0.0);
+        assert_eq!(second["value"], json!("0 / 1"), "second draw must hit revlist_cache without spawning git: {second}");
+        assert_eq!(second["ok"], json!(false), "{second}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// danger: reached-people: a read that failed is shown as a counted 0, or another project's main as this one's.
+    #[test]
+    fn an_unread_count_is_never_zero_and_the_page_stays_with_its_project() {
+        let root = std::env::temp_dir().join(format!("fleetd-own-main-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("settings.json"), r#"{"land.next.projects":["mine={}"]}"#).unwrap();
+        let src = Sources { global: root.clone(), proc_root: "/nonexistent/p".into(), proc_self: "/nonexistent/s".into(), cgroup_root: "/nonexistent/c".into(), home: None };
+        let read = |lands: Value, main: &'static [&'static str]| {
+            let op: LocalOp = std::sync::Arc::new(move |_, req| {
+                let lines = match fleetd_infra::duty::words(&req).unwrap_or_default().join(" ").as_str() {
+                    "q main" => main.iter().map(|l| (*l).to_owned()).collect(),
+                    "q lands --json" => vec![lands.to_string()],
+                    other => return Err(format!("unbound {other}")),
+                };
+                Ok(fleetd_infra::duty::CliAnswer::out(0, lines).to_value())
+            });
+            read_land_readings(&src, Some(&op), 1_800_000_000.0, &[json!({"land_project": "mine", "project": "fleet"})])
+        };
+        let words = |rows: &[Value]| main_in_words(rows, false, 1_800_000_000.0, &fleetd_infra::time::Zone::utc());
+        let count = |rows: &[Value]| rows.iter().find(|r| r["bar_key"] == "goal.main.lands_per_day_min").cloned().unwrap();
+        const OTHER_FIRST: &[&str] = &[
+            "main RED since 12-25 00:01Z (94 min): 2 test(s) of another-one, main at fe6d7dac32ce",
+            "over 24h: red 176 min in 3 episode(s), unknown 0 min, covered 753 of 1440 min",
+            "main green at 14af005a8084: no test of mine is red, 42 of 42 have answered there",
+            "over 24h: red 7 min in 1 episode(s), unknown 0 min, covered 1440 of 1440 min",
+        ];
+        const OWN_FIRST: &[&str] = &[
+            "main RED since 12-25 01:32Z (3 min): 1 test(s) of mine, main at 1bacbe5063f9",
+            "over 24h: red 10 min in 2 episode(s), unknown 0 min, covered 1440 of 1440 min",
+        ];
+        let asleep = "the watch over the landing systems has not looked yet";
+        let rows = read(json!({"hours": 24.0, "unread_why": asleep, "landed": 0, "recovery": {"status": "unread"}, "rows": []}), OTHER_FIRST);
+        let unread = count(&rows);
+        assert!(unread["value"].is_null() && unread["ok"].is_null() && s(&unread, "why").contains(asleep), "{unread}");
+        assert!(words(&rows).contains("No test of fleet fails on main now") && words(&rows).contains("for 7 minutes"), "{}", words(&rows));
+        let whole = json!({"hours": 24.0, "unread_why": null, "landed": 5, "recovery": {"status": "ok"}, "rows": []});
+        let rows = read(whole, OWN_FIRST);
+        assert_eq!(count(&rows)["value"], json!(5));
+        assert!(words(&rows).contains("1 test of fleet</b> now fails on main"), "the name the page's own list gives it: {}", words(&rows));
+        std::fs::write(root.join("settings.json"), r#"{"land.next.projects":["another-one={}","fleet={}"]}"#).unwrap();
+        let rows = read(json!({"hours": 24.0, "unread_why": asleep, "landed": 0, "recovery": {"status": "unread"}, "rows": []}), &[
+            "main RED since 12-25 00:01Z (94 min): 2 test(s) of another-one, main at fe6d7dac32ce",
+            "over 24h: red 176 min in 3 episode(s), unknown 0 min, covered 753 of 1440 min",
+            "main green at 14af005a8084: no test of fleet is red, its tests are not listed yet",
+            "over 24h: red 7 min in 1 episode(s), unknown 0 min, covered 1440 of 1440 min",
+        ]);
+        assert!(words(&rows).contains("No test of fleet fails on main now"), "{}", words(&rows));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

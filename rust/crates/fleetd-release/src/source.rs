@@ -1,16 +1,24 @@
-//! Which commit may go out: the daily release and the export follower both ask [`newest`], and neither decides it again.
+//! Which commit may go out: the daily release and the pass for a release's proofs both ask [`newest`], and neither decides it again.
 //!
 //! It is the newest release that ran live and stood (its post-flip watch passed, or its successor replaced it unharmed), that
 //! HARM-1 found no wrong allow in, and on which every test of the project has an answer and none is red. One of which any of
 //! this is not known is passed over, and said. None is taken for want of a better one, and no setting takes a part of it away.
 
-use crate::export::follow::{expand_path, flips, harm1_gate, harm1_receipt, harm1_store, sha_matches};
+use crate::answers;
+use crate::proofs::{expand_path, flips, harm1_gate, harm1_receipt, harm1_store, STATE_DIR};
+use crate::release_follow_watch::WATCH_ENDS_KEPT;
+use fleetd_infra::fs::{read_regular, replace_atomic, ReplaceOptions};
 use fleetd_infra::routeread::project_identity;
-use fleetd_land::answered::{self, RequiredChecks, Stand};
+use fleetd_land::answered::{self, OwnRun, RequiredChecks, Stand};
+use fleetd_land::kinds::{Answer, Check};
 use fleetd_land::{lands, project::Kept};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+
+/// So long after it stood a release that may go out is new enough for the day's.
+const FRESH_S: u64 = 6 * 3600;
 
 pub(crate) struct Ask<'a> {
     pub(crate) global: &'a Path,
@@ -19,10 +27,6 @@ pub(crate) struct Ask<'a> {
     pub(crate) follower_estate: &'a Path,
     pub(crate) repo: &'a Path,
     pub(crate) now_secs: u64,
-    /// A commit somebody pinned: it or none.
-    pub(crate) only: Option<&'a str>,
-    /// What has gone out already: nothing older is asked for.
-    pub(crate) have: Option<&'a str>,
 }
 
 pub(crate) struct Source {
@@ -31,6 +35,16 @@ pub(crate) struct Source {
     pub(crate) passed_over: Vec<(String, String)>,
     /// The newest that lacks nothing but its HARM-1 run.
     pub(crate) lacks_run: Option<String>,
+    /// The newest that lacks nothing but a clean HARM-1, which its run did not give, in words. None if a newer one was clean: that
+    /// fault is cured, whichever it was.
+    pub(crate) harm1_red: Option<String>,
+    /// The newest that lacks only what a run may ask once more ([`few`]) and was not asked yet.
+    pub(crate) asks: Option<String>,
+    /// One of main that no round listed, to be asked its own whole list. None while one that may go out is [`FRESH_S`] young: it costs
+    /// as much as a round of main.
+    pub(crate) asks_all: Option<String>,
+    /// Those that lack no answer by the landing log as it is now, for the pass to keep ([`Whole`]).
+    pub(crate) whole: Vec<String>,
     /// Which of those passed over that stood lacks least.
     near: Option<usize>,
     /// The flip or watch that is open now.
@@ -38,10 +52,6 @@ pub(crate) struct Source {
 }
 
 impl Source {
-    pub(crate) fn nearest(&self) -> Option<&str> {
-        self.near.map(|n| self.passed_over[n].0.as_str())
-    }
-
     /// What was passed over, and what the nearest of them lacks.
     pub(crate) fn why(&self) -> String {
         let Some((sha, lacks)) = self.near.map(|n| &self.passed_over[n]) else {
@@ -56,41 +66,76 @@ impl Source {
 pub(crate) fn newest(ask: &Ask) -> Result<Source, String> {
     let flips = flips(ask.follower_estate, ask.cfg, ask.now_secs)?;
     let (mut found, mut seen, mut ran) = (None, BTreeSet::new(), Vec::new());
-    for end in flips.ends.iter().rev().filter(|e| ask.only.is_none_or(|only| only == e.sha)) {
-        if ask.have.is_some_and(|have| sha_matches(have, &end.sha)) {
-            found = Some(end.sha.clone());
-            break;
-        }
+    for end in flips.ends.iter().rev() {
         if seen.insert(end.sha.as_str()) {
             ran.push((end.sha.clone(), flips.stood(&end.sha)));
         }
     }
     let stood: Vec<String> = ran.iter().filter(|(_, stood)| stood.is_ok()).map(|(sha, _)| sha.clone()).collect();
-    let answers = if stood.is_empty() {
+    // Of main, and no round stopped at them; a project that names no parts has nothing to list them by.
+    let mut unlisted = BTreeSet::new();
+    let mut stands = if stood.is_empty() {
         BTreeMap::new()
     } else {
         let kept = landing_kept(ask)?;
-        answered::on_with_checks(&kept.log, &stood, ask.now_secs.saturating_mul(1000), RequiredChecks::from_project(&kept.project)).map_err(|e| e.0)?
+        let own: Vec<OwnRun> = stood.iter().filter_map(|sha| answers::own_run(ask.global, sha)).collect();
+        let said = answered::on_with_checks(&kept.log, &stood, ask.now_secs.saturating_mul(1000), RequiredChecks::from_project(&kept.project), &own).map_err(|e| e.0)?;
+        if !kept.project.tests_parts.is_empty() {
+            unlisted = &said.landed - &said.stands.keys().cloned().collect();
+        }
+        said.stands
     };
     let store = harm1_store(ask.cfg, ask.global);
-    let mut said = Source { found: None, passed_over: Vec::new(), lacks_run: None, near: None, open: flips.open };
-    let mut least = None;
+    let mut said = Source { found: None, passed_over: Vec::new(), lacks_run: None, harm1_red: None, asks: None, asks_all: None, whole: Vec::new(), near: None, open: flips.open };
+    let no_receipt = |sha: &str| std::fs::symlink_metadata(harm1_receipt(&store, sha)).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    let kept_whole = Whole::read(ask.global);
+    let (mut least, mut clean) = (None, false);
+    // The newest unlisted one that HARM-1 passed, and the newest that it was not run on: what it refused is not worth its tests.
+    let (mut all_of, mut all_of_next) = (None, None);
     for (sha, stood) in ran {
+        let few = stands.get(&sha).is_some_and(|s| few(s).is_some());
+        match (answers::asked(ask.global, &sha), stands.get_mut(&sha)) {
+            (Some(asked), Some(stand)) => told(stand, &asked),
+            (None, _) if few && stood.is_ok() && said.asks.is_none() => said.asks = Some(sha.clone()),
+            _ => {}
+        }
+        let unanswered = match stands.get(&sha) {
+            None if kept_whole.0.contains_key(&sha) => None,
+            stand => unanswered(stand),
+        };
+        if unanswered.is_none() {
+            said.whole.push(sha.clone());
+        }
+        let lists = unanswered.is_some() && unlisted.contains(&sha);
         let (left, lacks) = match stood {
             Err(why) => (None, why),
-            Ok(()) => match (unanswered(answers.get(&sha)), harm1_gate(ask.cfg, ask.global, ask.repo, &sha)) {
+            Ok(()) => match (unanswered, harm1_gate(ask.cfg, ask.global, ask.repo, &sha)) {
                 (None, Ok(_)) => {
                     found = Some(sha);
                     break;
                 }
                 (None, Err(why)) => {
-                    if said.lacks_run.is_none() && std::fs::symlink_metadata(harm1_receipt(&store, &sha)).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+                    let no_receipt = no_receipt(&sha);
+                    if no_receipt && said.lacks_run.is_none() {
                         said.lacks_run = Some(sha.clone());
+                    } else if !no_receipt && !clean && said.harm1_red.is_none() {
+                        said.harm1_red = Some(why.clone());
                     }
                     (Some((0, true)), why)
                 }
-                (Some((n, why)), Ok(_)) => (Some((n, false)), why),
-                (Some((n, why)), Err(_)) => (Some((n, true)), format!("{why}; and HARM-1 has not passed it")),
+                (Some((n, why)), Ok(_)) => {
+                    if lists && all_of.is_none() {
+                        all_of = Some(sha.clone());
+                    }
+                    clean = true;
+                    (Some((n, false)), why)
+                }
+                (Some((n, why)), Err(_)) => {
+                    if lists && all_of_next.is_none() && no_receipt(&sha) {
+                        all_of_next = Some(sha.clone());
+                    }
+                    (Some((n, true)), format!("{why}; and HARM-1 has not passed it"))
+                }
             },
         };
         if left.is_some() && (least.is_none() || left < least) {
@@ -98,8 +143,94 @@ pub(crate) fn newest(ask: &Ask) -> Result<Source, String> {
         }
         said.passed_over.push((sha, lacks));
     }
+    let fresh = |sha: &String| flips.ends.iter().any(|e| e.sha == *sha && e.ended_at.saturating_add(FRESH_S) > ask.now_secs);
+    if !found.as_ref().is_some_and(fresh) {
+        said.asks_all = all_of.or(all_of_next);
+    }
     said.found = found;
     Ok(said)
+}
+
+/// The releases of which the pass found that they lack no answer, each with the second it did. The landing log
+/// leaves out old rows from time to time, and a release that was proven at night was "never all asked" by morning.
+/// What the log still holds of a release always comes first, so a red told since counts.
+#[derive(Default, Serialize, Deserialize)]
+pub(crate) struct Whole(BTreeMap<String, u64>);
+
+impl Whole {
+    fn path(global: &Path) -> PathBuf {
+        global.join(STATE_DIR).join("whole.json")
+    }
+
+    /// One that does not read names no release.
+    fn read(global: &Path) -> Self {
+        read_regular(&Self::path(global)).ok().and_then(|raw| serde_json::from_slice(&raw).ok()).unwrap_or_default()
+    }
+
+    /// The pass adds what it found; the newest [`WATCH_ENDS_KEPT`] stay, as no older release is asked for.
+    pub(crate) fn keep(global: &Path, found: &[String], now_secs: u64) -> Result<(), String> {
+        let mut kept = Self::read(global);
+        let had = kept.0.len();
+        for sha in found {
+            kept.0.entry(sha.clone()).or_insert(now_secs);
+        }
+        if kept.0.len() == had {
+            return Ok(());
+        }
+        while kept.0.len() > WATCH_ENDS_KEPT {
+            let Some(oldest) = kept.0.iter().min_by_key(|(_, at)| **at).map(|(sha, _)| sha.clone()) else { break };
+            kept.0.remove(&oldest);
+        }
+        let (to, raw) = (Self::path(global), serde_json::to_vec(&kept).map_err(|e| e.to_string())?);
+        replace_atomic(&to, &raw, ReplaceOptions { mode: 0o600 }).map(drop).map_err(|e| format!("{}: {e}", to.display()))
+    }
+}
+
+/// What the run said that asked them once more ([`answers`]). A red one it cleared stays cleared until it fails again.
+fn told(stand: &mut Stand, asked: &answers::Asked) {
+    if stand.red_at_ms < asked.at.saturating_mul(1000) {
+        stand.red.retain(|name| !(asked.were_red.contains(name) && asked.answers.get(name) == Some(&Answer::Passed)));
+    }
+    for name in std::mem::take(&mut stand.open) {
+        match asked.answers.get(&name) {
+            Some(Answer::Passed) => {}
+            Some(Answer::Failed) => stand.red.push(name),
+            _ => stand.open.push(name),
+        }
+    }
+}
+
+/// What a run asks of a commit that lacks no more than a few answers: each that is missing, and each test that is red. None when
+/// it lacks more or nothing, when a type check is missing, which only the landing asks, or when a check is red: no load does that.
+pub(crate) fn few(stand: &Stand) -> Option<Vec<answers::Owed>> {
+    let owed = |name: &String, was_red: bool| {
+        let check = answered::check_named(name).filter(|c| !was_red || matches!(c, Check::Test(_)))?;
+        Some(answers::Owed { name: name.clone(), check, was_red })
+    };
+    (1..=answers::MOST).contains(&(stand.open.len() + stand.red.len())).then_some(())?;
+    stand.open.iter().map(|n| owed(n, false)).chain(stand.red.iter().map(|n| owed(n, true))).collect()
+}
+
+/// What the landing log holds of a commit.
+pub(crate) enum Standing {
+    /// It did not land on main, or so long ago that the log left it out.
+    Off,
+    /// It is of main, and its tests were never all asked.
+    Unlisted,
+    Listed(Stand),
+}
+
+/// What the landing log says of this commit, and the project's settings to ask by.
+pub(crate) fn stand(ask: &Ask, sha: &str) -> Result<(Kept, Standing), String> {
+    let kept = landing_kept(ask)?;
+    let own: Vec<OwnRun> = answers::own_run(ask.global, sha).into_iter().collect();
+    let mut said = answered::on_with_checks(&kept.log, &[sha.to_owned()], ask.now_secs.saturating_mul(1000), RequiredChecks::from_project(&kept.project), &own).map_err(|e| e.0)?;
+    let of = match said.stands.remove(sha) {
+        Some(stand) => Standing::Listed(stand),
+        None if said.landed.contains(sha) => Standing::Unlisted,
+        None => Standing::Off,
+    };
+    Ok((kept, of))
 }
 
 /// How many answers this commit lacks, or has the wrong way, and which.

@@ -2,6 +2,12 @@
 //! while no check is free wait, and the first of them that gets one takes along the others that wait: each is merged onto the
 //! one before it, a commit of its own, and one type check of the last answers for all.
 //!
+//! Where a check waits for a room too ([Run::room](crate::seams::Run::room)), a free place is not enough: main's own check may
+//! have the next room. The first in line asks for the room before anybody is taken along, one of them at a time and with no
+//! lock held, and stays in the line meanwhile. When the room is there, or none came in time, those that wait then go together,
+//! the first in line first. Until then their commits are made on main as the log has it, so the room does not stand and wait
+//! for Git. Is one there that goes alone and before them, a take-out for one, it gets the place and the room goes back.
+//!
 //! A green check says that each of them has passed. Where joins are checked behind main ([Joined::Behind]) nobody stands still
 //! for a group: as many are checked at once as there are free places, and their commits are merged onto main as it is by
 //! then, in their order and with one push, by the rules that hold for one that passed alone ([join_all](crate::enter_merge)).
@@ -24,15 +30,19 @@ use crate::enter_merge::{Before, Gone, Merge, Merged, Pass, Sent, Stood, Take};
 use crate::kinds::*;
 use crate::log::Event;
 use crate::said::{faults, likeliest, names_a_file_of, quoted, taken_away, without_warnings};
-use crate::seams::{Ask, For};
+use crate::seams::{Ask, For, Room};
 use crate::words;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 /// At most so many are looked at only because their lines hold a name that the compiler speaks of.
 const BY_NAMES: usize = 3;
+/// How often it is looked who has come while a group stands for a room.
+const LOOK: Duration = Duration::from_millis(50);
 
 #[derive(Default)]
 pub(super) struct Line {
@@ -44,20 +54,39 @@ pub(super) struct Line {
 struct Now {
     seq: u64,
     checking: usize,
-    /// Who waits: first what mends main, then by the time the change was asked. Those that may go with others say who they are.
+    /// One of those that wait has a place at the checks and asks for a room for them.
+    stands: bool,
+    /// So many of these check one that the compiler's words name.
+    named: usize,
+    /// The last place went to one of those.
+    named_last: bool,
+    /// Who waits, by its rank and then by the time the change was asked. Those that may go with others say who they are.
     waits: BTreeMap<Spot, Option<Member>>,
     group: bool,
     told: BTreeMap<Spot, Told>,
 }
 
-/// Not first, asked at, and a number of its own.
-type Spot = (bool, u64, u64);
+/// Who goes before whom at the checks.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(super) enum Rank {
+    /// It mends main.
+    First,
+    Plain,
+    /// The compiler's words name it, so its answer is mostly for its own author. While others wait, those have one place at most
+    /// and never two in a row, and else they leave one free for who comes. So the search holds nobody up, and it comes to an
+    /// end under any load.
+    Named,
+}
 
+/// Its rank, asked at, and a number of its own.
+type Spot = (Rank, u64, u64);
+
+#[derive(Clone)]
 struct Member {
     change: ChangeId,
     take: Take,
-    /// As it was merged onto main.
-    alone: Merged,
+    /// Its last merge, onto main or onto the one before it.
+    merged: Merged,
     chosen: Vec<TestId>,
     from_ms: u64,
 }
@@ -83,6 +112,8 @@ enum Told {
     Again,
     /// It finds out by itself.
     Alone,
+    /// The same, and the compiler's words name it.
+    Named,
     /// One box says that it does not build by itself on main as it is. It asks another one, and nobody waits for that.
     Doubted(Box<Ask>, Proof),
     Unknown(String),
@@ -94,10 +125,20 @@ enum Told {
 /// answer its own author before the end.
 struct Work {
     who: Waits,
-    /// They stood aside in their group, and each is checked by itself first.
+    /// They stood aside in their group, and each is checked by itself first. They have no place at the checks yet.
     aside: bool,
-    /// A place at the checks is counted for it.
-    placed: bool,
+    found: Found,
+}
+
+/// What waiting for a room brought.
+#[derive(Default)]
+struct Found {
+    /// Its first check runs here. None: rooms are not waited for.
+    room: Option<Box<dyn Room>>,
+    /// Those that wait were merged one onto the other meanwhile, on main as the log has it.
+    made: bool,
+    /// Main has moved meanwhile from under the one that asked.
+    moved: bool,
 }
 
 enum Turn<'a> {
@@ -106,19 +147,28 @@ enum Turn<'a> {
     Told(Told),
 }
 
-/// A free place at the checks, until this is dropped.
-pub(super) struct Checking<'a>(&'a Line);
+/// A free place at the checks, until this is dropped, with the rank it was taken with and the room that is there for its first check.
+pub(super) struct Checking<'a>(&'a Line, Rank, Option<Box<dyn Room>>);
+
+impl Checking<'_> {
+    pub(super) fn room(&mut self) -> Option<Box<dyn Room>> {
+        self.2.take()
+    }
+}
 
 impl Drop for Checking<'_> {
     fn drop(&mut self) {
-        self.0.lock().checking -= 1;
+        let mut now = self.0.lock();
+        now.checking -= 1;
+        now.named -= usize::from(self.1 == Rank::Named);
+        drop(now);
         self.0.moved.notify_all();
     }
 }
 
-/// Those that are checked together, and the place at the checks that they have. Whoever has heard nothing when this ends
+/// Those that are checked together, the place at the checks that they have, and the rank they wait for one with. Whoever has heard nothing when this ends
 /// finds out by itself, so nobody waits for ever.
-struct Group<'a>(&'a Line, RefCell<BTreeSet<Spot>>, RefCell<Option<Checking<'a>>>);
+struct Group<'a>(&'a Line, RefCell<BTreeSet<Spot>>, RefCell<Option<Checking<'a>>>, Rank);
 
 impl Group<'_> {
     /// The first word counts.
@@ -136,22 +186,20 @@ impl Group<'_> {
         self.0.moved.notify_all();
     }
 
-    /// Those that stood aside go on by themselves: who has gone in need not wait for them. With the place of this group,
-    /// unless it `goes_on` too: then they take the next that is free.
-    fn hand_over(&self, who: Waits, goes_on: bool) {
+    /// Those that stood aside go on by themselves: who has gone in need not wait for them. They wait for a place of their own.
+    fn hand_over(&self, who: Waits) {
         let mut open = self.1.borrow_mut();
         for (at, _) in &who {
             open.remove(at);
         }
-        let placed = !goes_on && self.2.borrow_mut().take().map(std::mem::forget).is_some();
-        self.0.lock().leads(Work { who, aside: true, placed });
+        self.0.lock().leads(Work { who, aside: true, found: Found::default() });
         self.0.moved.notify_all();
     }
 
     /// Re-acquires a place at the checks if it was given up while waiting behind a take-out or a road.
     fn hold(&self, at_once: &dyn Fn() -> usize) {
         if self.2.borrow().is_none() {
-            let place = self.0.wait(at_once, false, 0);
+            let place = self.0.wait(at_once, self.3, 0);
             *self.2.borrow_mut() = Some(place);
         }
     }
@@ -251,7 +299,7 @@ impl Before for Passed<'_> {
         if self.door.project.secrets.is_empty() {
             return Pass::Yes;
         }
-        match self.door.answers(&[self.door.asks(self.change, Check::Secrets, &merged.place)], true) {
+        match self.door.answers(&[self.door.asks(self.change, Check::Secrets, &merged.place)], true, None) {
             Ok(said) if said.iter().all(|p| p.answer == Answer::Passed) => Pass::Yes,
             // By itself it hears why.
             Ok(_) => Pass::Again,
@@ -297,64 +345,92 @@ impl Line {
         held(&self.now)
     }
 
-    fn comes(&self, first: bool, asked_at_ms: u64, who: Option<Member>) -> Spot {
+    fn comes(&self, rank: Rank, asked_at_ms: u64, who: Option<Member>) -> Spot {
         let mut now = self.lock();
         now.seq += 1;
-        let me = (!first, asked_at_ms, now.seq);
+        let me = (rank, asked_at_ms, now.seq);
         now.waits.insert(me, who);
         me
     }
 
-    /// Until a check is free for this one, and nobody waits before it.
-    pub(super) fn wait(&self, at_once: &dyn Fn() -> usize, first: bool, asked_at_ms: u64) -> Checking<'_> {
-        let me = self.comes(first, asked_at_ms, None);
+    /// Until a check is free for this one, and it is its turn.
+    pub(super) fn wait(&self, at_once: &dyn Fn() -> usize, rank: Rank, asked_at_ms: u64) -> Checking<'_> {
+        let me = self.comes(rank, asked_at_ms, None);
         let mut now = self.moved.wait_while(self.lock(), |now| !now.turn_of(at_once, &me)).unwrap_or_else(PoisonError::into_inner);
         now.waits.remove(&me);
-        now.checking += 1;
+        now.takes(rank);
         self.moved.notify_all();
-        Checking(self)
+        Checking(self, rank, None)
     }
 
     /// The same for one that may go with others, up to so `many`. Whoever stands in a chain of main needs main as it is, so
-    /// nobody is taken along while there is one.
-    fn turn(&self, me: Spot, at_once: &dyn Fn() -> usize, many: usize, one_group: bool, chained: impl Fn() -> bool) -> Turn<'_> {
+    /// nobody is taken along while there is one. `stand` waits for a room, and who goes along is settled after it.
+    fn turn(&self, me: Spot, at_once: &dyn Fn() -> usize, many: usize, one_group: bool, chained: &dyn Fn() -> bool, stand: &dyn Fn() -> Found) -> Turn<'_> {
         let mut now = self.lock();
         loop {
-            now = self.moved.wait_while(now, |now| !now.told.contains_key(&me) && !now.turn_of(at_once, &me)).unwrap_or_else(PoisonError::into_inner);
+            now = self.moved.wait_while(now, |now| !now.told.contains_key(&me) && (now.stands || !now.turn_of(at_once, &me))).unwrap_or_else(PoisonError::into_inner);
             match now.told.remove(&me) {
-                Some(Told::Leads(work)) => {
-                    let place = work.placed.then(|| Checking(self));
-                    return Turn::Together(Group(self, RefCell::new(work.who.iter().map(|m| m.0).collect()), RefCell::new(place)), work);
+                Some(Told::Leads(mut work)) => {
+                    let (place, rank) = if work.aside { (None, Rank::Named) } else { (Some(Checking(self, Rank::Plain, work.found.room.take())), Rank::Plain) };
+                    return Turn::Together(Group(self, RefCell::new(work.who.iter().map(|m| m.0).collect()), RefCell::new(place), rank), work);
                 }
                 Some(told) => return Turn::Told(told),
                 None => {}
             }
-            now.checking += 1;
-            let spots: Vec<Spot> = now.waits.iter().filter(|(_, who)| who.is_some()).map(|(at, _)| *at).take(many).collect();
-            let alone = (one_group && now.group) || spots.len() < 2 || chained();
-            let takes = if alone { vec![me] } else { spots };
-            let who: Waits = takes.into_iter().filter_map(|at| Some((at, now.waits.remove(&at)??))).collect();
+            now.takes(Rank::Plain);
+            now.stands = true;
+            drop(now);
+            let found = stand();
+            now = self.lock();
+            now.stands = false;
             self.moved.notify_all();
-            if alone {
+            let spots: Vec<Spot> = now.waits.iter().filter(|(_, who)| who.is_some()).map(|(at, _)| *at).take(many).collect();
+            let alone = (one_group && now.group) || chained() || (spots.len() < 2 && !found.moved);
+            // Who came before it meanwhile has the place, and all that go alone have it one by one.
+            if now.waits.first_key_value().is_some_and(|(at, who)| who.is_none() || (alone && *at != me)) {
+                now.checking -= 1;
                 drop(now);
-                return Turn::Alone(Checking(self));
+                drop(found);
+                now = self.lock();
+                continue;
             }
+            if alone {
+                now.waits.remove(&me);
+                return Turn::Alone(Checking(self, Rank::Plain, found.room));
+            }
+            let who: Waits = spots.into_iter().filter_map(|at| Some((at, now.waits.remove(&at)??))).collect();
             now.group = true;
-            now.leads(Work { who, aside: false, placed: true });
+            now.leads(Work { who, aside: false, found });
         }
     }
 
-    /// Up to so many more free places, without waiting for one.
+    /// The first so `many` of those that may go together, as they wait now.
+    fn first(&self, many: usize) -> Waits {
+        self.lock().waits.iter().filter_map(|(at, who)| Some((*at, who.clone()?))).take(many).collect()
+    }
+
+    fn made(&self, who: Spot, merged: Merged) {
+        if let Some(Some(who)) = self.lock().waits.get_mut(&who) {
+            who.merged = merged;
+        }
+    }
+
+    /// Up to so many more free places for those that are named, without waiting for one: none that another waits for.
     fn more(&self, at_once: usize, want: usize) -> Vec<Checking<'_>> {
         let mut now = self.lock();
-        let free = at_once.saturating_sub(now.checking).min(want);
-        now.checking += free;
-        (0..free).map(|_| Checking(self)).collect()
+        let free = if now.others_wait() { 0 } else { at_once.saturating_sub(now.checking).min(for_named(at_once).saturating_sub(now.named)).min(want) };
+        (0..free).for_each(|_| now.takes(Rank::Named));
+        (0..free).map(|_| Checking(self, Rank::Named, None)).collect()
     }
 
     pub(super) fn waiting(&self) -> usize {
         self.lock().waits.values().flatten().count()
     }
+}
+
+/// So many of these places at most are for those that are named while nobody else waits.
+fn for_named(places: usize) -> usize {
+    places.saturating_sub(1).max(1)
 }
 
 impl Now {
@@ -366,7 +442,26 @@ impl Now {
     }
 
     fn turn_of(&self, at_once: &dyn Fn() -> usize, me: &Spot) -> bool {
-        self.checking < at_once().max(1) && self.waits.first_key_value().is_some_and(|(first, _)| first == me)
+        let places = at_once().max(1);
+        let Some(first) = self.waits.first_key_value().map(|(first, _)| first) else { return false };
+        let named = self.waits.range((Rank::Named, 0, 0)..).next().map(|(named, _)| named);
+        let next = match first.0 {
+            Rank::First => Some(first),
+            Rank::Plain => named.filter(|_| self.named == 0 && !self.named_last).or(Some(first)),
+            Rank::Named => named.filter(|_| self.named < for_named(places)),
+        };
+        self.checking < places && next == Some(me)
+    }
+
+    /// Somebody waits whom the compiler does not speak of.
+    fn others_wait(&self) -> bool {
+        self.waits.first_key_value().is_some_and(|(first, _)| first.0 != Rank::Named)
+    }
+
+    fn takes(&mut self, rank: Rank) {
+        self.checking += 1;
+        self.named += usize::from(rank == Rank::Named);
+        self.named_last = rank == Rank::Named;
     }
 }
 
@@ -383,16 +478,62 @@ impl Door<'_> {
         self.project.joined == Joined::Behind
     }
 
+    /// Waits for a room, for whoever waits here when it is there. `on`: the main that the one who asks was merged onto.
+    fn stand(&self, on: &Oid) -> Found {
+        if self.others.run.at_once().is_none() {
+            return Found::default();
+        }
+        let there = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let made = s.spawn(|| self.joins_behind() && self.make_ready(&there));
+            let room = self.others.run.room(For::Door, self.limits.check_ms);
+            there.store(true, Ordering::SeqCst);
+            self.line.moved.notify_all();
+            let made = made.join().unwrap_or(false) && room.is_some();
+            Found { room, made, moved: made && *held(&self.main) != *on }
+        })
+    }
+
+    /// Merges those that wait one onto the other, and again when somebody has come or main has moved, until the room is there.
+    /// Whether it was done once.
+    fn make_ready(&self, there: &AtomicBool) -> bool {
+        let mut made = None;
+        while !there.load(Ordering::SeqCst) {
+            let (main, all) = (held(&self.main).clone(), self.line.first(self.limits.together));
+            let next = Some((main.clone(), all.iter().map(|(at, _)| *at).collect::<Vec<Spot>>()));
+            if next != made {
+                let mut below = main;
+                for (at, who) in all {
+                    if there.load(Ordering::SeqCst) {
+                        return made.is_some();
+                    }
+                    // What does not fit is left out when the group is made, and hears so then.
+                    let Ok(Some((merged, _))) = self.on(&below, &who) else { continue };
+                    below = merged.place.commit.clone();
+                    self.line.made(at, merged);
+                }
+                made = next;
+            }
+            drop(self.line.moved.wait_timeout_while(self.line.lock(), LOOK, |_| !there.load(Ordering::SeqCst)));
+        }
+        made.is_some()
+    }
+
     /// Checks them together and tells each what became of it. A fault: all that have not heard yet find out by themselves.
-    fn many(&self, group: &Group, mut waits: Waits) -> Result<(), Fault> {
+    /// `made`: they stand on main as the log has it already, and there is a room that waits for them.
+    fn many(&self, group: &Group, mut waits: Waits, mut made: bool) -> Result<(), Fault> {
         let _still = (!self.joins_behind()).then(|| self.git.still());
         let mut later = Vec::new();
         loop {
-            // Those that have passed by now are on main before it is read, so that what is checked here is checked on them.
-            if self.joins_behind() {
-                self.git.settle();
-            }
-            let mut main = self.git.head().map_err(Fault)?;
+            let mut main = if std::mem::take(&mut made) {
+                held(&self.main).clone()
+            } else {
+                // Those that have passed by now are on main before it is read, so that what is checked here is checked on them.
+                if self.joins_behind() {
+                    self.git.settle();
+                }
+                self.git.head().map_err(Fault)?
+            };
             let (mut all, unfit) = self.stack(&main, waits)?;
             // Who does not fit on main itself hears so now: no check of others changes that, and with nobody else there the same
             // empty group would form forever.
@@ -449,7 +590,7 @@ impl Door<'_> {
                 aside.sort_by_key(|(seat, _)| *seat);
                 // Where main stands still for this group it does so until all of them have heard.
                 if self.joins_behind() && aside.len() > 1 {
-                    group.hand_over(aside, !left.is_empty());
+                    group.hand_over(aside);
                 } else {
                     later.extend(self.each(group, &mut main, aside)?);
                 }
@@ -488,7 +629,7 @@ impl Door<'_> {
     }
 
     fn on(&self, below: &Oid, who: &Member) -> Result<Option<(Merged, Touched)>, Fault> {
-        let made = if *below == who.alone.place.parent { Merge::Clean(who.alone.clone()) } else { self.git.merge(below, &who.take) };
+        let made = if *below == who.merged.place.parent { Merge::Clean(who.merged.clone()) } else { self.git.merge(below, &who.take) };
         let Merge::Clean(merged) = made else { return Ok(None) };
         let touched = self.touched(merged.paths.clone(), self.parts_at(&merged.place.commit)?.as_ref(), &merged.place);
         Ok((merged.stale.is_empty() && touched.dangers.is_empty()).then_some((merged, touched)))
@@ -517,7 +658,8 @@ impl Door<'_> {
         if unstood {
             group.hold(&|| self.at_once().unwrap_or(usize::MAX));
         }
-        let mut said = self.answers(&asks, all.len() == 1)?;
+        let room = group.2.borrow_mut().as_mut().and_then(Checking::room);
+        let mut said = self.answers(&asks, all.len() == 1, room)?;
         let scans = said.split_off(1);
         let mut clean = true;
         for (one, _) in all.iter().zip(&scans).filter(|(_, scan)| scan.answer != Answer::Passed) {
@@ -552,7 +694,7 @@ impl Door<'_> {
     fn each(&self, group: &Group, main: &mut Oid, aside: Waits) -> Result<Waits, Fault> {
         // One finds out by itself.
         if let [(seat, _)] = aside[..] {
-            group.tell(seat, Told::Alone);
+            group.tell(seat, Told::Named);
         }
         if aside.len() < 2 {
             return Ok(Vec::new());
@@ -567,7 +709,7 @@ impl Door<'_> {
                 let Some((seat, mut who)) = rest.pop_front() else { break };
                 match self.on(main, &who)? {
                     Some((merged, touched)) => {
-                        who.alone = merged.clone();
+                        who.merged = merged.clone();
                         ones.push(One { seat, who, merged, touched });
                     }
                     None => later.push((seat, who)),
@@ -608,7 +750,7 @@ impl Door<'_> {
                 let (tell, slot) = (tell.clone(), (n == 0).then(|| first.take()).flatten());
                 let place = (n > 0).then(|| places.pop()).flatten();
                 s.spawn(move || {
-                    let said = self.answers(ask, true);
+                    let said = self.answers(ask, true, None);
                     drop((slot, place));
                     let _ = tell.send((n, said));
                 });
@@ -668,7 +810,7 @@ impl Door<'_> {
             } else {
                 group.hold(&|| self.at_once().unwrap_or(usize::MAX));
                 let ask = self.asks_types(main, &all[..upto])?;
-                self.answers(std::slice::from_ref(&ask), all.len() == 1)?.remove(0)
+                self.answers(std::slice::from_ref(&ask), all.len() == 1, None)?.remove(0)
             };
             let types = if types.answer == Answer::Failed {
                 group.hold(&|| self.at_once().unwrap_or(usize::MAX));
@@ -728,7 +870,7 @@ impl Door<'_> {
     fn made_of(&self, one: &One) -> Made {
         let mut waited = Vec::new();
         wait(&mut waited, WaitedOn::Types, self.now().saturating_sub(one.who.from_ms));
-        Made { touched: one.touched.clone(), chosen: one.who.chosen.clone(), waited }
+        Made { touched: one.touched.clone(), chosen: one.who.chosen.clone(), waited, unread: false }
     }
 
     /// Those of a group that have passed, onto main as it is now. Who stood on one that is not in hears nothing yet. None:
@@ -766,7 +908,8 @@ impl Door<'_> {
 
     /// One proof for each, in the order asked, and all of them are written down. One that stands is not asked again. A box
     /// that does not answer is asked once more: for a type check of many that is the lower half. A red is what one box says.
-    fn answers(&self, asks: &[Ask], again: bool) -> Result<Vec<Proof>, Fault> {
+    /// The first time they are asked in the `room` that is there for them.
+    fn answers(&self, asks: &[Ask], again: bool, mut room: Option<Box<dyn Room>>) -> Result<Vec<Proof>, Fault> {
         let none = |a: &Ask| Proof { check: a.check.clone(), place: a.place.clone(), answer: Answer::NotAnswered("nobody answered".into()), inputs: None, runner: String::new(), job: String::new(), started_ms: 0, ended_ms: 0, core_ms: 0 };
         let mut said: Vec<Proof> = asks.iter().map(|a| self.book().stands(&a.check, &a.place).cloned().unwrap_or_else(|| none(a))).collect();
         for time in 0..2 {
@@ -779,7 +922,7 @@ impl Door<'_> {
             if now.is_empty() {
                 break;
             }
-            for proof in self.others.run.run(&now) {
+            for proof in room.take().map_or_else(|| self.others.run.run(&now), |room| room.run(&now)) {
                 let Some((_, p)) = now.iter().zip(&mut open).find(|(a, _)| a.check == proof.check && a.place == proof.place) else { continue };
                 self.append(Event::Answered(proof.clone()))?;
                 **p = proof;
@@ -813,27 +956,32 @@ impl Way<'_> {
         }
         held(&door.ready).remove(&change.id);
         let from_ms = door.now();
-        let mine = Member { change: change.id.clone(), take: self.take.clone(), alone: merged.clone(), chosen: door.choose(&merged.place, &touched), from_ms };
+        let mine = Member { change: change.id.clone(), take: self.take.clone(), merged: merged.clone(), chosen: door.choose(&merged.place, &touched), from_ms };
         door.stands(&change.id, Step::Turn);
-        let me = door.line.comes(false, change.asked_at_ms, Some(mine));
+        let me = door.line.comes(Rank::Plain, change.asked_at_ms, Some(mine));
         let told = loop {
-            match door.line.turn(me, &|| door.at_once().unwrap_or(usize::MAX), door.limits.together, !door.joins_behind(), || door.git.chained()) {
+            match door.line.turn(me, &|| door.at_once().unwrap_or(usize::MAX), door.limits.together, !door.joins_behind(), &|| door.git.chained(), &|| door.stand(&merged.place.parent)) {
                 Turn::Told(told) => break told,
-                Turn::Alone(place) => {
+                Turn::Alone(mut place) => {
                     wait(&mut held(&self.at).waited, WaitedOn::Types, door.now().saturating_sub(from_ms));
+                    // Main has moved while it waited: it is merged anew, and keeps its place at the checks. The room does not
+                    // wait for that.
+                    let moved = *held(&door.main) != merged.place.parent;
+                    if moved {
+                        drop(place.room());
+                    }
                     *held(&self.place) = Some(place);
-                    // Main has moved while it waited: it is merged anew, and keeps its place at the checks.
-                    if *held(&door.main) != merged.place.parent {
+                    if moved {
                         return Ok(Pass::Again);
                     }
                     return Ok(self.pass_alone(merged));
                 }
-                Turn::Together(group, Work { who, aside, .. }) => {
+                Turn::Together(group, Work { who, aside, found, .. }) => {
                     for (_, m) in &who {
-                        door.stands(&m.change, Step::Check("type check, one for it and others that waited with it", m.alone.place.commit.clone()));
+                        door.stands(&m.change, Step::Check("type check, one for it and others that waited with it", m.merged.place.commit.clone()));
                     }
                     // A fault can be of any of them: each finds its own by itself, this one too.
-                    let _ = if aside { door.one_by_one(&group, who) } else { door.many(&group, who) }; // fail-open-allow: nobody goes in by it
+                    let _ = if aside { door.one_by_one(&group, who) } else { door.many(&group, who, found.made) }; // fail-open-allow: nobody goes in by it
                     drop(group);
                 }
             }
@@ -854,8 +1002,13 @@ impl Way<'_> {
             }
             Told::Again => Pass::Again,
             Told::Alone | Told::Leads(_) => alone(),
+            // It is merged anew, and keeps its place at the checks.
+            Told::Named => {
+                *held(&self.place) = Some(door.line.wait(&|| door.at_once().unwrap_or(usize::MAX), Rank::Named, change.asked_at_ms));
+                Pass::Again
+            }
             Told::Doubted(ask, red) => {
-                let _place = door.line.wait(&|| door.at_once().unwrap_or(usize::MAX), false, change.asked_at_ms);
+                let _place = door.line.wait(&|| door.at_once().unwrap_or(usize::MAX), Rank::Named, change.asked_at_ms);
                 door.stands(&change.id, Step::Check("type check on another box", ask.place.commit.clone()));
                 let said = door.sure(&ask, red)?;
                 if said.answer != Answer::Failed {

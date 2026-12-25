@@ -15,7 +15,7 @@ use fleetd_infra::regex::Regex;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Families an order keeps advisory at a capacity mode, words `<family>=<MODE>[+<MODE>]`; empty is no such order.
 pub const ADVISORY_KEY: &str = "bones.idleseat.advisory_modes";
@@ -51,6 +51,10 @@ pub struct Rules {
     global: Option<PathBuf>,
     records_dir: Option<PathBuf>,
     fresh_start_drain_h: f64,
+    /// Per-pass cached custody index and standing-lane cache so checking thousands of rows reads `.claims.json`,
+    /// headless helper panes, git tips, and the land record at most once per pass instead of once per row.
+    grants: OnceLock<Result<super::lanefill::GrantTaskIndex, String>>,
+    lane_cache: Mutex<super::lanefill::StandingLaneCache>,
 }
 
 impl Rules {
@@ -70,6 +74,8 @@ impl Rules {
             global: None,
             records_dir: None,
             fresh_start_drain_h: fleetd_seats::relaunchqueue::fresh_start_drain_h(v),
+            grants: OnceLock::new(),
+            lane_cache: Mutex::new(super::lanefill::StandingLaneCache::default()),
         })
     }
 
@@ -104,6 +110,8 @@ impl Rules {
             global: None,
             records_dir: None,
             fresh_start_drain_h: fleetd_seats::relaunchqueue::fresh_start_drain_h(v),
+            grants: OnceLock::new(),
+            lane_cache: Mutex::new(super::lanefill::StandingLaneCache::default()),
         }
     }
 
@@ -139,16 +147,39 @@ impl Rules {
         seat_held_out_why(dir, seat, now, self.fresh_start_drain_h)
     }
 
+    /// Live standing lane leases (and living helpers when `only_holder` is `Some`) that still hold `id` at `at`,
+    /// reading `.claims.json` once and sharing the pre-indexed grants and [`super::lanefill::StandingLaneCache`]
+    /// across every row evaluated by this [`Rules`] instance.
+    pub fn blocking_lanes_at(&self, id: &str, only_holder: Option<&str>, at: f64) -> Result<Vec<(String, String)>, String> {
+        let Some(global) = self.global.as_deref() else {
+            return Ok(Vec::new());
+        };
+        let indexed = self.grants.get_or_init(|| {
+            crate::custody::read_grants_raw(global).map(|rows| super::lanefill::GrantTaskIndex::from_grants(&rows))
+        });
+        match indexed {
+            Ok(index) => {
+                let mut cache = self.lane_cache.lock().unwrap_or_else(|e| e.into_inner());
+                Ok(super::lanefill::blocking_lanes_for_row_indexed(global, index, at, id, only_holder, &mut cache))
+            }
+            Err(why) => Err(why.clone()),
+        }
+    }
+
     pub fn standing_lane_why(&self, row: &Map<String, Value>, now: f64) -> Option<String> {
-        let global = self.global.as_deref()?;
+        self.global.as_deref()?;
         let id = row.get("id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?;
         let owner = row.get("owner").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?;
         let at = if now > 1_000_000_000.0 { now } else { crate::clock::now() };
-        match crate::custody::standing_lanes_for_seat_at(global, owner, at) {
-            Ok(standing) => standing.get(id).map(|lanes| {
+        match self.blocking_lanes_at(id, Some(owner), at) {
+            Ok(blocking) => {
+                if blocking.is_empty() {
+                    return None;
+                }
+                let lanes: Vec<String> = blocking.into_iter().map(|(lane, _)| lane).collect();
                 let noun = if lanes.len() == 1 { "lane" } else { "lanes" };
-                format!("standing {noun} {} held by {owner}", lanes.join(", "))
-            }),
+                Some(format!("standing {noun} {} held by {owner}", lanes.join(", ")))
+            }
             Err(why) => Some(format!("standing lanes did not read ({why})")),
         }
     }
@@ -323,6 +354,21 @@ fn day_of(c: &fleetd_infra::regex::Captures<'_>, after: &str, written_day: i64) 
     (year - 1..=year + 1).filter_map(|y| valid(y, month, day)).min_by_key(|d| (d - written_day).abs())
 }
 
+pub(crate) fn days_named(text: &str, written: f64) -> Vec<i64> {
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        let month = r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)(?:uary|ruary|ch|il|e|y|ust|t|tember|ober|ember)?\b\.?";
+        fleetd_infra::regex::python(&format!(
+            r"(?i)(?:(?P<iso>\d{{4}}-\d{{2}}-\d{{2}})|(?P<md>\d{{2}}-\d{{2}})|(?P<m1>{month})\s*(?P<d1>\d{{1,2}})(?:st|nd|rd|th)?|(?P<d2>\d{{1,2}})(?:st|nd|rd|th)?\s+(?P<m2>{month}))(?P<tail>[\w-]|:\d)?"
+        ))
+        .expect("static date regex")
+    });
+    let written_day = (written / 86_400.0).floor() as i64;
+    re.captures_iter(text)
+        .filter_map(|c| day_of(&c, &text[c.get(0)?.end()..], written_day))
+        .collect()
+}
+
 /// The fields [`held_out_why`] and the owner's wait read, beside the comments.
 pub(super) const READ: [&str; 12] = ["standdown", "clock_move", "due", "recheck_s", "touched", "placed", "operation_blockers", "next", "note", "observed", "labels", "waits"];
 
@@ -480,15 +526,145 @@ mod tests {
         std::fs::write(dir.join("chat/.claims.json"), json!({
             "_fence": 1,
             "worktree:fleet:neon-14583-fix-1224": {
-                "holder": "fleet-demozb", "session": null, "lease": "aa11", "fence": 1,
+                "holder": "fleet-demobc", "session": null, "lease": "aa11", "fence": 1,
                 "exp_wall": exp, "exp_mono": 999999999.0, "ts": "2026-12-24T12:12:00Z"
             }
         }).to_string()).unwrap();
         let r = Rules::of_root(&dir);
-        let held = json!({"id": "task/24583", "owner": "fleet-demozb", "status": "open", "refs": [], "criteria": ["done"]});
-        let free = json!({"id": "task/24584", "owner": "fleet-demozb", "status": "open", "refs": [], "criteria": ["done"]});
+        let held = json!({"id": "task/24583", "owner": "fleet-demobc", "status": "open", "refs": [], "criteria": ["done"]});
+        let free = json!({"id": "task/24584", "owner": "fleet-demobc", "status": "open", "refs": [], "criteria": ["done"]});
         assert!(r.why_not_offer(&held, 100.0).is_some_and(|w| w.contains("neon-14583-fix-1224")));
         assert_eq!(r.why_not_offer(&free, 100.0), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// danger: stuck: offer::Rules::standing_lane_why re-reads .claims.json and rebuilds StandingLaneCache on every row (12.4 GB spike in plan-lead-tick)
+    #[test]
+    fn why_not_offer_reuses_grants_and_lane_cache_across_rows() {
+        let dir = std::env::temp_dir().join(format!("g5-offer-reuse-{}-{}", std::process::id(), fleetd_infra::time::unix_now_ns().unwrap_or(0)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("chat")).unwrap();
+        std::fs::create_dir_all(dir.join("fleetd-front/panes")).unwrap();
+        let now = fleetd_infra::time::UtcTimestamp::now().unwrap().as_unix_f64();
+        let exp = now + 3600.0;
+        let mut claims = Map::new();
+        claims.insert("_fence".into(), json!(1));
+        for n in 0..160 {
+            claims.insert(format!("worktree:fleet:other-{n:03}-{}", "x".repeat(400)), json!({
+                "holder": "seat-other", "session": null, "lease": format!("l{n:03}"), "fence": 1,
+                "exp_wall": exp, "exp_mono": 999999999.0, "ts": "2026-12-24T12:12:00Z"
+            }));
+        }
+        claims.insert("worktree:fleet:neon-14583-fix-1224".into(), json!({
+            "holder": "fleet-demobc", "repo": dir.join("no-repo").to_string_lossy(), "session": null, "lease": "aa11", "fence": 1,
+            "exp_wall": exp, "exp_mono": 999999999.0, "ts": "2026-12-24T12:12:00Z"
+        }));
+        std::fs::write(dir.join("chat/.claims.json"), Value::Object(claims).to_string()).unwrap();
+        for p in 0..40 {
+            std::fs::write(dir.join(format!("fleetd-front/panes/p{p:02}.json")), json!({
+                "handle": format!("p{p:02}"), "title": format!("helper-other-{}", "y".repeat(1500)), "pid": 0, "start": 0
+            }).to_string()).unwrap();
+        }
+        let r = Rules::of_root(&dir);
+        let held = json!({"id": "task/24583", "owner": "fleet-demobc", "status": "open", "refs": [], "criteria": ["done"]});
+        let free = json!({"id": "task/24584", "owner": "fleet-demobc", "status": "open", "refs": [], "criteria": ["done"]});
+        // First call populates the per-pass cache.
+        assert!(r.why_not_offer(&held, now).is_some_and(|w| w.contains("neon-14583-fix-1224")));
+        assert_eq!(r.why_not_offer(&free, now), None);
+
+        let mark = fleetd_infra::proc::thread_read_mark();
+        for _ in 0..50 {
+            assert!(r.why_not_offer(&held, now).is_some());
+            assert_eq!(r.why_not_offer(&free, now), None);
+        }
+        let delta = fleetd_infra::proc::thread_read_delta(mark).unwrap_or(0);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(delta < 64 * 1024, "100 repeat why_not_offer calls on one Rules must reuse cached grants and StandingLaneCache (< 64 KiB, got {delta} B)");
+    }
+
+    // danger: stuck: Rules::standing_lane_why re-read .claims.json and rebuilt StandingLaneCache (calling
+    // seat_living_helper_rows + reading transcripts) on EVERY row in plan-lead-tick, causing 115s / 12.4 GB reads.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn standing_lane_why_reads_claims_and_living_helpers_once_per_pass() {
+        let dir = std::env::temp_dir().join(format!("g5-offer-scale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("chat")).unwrap();
+        std::fs::create_dir_all(dir.join(".state")).unwrap();
+        let now = 1_798_100_000.0f64;
+        // Build a ~48 KiB .claims.json matching live hub scale (~120 live worktree grants).
+        let mut grants = Map::new();
+        grants.insert("_fence".into(), json!(1));
+        for i in 0..120usize {
+            grants.insert(
+                format!("worktree:fleet:other-seat-task-{}-1224", 90_000 + i),
+                json!({
+                    "holder": format!("other-seat-{}", i % 10),
+                    "session": null,
+                    "lease": format!("aa{i:04}"),
+                    "fence": 1,
+                    "exp_wall": now + 3600.0,
+                    "exp_mono": 999_999_999.0,
+                    "ts": "2026-12-24T20:00:00Z",
+                    "repo": "/tmp/nonexistent-repo/.git",
+                    "note": "x".repeat(180),
+                }),
+            );
+        }
+        std::fs::write(dir.join("chat/.claims.json"), Value::Object(grants).to_string()).unwrap();
+        // 5 seats with fresh slots memos pointing to Claude subagent transcripts so living_in_app_helper_rows reads disk.
+        let mut rows = Vec::new();
+        for s in 0..5usize {
+            let seat = format!("seat-{s}");
+            let sess = dir.join(format!("sessions/{seat}"));
+            let sub = sess.join("subagents");
+            std::fs::create_dir_all(&sub).unwrap();
+            let transcript = sess.join("parent.jsonl");
+            std::fs::write(&transcript, "{}\n").unwrap();
+            for c in 0..2usize {
+                let meta = sub.join(format!("agent-{c}.meta.json"));
+                let log = sub.join(format!("agent-{c}.jsonl"));
+                std::fs::write(&meta, json!({"finished": true}).to_string()).unwrap();
+                let line = format!("{}\n", json!({"type": "user", "content": "y".repeat(8192)}));
+                std::fs::write(&log, line).unwrap();
+            }
+            std::fs::write(
+                dir.join(format!(".state/stopguard-slots-{seat}.json")),
+                json!({
+                    "v": 1,
+                    "seat": seat,
+                    "at": now - 5.0,
+                    "free": 2,
+                    "running": 0,
+                    "effective": 2,
+                    "subagents": {"transcript_path": transcript.to_string_lossy()}
+                }).to_string(),
+            ).unwrap();
+            for k in 0..40usize {
+                rows.push(json!({
+                    "id": format!("task/{}", 1000 + s * 40 + k),
+                    "owner": seat,
+                    "status": "open",
+                    "refs": [],
+                    "criteria": ["done"],
+                }));
+            }
+        }
+        // Warm process-wide shipped defaults (`shipped_fleet.json` ~1.9 MiB OnceLock) with a separate Rules instance,
+        // then measure a brand-new `Rules::of_root(&dir)` pass over all 200 rows x 5 seats.
+        let _ = Rules::of_root(&dir).why_not_offer(&rows[0], now);
+        let r = Rules::of_root(&dir);
+        let t0 = std::time::Instant::now();
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("linux thread rchar");
+        for row in &rows {
+            assert_eq!(r.why_not_offer(row, now), None);
+        }
+        let rchar = fleetd_infra::proc::thread_read_bytes().expect("linux thread rchar").saturating_sub(r0);
+        let wall_ms = t0.elapsed().as_millis();
+        eprintln!("[METRIC offer_standing_lane_200rows_5seats] rchar={rchar} wall_ms={wall_ms}");
+        assert!(
+            rchar < 512 * 1024,
+            "200x Rules::why_not_offer over 5 seats and ~48 KiB .claims.json must read < 512 KiB (once per pass), read {rchar} B in {wall_ms} ms"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

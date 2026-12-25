@@ -137,7 +137,7 @@ pub(crate) fn sign_in_card(entry: Entry<'_>, card: Option<&str>) -> String {
             let (href, text) = (esc(&url), break_url(&url));
             let span = match ttl { 0 => window_span(0), n => format!("for {}", window_span(n)) };
             // One line and its button, above every page: what happens after the press is said after the press.
-            return format!(r#"<section class="signin window"><div class="windows" id="hub-window"><p role="status">Press <strong>Request approval</strong>, then approve this window from your phone or laptop to write here {span}.</p>
+            return format!(r#"<section class="signin window"><div class="windows" id="hub-window"><p role="status">Press <strong>Request approval</strong> to sign in, then approve this window from your phone or laptop. It lasts {span}.</p>
                 <button type="button" data-win id="ask-window">Request approval</button><button type="button" data-win id="use-window" hidden>Use my approved window here</button><button type="button" data-win id="check-window" hidden>Check approval</button><span class="remaining"></span>
                 <details><summary>How it works</summary><p>This window is drawn on the hub, so it only reads until you approve it. On your phone or laptop, open <a href="{href}" rel="noreferrer">{text}</a> in its own browser, not in an Orca tab, and press <strong>Sign in on this device</strong> there. Open <strong>Windows</strong> at the foot of the page and approve only if the code and address match. Then come back here and press <strong>Check approval</strong>.</p></details></div></section>"#);
         }
@@ -266,15 +266,17 @@ pub fn render_html_with_meta(
     let theme = [meta.theme, settings.theme.as_str()].into_iter().find_map(|name| THEMES.iter().find(|t| t.key == name)).unwrap_or(&THEMES[0]);
     let worn = if theme.css.is_empty() { String::new() } else { format!(" data-theme=\"{}\"", esc(&theme.key)) };
     let _ = write!(html, "<!doctype html><html lang=\"en\"{worn}><head><meta charset=\"utf-8\">\
-         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><link rel=\"icon\" href=\"{icon}\">\
+         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1{}\"><link rel=\"icon\" href=\"{icon}\">\
          <link rel=\"manifest\" href=\"/manifest.webmanifest\"><link rel=\"apple-touch-icon\" href=\"/icon-192.png\">\
-         <meta name=\"theme-color\" content=\"#0a0a0f\"><title>");
+         <meta name=\"theme-color\" content=\"#0a0a0f\"><title>",
+        // Chat fills the window: an open keyboard makes it shorter, so the newest words and the box both stay above it.
+        if page.key == "chat" { ",interactive-widget=resizes-content" } else { "" });
     if mentions > 0 { let _ = write!(html, "({} in chat) ", capped(mentions)); }
     let home_css = if page.key == "home" && opts.style.is_empty() { HOME_CSS } else { "" };
     let mode = if opts.advanced { "advanced" } else { "basic" };
     let _ = write!(html, "{} - fleet</title><style>{}{}{}{}{home_css}{}</style></head><body class=\"{mode}\" data-mentions=\"{mentions}\" data-unread=\"{unread}\"",
         esc(page.title), CSS.as_str(), column_css(settings), PALETTE_CSS.as_str(), opts.style, theme.css);
-    if let Some(token) = opts.write_token { let _ = write!(html, " data-key=\"{}\"", esc(token)); }
+    if let Some(token) = opts.write_token { let _ = write!(html, " data-key=\"{}\" data-rel=\"{}\"", esc(token), esc(&RELEASE)); }
     if opts.read_only { html.push_str(" data-readonly=\"1\""); }
     html.push_str("><header class=\"bar\">");
     let brand = &crate::navplan::ROWS[0];
@@ -486,9 +488,9 @@ fn palette_into(advanced: bool, extras: &[&Page], out: &mut String) {
         if advanced { label.push(page.cli); }
         let label = label.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
         let title = esc(page.title);
-        let _ = write!(out, "<a href=\"{}\" aria-label=\"{title}\">{title} <small>{}</small></a>", esc(page.path), esc(&label));
+        let _ = write!(out, "<a href=\"{}\" aria-label=\"{title}\">{title} <small>{}</small><i hidden>{}</i></a>", esc(page.path), esc(&label), esc(page.words));
     }
-    out.push_str("<p class=\"palette-empty sub\">No matching views.</p></div><p id=\"palette-help\" class=\"sub\">Choose a view, or submit words or an address to search the Map. Use arrow keys and Enter for views. Escape closes. Ctrl/Meta-K opens from any page.</p><div class=\"palette-actions\"><button id=\"palette-go\" type=\"submit\">Go</button><button id=\"palette-close\" type=\"submit\" formmethod=\"dialog\">Close</button></div></form></dialog>");
+    out.push_str("<p class=\"palette-empty sub\">No view has that name. Go searches the Map for it.</p></div><p id=\"palette-help\" class=\"sub\">Choose a view, or submit words or an address to search the Map. Use arrow keys and Enter for views. Escape closes. Ctrl/Meta-K opens from any page.</p><div class=\"palette-actions\"><button id=\"palette-go\" type=\"submit\">Go</button><button id=\"palette-close\" type=\"submit\" formmethod=\"dialog\">Close</button></div></form></dialog>");
 }
 
 fn close_page(page: &Page, opts: RenderOptions<'_>, foot: &str, html: &mut String) {
@@ -646,7 +648,7 @@ pub fn escape_into(input: &str, out: &mut String) {
 const ICON: &str = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='6' fill='%237eb8a2'/%3E%3C/svg%3E";
 const ICON_MENTION: &str = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='6' fill='%237eb8a2'/%3E%3Ccircle cx='12.5' cy='3.5' r='3.5' fill='%23e8594f'/%3E%3C/svg%3E";
 const HOME_CSS: &str = include_str!("../assets/console_homegrid.css");
-static HOME_JS: LazyLock<String> = LazyLock::new(|| shipped_js(&[include_str!("../assets/console.js"), include_str!("../assets/console_homegrid.js")]));
+static HOME_JS: LazyLock<String> = LazyLock::new(|| shipped_js(&[include_str!("../assets/console.js"), include_str!("../assets/console_renew.js"), include_str!("../assets/console_homegrid.js")]));
 
 static DOOR_CSS: LazyLock<String> = LazyLock::new(|| shipped_css(&[include_str!("../assets/console_look.css"), crate::press::CSS, include_str!("../assets/console_door.css")]));
 static CSS: LazyLock<String> = LazyLock::new(|| shipped_css(&[include_str!("../assets/console.css")]));
@@ -707,6 +709,11 @@ fn trim_css_delimiter_whitespace(css: &str) -> String {
     }
     out.into_iter().collect()
 }
+
+/// The release this front runs, by the name of its directory: an open page whose own differs loads itself again (console_renew.js).
+static RELEASE: LazyLock<String> = LazyLock::new(|| {
+    std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.parent()?.file_name()?.to_string_lossy().into_owned())).unwrap_or_default()
+});
 
 /// A script as the page carries it: comment lines and indentation are for the source's reader, not bytes every load pays for.
 pub(crate) fn shipped_js(parts: &[&str]) -> String {

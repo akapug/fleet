@@ -27,25 +27,29 @@
 //! its wall restates nothing, so its wall runs out after one window and the seat is tried again.
 //!
 //! WHAT IS PORTED HERE: `tally`, `verdict`, `words`, `state`, the `Reader.proxy_wall` composition (`proxy_wall`) over an
-//! `ApiState` fold, `annotate` — the `doc["api"]["reading"] += "; " + dead["words"]` clause for an `ApiReading` — and
-//! the pass that hosts them (`WallPass`, mounted on duty 5's clock beside the vendor-usage pass): the seat-health api
-//! fold over `proxy-usage.jsonl` (`fleetd_seats::health_read`'s rows and checkpoint shape, an incremental checkpointed cursor, never a ledger rescan), the per-seat
-//! judgment, the stated-ledger write or lift, and the annotated api reading emitted as a `seat.api` event.
+//! `ApiState` fold, `wall_clause` / `wall_clause_at` (the read-only clause hook bound into `healthtick::Bindings::api_wall`
+//! so `fleet q seat-health` carries the `proxy dead` / `provider hold` clause on firing api readings), `annotate` — the
+//! `doc["api"]["reading"] += "; " + dead["words"]` clause for an `ApiReading` — and the pass that hosts them (`WallPass`,
+//! mounted on duty 5's clock beside the vendor-usage pass): sharing the seat-health Tick's single `ApiFold` over
+//! `proxy-usage.jsonl` (`fleetd_seats::health_read::ApiFold`, checkpoint `seat-health-api-fold.ckpt`, never a duplicate
+//! cursor or ledger rescan), the per-seat judgment, the stated-ledger write or lift, and the annotated api reading
+//! emitted as a `seat.api` event.
 //!
 //! THE SWITCH: `seats.proxy_dead_wall` ships on (defaults.d/seats.json); false is the rollback — no row written or lifted.
 
 use crate::settings::Settings;
 use crate::stated;
 use fleetd_bones::clock::{Body, Ctx, Outcome};
-use fleetd_infra::ledger_resume::{self, checkpoint_path, fold_resumed_since, pace_this_thread, LedgerCursor};
-use fleetd_seats::health_read::fold_line;
+use fleetd_infra::json::truthy;
+use fleetd_infra::ledger_resume::{self, pace_this_thread};
 use fleetd_seats::health::{
     is_provider_hold, is_upstream_overload, ledger_reading, ApiReading, ApiRow, ApiSettings, ApiState, LedgerInput, MainBinding,
 };
+use fleetd_seats::health_read::ApiFold;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use fleetd_infra::json::truthy;
+use std::sync::{Arc, Mutex};
 
 pub const BY: &str = "proxywall";
 pub const ACCOUNT: &str = "proxy-dead";
@@ -388,15 +392,15 @@ pub struct ProxyWall {
     pub tally: Tally,
 }
 
-pub fn proxy_wall(
-    root: &Path,
+/// Pure read-only judgment over an already-folded `ApiState`: enabled check, fold-read check, window clipped to the
+/// fold's visibility, tally, and verdict. Writes nothing to `usage-stated.jsonl`.
+fn judge_fold(
     settings: &Settings,
     fold: &ApiState,
     fold_why: Option<&str>,
     seat: &str,
     now: f64,
-    loaded: Option<&StatedSnapshot>,
-) -> Option<ProxyWall> {
+) -> Option<(Tally, Option<Verdict>, f64)> {
     if !truthy(&settings.get(ENABLED_KEY)) {
         return None;
     }
@@ -421,6 +425,45 @@ pub fn proxy_wall(
         None => (((now / 60.0).floor() + 1.0) * 60.0, "its per-minute limit's next minute; it sent no Retry-After"),
     });
     let v = verdict(&t, settings.number(MIN_KEY).unwrap_or(20.0), settings.number(HOLD_MIN_KEY).unwrap_or(2.0));
+    Some((t, v, window))
+}
+
+/// Read-only `proxy dead` / `provider hold` clause for `seat` over an already-folded `ApiState` (returns `Some(words)`
+/// when a `Wall` or `Dead` verdict holds at `now`, else `None`). Writes nothing to `usage-stated.jsonl` and sends no
+/// page; bound into `fleetd_seats::healthtick::Bindings::api_wall` so `fleet q seat-health` carries the clause.
+pub fn wall_clause(
+    settings: &Settings,
+    fold: &ApiState,
+    fold_why: Option<&str>,
+    seat: &str,
+    now: f64,
+) -> Option<String> {
+    let (t, v, window) = judge_fold(settings, fold, fold_why, seat, now)?;
+    v.map(|_| words(&t, v, window))
+}
+
+/// [`wall_clause`] loading `settings.json` from `root` (stat-cached in `Settings::load`).
+pub fn wall_clause_at(
+    root: &Path,
+    fold: &ApiState,
+    fold_why: Option<&str>,
+    seat: &str,
+    now: f64,
+) -> Option<String> {
+    let settings = Settings::load(root).ok()?;
+    wall_clause(&settings, fold, fold_why, seat, now)
+}
+
+pub fn proxy_wall(
+    root: &Path,
+    settings: &Settings,
+    fold: &ApiState,
+    fold_why: Option<&str>,
+    seat: &str,
+    now: f64,
+    loaded: Option<&StatedSnapshot>,
+) -> Option<ProxyWall> {
+    let (t, v, window) = judge_fold(settings, fold, fold_why, seat, now)?;
     let got = state(
         root,
         settings,
@@ -451,8 +494,6 @@ pub fn annotate(reading: &mut ApiReading, dead: &ProxyWall) {
 
 pub const API_WINDOW_S: f64 = 1800.0;
 pub const LEDGER: &str = "proxy-usage.jsonl";
-/// The fold's checkpoint name under `.state/capacity-board/` (ledger_resume's one checkpoint folder).
-const FOLD_KIND: &str = "proxy-api-fold";
 
 pub fn ledger_path(root: &Path) -> PathBuf {
     root.join(LEDGER)
@@ -487,16 +528,20 @@ fn stated_stamp(path: &Path) -> Option<StatedStamp> {
     }
 }
 
+struct PaceGuard;
+impl Drop for PaceGuard {
+    fn drop(&mut self) {
+        pace_this_thread(0.0);
+    }
+}
+
 pub struct WallPass {
     root: PathBuf,
+    /// Shared seat-health `ApiFold` over `proxy-usage.jsonl` (`seat-health-api-fold.ckpt`), avoiding a duplicate fold
+    /// and checkpoint cursor.
+    fold: Arc<Mutex<ApiFold>>,
     /// The lead page a newly stated wall sends (None: no chat door is bound, so the wall is stated and not paged).
     page: Option<Page>,
-    /// The seat-health api fold's cursor and rows (`fleetd_seats::health_read`'s checkpoint shape), under this pass's own
-    /// checkpoint name.
-    slot: Option<(LedgerCursor, ApiState)>,
-    /// When the checkpoint was last saved and at which cursor, so ticks within `bones.seathealth.checkpoint_every_s`
-    /// avoid rewriting the full checkpoint on every proxy-usage append (matching `fleetd_seats::health_read::ApiFold`).
-    saved: Option<(f64, LedgerCursor)>,
     /// Last clean `usage-stated.jsonl` snapshot keyed by file identity, avoiding full re-reads when unchanged.
     stated: Option<(StatedStamp, StatedSnapshot)>,
     /// The last `seat.api` clause emitted per seat: the pass runs on every ledger append, so an unchanged verdict is
@@ -505,16 +550,9 @@ pub struct WallPass {
 }
 
 /// The pass's line in duty 5's book.
-pub const PASS_DOC: &str = "the proxy-dead wall: the seat-health api fold over proxy-usage.jsonl, the per-seat \
-                            wall judgment, and the stated-ledger write or lift; the \
-                            seat-health reading surface it annotates is duty 2's Tick \
-                            (rust/crates/fleetd-seats/src/healthtick.rs, the `fleet q seat-health` projection), and the \
-                            wall's clause rides this pass's `seat.api` event, not that reading";
-
-fn row_ts(raw: &[u8]) -> Option<f64> {
-    let row = fleetd_infra::json::decode::<Value>(raw).ok()?;
-    row["ts"].as_f64().or_else(|| row["at"].as_f64()).filter(|t| t.is_finite())
-}
+pub const PASS_DOC: &str = "the proxy-dead wall: shares seat-health's single ApiFold over proxy-usage.jsonl, \
+                            runs per-seat wall judgment and stated-ledger writes/lifts, and feeds proxy dead / \
+                            provider hold annotations into `fleet q seat-health` via wall_clause_at";
 
 pub type Page = std::sync::Arc<dyn Fn(&str, &str, &str) -> Result<String, String> + Send + Sync>;
 
@@ -527,7 +565,33 @@ pub fn page_text(seat: &str, words: &str) -> String {
 
 impl WallPass {
     pub fn new(root: &Path) -> WallPass {
-        WallPass { root: root.to_path_buf(), page: None, slot: None, saved: None, stated: None, emitted: BTreeMap::new() }
+        let (window_s, save_every_s) = Settings::load(root)
+            .ok()
+            .map(|s| {
+                let w = s
+                    .number("bones.seathealth.api_window_s")
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(API_WINDOW_S);
+                let c = s
+                    .number("bones.seathealth.checkpoint_every_s")
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .unwrap_or(300.0);
+                (w, c)
+            })
+            .unwrap_or((API_WINDOW_S, 300.0));
+        WallPass {
+            root: root.to_path_buf(),
+            fold: Arc::new(Mutex::new(ApiFold::new(root, window_s, save_every_s))),
+            page: None,
+            stated: None,
+            emitted: BTreeMap::new(),
+        }
+    }
+
+    /// Share seat-health's `ApiFold` so `proxy-usage.jsonl` is folded once through one cursor and checkpoint.
+    pub fn with_fold(mut self, fold: Arc<Mutex<ApiFold>>) -> WallPass {
+        self.fold = fold;
+        self
     }
 
     /// The pass with its lead page bound.
@@ -548,125 +612,109 @@ impl WallPass {
     ) -> Result<Vec<String>, String> {
         let settings = Settings::load(&self.root)?;
         let path = ledger_path(&self.root);
-        let mut fold_why: Option<String> = None;
-        if ledger_resume::has_ledger(&path) {
-            let ckpt = checkpoint_path(&path, FOLD_KIND);
-            if self.slot.is_none() {
-                self.slot = ledger_resume::load(&ckpt);
-            }
-            let floor = now - API_WINDOW_S;
-            pace_this_thread(settings.number("seats.facts_cold_fold_mb_s").unwrap_or(8.0));
-            let folded = fold_resumed_since(
-                &path,
-                &mut self.slot,
-                // A seek that cannot read is the fold's error (ledger_resume resets and counts it), never byte 0.
-                ledger_resume::window_start_with(floor, row_ts),
-                || ApiState::new(API_WINDOW_S),
-                |s, _, line| fold_line(s, line),
-            );
-            pace_this_thread(0.0);
-            match folded {
-                Ok(_) => {
-                    if let Some((cursor, state)) = self.slot.as_mut() {
-                        state.prune(floor);
-                        let save_every_s = settings
-                            .number("bones.seathealth.checkpoint_every_s")
-                            .unwrap_or(300.0)
-                            .max(0.0);
-                        let due = self.saved.is_none_or(|(at, c)| {
-                            c != *cursor && (save_every_s == 0.0 || now - at >= save_every_s)
-                        });
-                        if due {
-                            ledger_resume::save(&ckpt, cursor, &*state);
-                            self.saved = Some((now, *cursor));
-                        }
-                    }
-                }
-                Err(e) => {
-                    self.slot = None;
-                    self.saved = None;
-                    self.emitted.clear();
-                    fold_why = Some(format!("the proxy-usage fold did not read: {e}"));
-                }
-            }
-        } else {
-            self.emitted.clear();
-            fold_why = Some("no proxy-usage ledger".to_owned());
-        }
-        let Some((_, state)) = self.slot.as_ref() else {
-            self.emitted.clear();
-            return Ok(Vec::new());
-        };
-        self.emitted.retain(|seat, _| state.seats.contains_key(seat));
-        if !truthy(&settings.get(ENABLED_KEY)) || fold_why.is_some() || state.seats.is_empty() {
-            return Ok(Vec::new());
-        }
-        let stated_file = stated::path(&self.root);
-        let stamp = stated_stamp(&stated_file);
-        let fresh_stated = match (stamp, self.stated.as_ref()) {
-            (Some(st), Some((cached_st, snap))) if *cached_st == st && snap.why.is_none() => None,
-            _ => Some(StatedSnapshot::load(&self.root)),
-        };
-        let mut uncached_stated: Option<StatedSnapshot> = None;
-        if let Some(snap) = fresh_stated {
-            if let (Some(st), true) = (stamp, snap.why.is_none()) {
-                self.stated = Some((st, snap));
-            } else {
-                self.stated = None;
-                uncached_stated = Some(snap);
-            }
-        }
-        let stated_ref = uncached_stated
-            .as_ref()
-            .or_else(|| self.stated.as_ref().map(|(_, s)| s))
-            .expect("stated snapshot loaded");
+        let has_ledger = ledger_resume::has_ledger(&path);
+        let mut emitted_events: Vec<(String, Value)> = Vec::new();
+        let mut to_page: Vec<(String, String, String)> = Vec::new();
         let mut said = Vec::new();
-        let mut wrote_stated = false;
-        let page = self.page.as_ref();
-        for seat in state.seats.keys() {
-            let Some(dead) = proxy_wall(
-                &self.root,
-                &settings,
-                state,
-                fold_why.as_deref(),
-                seat,
-                now,
-                Some(stated_ref),
-            ) else {
-                continue;
-            };
-            if dead.action.is_some() {
-                wrote_stated = true;
+        {
+            let mut guard = self.fold.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if has_ledger {
+                pace_this_thread(settings.number("seats.facts_cold_fold_mb_s").unwrap_or(8.0));
+                let _pace = PaceGuard;
+                guard.read(now);
+            } else {
+                guard.look(now);
             }
-            record_wall_outcome(
-                &mut self.emitted,
-                page,
-                seat,
-                state,
-                &fold_why,
-                &dead,
-                now,
-                &mut emit,
-                &mut said,
-            );
+            let fold_why = if !has_ledger {
+                Some("no proxy-usage ledger".to_owned())
+            } else {
+                guard.why.clone()
+            };
+            if fold_why.is_some() {
+                self.emitted.clear();
+                return Ok(Vec::new());
+            }
+            let state = guard.state();
+            self.emitted.retain(|seat, _| state.seats.contains_key(seat));
+            if !truthy(&settings.get(ENABLED_KEY)) || state.seats.is_empty() {
+                return Ok(Vec::new());
+            }
+            let stated_file = stated::path(&self.root);
+            let stamp = stated_stamp(&stated_file);
+            let fresh_stated = match (stamp, self.stated.as_ref()) {
+                (Some(st), Some((cached_st, snap))) if *cached_st == st && snap.why.is_none() => None,
+                _ => Some(StatedSnapshot::load(&self.root)),
+            };
+            let mut uncached_stated: Option<StatedSnapshot> = None;
+            if let Some(snap) = fresh_stated {
+                if let (Some(st), true) = (stamp, snap.why.is_none()) {
+                    self.stated = Some((st, snap));
+                } else {
+                    self.stated = None;
+                    uncached_stated = Some(snap);
+                }
+            }
+            let stated_ref = uncached_stated
+                .as_ref()
+                .or_else(|| self.stated.as_ref().map(|(_, s)| s))
+                .expect("stated snapshot loaded");
+            let mut wrote_stated = false;
+            for seat in state.seats.keys() {
+                let Some(dead) = proxy_wall(
+                    &self.root,
+                    &settings,
+                    state,
+                    fold_why.as_deref(),
+                    seat,
+                    now,
+                    Some(stated_ref),
+                ) else {
+                    continue;
+                };
+                if matches!(dead.action, Some(Action::Stated | Action::Restated | Action::Lifted)) {
+                    wrote_stated = true;
+                }
+                collect_wall_outcome(
+                    &mut self.emitted,
+                    seat,
+                    state,
+                    &fold_why,
+                    &dead,
+                    now,
+                    &mut emitted_events,
+                    &mut to_page,
+                    &mut said,
+                );
+            }
+            if wrote_stated {
+                self.stated = None;
+            }
         }
-        if wrote_stated {
-            self.stated = None;
+        for (seat, payload) in emitted_events {
+            emit("seat.api", &seat, payload);
+        }
+        if let Some(page) = self.page.as_ref() {
+            for (seat, text, key) in to_page {
+                said.push(match page(&seat, &text, &key) {
+                    Ok(who) => format!("{seat}: wall paged to @{who}"),
+                    Err(why) => format!("{seat}: wall not paged: {why}"),
+                });
+            }
         }
         Ok(said)
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn record_wall_outcome(
+fn collect_wall_outcome(
     emitted: &mut BTreeMap<String, String>,
-    page: Option<&Page>,
     seat: &str,
     state: &ApiState,
     fold_why: &Option<String>,
     dead: &ProxyWall,
     now: f64,
-    emit: &mut impl FnMut(&str, &str, Value),
+    emitted_events: &mut Vec<(String, Value)>,
+    to_page: &mut Vec<(String, String, String)>,
     said: &mut Vec<String>,
 ) {
     if dead.verdict.is_some() {
@@ -692,9 +740,8 @@ fn record_wall_outcome(
                 },
             );
             annotate(&mut reading, dead);
-            emit(
-                "seat.api",
-                seat,
+            emitted_events.push((
+                seat.to_owned(),
                 json!({
                     "seat": seat,
                     "verdict": dead.verdict.map(|v| v.as_str()),
@@ -702,7 +749,7 @@ fn record_wall_outcome(
                     "reading": reading.text,
                     "unwell": reading.reading.is_unwell(),
                 }),
-            );
+            ));
         }
     } else {
         emitted.remove(seat);
@@ -711,13 +758,8 @@ fn record_wall_outcome(
         said.push(format!("{seat}: proxy-dead wall {}", action.as_str()));
     }
     if dead.action == Some(Action::Stated) {
-        if let Some(page) = page {
-            let key = format!("proxywall/{seat}/{}", now.floor() as i64);
-            said.push(match page(seat, &page_text(seat, &dead.words), &key) {
-                Ok(who) => format!("{seat}: wall paged to @{who}"),
-                Err(why) => format!("{seat}: wall not paged: {why}"),
-            });
-        }
+        let key = format!("proxywall/{seat}/{}", now.floor() as i64);
+        to_page.push((seat.to_owned(), page_text(seat, &dead.words), key));
     }
 }
 

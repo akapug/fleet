@@ -285,3 +285,51 @@ fn answered_uses_incremental_cache_without_rereading_ledger() {
     let append_delta = fleetd_infra::proc::thread_read_delta(mark2).expect("/proc/thread-self/io rchar");
     assert!(append_delta < 16 * 1024, "append scan must read only tail delta (< 16 KiB), read {append_delta} B");
 }
+
+/// danger: stuck: start-history reads 512 KiB tails (or decompresses full .zst archives) for every cv hit before scoring the head brief, burning 13.5 MB/call
+#[test]
+fn start_history_skips_tail_reads_for_nonmatching_candidates() {
+    let host = host("lazy-tail");
+    let sub = host.root.join("home/seats-home/projects/p/parent/subagents");
+    let src = host.root.join("src");
+    let filler = format!("{}\n", json!({"type": "progress", "payload": "z".repeat(4000)}));
+    let mut big_pad = String::with_capacity(900_000);
+    for _ in 0..220 {
+        big_pad.push_str(&filler);
+    }
+    let blame = "CLASS: a recurrent red attributed to the newest unrelated change. CURE: the keeper keeps the first culprit of a red on main and proposes no revert of a good change.";
+    let end_row = format!("{}\n", json!({"type": "assistant", "message": {"content": [{"type": "text", "text": REPORT}]}}));
+    let mut hits = Vec::new();
+    for i in 0..10 {
+        let id = format!("agent-unrel{i:04}");
+        let brief = format!("CLASS: invoice tax rounding currency locale decimal {i}. CURE: update billing table.");
+        let user = format!("{}\n", json!({"type": "user", "timestamp": "2026-11-16T10:00:00Z", "message": {"content": brief}}));
+        fs::write(sub.join(format!("{id}.jsonl")), format!("{user}{big_pad}{end_row}")).unwrap();
+        hits.push(json!({"id": id, "cwd": src.join("shop"), "title": brief, "snippet": brief, "created_at": "2026-11-16T10:00:00Z", "agent_id": format!("unrel{i:04}"), "parent_id": "parent"}));
+    }
+    let mid = "agent-match0001";
+    let muser = format!("{}\n", json!({"type": "user", "timestamp": "2026-11-16T10:00:00Z", "message": {"content": blame}}));
+    fs::write(sub.join(format!("{mid}.jsonl")), format!("{muser}{big_pad}{end_row}")).unwrap();
+    hits.push(json!({"id": mid, "cwd": src.join("shop"), "title": blame, "snippet": blame, "created_at": "2026-11-16T10:00:00Z", "agent_id": "match0001", "parent_id": "parent"}));
+    fs::write(host.root.join("hits.json"), json!({"hits": hits}).to_string()).unwrap();
+
+    let place = search::Place::new(&host.global, |k| host.settings.get(k).or_else(|| crate::facts::catalog_default(k)));
+    let ask = search::Ask::brief(blame, src.join("shop").to_string_lossy().into_owned());
+    let mark = fleetd_infra::proc::thread_read_mark();
+    let got = search::run(&place, "new9", &ask);
+    let delta = fleetd_infra::proc::thread_read_delta(mark).expect("/proc/thread-self/io rchar");
+    assert_eq!(got.sessions.len(), 1, "expected only the matching session: {:?}", got.sessions.iter().map(|s| &s.id).collect::<Vec<_>>());
+    assert_eq!(got.sessions[0].id, mid);
+    assert!(got.sessions[0].found.iter().any(|l| l.contains("884208e473")));
+    assert!(delta < 512 * 1024, "start-history must skip tail reads on 10 non-matching 900 KiB candidates and read progressive tail on match (< 512 KiB, got {delta} B)");
+
+    // Parity: a match whose report lies 200 KiB before EOF (outside the 64 KiB initial tail window) must still be found.
+    let deep = host.root.join("agent-deep0001.jsonl");
+    let mut deep_pad = String::with_capacity(220_000);
+    for _ in 0..55 {
+        deep_pad.push_str(&filler);
+    }
+    fs::write(&deep, format!("{muser}{end_row}{deep_pad}")).unwrap();
+    let (_, ended) = search::ends(&deep).expect("deep tail must still find report inside 512 KiB");
+    assert!(ended.contains("884208e473"), "deep tail missed report: {ended}");
+}

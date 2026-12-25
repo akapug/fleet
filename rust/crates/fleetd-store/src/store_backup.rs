@@ -2,7 +2,7 @@
 use std::path::Path;
 use std::process::Command;
 
-use crate::settings_ops::SettingsEngine;
+use crate::settings::products::Product;
 use crate::store_obs;
 use fleetd_infra::duty::CliAnswer;
 use fleetd_infra::time::UtcTimestamp;
@@ -32,12 +32,12 @@ pub(crate) fn quote(word: &str) -> String {
 }
 
 /// `_paths(home)`: the three path settings, each an absolute path; the error names every unset one.
-fn paths(settings: &SettingsEngine, now: f64) -> Result<Vec<String>, String> {
+fn paths(settings: &Product, now: f64) -> Result<Vec<String>, String> {
     let mut values = Vec::with_capacity(3);
     let mut unset = Vec::new();
     for key in PATH_KEYS {
         let v = settings
-            .get(key, None, now)
+            .resolve(key, None, now)
             .ok()
             .and_then(|r| r.value.as_str().map(str::to_string))
             .unwrap_or_default();
@@ -80,11 +80,11 @@ fn account_home() -> String {
 }
 
 /// `entries(home)`: run `<tool> entries` under the backup env, parse the six-field rows.
-fn entries(settings: &SettingsEngine, now: f64) -> Result<Vec<[String; FIELD_COUNT]>, String> {
+fn entries(settings: &Product, now: f64) -> Result<Vec<[String; FIELD_COUNT]>, String> {
     let paths = paths(settings, now)?;
     let tool = paths[0].clone();
     let timeout = settings
-        .get("store_backup.timeout_s", None, now)
+        .resolve("store_backup.timeout_s", None, now)
         .ok()
         .and_then(|r| r.value.as_f64())
         .unwrap_or(10.0);
@@ -176,13 +176,13 @@ fn realpath(p: &str) -> String {
 /// `status(home, now, caller_cwd)` -> (stdout lines, stderr lines, rc).
 fn status(
     state_root: &Path,
-    settings: &SettingsEngine,
+    settings: &Product,
     caller_cwd: Option<&str>,
     now: f64,
 ) -> (Vec<String>, Vec<String>, u8) {
     let unknown = |msg: String| (vec![], vec![format!("fleet store backup: UNKNOWN: {msg}")], 1);
     let limit = settings
-        .get("store_backup.max_age_s", None, now)
+        .resolve("store_backup.max_age_s", None, now)
         .ok()
         .and_then(|r| r.value.as_f64())
         .unwrap_or(7200.0);
@@ -268,7 +268,7 @@ fn status(
 /// `backup`: `--help`/`-h` -> usage rc 0; anything else -> usage refusal rc 2; none -> status.
 pub(crate) fn serve(
     state_root: &Path,
-    settings: &SettingsEngine,
+    settings: &Product,
     rest: &[&str],
     caller_cwd: Option<&str>,
     now: f64,
@@ -290,7 +290,7 @@ pub(crate) fn serve(
 /// `storebackup.serve(home, ctx, args)` for `store.command` (stdout, stderr, rc).
 pub fn cmd_backup(
     state_root: &Path,
-    settings: &SettingsEngine,
+    settings: &Product,
     rest: &[&str],
     caller_cwd: Option<&str>,
     now: f64,

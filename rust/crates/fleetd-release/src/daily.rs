@@ -1,8 +1,9 @@
 //! `fab release daily`, one unit's pass a day: the newest commit that may go out ([`source`]) is made the candidate of the next
-//! public release, by `scripts/public-release candidate` as that commit has it, and the room is told what is new in it. It never
-//! publishes: the checks, the words of the page and the press stay with a seat (scripts/public-release status TAG).
+//! public release, by `scripts/public-release candidate` as that commit has it, and what is new in it is printed. It never
+//! publishes: the checks, the words of the page and the press stay with a seat (scripts/public-release status TAG). A day with no
+//! commit that may go out ends red with the reason in the last line, which the incident timer-failed carries.
 
-use crate::export::follow::{load_fleet_settings, resolve_follower_estate, resolve_home_repo};
+use crate::proofs::{load_fleet_settings, resolve_follower_estate, resolve_home_repo};
 use crate::release_follower::LIVE_LINK;
 use crate::{source, ReleaseSettings};
 use fleetd_infra::duty::CliAnswer;
@@ -16,25 +17,18 @@ const STATE: &str = "public-releases";
 const CUT: &str = "artifacts/fleet/public-cut.json";
 const NO_DAY: &str = "prepared by the day's own pass, to be checked and walked before the press. It stood live here, HARM-1 found no wrong \
     allow in it and every test has an answer on it, but whether for a day nobody looked. Whoever presses decides whether it goes out so";
-/// Lines of the change list the room gets.
+/// Lines of the change list it prints.
 const NEW_LINES: usize = 20;
 
-/// What the room is told, and the key that says it once.
 pub struct Said {
-    pub key: String,
+    /// Its last line is the reason, where it is not ok.
     pub text: String,
-    /// The candidate stands, or is not to be touched, or no commit may go out. False: it should stand and does not.
+    /// The candidate stands, or is not to be touched.
     pub ok: bool,
 }
 
 pub(crate) fn serve(settings: &ReleaseSettings, now_secs: u64) -> CliAnswer {
-    let global = settings.global_root.as_deref().unwrap_or(&settings.estate_root);
-    let told = pass(settings, now_secs).and_then(|said| {
-        let room = load_fleet_settings(global, now_secs)?.get("release.follow.notice_room").and_then(Value::as_str).unwrap_or("release").to_owned();
-        ran(Command::new("fleet").args(["chat", "post", "--idempotency-key", &format!("release-daily-{}", said.key), "--room", &room, "--", &said.text]))?;
-        Ok(said)
-    });
-    match told {
+    match pass(settings, now_secs) {
         Ok(said) => CliAnswer::out(i32::from(!said.ok), said.text.lines().map(str::to_owned).collect()),
         Err(why) => CliAnswer::refuse(1, format!("fab release daily: {why}")),
     }
@@ -47,7 +41,7 @@ fn ran(command: &mut Command) -> Result<String, String> {
     Err(format!("{name}: {}", String::from_utf8_lossy(&out.stderr).trim()))
 }
 
-/// The whole pass but the post.
+/// The whole pass.
 pub fn pass(settings: &ReleaseSettings, now_secs: u64) -> Result<Said, String> {
     let global = settings.global_root.as_deref().unwrap_or(&settings.estate_root);
     let cfg = load_fleet_settings(global, now_secs)?;
@@ -55,22 +49,21 @@ pub fn pass(settings: &ReleaseSettings, now_secs: u64) -> Result<Said, String> {
     let live = estate.join(LIVE_LINK);
     let repo = resolve_home_repo(&live)?;
     let git = |args: &[&str]| ran(Command::new("git").arg("-C").arg(&repo).args(args));
-    let source = source::newest(&source::Ask { global, cfg: &cfg, follower_estate: &estate, repo: &repo, now_secs, only: None, have: None })?;
+    let source = source::newest(&source::Ask { global, cfg: &cfg, follower_estate: &estate, repo: &repo, now_secs })?;
     let Some(sha) = &source.found else {
-        return Ok(Said { key: format!("none-{}", now_secs / 86400), text: format!("No public release is prepared today: {}", source.why()), ok: true });
+        return Ok(Said { text: format!("No public release is prepared today: {}", source.why()), ok: false });
     };
     let short = &sha[..12];
     let version = git(&["show", &format!("{sha}:rust/Cargo.toml")])?.lines().find_map(|l| l.strip_prefix("version = \"")?.strip_suffix('"').map(str::to_owned))
         .ok_or_else(|| format!("{short}: rust/Cargo.toml names no version"))?;
     let tag = format!("v{version}");
-    let said = |key: &str, ok, text| Said { key: format!("{key}-{tag}-{short}"), text, ok };
     let dir = global.join(STATE).join(&tag);
     // Somebody's own work on this release: another commit under it starts every receipt again.
     if ["receipts", "page", "published.json"].iter().any(|kept| dir.join(kept).exists()) {
         let of = read(&dir.join("candidate.json")).and_then(|c| Some(c.get("source")?.as_str()?.to_owned())).unwrap_or_else(|| "a commit it does not name".to_owned());
-        if of == *sha { return Ok(said("same", true, format!("Fleet {tag} is prepared from {short} already, the newest commit that may go out."))); }
+        if of == *sha { return Ok(Said { ok: true, text: format!("Fleet {tag} is prepared from {short} already, the newest commit that may go out.") }); }
         let what = if dir.join("published.json").exists() { "is out already: raise the version (rust/Cargo.toml) for the next" } else { "is being checked and stays as it is" };
-        return Ok(said("kept", true, format!("{short} may go out, but Fleet {tag}, of {of:.12}, {what}.\n{}", new_since(global, sha, &git))));
+        return Ok(Said { ok: true, text: format!("{}\n{short} may go out, but Fleet {tag}, of {of:.12}, {what}.", new_since(global, sha, &git)) });
     }
     let script = global.join(".state/release-daily/public-release");
     std::fs::create_dir_all(script.parent().unwrap_or(global)).map_err(|e| format!("{}: {e}", script.display()))?;
@@ -81,9 +74,9 @@ pub fn pass(settings: &ReleaseSettings, now_secs: u64) -> Result<Said, String> {
         .args(["candidate", &tag, sha, "--no-day", NO_DAY]));
     let news = new_since(global, sha, &git);
     Ok(match made {
-        Ok(out) => said("made", true, format!("Fleet {tag} is prepared and not published, from {short}, the newest commit that may go out.\n{out}\n{news}\n\
-            Next, by a seat: the docs pass, the change list, the checks and the press. What is missing: scripts/public-release status {tag}")),
-        Err(why) => said("refused", false, format!("{short} may go out and Fleet {tag} is not prepared: {why}\n{news}")),
+        Ok(out) => Said { ok: true, text: format!("Fleet {tag} is prepared and not published, from {short}, the newest commit that may go out.\n{out}\n{news}\n\
+            Next, by a seat: the docs pass, the change list, the checks and the press. What is missing: scripts/public-release status {tag}") },
+        Err(why) => Said { ok: false, text: format!("{news}\n{short} may go out and Fleet {tag} is not prepared: {}", why.split_whitespace().collect::<Vec<_>>().join(" ")) },
     })
 }
 

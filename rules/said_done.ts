@@ -480,6 +480,7 @@ function findall(re: RegExp, s: string): RegExpExecArray[] {
 
 
 const SPLIT = pyRe(String.raw`(?<=[.!?])\s+|\n`);
+const HEADLINE = /^\s*(?:[*_`>#-]\s*)*ACL[^\n/]{0,32}\/\//i;
 const WORD = pyRe(String.raw`[a-z0-9][a-z0-9'-]*[a-z0-9]|[a-z0-9]`, "g");
 const QUOTED = pyRe('"[^"]*"|“[^”]*”|`[^`]*`', "g");
 const TASK = pyRe(String.raw`\btask/\d+\b`, "g");
@@ -560,7 +561,8 @@ function world(host: Host): World {
 }
 
 function sentences(t: string): string[] {
-  return t.split(SPLIT).filter((s) => s !== undefined && s !== "" && strip(s) !== "").map((s) => strip(s));
+  const kept = t.split("\n").filter((line) => !HEADLINE.test(line)).join("\n");
+  return kept.split(SPLIT).filter((s) => s !== undefined && s !== "" && strip(s) !== "").map((s) => strip(s));
 }
 
 /** The sentence's clauses with quotes blanked and, in each, nothing from a negated future on. */
@@ -1104,12 +1106,16 @@ function judgeTurn(
       let timed: Json | undefined = item.timed;
       if (timed === null || timed === undefined) timed = search(compiled(w.get, K_TIME), text(item.sentence)) !== null;
       if (!truthy(timed)) continue;
+      const dueAt = w.host.fact("saiddone.clock_due_at", text(item.sentence));
+      if (typeof dueAt !== "number" || !Number.isFinite(dueAt)) {
+        item.reminded = now;
+        continue;
+      }
       const fp = dueFp(seat, item.sentence);
       if (reminded.includes(fp)) continue;
       reminded.push(fp);
       reminded.splice(0, Math.max(0, reminded.length - REMINDED_MAX));
       item.reminded = now;
-      const dueAt = w.host.fact("saiddone.clock_due_at", text(item.sentence));
       rows.push({
         kind: "due",
         id: item.id,
@@ -1117,7 +1123,7 @@ function judgeTurn(
         at: now,
         sentence: item.sentence,
         turns: n - int(item.turn, "turn"),
-        ...(dueAt !== null && dueAt !== undefined ? { due_at: dueAt as number } : {}),
+        due_at: dueAt,
       });
     }
   }

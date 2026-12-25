@@ -37,10 +37,10 @@ impl GitBounds {
     /// The bounds `fab_home`'s host override names, each within its law, else the shipped default.
     pub fn load(fab_home: &Path) -> Self {
         let mut b = Self::default();
-        let doc = super::lander::override_doc(fab_home);
+        let doc = super::shared::override_doc(fab_home);
         let at = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
         let int = |key: &str, lo: i64, hi: i64| {
-            super::lander::over(&doc, key, at).and_then(Value::as_i64).filter(|n| (lo..=hi).contains(n))
+            super::shared::over(&doc, key, at).and_then(Value::as_i64).filter(|n| (lo..=hi).contains(n))
         };
         if let Some(n) = int(GIT_TIMEOUT_KEY, 1, 600) {
             b.call = Duration::from_secs(n as u64);

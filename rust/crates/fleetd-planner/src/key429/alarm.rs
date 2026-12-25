@@ -314,7 +314,7 @@ impl Pass {
         if let Some(why) = &self.memo_unread {
             return Err(why.clone());
         }
-        if !s.flag("bones.key429.enabled") {
+        if !s.flag("bones.key429.enabled") || !s.own_proxy() {
             return Ok(false);
         }
         let window = s.number(WINDOW_KEY).unwrap_or(10.0) as i64;

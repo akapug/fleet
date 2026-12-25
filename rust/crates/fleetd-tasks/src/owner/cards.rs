@@ -48,6 +48,11 @@ pub(crate) fn command(
             let asker = pop_valued(&mut rest, "--asker");
             let source = pop_valued(&mut rest, "--source");
             let why_not = pop_valued(&mut rest, "--asked-before").map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+            let answers = fleetd_infra::owner_wait::CARD_ANSWERS
+                .iter()
+                .filter(|(key, _)| *key != "do")
+                .map(|(key, _)| (*key, pop_valued(&mut rest, &fleetd_infra::owner_wait::card_flag(key)).unwrap_or_default()))
+                .fold(serde_json::Map::new(), |mut m, (k, v)| { m.insert(k.to_owned(), serde_json::Value::from(v)); m });
             let mut refs = Vec::new();
             while rest.iter().any(|w| w == "--ref") {
                 if let Some(r) = pop_valued(&mut rest, "--ref").filter(|r| !r.is_empty()) {
@@ -83,14 +88,19 @@ pub(crate) fn command(
                     Found::NotChecked(why) => beside = Some(format!("fleet decide: the owner's earlier words: not checked ({why}); the card is filed")),
                 }
             }
+            let card = serde_json::json!({"do": title, "where": answers["where"], "takes": answers["takes"], "if_not": answers["if_not"]});
+            let judged = fleetd_infra::owner_wait::judge_card(&card);
+            if !judged.enters() {
+                return refused(say, &fleetd_infra::owner_wait::card_refusal("fleet decide", &card, &judged));
+            }
             match q.cards.file_decision(&title, &context, options, &asker, refs, source) {
                 Err(why) => refused(say, &why),
                 Ok(row) => {
                     if let Some(line) = &beside {
                         say.err(line);
                     }
-                    if let Some(note) = fleetd_infra::owner_wait::card_line_note(&title) {
-                        say.err(&format!("fleet decide: {note}"));
+                    if let Some(note) = fleetd_infra::owner_wait::card_note("fleet decide", &judged) {
+                        say.err(&note);
                     }
                     say.out(&format!(
                         "decision {} filed for the owner: {} ({}) — verdict will DM {}",

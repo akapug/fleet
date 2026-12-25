@@ -232,6 +232,9 @@ impl std::fmt::Display for ReadError {
     }
 }
 
+/// Seat records as read: each file's stem and its document.
+type NamedRecords = Vec<(String, Map<String, Value>)>;
+
 impl BackingStore {
     pub fn new(root: impl Into<PathBuf>, limits: ReadLimits) -> Self {
         Self {
@@ -498,7 +501,7 @@ impl BackingStore {
             // The Rainbow Compact's read: the weekly friction census `fleet friction --days 7 --json`
             // (console.friction_argv) with the three counts beside it, the console's own settings naming the
             // owner's day. `settings` is what `read_page` hands every reader that needs one.
-            SourceKind::RainbowCompact => crate::estate_readers::read_compact(self, settings),
+            SourceKind::RainbowCompact => crate::estate_readers::read_compact(self, settings, None),
             SourceKind::Pulse => crate::estate_readers::read_pulse(self),
         }
     }
@@ -509,7 +512,7 @@ impl BackingStore {
             "fab receipts",
             Path::new("records.list"),
             true,
-            "not connected: fab in this release answers no receipts to this console; read one job's with `fab job get JOB`",
+            "not connected: fleet cannot show the receipts fab keeps yet",
         ));
         data.facts.insert("part".into(), Value::String("receipts".into()));
         data.facts.insert("rows".into(), Value::Null);
@@ -620,14 +623,22 @@ impl BackingStore {
         self.read_seats_with_walk(walk).0
     }
 
+    /// The seat records' folder, read. A folder nobody has made yet in a state root that is there is no seat added so
+    /// far, which is none and no failed read. Where a claims book stands agents have worked here, so their folder is
+    /// lost, not missing; that and every other failure is a failed read.
+    fn seat_records(&self) -> Result<(NamedRecords, u64), ReadError> {
+        match read_json_dir_named::<Map<String, Value>>(&self.root.join("seats"), self.limits.max_directory_records, self.limits.max_json_document_bytes) {
+            Err(ReadError::NotFound) if self.root.is_dir() && matches!(self.root.join("seats").symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+                && crate::estate_readers::live_claims(self, crate::cache::now_unix_s()).is_err_and(|why| why == crate::estate_readers::NO_CLAIMS_BOOK) => {
+                Ok((Vec::new(), 0))
+            }
+            read => read,
+        }
+    }
+
     /// Read seats still running on an older Orca daemon/terminal-host for the `/health` page.
     pub fn read_old_orca_daemons(&self, walk: &dyn crate::seat_walk::SeatWalk) -> Option<Value> {
-        let path = self.root.join("seats");
-        let Ok((named, _)) = read_json_dir_named::<Map<String, Value>>(
-            &path,
-            self.limits.max_directory_records,
-            self.limits.max_json_document_bytes,
-        ) else {
+        let Ok((named, _)) = self.seat_records() else {
             return None;
         };
         let records: Vec<(String, Map<String, Value>)> = named
@@ -647,11 +658,7 @@ impl BackingStore {
         walk: Option<&dyn crate::seat_walk::SeatWalk>,
     ) -> (PageData, Option<fleetd_seats::census::Census>) {
         let path = self.root.join("seats");
-        match read_json_dir_named::<Map<String, Value>>(
-            &path,
-            self.limits.max_directory_records,
-            self.limits.max_json_document_bytes,
-        ) {
+        match self.seat_records() {
             Ok((named, bytes)) => {
                 // A stub a read imported from a renamed seat's old folder is no seat of its own: every register read drops
                 // it (Register::renamed_stub), so this one does, or the former name lists as a Crashed seat of its own.
@@ -834,12 +841,24 @@ impl BackingStore {
         }
     }
 
+    /// crate::sensors::agents over this estate.
+    pub(crate) fn agents(&self) -> Option<Vec<crate::sensors::Agent>> { crate::sensors::agents(&self.root, &self.limits) }
+
     /// The agents' newest words on the seat records (crate::sensors::enrich_said).
     pub(crate) fn enrich_said(&self, data: &mut PageData, only: Option<&str>) {
         if let Some(records) = data.facts.get_mut("records").and_then(Value::as_array_mut) {
             crate::sensors::enrich_said(records, &self.root, &self.global_dir(), &self.limits, only);
         }
     }
+
+    /// The exchanges of the agent whose lane is open (crate::sensors::lane_said).
+    pub(crate) fn lane_said(&self, seat: &str) -> Value { crate::sensors::lane_said(seat, &self.root, &self.global_dir(), &self.limits) }
+
+    /// The transcript behind an open lane, followed from `at` (crate::sensors::follow).
+    pub(crate) fn follow(&self, lane: &str, at: u64) -> Option<crate::sensors::Follow> { crate::sensors::follow(lane, at, &self.root, &self.global_dir(), &self.limits) }
+
+    /// What each of these agents last said has changed (crate::sensors::statuses).
+    pub(crate) fn statuses(&self, seats: &[(&str, &str, &str)]) -> Vec<Value> { crate::sensors::statuses(seats, &self.root, &self.global_dir(), &self.limits) }
 
     fn read_sensors(&self, arg: &str) -> PageData {
         let global = self.global_dir();

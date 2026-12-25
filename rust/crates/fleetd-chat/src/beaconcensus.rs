@@ -110,6 +110,10 @@ pub trait SeatSide: Send + Sync {
     /// The process census duty 2 already holds, for a light read of `seats`: `None` where none is held or a process it
     /// holds for one of them has since exited. [`SeatSide::facts_pass`] reads it afterwards.
     fn procs_held(&self, _seats: &[String]) -> Option<Procs> { None }
+    /// [`Self::procs_held`] with the cached snapshot's elapsed age (`Duration::ZERO` when freshly walked).
+    fn procs_held_with_age(&self, seats: &[String]) -> Option<(Procs, std::time::Duration)> {
+        self.procs_held(seats).map(|p| (p, std::time::Duration::MAX))
+    }
     /// The seat's record (`register.get`), empty when it has none.
     fn record(&self, seat: &str) -> Map<String, Value>;
     fn facts(&self, seat: &str) -> SeatFacts;
@@ -983,8 +987,12 @@ impl Beacons {
         let (registered, reg_why) = self.snapshot(Some(&awake), now);
         let registered = fold_former_names(registered, &mut |name| self.seats.current_name(name));
         let (known, roster_failed) = crate::roster::roster_checked(&self.store);
-        let held = self.seats.procs_held(&awake);
-        let was_held = held.is_some();
+        // A census walked inside the last 2 seconds (e.g. milliseconds earlier by programs()/verdicts() in the same
+        // capacity-board call, or freshly walked inside procs_held_with_age) is already fresh: re-walking /proc for
+        // vacant/deaf seats doubles every capacity-board call from 16 MB to 32 MB.
+        const FRESH_HELD_AGE: std::time::Duration = std::time::Duration::from_secs(2);
+        let held = self.seats.procs_held_with_age(&awake);
+        let held_stale = held.as_ref().is_some_and(|(_, age)| *age >= FRESH_HELD_AGE);
         let grace = self.settings.number("beacons.undrained_s");
         let mut parts = crate::beaconpass::Parts::default();
         let mut judge = |seats: &[String], procs: &Procs| {
@@ -994,9 +1002,9 @@ impl Beacons {
                 (seat.clone(), (field(&row, "verdict").to_owned(), field(&row, "why").to_owned()))
             }).collect::<Vec<_>>()
         };
-        let mut said: BTreeMap<String, (String, String)> = judge(&awake, &held.unwrap_or_else(|| self.seats.procs())).into_iter().collect();
+        let mut said: BTreeMap<String, (String, String)> = judge(&awake, &held.map(|(p, _)| p).unwrap_or_else(|| self.seats.procs())).into_iter().collect();
         let doubted: Vec<String> = said.iter()
-            .filter(|(_, (word, _))| was_held && !matches!(word.as_str(), "covered" | "WAKING" | "BUSY" | "DEAF-IN-EFFECT" | "RESTING"))
+            .filter(|(_, (word, _))| held_stale && !matches!(word.as_str(), "covered" | "WAKING" | "BUSY" | "DEAF-IN-EFFECT" | "RESTING"))
             .map(|(seat, _)| seat.clone())
             .collect();
         if !doubted.is_empty() {
@@ -1397,13 +1405,22 @@ impl SeatsReads {
     /// Reuse `SeatsDuty`'s shared TTL census cache for `self.proc.root`, so periodic passes
     /// (`stack-fab`, the light read) do not walk `/proc` a second time right after `SeatsDuty`
     /// already walked it. Still runs `held_pids_gone` so freshly dead PIDs refresh immediately.
-    fn shared_cached_census(&self, extra_comms: &[&str], check_seats: &[&str]) -> Option<Arc<fleetd_seats::census::Census>> {
+    fn shared_cached_census_with_age(
+        &self,
+        extra_comms: &[&str],
+        check_seats: &[&str],
+    ) -> Option<(Arc<fleetd_seats::census::Census>, std::time::Duration)> {
         let mut opts = self.seats.walk_options();
         for c in extra_comms {
             opts.vendored.extend(fleetd_seats::census::names_of(c));
         }
-        let c = Arc::new(self.seats.walk_census_cached_at(&self.proc.root, &opts));
-        (!check_seats.iter().any(|s| Self::held_pids_gone(&self.proc, &c, s))).then_some(c)
+        let (c, age) = self.seats.walk_census_cached_at_with_age(&self.proc.root, &opts);
+        let c = Arc::new(c);
+        (!check_seats.iter().any(|s| Self::held_pids_gone(&self.proc, &c, s))).then_some((c, age))
+    }
+
+    fn shared_cached_census(&self, extra_comms: &[&str], check_seats: &[&str]) -> Option<Arc<fleetd_seats::census::Census>> {
+        self.shared_cached_census_with_age(extra_comms, check_seats).map(|(c, _)| c)
     }
 
     fn cached_census(&self, seat: &str, need_comm: Option<&str>) -> Arc<fleetd_seats::census::Census> {
@@ -1442,10 +1459,17 @@ impl SeatsReads {
     ) -> Arc<fleetd_seats::census::Census> {
         // Filed under each seat's current name, as every duty reader's census is: a seat renamed while it ran keeps its
         // former name in its environ, and a walk filed by that name split its process from its waiter.
-        let walked = Arc::new(self.seats.by_current_names(fleetd_seats::census::walk(
-            &self.proc,
-            &fleetd_seats::census::WalkOptions { vendored: vendored.clone(), state_dir: Some(self.state_root.clone()), global_dir: Some(self.global_dir.clone()), ..Default::default() },
-        )));
+        let walk_opts = fleetd_seats::census::WalkOptions {
+            vendored: vendored.clone(),
+            state_dir: Some(self.state_root.clone()),
+            global_dir: Some(self.global_dir.clone()),
+            ..Default::default()
+        };
+        let raw = fleetd_seats::census::walk(&self.proc, &walk_opts);
+        if self.proc.root == Path::new("/proc") && raw.complete() {
+            fleetd_seats::census_cache::put_shared_proc_census(&walk_opts, &raw);
+        }
+        let walked = Arc::new(self.seats.by_current_names(raw));
         if keep_incomplete || walked.complete() {
             *self.lock_held() = Some(HeldCensus { at: std::time::Instant::now(), vendored, census: Arc::clone(&walked) });
         }
@@ -1459,14 +1483,18 @@ impl SeatSide for SeatsReads {
     fn procs(&self) -> Procs { Self::as_procs(&self.walk(None, true)) }
 
     fn procs_held(&self, seats: &[String]) -> Option<Procs> {
+        self.procs_held_with_age(seats).map(|(p, _)| p)
+    }
+
+    fn procs_held_with_age(&self, seats: &[String]) -> Option<(Procs, std::time::Duration)> {
         let comms: Vec<String> = seats.iter().filter_map(|s| fleetd_seats::recipe::vendor_comm(&self.record(s))).collect();
         let extra: Vec<&str> = comms.iter().map(String::as_str).collect();
         let check: Vec<&str> = seats.iter().map(String::as_str).collect();
-        let census = self.shared_cached_census(&extra, &check)?;
+        let (census, age) = self.shared_cached_census_with_age(&extra, &check)?;
         let mut vendored = self.seats.vendor_comms();
         for c in &comms { vendored.extend(fleetd_seats::census::names_of(c)); }
         *self.lock_held() = Some(HeldCensus { at: std::time::Instant::now(), vendored, census: Arc::clone(&census) });
-        Some(Self::as_procs(&census))
+        Some((Self::as_procs(&census), age))
     }
 
     fn record(&self, seat: &str) -> Map<String, Value> { self.seats.seat_record(seat).ok().flatten().unwrap_or_default() }
@@ -2395,6 +2423,60 @@ mod down_verdict_reuse_tests {
         assert!(
             delta < 128 * 1024,
             "a held read must reuse SeatsDuty's warm census cache instead of walking 300 fake PIDs again (< 128 KiB, got {delta} B)"
+        );
+    }
+
+    /// danger: stuck: Beacons::light re-walks the entire /proc tree (16 MB) on every capacity-board call for any vacant/deaf seat milliseconds after programs()/verdicts() already walked /proc (0.635 MB/s, 30.58 MB/call)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn light_reuses_just_walked_census_without_double_walking_proc_for_vacant_or_deaf_seats() {
+        let root = std::env::temp_dir().join(format!("fleetd-chat-light-fresh-{}", crate::cursor::now_ns()));
+        let _ = fs::remove_dir_all(&root);
+        let (global, chat, proc_dir) = (root.join("global"), root.join("chat"), root.join("proc"));
+        fs::create_dir_all(global.join("seats")).unwrap();
+        fs::create_dir_all(&chat).unwrap();
+        fs::create_dir_all(&proc_dir).unwrap();
+        let pad = "P".repeat(2500);
+        for pid in 21_000..21_300 {
+            let pdir = proc_dir.join(pid.to_string());
+            fs::create_dir_all(pdir.join("fd")).unwrap();
+            let mut fields = vec!["S".to_owned(), "1".to_owned(), pid.to_string(), pid.to_string()];
+            fields.resize(19, "0".to_owned());
+            fields.push((1000 + pid as u64).to_string());
+            fs::write(pdir.join("stat"), format!("{pid} (claude) {}\n", fields.join(" "))).unwrap();
+            let env = if pid == 21_000 {
+                format!("HOME={}\0FLEET_CHAT_NAME=live-seat\0PAD={pad}\0", root.display())
+            } else {
+                format!("HOME={}\0PAD={pad}\0", root.display())
+            };
+            fs::write(pdir.join("cmdline"), format!("/opt/claude/bin/claude\0--pad={pad}\0")).unwrap();
+            fs::write(pdir.join("environ"), env).unwrap();
+            std::os::unix::fs::symlink("/opt/claude/bin/claude", pdir.join("exe")).unwrap();
+            std::os::unix::fs::symlink(&root, pdir.join("cwd")).unwrap();
+        }
+        let reg = fleetd_seats::record::Register::new(global.join("seats"), global.join("seats")).with_global_dir(global.clone());
+        for seat in ["live-seat", "vacant-seat"] {
+            let Value::Object(mut rec) = json!({"seat": seat, "harness": "claude", "ts": "2026-12-13T16:00:00Z"}) else { unreachable!() };
+            fleetd_seats::record::put_map(&reg, seat, &mut rec).unwrap();
+        }
+        let seats_duty = Arc::new(fleetd_seats::SeatsDuty::new(&global, &global, Some(chat.clone())));
+        let reads = Arc::new(SeatsReads::new(Arc::clone(&seats_duty), &global, &global, &proc_dir));
+        let store = ChatStore::new(&chat, &global);
+        store.ensure_dirs().unwrap();
+        let rdr = reader(Arc::new(WakePlane::new()), reads, store, Settings::new(&global));
+
+        // Prime SeatsDuty's census cache just as capacity-board's programs()/verdicts() does milliseconds before beacons.light().
+        let _primed = seats_duty.walk_census_cached_at(&proc_dir, &seats_duty.walk_options());
+
+        let r0 = fleetd_infra::proc::thread_read_bytes().unwrap_or(0);
+        let ans = rdr(&["live-seat".to_string(), "vacant-seat".to_string()], 1_796_504_400.0);
+        let delta = fleetd_infra::proc::thread_read_bytes().unwrap_or(0).saturating_sub(r0);
+        let _ = fs::remove_dir_all(&root);
+
+        assert!(ans.get("vacant-seat").and_then(|v| v.as_ref()).is_some(), "vacant-seat must still get a verdict: {ans:?}");
+        assert!(
+            delta < 256 * 1024,
+            "Beacons::light must not re-walk 300 fake PIDs milliseconds after programs()/verdicts() walked them (< 256 KiB, got {delta} B)"
         );
     }
 

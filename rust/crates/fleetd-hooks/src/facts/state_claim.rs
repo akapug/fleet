@@ -762,7 +762,7 @@ fn tables_hold(
     }
     let bound = running_release_root()
         .is_some_and(|running| fs::canonicalize(root).is_ok_and(|selected| selected == running));
-    if bound && super::hooks_catalog().resolve(subject).is_some() {
+    if bound && super::hooks_catalog().resolve_key(subject).is_some() {
         return Ok(Some("setting"));
     }
     let names = release_names(root, deadline).map_err(|()| "not read in time".to_string())?;

@@ -17,7 +17,7 @@ use super::markdown::md_title;
 use super::render::{QueryResult, RegionEntry, RegionsResult, SourceRecord, TrailheadResult};
 use super::{
     boxmap, jparse, relock, short_path, terms_of, ReaderOutcome, BUILDING, FOLDED, OPEN_STATUSES,
-    SOURCES, STATE_BUILDING, STATE_TIMED_OUT, STATE_UNREADABLE,
+    SOURCES, STATE_BUILDING, STATE_NOT_SET_UP, STATE_TIMED_OUT, STATE_UNREADABLE,
 };
 use crate::store_model::load_all_rows_shared;
 
@@ -517,6 +517,7 @@ impl super::MapIndex {
                 stale_after_s: self.float_setting("map.box_map.stale_after_s", 2100.0),
             };
             match boxmap::read(&policy) {
+                Err(_) if policy.url.is_empty() => avail.push(SourceRecord::unknown("boxes", STATE_NOT_SET_UP, "map.box_map.url names no box map".into(), 0)),
                 Err(why) => avail.push(SourceRecord::unknown(
                     "boxes",
                     STATE_UNREADABLE,

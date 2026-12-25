@@ -17,7 +17,7 @@ use ruzstd::decoding::{FrameDecoder, StreamingDecoder};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Error, ErrorKind, Read, Seek, SeekFrom};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -36,10 +36,23 @@ const PACKED_LARGE_ZST_BYTES: u64 = 4 << 20;
 const PACKED_LARGE_MIN_STORE: u64 = 1 << 20;
 
 
+const MODEL_MEMO_PROBE_BYTES: usize = 64;
+
+struct ModelMemoEntry {
+    seq: u64,
+    stamp: FileStamp,
+    /// Byte offset right after the last newline-terminated line folded into `models`.
+    cursor_offset: u64,
+    /// Up to 64 bytes immediately before `cursor_offset` to verify append-only growth on same `(dev, ino)`.
+    tail_probe: Vec<u8>,
+    /// Unique main-chain assistant models (newest first) with each model's newest `line_start` byte offset.
+    models: Vec<(String, u64)>,
+}
+
 #[derive(Default)]
 struct ModelMemo {
     seq: u64,
-    entries: HashMap<(PathBuf, usize), (u64, FileStamp, Vec<String>)>,
+    entries: HashMap<(PathBuf, usize), ModelMemoEntry>,
 }
 
 static MODEL_MEMO: LazyLock<Mutex<ModelMemo>> = LazyLock::new(|| Mutex::new(ModelMemo::default()));
@@ -216,6 +229,121 @@ pub fn served_model(home: &str, session: &str, tail_bytes: usize) -> Option<Stri
     served_model_matching(home, session, tail_bytes, |_| true)
 }
 
+struct TailModels {
+    models: Vec<(String, u64)>,
+    cursor_offset: u64,
+    tail_probe: Vec<u8>,
+}
+
+/// Parse unique newest-first main-chain assistant models and their `line_start` offsets from complete
+/// newline-terminated lines in `bytes` (starting at `base_offset`).
+fn extract_tail_models(bytes: &[u8], base_offset: u64, drop_first_partial: bool) -> TailModels {
+    let Some(last_nl) = bytes.iter().rposition(|&b| b == b'\n') else {
+        return TailModels { models: Vec::new(), cursor_offset: base_offset, tail_probe: Vec::new() };
+    };
+    let complete_end = last_nl + 1;
+    let start_rel = if drop_first_partial {
+        bytes[..complete_end]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(complete_end, |p| p + 1)
+    } else {
+        0
+    };
+    let mut spans: Vec<(u64, &[u8])> = Vec::new();
+    let mut pos = start_rel;
+    while pos < complete_end {
+        let nl = bytes[pos..complete_end]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(complete_end, |rel| pos + rel);
+        spans.push((base_offset + pos as u64, &bytes[pos..nl]));
+        pos = nl + 1;
+    }
+    let mut models: Vec<(String, u64)> = Vec::new();
+    for (line_start, raw) in spans.into_iter().rev() {
+        let text = String::from_utf8_lossy(raw);
+        if let Some(model) = assistant_model(&text) {
+            if !models.iter().any(|(m, _)| m == &model) {
+                models.push((model, line_start));
+            }
+        }
+    }
+    let cursor_offset = base_offset + complete_end as u64;
+    let probe_start = complete_end.saturating_sub(MODEL_MEMO_PROBE_BYTES);
+    let tail_probe = bytes[probe_start..complete_end].to_vec();
+    TailModels { models, cursor_offset, tail_probe }
+}
+
+fn try_incremental_model_update(
+    path: &Path,
+    stamp: FileStamp,
+    tail: usize,
+    prev_cursor: u64,
+    prev_probe: &[u8],
+    prev_models: &[(String, u64)],
+) -> Option<TailModels> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    let file = crate::fs::open_no_follow(path, &mut opts, true).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || FileStamp::from_meta(&meta) != stamp {
+        return None;
+    }
+    let probe_len = prev_probe.len();
+    if probe_len == 0 || prev_cursor < probe_len as u64 || stamp.len <= prev_cursor {
+        return None;
+    }
+    let mut check = vec![0u8; probe_len];
+    file.read_exact_at(&mut check, prev_cursor - probe_len as u64).ok()?;
+    if check != prev_probe {
+        return None;
+    }
+    let delta_len = usize::try_from(stamp.len - prev_cursor).ok()?;
+    let mut delta = vec![0u8; delta_len];
+    file.read_exact_at(&mut delta, prev_cursor).ok()?;
+    let TailModels { models: mut merged, cursor_offset: new_cursor, tail_probe: delta_probe } =
+        extract_tail_models(&delta, prev_cursor, false);
+    let new_begin = stamp.len.saturating_sub(tail as u64);
+    for (model, line_start) in prev_models {
+        if (new_begin == 0 || *line_start > new_begin) && !merged.iter().any(|(m, _)| m == model) {
+            merged.push((model.clone(), *line_start));
+        }
+    }
+    let new_probe = if new_cursor == prev_cursor {
+        prev_probe.to_vec()
+    } else if delta_probe.len() >= MODEL_MEMO_PROBE_BYTES || new_cursor <= MODEL_MEMO_PROBE_BYTES as u64 {
+        delta_probe
+    } else {
+        let need_prev = MODEL_MEMO_PROBE_BYTES - delta_probe.len();
+        let take_prev = prev_probe.len().min(need_prev);
+        let mut combined = Vec::with_capacity(take_prev + delta_probe.len());
+        combined.extend_from_slice(&prev_probe[prev_probe.len() - take_prev..]);
+        combined.extend_from_slice(&delta_probe);
+        combined
+    };
+    Some(TailModels { models: merged, cursor_offset: new_cursor, tail_probe: new_probe })
+}
+
+fn store_model_memo(key: (PathBuf, usize), stamp: FileStamp, cursor_offset: u64, tail_probe: Vec<u8>, models: Vec<(String, u64)>) {
+    let mut memo = MODEL_MEMO.lock().unwrap_or_else(|p| p.into_inner());
+    if memo.entries.len() >= MODEL_MEMO_CAP && !memo.entries.contains_key(&key) {
+        let mut by_age: Vec<(u64, (PathBuf, usize))> = memo
+            .entries
+            .iter()
+            .map(|(k, e)| (e.seq, k.clone()))
+            .collect();
+        by_age.sort_unstable_by_key(|(s, _)| *s);
+        let drop_n = by_age.len() / 2;
+        for (_, old_key) in by_age.into_iter().take(drop_n) {
+            memo.entries.remove(&old_key);
+        }
+    }
+    let seq = memo.seq.wrapping_add(1);
+    memo.seq = seq;
+    memo.entries.insert(key, ModelMemoEntry { seq, stamp, cursor_offset, tail_probe, models });
+}
+
 /// Like [`served_model`], but skip any model rejected by `accepts` and keep looking within the same tail.
 pub fn served_model_matching(home: &str, session: &str, tail_bytes: usize, mut accepts: impl FnMut(&str) -> bool) -> Option<String> {
     if !config_home(home) || !session_id(session) {
@@ -229,53 +357,46 @@ pub fn served_model_matching(home: &str, session: &str, tail_bytes: usize, mut a
     }
     let stamp = FileStamp::from_meta(&meta);
     let key = (path.clone(), tail);
-    {
+    let incremental = {
         let mut memo = MODEL_MEMO.lock().unwrap_or_else(|p| p.into_inner());
         let seq = memo.seq.wrapping_add(1);
         memo.seq = seq;
         if let Some(entry) = memo.entries.get_mut(&key) {
-            if entry.1 == stamp {
-                entry.0 = seq;
-                return entry.2.iter().find(|m| accepts(m)).cloned();
+            if entry.stamp == stamp {
+                entry.seq = seq;
+                return entry.models.iter().find(|(m, _)| accepts(m)).map(|(m, _)| m.clone());
             }
+            if !is_packed(&path)
+                && entry.stamp.dev == stamp.dev
+                && entry.stamp.ino == stamp.ino
+                && entry.cursor_offset > 0
+                && !entry.tail_probe.is_empty()
+                && stamp.len > entry.cursor_offset
+                && stamp.len - entry.cursor_offset < tail as u64
+            {
+                Some((entry.cursor_offset, entry.tail_probe.clone(), entry.models.clone()))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    if let Some((prev_cursor, prev_probe, prev_models)) = incremental {
+        if let Some(TailModels { models, cursor_offset: new_cursor, tail_probe: new_probe }) =
+            try_incremental_model_update(&path, stamp, tail, prev_cursor, &prev_probe, &prev_models)
+        {
+            let answer = models.iter().find(|(m, _)| accepts(m)).map(|(m, _)| m.clone());
+            store_model_memo(key, stamp, new_cursor, new_probe, models);
+            return answer;
         }
     }
     let (bytes, cut) = self::tail(&path, tail as u64).ok()?;
-    let text = String::from_utf8_lossy(&bytes);
-    let mut lines: Vec<&str> = text.split('\n').collect();
-    if cut {
-        lines.remove(0);
-    }
-    if !text.ends_with('\n') {
-        lines.pop();
-    }
-    let mut models: Vec<String> = Vec::new();
-    for line in lines.into_iter().rev() {
-        if let Some(model) = assistant_model(line) {
-            if !models.contains(&model) {
-                models.push(model);
-            }
-        }
-    }
-    let answer = models.iter().find(|m| accepts(m)).cloned();
-    {
-        let mut memo = MODEL_MEMO.lock().unwrap_or_else(|p| p.into_inner());
-        if memo.entries.len() >= MODEL_MEMO_CAP && !memo.entries.contains_key(&key) {
-            let mut by_age: Vec<(u64, (PathBuf, usize))> = memo
-                .entries
-                .iter()
-                .map(|(k, (s, _, _))| (*s, k.clone()))
-                .collect();
-            by_age.sort_unstable_by_key(|(s, _)| *s);
-            let drop_n = by_age.len() / 2;
-            for (_, old_key) in by_age.into_iter().take(drop_n) {
-                memo.entries.remove(&old_key);
-            }
-        }
-        let seq = memo.seq.wrapping_add(1);
-        memo.seq = seq;
-        memo.entries.insert(key, (seq, stamp, models));
-    }
+    let base_offset = if cut { stamp.len.saturating_sub(bytes.len() as u64) } else { 0 };
+    let TailModels { models, cursor_offset, tail_probe } = extract_tail_models(&bytes, base_offset, cut);
+    let answer = models.iter().find(|(m, _)| accepts(m)).map(|(m, _)| m.clone());
+    let (stored_cursor, stored_probe) = if is_packed(&path) { (0, Vec::new()) } else { (cursor_offset, tail_probe) };
+    store_model_memo(key, stamp, stored_cursor, stored_probe, models);
     answer
 }
 
@@ -793,20 +914,96 @@ fn named(path: &Path, why: &dyn std::fmt::Display) -> Error {
     Error::new(ErrorKind::InvalidData, format!("{}: {why}", path.display()))
 }
 
+/// XXH64 with seed 0 (the xxHash specification), whose low half ends a zstd frame that carries a checksum. The decoder reads
+/// that number and leaves the comparing to its caller.
+struct Sum {
+    lanes: [u64; 4],
+    /// Fed and not yet mixed in: less than one stripe of 32.
+    held: Vec<u8>,
+    length: u64,
+}
+
+const PRIMES: [u64; 5] = [0x9E37_79B1_85EB_CA87, 0xC2B2_AE3D_27D4_EB4F, 0x1656_67B1_9E37_79F9, 0x85EB_CA77_C2B2_AE63, 0x27D4_EB2F_1656_67C5];
+
+impl Sum {
+    fn new() -> Self {
+        Sum { lanes: [PRIMES[0].wrapping_add(PRIMES[1]), PRIMES[1], 0, 0u64.wrapping_sub(PRIMES[0])], held: Vec::new(), length: 0 }
+    }
+
+    fn round(lane: u64, word: u64) -> u64 {
+        lane.wrapping_add(word.wrapping_mul(PRIMES[1])).rotate_left(31).wrapping_mul(PRIMES[0])
+    }
+
+    fn mix(lanes: &mut [u64; 4], bytes: &[u8]) {
+        for stripe in bytes.as_chunks::<8>().0.as_chunks::<4>().0 {
+            for (lane, word) in lanes.iter_mut().zip(stripe) {
+                *lane = Self::round(*lane, u64::from_le_bytes(*word));
+            }
+        }
+    }
+
+    fn feed(&mut self, mut bytes: &[u8]) {
+        self.length += bytes.len() as u64;
+        if !self.held.is_empty() {
+            let (first, rest) = bytes.split_at(bytes.len().min(32 - self.held.len()));
+            self.held.extend_from_slice(first);
+            bytes = rest;
+            if self.held.len() < 32 {
+                return;
+            }
+            Self::mix(&mut self.lanes, &self.held);
+            self.held.clear();
+        }
+        let (stripes, rest) = bytes.split_at(bytes.len() / 32 * 32);
+        Self::mix(&mut self.lanes, stripes);
+        self.held.extend_from_slice(rest);
+    }
+
+    fn low(&self) -> u32 {
+        let [a, b, c, d] = self.lanes;
+        let mut sum = if self.length < 32 { PRIMES[4] } else {
+            let joined = [(a, 1), (b, 7), (c, 12), (d, 18)].iter().fold(0u64, |sum, (lane, by)| sum.wrapping_add(lane.rotate_left(*by)));
+            self.lanes.iter().fold(joined, |sum, lane| (sum ^ Self::round(0, *lane)).wrapping_mul(PRIMES[0]).wrapping_add(PRIMES[3]))
+        };
+        sum = sum.wrapping_add(self.length);
+        let (words, mut rest) = self.held.as_chunks::<8>();
+        for word in words {
+            sum = (sum ^ Self::round(0, u64::from_le_bytes(*word))).rotate_left(27).wrapping_mul(PRIMES[0]).wrapping_add(PRIMES[3]);
+        }
+        if let Some((half, last)) = rest.split_first_chunk::<4>() {
+            sum = (sum ^ u64::from(u32::from_le_bytes(*half)).wrapping_mul(PRIMES[0])).rotate_left(23).wrapping_mul(PRIMES[1]).wrapping_add(PRIMES[2]);
+            rest = last;
+        }
+        for byte in rest {
+            sum = (sum ^ u64::from(*byte).wrapping_mul(PRIMES[4])).rotate_left(11).wrapping_mul(PRIMES[0]);
+        }
+        sum = (sum ^ sum >> 33).wrapping_mul(PRIMES[1]);
+        sum = (sum ^ sum >> 29).wrapping_mul(PRIMES[2]);
+        (sum ^ sum >> 32) as u32
+    }
+}
+
 /// A packed transcript's plain bytes in order: every zstd frame the file holds, one after the other. A file that ends
-/// inside a frame, or holds anything else, is an error where the bytes stop.
+/// inside a frame, holds anything else, or does not match the checksum a frame carries, is an error where the bytes stop.
 struct Unpack {
     path: PathBuf,
     frame: Option<StreamingDecoder<BufReader<File>, FrameDecoder>>,
+    /// Over the plain bytes of the frame at hand.
+    sum: Sum,
     /// The last byte read.
     last: u8,
     /// Newer rows follow: a last row that was cut before its newline is given one, or the first newer row would be lost in it.
     end_row: bool,
 }
 
+/// The plain bytes of a zstd file of any name, to its end; a damaged or a cut one is an error where the bytes stop.
+pub fn zst_reader(path: &Path) -> std::io::Result<impl Read> {
+    Unpack::open(path)
+}
+
 impl Unpack {
     fn open(path: &Path) -> std::io::Result<Self> {
-        let mut unpack = Unpack { path: path.to_path_buf(), frame: None, last: b'\n', end_row: false };
+        let mut unpack = Unpack { path: path.to_path_buf(), frame: None, sum: Sum::new(), last: b'\n', end_row: false };
         unpack.next(BufReader::new(open_regular(path)?))?;
         Ok(unpack)
     }
@@ -818,6 +1015,7 @@ impl Unpack {
 
     fn next(&mut self, source: BufReader<File>) -> std::io::Result<()> {
         self.frame = Some(StreamingDecoder::new(source).map_err(|e| self.damaged(&e))?);
+        self.sum = Sum::new();
         Ok(())
     }
 
@@ -831,9 +1029,13 @@ impl Read for Unpack {
         while let Some(mut frame) = self.frame.take() {
             let n = frame.read(buf).map_err(|e| self.damaged(&e))?;
             if n > 0 || buf.is_empty() {
+                self.sum.feed(&buf[..n]);
                 self.last = if n > 0 { buf[n - 1] } else { self.last };
                 self.frame = Some(frame);
                 return Ok(n);
+            }
+            if frame.decoder.get_checksum_from_data().is_some_and(|said| said != self.sum.low()) {
+                return Err(self.damaged(&"its checksum is another"));
             }
             let mut rest = frame.into_inner();
             if !rest.fill_buf()?.is_empty() {
@@ -916,6 +1118,38 @@ mod tests {
         let read = tail(&packed, u64::MAX);
         std::fs::remove_file(&packed).unwrap();
         assert_eq!(read.unwrap(), (line.repeat(3).into_bytes(), false));
+    }
+
+    /// Each number is the last four bytes of a frame the zstd program made (1.5.7, `--check`) of so many bytes.
+    #[test]
+    fn a_frame_s_checksum_is_the_zstd_program_s() {
+        for (length, said) in [(0, 0x51D8_E999), (3, 0x5A62_09AB), (31, 0xB1E7_22B7), (32, 0x31A8_C629), (45, 0xFD33_063B), (100_000, 0x053A_1729)] {
+            let bytes: Vec<u8> = (0..length).map(|i: usize| (i * 7 % 251) as u8).collect();
+            for step in [7, 1 << 16] {
+                let mut sum = Sum::new();
+                bytes.chunks(step).for_each(|part| sum.feed(part));
+                assert_eq!(sum.low(), said, "{length} bytes, {step} at a time");
+            }
+        }
+    }
+
+    /// danger: lost-data: one byte changed on the disk still decodes, to other words. Without the checksum a reader gave
+    /// them as the owner's, and a restore put them under the name a resume opens.
+    #[test]
+    fn a_packed_transcript_with_one_changed_byte_is_an_error_and_is_not_restored() {
+        const MADE: &str = "28b52ffd0458e5010024037468652068696e676520776173206f696c65642c20616e642020616761696e2074686972642074696d6520627920416e6e0a02004285254ee618fe97fa0c";
+        let mut bytes: Vec<u8> = (0..MADE.len()).step_by(2).map(|i| u8::from_str_radix(&MADE[i..i + 2], 16).unwrap()).collect();
+        let (home, plain, packed) = project("changed");
+        std::fs::write(&packed, &bytes).unwrap();
+        assert!(tail(&packed, u64::MAX).unwrap().0.ends_with(b"a third time by Ann\n"));
+        bytes[57] = b'B';
+        std::fs::write(&packed, &bytes).unwrap();
+        for read in [tail(&packed, u64::MAX).map(|_| ()), open(&packed).map(|_| ()), restore(home.to_str().unwrap(), "s-1").map(|_| ())] {
+            let why = read.unwrap_err().to_string();
+            assert!(why.contains("checksum") && why.contains(packed.to_str().unwrap()), "{why}");
+        }
+        assert!(!plain.exists());
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// A session that went on after it was packed has its newer rows alone in a fresh plain file. Every reader answers the
@@ -1214,6 +1448,71 @@ mod tests {
         let (ts, lens) = tail_and_length(&packed, 262_144).unwrap();
         assert_eq!(lens, smaller.len() as u64);
         assert_eq!(ts, smaller);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// danger: stuck: served_model re-reads 256 KiB per active seat on every transcript append across capacity-board and seat-facts, burning MB/s on active Claude sessions
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn served_model_appends_read_only_delta_and_drop_aged_out_models() {
+        use std::io::Write;
+        let home = std::env::temp_dir().join(format!(
+            "fleet-served-model-delta-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let proj = home.join("projects/demo");
+        std::fs::create_dir_all(&proj).unwrap();
+        let session = "11111111-2222-3333-4444-555555555555";
+        let path = proj.join(format!("{session}.jsonl"));
+        let pad = "p".repeat(1024);
+        let mut init = String::new();
+        for i in 0..260usize {
+            let row = serde_json::json!({"type": "user", "seq": i, "pad": pad});
+            init.push_str(&row.to_string());
+            init.push('\n');
+        }
+        let first_asst = serde_json::json!({"type": "assistant", "message": {"model": "model-old"}});
+        init.push_str(&first_asst.to_string());
+        init.push('\n');
+        std::fs::write(&path, &init).unwrap();
+
+        let home_str = home.to_str().unwrap();
+        assert_eq!(served_model(home_str, session, 262_144).as_deref(), Some("model-old"));
+
+        let r0 = crate::proc::thread_read_bytes().expect("rchar");
+        for i in 0..20usize {
+            let mut f = File::options().append(true).open(&path).unwrap();
+            let line = serde_json::json!({"type": "user", "turn": i, "text": "small append"});
+            writeln!(f, "{line}").unwrap();
+            f.flush().unwrap();
+            assert_eq!(served_model(home_str, session, 262_144).as_deref(), Some("model-old"));
+        }
+        let append_rchar = crate::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+        eprintln!("[METRIC served_model_20_appends] append_rchar={append_rchar}");
+        assert!(
+            append_rchar < 256 * 1024,
+            "20 small appends must read O(delta) (< 256 KiB total), read {append_rchar} B"
+        );
+
+        // Appending a new assistant model must surface immediately.
+        let mut f = File::options().append(true).open(&path).unwrap();
+        writeln!(f, "{}", serde_json::json!({"type": "assistant", "message": {"model": "model-new"}})).unwrap();
+        f.flush().unwrap();
+        assert_eq!(served_model(home_str, session, 262_144).as_deref(), Some("model-new"));
+        assert_eq!(
+            served_model_matching(home_str, session, 262_144, |m| m != "model-new").as_deref(),
+            Some("model-old")
+        );
+
+        // Pushing > 256 KiB of non-assistant rows must age out earlier models from the 256 KiB tail.
+        for i in 0..270usize {
+            let line = serde_json::json!({"type": "user", "flush": i, "pad": pad});
+            writeln!(f, "{line}").unwrap();
+        }
+        f.flush().unwrap();
+        assert_eq!(served_model(home_str, session, 262_144), None);
+
         let _ = std::fs::remove_dir_all(&home);
     }
 

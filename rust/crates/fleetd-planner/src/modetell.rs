@@ -161,6 +161,20 @@ fn told_of<'a>(seats: &'a [Known], m: &Mode, s: &Settings) -> (BTreeSet<&'a str>
                                                     &m.not_projects, s, false))
 }
 
+/// A refill (modes.rs reading_events' `windfall`: room rose past capacity.mode.band_tol_pct with no dated reset passed) is
+/// said ONCE, to `incidents.lead_seat` and each lead who draws the pool: the row that carries it is always recorded, so the
+/// next pass compares with the refilled reading. -> (key, words).
+fn refill_page(m: &Mode) -> Option<(String, String)> {
+    let said: Vec<&str> = m.events.iter().filter(|e| e.0 == "windfall").map(|e| e.1.as_str()).collect();
+    if said.is_empty() {
+        return None;
+    }
+    let lanes = m.lanes.map_or_else(|| "UNKNOWN".to_owned(), |n| n.to_string());
+    let by = if m.auto { "worked out from the new number".to_owned() } else { format!("still the hand word's: {}", m.why) };
+    Some((format!("capacity-refill/{}@{}", m.family, m.at as i64),
+          format!("[capacity refill {}] {}. Mode {}, lanes {lanes}, {by}.", m.family, said.join("; "), m.mode)))
+}
+
 /// The sensor incident a lane jump raises (modes.rs step_lanes): the lanes moved past capacity.lane_step_max in one pass,
 /// which only the data gap the jump names allows (the room rose since the family's last row: a refill, a reset). A
 /// pacing decision that moves that far is never silent: ONE row, keyed `capacity-lane-jump/<family>@<pass>`, to
@@ -212,9 +226,9 @@ impl Pass {
 
     /// Delivery faults go to the event ring; only recording and derivation faults fail the pass.
     fn pass(&mut self, now: f64, ctx: &mut Ctx) -> Result<(usize, Vec<String>), String> {
-        let inputs = Inputs::load(&self.root, now);
+        let (inputs, shared) = Inputs::load_with_shared(&self.root, now);
         let s = inputs.settings.clone().map_err(|why| format!("settings unread ({why}): no mode judged"))?;
-        let room = Room::load(&self.root, &inputs.settings, now);
+        let room = Room::load_with_shared(&self.root, &inputs.settings, now, shared);
         if self.prev.is_none() {
             self.prev = Some(room.prev.clone().map_err(|why| format!("the modes ledger {why}: nothing recorded"))?);
         }
@@ -233,20 +247,26 @@ impl Pass {
         let mut sent = 0;
         let lead_seat = s.text("incidents.lead_seat");
         for (m, _, _) in rows.iter().filter(|r| r.1) {
-            let Some((key, words)) = jump_page(m) else { continue };
-            let to: Vec<String> = match lead_seat.trim() {
-                "" => told_of(&seats, m, &s).1.into_iter().map(str::to_owned).collect(),
-                seat => vec![seat.to_owned()],
-            };
-            ctx.emit("capacity.lane_jump", &m.family, json!({"key": key, "to": to.join(", "), "why": words}));
-            for name in &to {
-                let result = match &self.tell {
-                    Some(tell) => tell(name, &words, &key),
-                    None => Err("no delivery is bound".to_owned()),
+            for (kind, page) in [("capacity.refill", refill_page(m)), ("capacity.lane_jump", jump_page(m))] {
+                let Some((key, words)) = page else { continue };
+                let mut to: BTreeSet<String> = match lead_seat.trim() {
+                    "" => BTreeSet::new(),
+                    seat => BTreeSet::from([seat.to_owned()]),
                 };
-                match result {
-                    Ok(()) => sent += 1,
-                    Err(why) => ctx.emit("capacity.mode.delivery_failed", name, json!({"family": m.family, "page": key, "why": why})),
+                // A refill is also the pool's users' news; a jump goes to them only where no lead seat is named.
+                if kind == "capacity.refill" || to.is_empty() {
+                    to.extend(told_of(&seats, m, &s).1.into_iter().map(str::to_owned));
+                }
+                ctx.emit(kind, &m.family, json!({"key": key, "to": to.iter().cloned().collect::<Vec<_>>().join(", "), "why": words}));
+                for name in &to {
+                    let result = match &self.tell {
+                        Some(tell) => tell(name, &words, &key),
+                        None => Err("no delivery is bound".to_owned()),
+                    };
+                    match result {
+                        Ok(()) => sent += 1,
+                        Err(why) => ctx.emit("capacity.mode.delivery_failed", name, json!({"family": m.family, "page": key, "why": why})),
+                    }
                 }
             }
         }
@@ -303,7 +323,8 @@ fn record(path: &Path, modes: BTreeMap<String, Mode>, prev: &mut BTreeMap<String
         // The dwell's clock is the ledger's: a held row is written when the mode it waits on starts, changes or ends, so a
         // restart and every reader of the ledger count the same dwell. Otherwise a held row writes nothing.
         let pending = json!(m.pending) != last["pending_mode"];
-        if m.held && !pending {
+        // A refill is recorded on a held row too: unrecorded, every held pass would see it again.
+        if m.held && !pending && !m.events.iter().any(|e| e.0 == "windfall") {
             rows.push((m, false, None));
             continue;
         }

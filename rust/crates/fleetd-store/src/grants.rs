@@ -28,6 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use fleetd_infra::fs::{open_no_follow, read_regular};
+use fleetd_infra::filecache::FileStamp;
 use fleetd_infra::scoped_words::{pick, Who};
 use fleetd_infra::time::{civil_from_days, UtcTimestamp, Zone};
 use serde_json::Value;
@@ -233,13 +234,10 @@ fn left_out(token: &str, why: &str) {
 
 fn record_file(global_dir: &Path, settings: &BTreeMap<String, Value>) -> PathBuf {
     const KEY: &str = "quote_check.record_file";
-    static CATALOG: OnceLock<crate::settings::catalog::Catalog> = OnceLock::new();
+    let catalog = crate::settings::catalog::Catalog::shipped_fleet_arc();
     let raw = [
         settings.get(KEY).and_then(Value::as_str),
-        CATALOG
-            .get_or_init(crate::settings::catalog::Catalog::shipped_fleet)
-            .default_of(KEY)
-            .and_then(|v| v.as_str()),
+        catalog.default_of(KEY).and_then(|v| v.as_str()),
     ]
     .into_iter()
     .flatten()
@@ -285,13 +283,13 @@ struct Record {
     why: Option<&'static str>,
 }
 
-type Stamp = (u64, u64, u64, i64, i64, i64, i64);
 const CACHE_CAP: usize = 16;
 const PROBE_BYTES: usize = 64;
 const SETTLE_S: f64 = 2.0;
 
-fn stamp_of(meta: &fs::Metadata) -> Stamp {
-    (meta.dev(), meta.ino(), meta.size(), meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec())
+/// The one workspace stamp ([`FileStamp`]): dev, ino, len, mtime and ctime all carried.
+fn stamp_of(meta: &fs::Metadata) -> FileStamp {
+    FileStamp::from_meta(meta)
 }
 
 fn is_settled(meta: &fs::Metadata) -> bool {
@@ -347,7 +345,7 @@ fn probe_file(file: &File, end: u64) -> std::io::Result<Vec<u8>> {
 
 struct HeldRecord {
     path: PathBuf,
-    stamp: Stamp,
+    stamp: FileStamp,
     end: u64,
     probe: Vec<u8>,
     rec: Arc<Record>,
@@ -358,10 +356,10 @@ fn held() -> &'static Mutex<Vec<HeldRecord>> {
     HELD.get_or_init(Default::default)
 }
 
-type LruCache<T> = Mutex<Vec<(PathBuf, Stamp, T)>>;
+type LruCache<T> = Mutex<Vec<(PathBuf, FileStamp, T)>>;
 type SidecarCache<T> = LruCache<Arc<T>>;
 
-fn lru_get<T: Clone>(cache: &LruCache<T>, path: &Path, stamp: Stamp) -> Option<T> {
+fn lru_get<T: Clone>(cache: &LruCache<T>, path: &Path, stamp: FileStamp) -> Option<T> {
     let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
     let pos = map.iter().position(|(p, s, _)| p == path && *s == stamp)?;
     let val = map[pos].2.clone();
@@ -372,7 +370,7 @@ fn lru_get<T: Clone>(cache: &LruCache<T>, path: &Path, stamp: Stamp) -> Option<T
     Some(val)
 }
 
-fn lru_put<T>(cache: &LruCache<T>, path: &Path, stamp: Stamp, val: T) {
+fn lru_put<T>(cache: &LruCache<T>, path: &Path, stamp: FileStamp, val: T) {
     let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
     map.retain(|(p, _, _)| p != path);
     while map.len() >= CACHE_CAP {
@@ -383,7 +381,7 @@ fn lru_put<T>(cache: &LruCache<T>, path: &Path, stamp: Stamp, val: T) {
 
 fn extend_held_record(
     path: &Path,
-    stamp: Stamp,
+    stamp: FileStamp,
     prev_end: u64,
     prev_probe: Vec<u8>,
     prev_rec: Arc<Record>,
@@ -391,7 +389,7 @@ fn extend_held_record(
     let file = open_no_follow(path, OpenOptions::new().read(true), true).map_err(|_| ())?;
     let fmeta = file.metadata().map_err(|_| ())?;
     if !fmeta.is_file()
-        || (fmeta.dev(), fmeta.ino()) != (stamp.0, stamp.1)
+        || (fmeta.dev(), fmeta.ino()) != (stamp.dev, stamp.ino)
         || fmeta.size() < prev_end
         || probe_file(&file, prev_end).ok().as_deref() != Some(prev_probe.as_slice())
     {
@@ -443,7 +441,7 @@ fn snapshot(path: &Path) -> Arc<Record> {
                 return rec;
             }
             let h = &map[pos];
-            (h.stamp.0 == stamp.0 && h.stamp.1 == stamp.1 && stamp.2 >= h.end && h.rec.why.is_none())
+            (h.stamp.dev == stamp.dev && h.stamp.ino == stamp.ino && stamp.len >= h.end && h.rec.why.is_none())
                 .then(|| (h.end, h.probe.clone(), Arc::clone(&h.rec)))
         } else {
             None
@@ -471,7 +469,7 @@ fn snapshot(path: &Path) -> Arc<Record> {
     rec
 }
 
-fn store_held(path: &Path, stamp: Stamp, end: u64, probe: Vec<u8>, rec: Arc<Record>) {
+fn store_held(path: &Path, stamp: FileStamp, end: u64, probe: Vec<u8>, rec: Arc<Record>) {
     let mut map = held().lock().unwrap_or_else(|e| e.into_inner());
     map.retain(|h| h.path != path);
     while map.len() >= CACHE_CAP {
@@ -573,7 +571,7 @@ enum Sidecar<T> {
     Hit(Arc<T>),
     Absent,
     Err,
-    Read(Vec<u8>, Stamp, bool),
+    Read(Vec<u8>, FileStamp, bool),
 }
 
 /// A sidecar's bytes with stat-keyed settled caching: absent is no rows; unreadable is Err.

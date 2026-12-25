@@ -1,11 +1,13 @@
-//! Keyed machine DMs from the front's own services, served by duty 9. Duty 4's conflict door (a land refused by a merge
-//! conflict tells the lane's author through [`fleetd_gates::land::lander::Tell`], land/lander/conflict.rs) and duty 5's
-//! BNW watch (a marked row past its window wakes its holder, fleetd_bones::bnw) each write into the recipient's DM lane.
-//! The front owns every duty, so it is the one place that joins them.
+//! Keyed machine DMs and room notices from the front's own services, served by duty 9. Duty 4's land notices (`RoomPost`
+//! / `ActClose`) and duty 5's BNW watch (a marked row past its window wakes its holder, fleetd_bones::bnw) each write
+//! through the chat store. The front owns every duty, so it is the one place that joins them.
+//!
+//! These services run here and hold no seat key, so each message is a keyed machine row from a subsystem sender
+//! (fleetd_chat::store::SUBSYSTEMS), signed by the front's machine key so the reader can check it; its key is the
+//! delivery's, so a retry writes nothing new.
 
 use fleetd_chat::error::ChatError;
 use fleetd_chat::store::{dm_room, ChatStore};
-use fleetd_gates::land::lander::Tell;
 use fleetd_gates::land::ports::{ActClose, RoomPost};
 use std::io::{Seek, SeekFrom};
 use std::os::unix::fs::{FileExt, MetadataExt};
@@ -49,11 +51,6 @@ impl MachineTell {
         let lane = self.store.resolve_dm_target(&dm_room(to)).map_err(|e| e.to_string())?;
         self.post_room(&lane, text, key)
     }
-}
-
-/// Duty 4's door over the chat store at `chat_dir`, its keys under `state_root` (as `ChatDuty::new`).
-pub fn tell(chat_dir: &Path, state_root: &Path) -> Arc<dyn Tell> {
-    Arc::new(MachineTell { store: ChatStore::new(chat_dir, state_root), sender: LAND })
 }
 
 /// Signs orders for a standing land process with the key this front signs its agreements with.
@@ -392,12 +389,6 @@ pub fn proxywatch_post(chat_dir: &Path, state_root: &Path) -> fleetd_planner::No
 pub fn friction_post(chat_dir: &Path, state_root: &Path) -> fleetd_hooks::friction::RoomPoster {
     let door = MachineTell { store: ChatStore::new(chat_dir, state_root), sender: SEAT_EVENTS };
     Arc::new(move |room: &str, text: &str, key: &str| door.post_room(room, text, Some(key)))
-}
-
-impl Tell for MachineTell {
-    fn tell(&self, to: &str, text: &str, key: &str) -> Result<(), String> {
-        self.post(to, text, Some(key))
-    }
 }
 
 impl RoomPost for MachineTell {

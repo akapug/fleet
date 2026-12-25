@@ -3,7 +3,8 @@
 // (`bounded`, `_one_ceiling`). The world is asked as facts: whether a SendMessage resumes a finished child
 // (`subagents.resumes`) and one that is nearly full (`subagents.full`), the seat (`seat.of`), the S5 qualification and the authorization limit
 // (`subagent_cap.qualification`, `subagent_cap.limit`, each the exception it raised where it did not read), the family's
-// proved share (`familylanes.share`), the live count (`subagents.live`), the friction ledger's bypass prefix
+// proved share (`familylanes.share`), the live count (`subagents.live`), the seats' room a paced cap-0 names teammates
+// from (`capacity.read`), the friction ledger's bypass prefix
 // (`friction.bypass_prefix`) and tomorrow's date in the owner's zone (`clock.owner_tomorrow`).
 //
 // An unread cap is counted in the friction ledger (`friction.record("argv-guard", "<prefix>cant-tell.subagent-cap", ...)`)
@@ -19,7 +20,7 @@ export const descriptor: RungDescriptor = {
   phase: "judge",
   cost: "cheap",
   facts: [
-    "subagents.resumes", "subagents.full", "seat.of", "seat.record", "subagent_cap.qualification", "subagent_cap.limit", "setting:capacity.one_ceiling",
+    "subagents.resumes", "subagents.full", "seat.of", "seat.record", "capacity.read", "subagent_cap.qualification", "subagent_cap.limit", "setting:capacity.one_ceiling",
     "setting:capacity.provider_families", "familylanes.share", "subagents.live", "setting:subagent_cap.waiting_holds_lane",
     "setting:subagent_cap.waiting_ceiling_x", "friction.bypass_prefix", "payload:session_id", "clock.owner_tomorrow",
   ],
@@ -72,13 +73,12 @@ function pyFloatText(n: number): string {
   return sign + whole;
 }
 
-/** Python's `"%s" % x` of a scalar. */
 function s(value: Json | undefined): string {
   if (value === undefined || value === null) return "None";
   if (value === true) return "True";
   if (value === false) return "False";
   if (typeof value === "number") return Number.isSafeInteger(value) ? String(value) : pyFloatText(value);
-  if (typeof value === "string") return value;
+  if (typeof value === "string") return value.replace(/\\x([0-9a-fA-F]{2})/g, (_m, h) => String.fromCharCode(parseInt(h, 16)));
   return JSON.stringify(value);
 }
 
@@ -232,12 +232,143 @@ function raiseText(host: Host, seat: string, cap: number, live: number, parts: M
       "outranks it; ask your lead in your standing room.";
   }
   const source = truthy(said["source"]) ? s(said["source"]) : "";
-  const cmd = source.startsWith("fleet seat set --qualified")
-    ? "fleet seat set " + seat + " --qualified " + n + ' --why "<why>"'
-    : "fleet capacity set " + seat + " " + n + " --until " + tomorrow + ' --because "<why>"';
+  if (source.startsWith("fleet seat set --qualified")) {
+    return "Any seat may raise its own cap up to its family's current budget, with no settings grant (a count past the " +
+      "budget is clamped to it); raise your own cap: fleet seat set " + seat + " --qualified " + n + ' --why "<why>"' +
+      ". Past the budget, or for another seat, ask your lead in your standing room.";
+  }
+  const lanes = ownLanes(host, seat);
+  if (lanes !== "unanswered" && typeof lanes["budget"] !== "number") {
+    const why = typeof lanes["why"] === "string" && lanes["why"] !== "" ? " (" + lanes["why"] + ")" : "";
+    return "A seat's own raise stands under its family's budget, and this family's did not read" + why +
+      ", so fleet capacity set would refuse it; ask a holder of settings.set or your lead in your standing room.";
+  }
   return "Any seat may raise its own cap up to its family's current budget, with no settings grant (a count past the " +
-    "budget is clamped to it); raise your own cap: " + cmd + ". Past the budget, or for another seat, ask your lead in " +
-    "your standing room.";
+    "budget is clamped to it); raise your own cap: fleet capacity set " + seat + " " + n + " --until " + tomorrow +
+    ' --because "<why>"' + ". Past the budget, or for another seat, ask your lead in your standing room.";
+}
+
+function capacityRead(host: Host, seat: string): Json | "unanswered" {
+  try {
+    const read = host.fact("capacity.read", seat);
+    return read === null || read === undefined ? "unanswered" : read;
+  } catch {
+    return "unanswered";
+  }
+}
+
+function paceMates(host: Host, seat: string): { names: string[]; why: string | null; answered: boolean } {
+  const read = capacityRead(host, seat);
+  if (read === "unanswered") return { names: [], why: "the seats' room did not read", answered: false };
+  const doc = dict(read);
+  const room = doc === null ? null : dict(doc["seats_room"]);
+  const seats = room !== null && Array.isArray(room["seats"]) ? room["seats"] : null;
+  if (seats === null) return { names: [], why: "the seats' room did not read", answered: true };
+  let project: string | null = null;
+  const rows: { name: string; project: string | null; room: number | null; live: boolean | null }[] = [];
+  for (const item of seats) {
+    const row = dict(item);
+    if (row === null) continue;
+    const name = typeof row["name"] === "string" ? row["name"] : "";
+    if (name === "") continue;
+    const proj = typeof row["project"] === "string" && row["project"] !== "" ? row["project"] : null;
+    rows.push({
+      name,
+      project: proj,
+      room: typeof row["room"] === "number" ? row["room"] : null,
+      live: typeof row["live"] === "boolean" ? row["live"] : null,
+    });
+    if (name === seat) project = proj;
+  }
+  if (project === null) {
+    try {
+      const rec = dict(host.fact("seat.record", seat));
+      const p = rec === null ? null : rec["project"];
+      project = typeof p === "string" && p !== "" ? p : null;
+    } catch {
+      project = null;
+    }
+  }
+  if (project === null) return { names: [], why: "your project did not read", answered: true };
+  const names = rows
+    .filter((r) => r.name !== seat && r.project === project && r.room !== null && r.room > 0 && r.live === true)
+    .slice(0, 2)
+    .map((r) => r.name);
+  return { names, why: null, answered: true };
+}
+
+function paceZeroTail(host: Host, seat: string, evidence: Map): string {
+  const until = truthy(evidence["ceiling_until_said"]) ? s(evidence["ceiling_until_said"])
+    : truthy(evidence["ceiling_until"]) ? s(evidence["ceiling_until"]) : "";
+  const ends = until !== "" ? "ends " + until : "has no end of its own";
+  const mates = paceMates(host, seat);
+  const room = mates.names.length > 0
+    ? mates.names.join(" and ") + (mates.names.length === 1 ? " has" : " have") + " a free place"
+    : mates.why !== null ? mates.why + ", so no teammate is named" : "no teammate of yours has a free place";
+  return "Pace bound " + ends + "; " + room + ".";
+}
+
+function familyWord(row: Map): string | null {
+  const w = row["family_word"];
+  if (typeof w === "string" && w !== "") return w.toLowerCase();
+  const f = row["family"];
+  return typeof f === "string" && f !== "" ? f.toLowerCase() : null;
+}
+
+function xMates(host: Host, seat: string): { names: string[]; why: string | null; answered: boolean } {
+  const read = capacityRead(host, seat);
+  if (read === "unanswered") return { names: [], why: "the seats' room did not read", answered: false };
+  const doc = dict(read);
+  const room = doc === null ? null : dict(doc["seats_room"]);
+  const seats = room !== null && Array.isArray(room["seats"]) ? room["seats"] : null;
+  if (seats === null) return { names: [], why: "the seats' room did not read", answered: true };
+  const rows: { name: string; family: string | null; room: number | null; live: boolean | null }[] = [];
+  let own: string | null = null;
+  for (const item of seats) {
+    const row = dict(item);
+    if (row === null) continue;
+    const name = typeof row["name"] === "string" ? row["name"] : "";
+    if (name === "") continue;
+    const fam = familyWord(row);
+    rows.push({
+      name,
+      family: fam,
+      room: typeof row["room"] === "number" ? row["room"] : null,
+      live: typeof row["live"] === "boolean" ? row["live"] : null,
+    });
+    if (name === seat) own = fam;
+  }
+  if (own === null) {
+    try {
+      const rec = dict(host.fact("seat.record", seat));
+      own = rec === null ? null : familyWord(rec);
+    } catch {
+      own = null;
+    }
+  }
+  if (own === null) return { names: [], why: "your family did not read", answered: true };
+  const names = rows
+    .filter((r) => r.name !== seat && r.family !== null && r.family !== own && r.room !== null && r.room > 0 && r.live === true)
+    .slice(0, 2)
+    .map((r) => r.name);
+  return { names, why: null, answered: true };
+}
+
+function fullCapTail(host: Host, seat: string): string {
+  const mates = xMates(host, seat);
+  if (!mates.answered) return "";
+  const room = mates.names.length > 0
+    ? mates.names.join(" and ") + " of another family " + (mates.names.length === 1 ? "has" : "have") + " a free place"
+    : mates.why !== null ? mates.why + ", so no teammate of another family is named" : "no teammate of another family has a free place";
+  return " " + room + "; a strong seat writes the red test, they build, you read the end.";
+}
+
+function ownLanes(host: Host, seat: string): Map | "unanswered" {
+  const read = capacityRead(host, seat);
+  if (read === "unanswered") return "unanswered";
+  const doc = dict(read);
+  if (doc === null) return {};
+  return dict(doc["family_lanes"]) ?? {};
 }
 
 function unreadCount(host: Host, seat: string, cap: number | null, act: string, why: Map, unread: string): Verdict {
@@ -261,12 +392,12 @@ function unreadCount(host: Host, seat: string, cap: number | null, act: string, 
   };
 }
 
-function capZeroRefusal(seat: string, reason: string): Verdict {
+function capZeroRefusal(seat: string, reason: string, evidence: Map): Verdict {
   return {
     kind: "refuse",
     reason,
     name: "subagent-cap",
-    effects: [{ op: "mood_blocker_write", args: { seat, blocker: reason } }],
+    effects: evidence["ceiling_paced"] === true ? [] : [{ op: "mood_blocker_write", args: { seat, blocker: reason } }],
   };
 }
 
@@ -312,7 +443,8 @@ function judgeCount(host: Host, seat: string, act: string, cap: number, source: 
   return {
     kind: "refuse",
     reason: "subagent cap (" + act + "): seat " + seat + " has " + countText(live, parts) + ", cap " + d(cap, "cap") + " [" +
-      source + "]. Drain existing children through land; kill none. " + raiseText(host, seat, cap, live, parts, q, held),
+      source + "]. Drain existing children through land; kill none. " + raiseText(host, seat, cap, live, parts, q, held) +
+      fullCapTail(host, seat),
     name: "subagent-cap",
   };
 }
@@ -360,9 +492,12 @@ function unmeasured(host: Host, seat: string, act: string, q: Map, evidence: Map
   }
   const held = heldBy(evidence, binds);
   if (limit === 0 && act !== WAKE) {
+    const tail = evidence["ceiling_paced"] === true
+      ? paceZeroTail(host, seat, evidence)
+      : raiseText(host, seat, 0, 0, {}, null, held) + fullCapTail(host, seat);
     return capZeroRefusal(seat,
       "subagent cap (" + act + "): seat " + seat + " is main-agent-only, cap 0 [" + unmeasuredSource(said, q) +
-      "]. Drain existing children through land; kill none. " + raiseText(host, seat, 0, 0, {}, null, held));
+      "]. Drain existing children through land; kill none. " + tail, evidence);
   }
   return judgeCount(host, seat, act, limit, unmeasuredSource(said, q), null, held);
 }
@@ -406,9 +541,12 @@ function judgeCap(facts: Facts, host: Host, seat: string, wakes: boolean): Verdi
   const held = heldBy(evidence, binds);
   const cap = got.cap;
   if (cap === 0 && act !== WAKE) {
+    const tail = evidence["ceiling_paced"] === true
+      ? paceZeroTail(host, seat, evidence)
+      : raiseText(host, seat, 0, 0, {}, q, held) + fullCapTail(host, seat);
     return capZeroRefusal(seat,
       "subagent cap (" + act + "): seat " + seat + " is main-agent-only, cap 0 [" + source + "]. Drain existing " +
-      "children through land; kill none. " + raiseText(host, seat, 0, 0, {}, q, held));
+      "children through land; kill none. " + tail, evidence);
   }
   return judgeCount(host, seat, act, num(cap, "cap"), source, q, held);
 }

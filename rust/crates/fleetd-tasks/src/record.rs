@@ -5,6 +5,7 @@ use crate::ledger::{Fault, Ledger};
 use crate::settings::Settings;
 use fleetd_infra::crypto::Sha256Running;
 use fleetd_infra::fs::open_no_follow;
+use fleetd_infra::owner_wait::{self, Written};
 use fleetd_infra::peer::effective_uid as euid;
 use fleetd_infra::taskid::own_id;
 pub use fleetd_infra::taskid::{normalize_id, num_id, row_id};
@@ -77,6 +78,8 @@ struct Fold {
     /// The ids any row of which carried the door's claim record (`placed`): the rows the placement book follows.
     placed: HashSet<String>,
     claimed_at: HashMap<String, f64>,
+    /// When each open row's words were written (`owner_wait::written`).
+    words_at: HashMap<String, Written>,
     reports: HashMap<String, (String, String)>,
     /// Active sweep ordered-rest hand-offs (`id -> (from_seat, to_lead)`), updated incrementally on every
     /// custody revision (`handoff::is_custody_ev`) so `handoff::return_rested_rows` never re-reads
@@ -252,6 +255,13 @@ impl Record {
                 self.fold.rest_handoffs.remove(&id);
             }
         }
+        if closed(&row) {
+            self.fold.words_at.remove(&id);
+        } else {
+            let before = self.fold.records.get(&id).zip(self.fold.words_at.get(&id));
+            let words_at = owner_wait::written(&row, before);
+            self.fold.words_at.insert(id.clone(), words_at);
+        }
         self.fold.records.insert(id, row);
     }
 
@@ -300,6 +310,15 @@ impl Record {
     pub fn ever_placed(&self) -> impl Iterator<Item = &String> { self.fold.placed.iter() }
 
     pub fn claimed_at(&self, id: &str) -> Option<f64> { self.fold.claimed_at.get(id).copied() }
+
+    /// `row` with the time of its words beside them, as [`owner_wait::last_asked`] reads them. A row the record holds no time
+    /// for, or a routed one, stays as it is.
+    pub fn time_words(&self, row: &mut Row) {
+        if s(row, "state").is_empty() { return; }
+        if let Some(at) = self.fold.words_at.get(s(row, "id")).filter(|at| at.iter().any(Option::is_some)) {
+            row.insert(owner_wait::WRITTEN.into(), serde_json::json!(at));
+        }
+    }
 
     /// The report a replay key names: (the id it named, the request it carried).
     pub fn report(&self, key: &str) -> Option<(&str, &str)> {
@@ -578,12 +597,12 @@ fn said(path: &Path, fault: Fault) -> String {
 }
 
 fleetd_infra::heap_opaque!(HistorySlot);
-fleetd_infra::heap_size!(Fold; records, history, placed, claimed_at, reports, rest_handoffs, history_evicted, history_fronts);
+fleetd_infra::heap_size!(Fold; records, history, placed, claimed_at, words_at, reports, rest_handoffs, history_evicted, history_fronts);
 
 impl Record {
     /// The task record's fold split into two readings so the latest-row table and the bounded history
     /// index are measured apart:
-    /// - `records_owner`: `records`, `placed`, `claimed_at`, `reports`, `rest_handoffs` under `union::CENSUS_BOUND`.
+    /// - `records_owner`: `records`, `placed`, `claimed_at`, `words_at`, `reports`, `rest_handoffs` under `union::CENSUS_BOUND`.
     /// - `history_owner`: `history`, `history_fronts`, `history_evicted` under
     ///   `tasks.record_history_max_rows`/`tasks.record_history_max_bytes`.
     pub fn census(
@@ -601,6 +620,7 @@ impl Record {
             .heap_bytes()
             .saturating_add(self.fold.placed.heap_bytes())
             .saturating_add(self.fold.claimed_at.heap_bytes())
+            .saturating_add(self.fold.words_at.heap_bytes())
             .saturating_add(self.fold.reports.heap_bytes())
             .saturating_add(self.fold.rest_handoffs.heap_bytes()) as u64;
         let records = Reading::new(records_owner, records_source, crate::union::CENSUS_BOUND)

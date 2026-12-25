@@ -230,7 +230,7 @@ mod census_cache_tests {
 
 /// `settings.get("whisper.rank_multi_over_single")`.
 pub fn rank_multi(state_root: &Path) -> bool {
-    crate::settings_ops::raw_setting_bool(state_root, "whisper.rank_multi_over_single")
+    crate::settings::products::host_setting_bool(state_root, "whisper.rank_multi_over_single")
         .unwrap_or(false)
 }
 

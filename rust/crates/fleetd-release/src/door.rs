@@ -3343,7 +3343,8 @@ fn do_unit_door(
     };
     let Some(use_bed) = bed else {
         let plan = units::install_release_units(&release_dir, &dir, effective.as_deref(), &units_settings)?;
-        return Ok(CommandOutput::ok(format!("installed {} unit(s) into {}", plan.units.len(), dir.display()), Some(serde_json::to_value(&plan)?)));
+        let tail = if plan.kept.is_empty() { String::new() } else { format!("; {}", plan.kept.join("; ")) };
+        return Ok(CommandOutput::ok(format!("installed {} unit(s) into {}{tail}", plan.units.len(), dir.display()), Some(serde_json::to_value(&plan)?)));
     };
     let report = if use_bed {
         let slug = effective.as_deref().ok_or_else(|| ReleaseError::Blocked("staging bed gate requires an estate scope (--scope or --channel staging) so live units are never touched".to_owned()))?;

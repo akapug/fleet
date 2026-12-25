@@ -383,6 +383,9 @@ pub fn run(setting: &Setting, global: &Path, now: f64, dry_run: bool, child: Run
     if !setting.truthy("utilization.enabled") {
         return (0, vec!["utilization: off (utilization.enabled=false): nothing read, recorded or posted".into()], report);
     }
+    if fleetd_bones::settings::fab_off(&setting.0) {
+        return (0, vec![format!("utilization: {}: nothing read, recorded or posted", fleetd_bones::settings::NO_FAB)], report);
+    }
     let timeout = fleetd_infra::time::safe_duration_secs(setting.num("utilization.fab_timeout_s").max(0.0));
     let cap = setting.num("utilization.fab_output_bytes").max(0.0) as usize;
     let (capacity, why_cap) = fab_json(setting, child, "capacity", timeout, cap, which_fn);

@@ -125,7 +125,7 @@ impl SeatsDuty {
             return TypeAs::Refused(format!("{seat} is no guest seat ({SESSIONS_KEY} does not name it)"));
         };
         let register = self.register();
-        match (DutyHolds { duty: self, register: &register, waking: None, asking: None }).hold_episode(&canon) {
+        match (DutyHolds { duty: self, register: &register, now: None, asking: None }).hold_episode(&canon) {
             Ok((None, _)) => {}
             Ok((Some(why), _)) => return TypeAs::Held(why),
             Err(e) => return TypeAs::Held(format!("its hold did not read: {e}")),

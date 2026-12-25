@@ -177,11 +177,13 @@ pub(crate) fn roster_seat(chat_dir: &std::path::Path, session: &str) -> Option<S
     fleetd_chat::roster::seat_for_session(chat_dir, session)
 }
 
+#[cfg(test)]
 pub(crate) fn rest_sig(global_dir: &std::path::Path, seat: &str) -> Result<Option<String>, ()> {
-    if !fleetd_infra::seat_name::valid_name(seat) {
-        return Ok(None);
-    }
-    match fs::symlink_metadata(fleetd_seats::lifecycle::rest_path(global_dir, seat)) {
+    rest_sig_at(global_dir, &global_dir.join("fleetd-front"), seat)
+}
+
+fn stat_sig(path: &std::path::Path) -> Result<Option<String>, ()> {
+    match fs::symlink_metadata(path) {
         Ok(m) => {
             let mtime_ns = i128::from(m.mtime()) * 1_000_000_000 + i128::from(m.mtime_nsec());
             let ctime_ns = i128::from(m.ctime()) * 1_000_000_000 + i128::from(m.ctime_nsec());
@@ -192,10 +194,30 @@ pub(crate) fn rest_sig(global_dir: &std::path::Path, seat: &str) -> Result<Optio
     }
 }
 
+pub(crate) fn rest_sig_at(global_dir: &std::path::Path, front_state_root: &std::path::Path, seat: &str) -> Result<Option<String>, ()> {
+    if !fleetd_infra::seat_name::valid_name(seat) {
+        return Ok(None);
+    }
+    let rest = stat_sig(&fleetd_seats::lifecycle::rest_path(global_dir, seat))?;
+    let primary = fleetd_seats::relaunchqueue::path(&front_state_root.join("seats"), seat);
+    let queue = match stat_sig(&primary) {
+        Ok(Some(sig)) => Some(sig),
+        _ => {
+            let fallback = fleetd_seats::relaunchqueue::path(&global_dir.join("fleetd-front").join("seats"), seat);
+            if fallback != primary { stat_sig(&fallback).ok().flatten() } else { None }
+        }
+    };
+    Ok(match (rest, queue) {
+        (r, None) => r,
+        (None, Some(q)) => Some(format!("q:{q}")),
+        (Some(r), Some(q)) => Some(format!("{r}|q:{q}")),
+    })
+}
+
 pub(crate) fn rest_held(global_dir: &std::path::Path, seat: &str, now: f64) -> bool {
     match fleetd_seats::lifecycle::read_rest(global_dir, seat) {
         fleetd_seats::lifecycle::RestReading::Unreadable(_) => true,
-        reading => reading.standing(now).is_some(),
+        reading => reading.standing(now).is_some_and(|rec| !fleetd_seats::wake::rest::answers_only(rec)),
     }
 }
 
@@ -818,11 +840,31 @@ fn read_compaction_carry(ctx: &LiveFactContext, _: &Value) -> Result<Value, Stri
     let folded = [folded, words].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n");
     let taken = folded.len() + delegated.as_ref().map(|d| d.len() + 2).unwrap_or(0) + beside;
     let typed_room = if inline_cap == 0 { usize::MAX } else { inline_cap.saturating_sub(taken + 2) };
-    let typed = typed_pane_block(ctx, typed_room);
+    let skills_raw = (inject_on && compact)
+        .then(|| {
+            let transcript = ctx.payload.get("transcript_path").and_then(Value::as_str).unwrap_or("");
+            let extra_used: Vec<String> = ctx
+                .payload
+                .get("used_skills")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+                .collect();
+            crate::powercompact::skills::carry_line_with_used(&ctx.global_dir, &ctx.settings, transcript, &extra_used)
+        })
+        .filter(|s| !s.is_empty());
+    let skills_reserve = skills_raw
+        .as_ref()
+        .filter(|s| s.len() <= typed_room && (inline_cap == 0 || (s.len() + 2).saturating_mul(4) <= inline_cap))
+        .map_or(0, |s| s.len() + 2);
+    let typed = typed_pane_block(ctx, typed_room.saturating_sub(skills_reserve));
+    let skills_room = typed_room.saturating_sub(if typed.is_empty() { 0 } else { typed.len() + 2 });
+    let skills = skills_raw.filter(|s| s.len() <= skills_room);
     // Page one rides when the seat's inline cap has the room; without it the start line beside this note names the file.
-    let page_room = typed_room.saturating_sub(typed.len() + 2);
+    let page_room = skills_room.saturating_sub(skills.as_ref().map_or(0, |s| s.len() + 2));
     let page = page.filter(|p| p.len() <= page_room);
-    let text = [Some(typed), Some(folded), delegated, page].into_iter().flatten().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n");
+    let text = [Some(typed), Some(folded), delegated, skills, page].into_iter().flatten().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n");
     let digest = if text.is_empty() { Value::Null } else { Value::String(sha256_hex(text.as_bytes())) };
     let mut out = Map::from_iter([("text".into(), Value::String(text)), ("digest".into(), digest)]);
     if let Some(stamp) = nag_consume { out.insert("nag_consume".into(), stamp); }
@@ -1094,7 +1136,7 @@ fn read_chatdelivery_heads(_: &LiveFactContext, args: &Value) -> Result<Value, S
 
 fn read_chatdelivery_rest(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
     let seat = req_seat("chatdelivery.rest", args)?;
-    match rest_sig(&ctx.global_dir, seat) {
+    match rest_sig_at(&ctx.global_dir, ctx.front_state_root(), seat) {
         Ok(sig) => Ok(json!({ "sig": sig })),
         Err(()) => Ok(json!({ "not_moved": "chat-delivery.rest" })),
     }
@@ -1168,6 +1210,30 @@ mod rest_record_tests {
         assert_eq!(rest_sig(&global, "Napper"), Ok(None), "no rest yet: nothing to hold");
         fleetd_seats::wake::rest::mark(&global, "napper", "lunch", "owner", "owner", None, 100.0).expect("the rest writes");
         assert!(matches!(rest_sig(&global, "Napper"), Ok(Some(_))), "the hooks' rest reader must see the rest fleet seat rest wrote");
+        let _ = std::fs::remove_dir_all(&global);
+    }
+
+    #[test]
+    fn rest_sig_at_changes_when_relaunch_queue_appears_changes_or_clears() {
+        use fleetd_seats::relaunchqueue as rq;
+        let global = scratch("relaunch-sig");
+        let front = global.join("fleetd-front");
+        let seats = front.join("seats");
+        std::fs::create_dir_all(&seats).unwrap();
+        assert_eq!(super::rest_sig_at(&global, &front, "alice"), Ok(None));
+
+        let mut doc = rq::record("alice", &["alice".into()], "alice", "2026-12-25T05:00:00Z", "p", "/exit", &std::collections::BTreeMap::new(), false);
+        rq::write(&seats, "alice", &doc).unwrap();
+        let sig1 = super::rest_sig_at(&global, &front, "alice").unwrap();
+        assert!(sig1.as_deref().is_some_and(|s| s.starts_with("q:")), "{sig1:?}");
+
+        doc.insert(rq::TAKEN_BACK.into(), json!(123.0));
+        rq::write(&seats, "alice", &doc).unwrap();
+        let sig2 = super::rest_sig_at(&global, &front, "alice").unwrap();
+        assert_ne!(sig2, sig1, "modifying the queue must invalidate chat_delivery.ts quiet cache");
+
+        rq::remove(&seats, "alice");
+        assert_eq!(super::rest_sig_at(&global, &front, "alice"), Ok(None));
         let _ = std::fs::remove_dir_all(&global);
     }
 
@@ -1748,6 +1814,106 @@ mod keeper_step {
         for word in &words {
             assert!(least.contains(word.as_str()), "{word} is gone: {least}");
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // danger: lost-data: compaction.carry must carry the post-compaction skills line on both power-compact and plain arms
+    #[test]
+    fn compaction_carry_includes_skills_pointer_on_fold_and_plain_arms() {
+        use serde_json::{json, Value};
+        let root = std::env::temp_dir().join(format!("fleetd-hooks-skills-carry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (global, state_root) = (root.join("global"), root.join("state"));
+        std::fs::create_dir_all(state_root.join("seats")).unwrap();
+        for sk in ["away", "commonsense", "generalize", "learn", "meld"] {
+            let d = global.join("skills-hub").join(sk);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("SKILL.md"), format!("# {sk}\n")).unwrap();
+        }
+        let tr = root.join("sess.jsonl");
+        let body = [
+            json!({"type":"user","uuid":"u1","timestamp":"2026-12-24T12:00:00Z","message":{"role":"user","content":"check this"}}),
+            json!({"type":"assistant","message":{"content":[{"type":"tool_use","name":"Skill","input":{"skill":"learn"}}]}}),
+            json!({"type":"system","subtype":"compact_boundary"}),
+            json!({"type":"attachment","attachment":{"type":"invoked_skills","skills":[{"name":"away"}]}}),
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+            + "\n";
+        std::fs::write(&tr, body).unwrap();
+        let settings = std::collections::BTreeMap::from([
+            ("inject.enabled".into(), json!(true)),
+            ("skills.front".into(), json!(["away", "commonsense", "generalize", "learn", "meld"])),
+        ]);
+        let run = |power: bool, with_tr: bool| -> String {
+            let mut env = std::collections::BTreeMap::from([("HOME".into(), global.to_string_lossy().into_owned()), ("FLEET_CHAT_NAME".into(), "heron".into())]);
+            if power { env.insert("FLEET_POWER_COMPACT".into(), "1".into()); }
+            let mut payload = crate::Object::from_iter([("session_id".into(), json!(if power { "s-pow" } else { "s-plain" })), ("cwd".into(), json!(global)), ("source".into(), json!("compact"))]);
+            if with_tr { payload.insert("transcript_path".into(), json!(tr)); }
+            if power {
+                let (_, eff) = crate::powercompact::precompact(&global, &settings, &env, &payload, Some("heron"), false);
+                crate::powercompact::settle_precompact(&global, &settings, eff.as_ref().expect("precompact effect"));
+            }
+            let fb = std::sync::Arc::new(std::sync::OnceLock::new());
+            fb.set(state_root.clone()).unwrap();
+            let scalars = crate::facts::Scalars::from_payload_with_seat(crate::Event::SessionStart, &payload, Some("heron"));
+            let ctx = crate::facts::LiveFactContext::new(global.clone(), state_root.clone(), scalars, payload, env, settings.clone(), crate::facts::FactCaps::default(), None).with_fallback_root(fb);
+            super::read_compaction_carry(&ctx, &Value::Null).expect("carry")["text"].as_str().unwrap_or("").to_string()
+        };
+        let pow = run(true, true);
+        assert!(pow.contains("used before compaction: learn") && pow.contains("standing: commonsense, generalize, meld") && !pow.contains("away"), "fold arm: {pow}");
+        let plain = run(false, false);
+        assert!(plain.contains("standing: away, commonsense, generalize, learn, meld"), "plain arm (opencode/devin): {plain}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // danger: lost-data: OpenCode carries no transcript_path, so used_skills must ride payload.used_skills and reserve room ahead of typed_messages
+    #[test]
+    fn plain_compaction_carry_carries_payload_used_skills_ahead_of_long_typed_messages() {
+        use serde_json::{json, Value};
+        let root = std::env::temp_dir().join(format!("fleetd-hooks-opencode-skills-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (global, state_root) = (root.join("global"), root.join("state"));
+        std::fs::create_dir_all(state_root.join("seats")).unwrap();
+        for sk in ["away", "commonsense", "generalize", "learn", "meld", "onboard", "tdd"] {
+            let d = global.join("skills-hub").join(sk);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("SKILL.md"), format!("# {sk}\n")).unwrap();
+        }
+        let settings = std::collections::BTreeMap::from([
+            ("inject.enabled".into(), json!(true)),
+            ("compaction.powercompact_inline_max_bytes".into(), json!(2400)),
+            ("compaction.block_chars".into(), json!(2400)),
+            ("skills.front".into(), json!(["away", "commonsense", "generalize", "learn", "meld"])),
+        ]);
+        let env = std::collections::BTreeMap::from([
+            ("HOME".into(), global.to_string_lossy().into_owned()),
+            ("FLEET_CHAT_NAME".into(), "oc-seat".into()),
+        ]);
+        let long_msg = "owner prompt text ".repeat(55);
+        let fill_msg = "short filler line ".repeat(12);
+        let payload = crate::Object::from_iter([
+            ("session_id".into(), json!("ses_oc_skills")),
+            ("cwd".into(), json!(global)),
+            ("source".into(), json!("compact")),
+            ("used_skills".into(), json!(["onboard", "tdd"])),
+            ("typed_messages".into(), json!([
+                {"text": long_msg, "at": "2026-12-24T12:03:00Z"},
+                {"text": long_msg, "at": "2026-12-24T12:02:00Z"},
+                {"text": fill_msg, "at": "2026-12-24T12:01:00Z"},
+                {"text": fill_msg, "at": "2026-12-24T12:00:00Z"},
+            ])),
+        ]);
+        let fb = std::sync::Arc::new(std::sync::OnceLock::new());
+        fb.set(state_root.clone()).unwrap();
+        let scalars = crate::facts::Scalars::from_payload_with_seat(crate::Event::SessionStart, &payload, Some("oc-seat"));
+        let ctx = crate::facts::LiveFactContext::new(global.clone(), state_root.clone(), scalars, payload, env, settings, crate::facts::FactCaps::default(), None).with_fallback_root(fb);
+        let text = super::read_compaction_carry(&ctx, &Value::Null).expect("carry")["text"].as_str().unwrap_or("").to_string();
+        assert!(text.contains("used before compaction: onboard, tdd"), "payload.used_skills missing: {text}");
+        assert!(text.contains("standing: away, commonsense, generalize, learn, meld"), "standing skills crowded out by typed_messages: {text}");
+        assert!(text.len() <= 2400, "carry must still stay inside inline_max_bytes (len={}): {text}", text.len());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

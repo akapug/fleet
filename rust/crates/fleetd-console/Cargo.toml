@@ -7,6 +7,8 @@ description = "Duty 12: console."
 autotests = false
 
 [dependencies]
+# Whether this box uses Orca has one reader, `fleetd_bones::panehost::orca_used`; seat_lands' test folds into its projection too.
+fleetd-bones = { path = "../fleetd-bones" }
 fleetd-chat = { path = "../fleetd-chat" }
 fleetd-infra = { path = "../fleetd-infra" }
 fleetd-land = { path = "../fleetd-land" }
@@ -24,6 +26,4 @@ rustls = { version = "=0.23.41", default-features = false, features = ["std", "r
 rustls-pki-types = { version = "=1.14.1", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
-# seat_lands' test folds what it reads into seat value's projection.
-fleetd-bones = { path = "../fleetd-bones" }
 fleetd-infra = { path = "../fleetd-infra", features = ["test-support"] }

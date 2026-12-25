@@ -252,15 +252,30 @@ fn hook_settings_in(mut map: Map<String, Value>, global_dir: &Path, running: Opt
         };
     }
     let user = global_dir.parent().and_then(Path::parent);
-    let agy = fleet_setting(&map, crate::seathooks::AGY_FILE_KEY, global_dir).ok()
-        .and_then(|v| v.as_array().and_then(|words| words.iter().filter_map(Value::as_str).find_map(|w| w.strip_prefix("agy=").map(str::to_owned))));
-    let backups = fleet_setting(&map, crate::seathooks::BACKUPS_KEY, global_dir).ok().and_then(|v| v.as_str().map(str::to_owned));
-    for (key, word) in [(crate::seathooks::AGY_FILE_KEY, agy), (crate::seathooks::BACKUPS_KEY, backups)] {
-        match word.map(|w| w.trim().to_owned()).filter(|w| !w.is_empty()) {
-            Some(w) => map.insert(key.to_owned(), json!(fleetd_infra::fs::configwrite::expand_path(&w, user).to_string_lossy())),
-            None => map.remove(key),
-        };
+    let hooks_files: Vec<Value> = fleet_setting(&map, crate::seathooks::AGY_FILE_KEY, global_dir).ok()
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|v| {
+            let s = v.as_str()?;
+            let (cli, raw) = s.split_once('=')?;
+            let (cli, raw) = (cli.trim(), raw.trim());
+            (!cli.is_empty() && !raw.is_empty()).then(|| {
+                let expanded = fleetd_infra::fs::configwrite::expand_path(raw, user);
+                json!(format!("{cli}={}", expanded.to_string_lossy()))
+            })
+        })
+        .collect();
+    if hooks_files.is_empty() {
+        map.remove(crate::seathooks::AGY_FILE_KEY);
+    } else {
+        map.insert(crate::seathooks::AGY_FILE_KEY.to_owned(), Value::Array(hooks_files));
     }
+    let backups = fleet_setting(&map, crate::seathooks::BACKUPS_KEY, global_dir).ok().and_then(|v| v.as_str().map(str::to_owned));
+    match backups.map(|w| w.trim().to_owned()).filter(|w| !w.is_empty()) {
+        Some(w) => map.insert(crate::seathooks::BACKUPS_KEY.to_owned(), json!(fleetd_infra::fs::configwrite::expand_path(&w, user).to_string_lossy())),
+        None => map.remove(crate::seathooks::BACKUPS_KEY),
+    };
     map
 }
 
@@ -319,6 +334,7 @@ pub fn converge_seat_config(global_dir: &Path, state_root: &Path, release_root: 
     let hook_words = hook_settings(global_dir);
     let opencode = crate::seathooks::converge_opencode(&global_dir.join("seats"), &hook_words);
     let devin = crate::seathooks::converge_devin(&global_dir.join("seats"), &hook_words);
+    let codex = crate::seathooks::converge_codex(&hook_words);
     let agy = crate::seathooks::converge_agy(&hook_words);
     let duty = super::SeatsDuty::new(global_dir, state_root, None);
     let (skills, roles, guides) = match super::lifecycle::seat_homes(&duty) {
@@ -332,7 +348,7 @@ pub fn converge_seat_config(global_dir: &Path, state_root: &Path, release_root: 
         }
         Err(err) => (format!("refused ({err})"), format!("refused ({err})"), format!("refused ({err})")),
     };
-    format!("hook homes: {homes}; opencode plugins: {opencode}; devin configs: {devin}; agy hooks: {agy}; skills: {skills}; roles: {roles}; guides: {guides}")
+    format!("hook homes: {homes}; opencode plugins: {opencode}; devin configs: {devin}; codex hooks: {codex}; agy hooks: {agy}; skills: {skills}; roles: {roles}; guides: {guides}")
 }
 
 /// A roles or guides pass as counts, naming each home or file it refused (a flip's report carries no line per one already

@@ -309,10 +309,10 @@ pub fn resolve(conf: &Conf, binds: &Binds) -> Result<Where, String> {
     });
     let repo = named.or_else(|| binds.release_root.clone()).ok_or("no measured checkout: land.meter.repo and keeper_lag.repo are empty and no release root names its home repo")?;
     let missing = || format!("no git checkout at {} (land.meter.repo, keeper_lag.repo)", repo.display());
-    crate::land::lander::checkout_root(&repo).ok_or_else(missing)?;
-    let top = crate::land::lander::project_root(&repo);
-    let common = crate::land::lander::common_gitdir(&top).ok_or_else(missing)?;
-    let landfast = crate::land::lander::state_dir_path(&binds.fab_home, &binds.fleet_home, &top);
+    crate::land::shared::checkout_root(&repo).ok_or_else(missing)?;
+    let top = crate::land::shared::project_root(&repo);
+    let common = crate::land::shared::common_gitdir(&top).ok_or_else(missing)?;
+    let landfast = crate::land::shared::state_dir_path(&binds.fab_home, &binds.fleet_home, &top);
     let state = landfast.parent().map(Path::to_path_buf).unwrap_or_else(|| landfast.clone());
     if !valid_full_ref(&conf.trunk_ref) {
         return Err(format!("invalid keeper_lag.trunk_ref: {:?}", conf.trunk_ref));
@@ -426,8 +426,8 @@ pub fn measured(land: &Held, binds: &Binds) -> fleetd_bones::land_passes::Measur
 
 /// The escalation seat (`tasks.trunk_keeper.escalation_seat`, fab), read at each use: None names nobody.
 pub fn escalation(fab_home: &Path) -> Option<String> {
-    let doc = crate::land::lander::override_doc(fab_home);
-    crate::land::lander::over(&doc, "tasks.trunk_keeper.escalation_seat", now()).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+    let doc = crate::land::shared::override_doc(fab_home);
+    crate::land::shared::over(&doc, "tasks.trunk_keeper.escalation_seat", now()).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
 }
 
 fn now() -> f64 {
@@ -468,6 +468,14 @@ pub fn git_fetch(repo: &Path, trunk_ref: &str, timeout_s: u64) -> Result<(), Str
     let Some((remote, branch)) = rest.split_once('/') else {
         return Err(format!("invalid trunk_ref: {trunk_ref:?}"));
     };
+    // A checkout that names no such remote has nothing to fetch: the pass does nothing, and says so once. A remote that
+    // is named and does not answer stays a failure below.
+    let named = crate::land::git::run(repo, &["remote"], Duration::from_secs(timeout_s.max(1)), &[]);
+    if named.ok() && !named.out.lines().any(|line| line.trim() == remote) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| eprintln!("fleetd: trunk-fetch is off: {} has no remote {remote:?}", repo.display()));
+        return Ok(());
+    }
     let spec = format!("+refs/heads/{branch}:{trunk_ref}");
     let args = ["-c", "maintenance.auto=false", "-c", "gc.auto=0", "fetch", "--quiet", "--end-of-options", remote, &spec];
     let r = crate::land::git::run(repo, &args, Duration::from_secs(timeout_s.max(1)), &[]);
@@ -502,7 +510,13 @@ mod security_tests {
         let evil_ref = "refs/remotes/--upload-pack=touch pwned-watch; false/main";
         let res = git_fetch(&repo, evil_ref, 10);
         let pwned = marker.exists();
+        let repo_path = repo.to_str().unwrap();
+        let bare = git_fetch(&repo, "refs/remotes/origin/main", 10);
+        run_git(&["-C", repo_path, "remote", "add", "origin", "/nowhere.git"]);
+        let silent = git_fetch(&repo, "refs/remotes/origin/main", 10);
         let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(bare, Ok(()), "no origin is nothing to fetch");
+        assert!(silent.is_err(), "an origin that does not answer stays a fault");
         assert!(!pwned, "watch::git_fetch executed attacker --upload-pack payload!");
         assert!(res.is_err(), "expected Err on leading-dash remote in trunk_ref");
     }

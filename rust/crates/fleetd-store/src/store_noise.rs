@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use crate::settings_ops::SettingsEngine;
+use crate::settings::products::Product;
 use crate::store_cmd_argv::ParsedArgs;
 use crate::store_model::{self, Generic, StoreEntry};
 use crate::store_obs;
@@ -387,9 +387,9 @@ struct CorpusProfile {
     floor_measured: bool,
 }
 
-fn dup_overlap(settings: &SettingsEngine, now: f64) -> f64 {
+fn dup_overlap(settings: &Product, now: f64) -> f64 {
     settings
-        .get("freetext.duplicate_percent", None, now)
+        .resolve("freetext.duplicate_percent", None, now)
         .ok()
         .and_then(|r| r.value.as_f64())
         .unwrap_or(80.0)
@@ -520,7 +520,7 @@ struct Flagged {
 
 fn keyword_noise(
     state_root: &Path,
-    settings: &SettingsEngine,
+    settings: &Product,
     project: Option<&str>,
     now: f64,
 ) -> (usize, usize, usize, Vec<Flagged>, usize, f64, CorpusProfile) {
@@ -722,7 +722,7 @@ fn entry_json(e: &StoreEntry) -> Value {
 /// `noise.run(project, every, as_json)` -> (stdout, rc).
 pub fn cmd_noise(
     state_root: &Path,
-    settings: &SettingsEngine,
+    settings: &Product,
     ns: &ParsedArgs,
     project: Option<&str>,
     now: f64,

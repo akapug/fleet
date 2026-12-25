@@ -86,6 +86,7 @@ export const descriptor: RungDescriptor = {
     "hubcost.book_entries",
     "hubcost.trap_env",
     "hubcost.script_spawns",
+    "hubcost.unit_glob",
     "path.realpath",
     "path.stat",
     "path.read",
@@ -98,6 +99,11 @@ export const descriptor: RungDescriptor = {
     "setting:hub_cost.unsettled_recursive",
     "setting:hub_cost.walk_max_entries",
     "setting:hub_cost.walk_max_bytes",
+    "setting:hub_cost.walk_cpu_s",
+    "setting:hub_cost.walk_wall_s",
+    "setting:hub_cost.walk_max_at_once",
+    "setting:hub_cost.walk_refused_roots",
+    "setting:hub_cost.cap",
     "setting:hub_cost.refuse",
     "setting:hub_cost.cv_search",
     "setting:hub_cost.remote_suite",
@@ -735,12 +741,15 @@ function shapePattern(lead: string, launchers: readonly string[]): RegExp | null
   const pythonArm = "python[0-9.]*(?:[ \\t]+-(?!m(?![\\p{L}\\p{N}_]))[A-Za-z]+)*";
   const program = "(?:[^" + PY_S + ";&|()<>'\"]*/)?" + (words[0] === "python" ? pythonArm : reEscape(words[0]));
   const rest = words.slice(1).map((w) => "[" + PY_S + "]+" + reEscape(w)).join("");
-  let launch = "";
   const names = launchers.filter((w) => w !== "" && !/[ \t\n;&|()<>'"]/.test(w)).map(reEscape);
-  if (names.length > 0) {
-    launch = "(?:(?:[^" + PY_S + ";&|()<>'\"]*/)?(?:" + names.join("|") + ")(?:[ \\t]+(?:-[^" + PY_S
-      + ";&|()<>'\"]*|[0-9][0-9.]*[smhd]?))*[ \\t]+)?";
-  }
+  // Allow zero or more chained launchers (e.g. `env K=V timeout 240 go test`, `timeout 300 env K=V cargo test`).
+  // `env` explicitly excludes `-C`/`--chdir` so directory-changing invocations never reroute silently.
+  const envArm = "(?:[^" + PY_S + ";&|()<>'\"]*/)?env(?:[ \\t]+(?:-u[ \\t]+[A-Za-z_][A-Za-z0-9_]*|--unset=[A-Za-z_][A-Za-z0-9_]*|-i|-0|--ignore-environment|--|[A-Za-z_][A-Za-z0-9_]*=[^" + PY_S + ";&|()<>]*))*[ \\t]+";
+  const launcherArm = names.length > 0
+    ? "(?:[^" + PY_S + ";&|()<>'\"]*/)?(?:" + names.join("|") + ")(?:[ \\t]+(?:-[^" + PY_S
+      + ";&|()<>'\"]*|[0-9][0-9.]*[smhd]?))*[ \\t]+"
+    : null;
+  const launch = "(?:" + (launcherArm ? envArm + "|" + launcherArm : envArm) + ")*";
   const source = "(?:^|(?<=[\n;&|(]))[ \\t]*((?:[A-Za-z_][A-Za-z0-9_]*=[^" + PY_S + ";&|()<>]*[ \\t]+)*)("
     + launch + program + rest + ")(?=[" + PY_S + ";&|)]|$)";
   return new RegExp(source, "gu");
@@ -1373,6 +1382,7 @@ function nativeShape(
   // `T sub scan` and `T sub refs` are priced apart under a group `T sub`.
   const named: string[] = [spelled];
   if (!isPy && groups.has(spelled)) want = Math.max(want, 1);
+  const plain = want;
   const fab = spelled === "fab";
   let dashed = false;
   while (i < words.length && (kept < want || extra < 3)) {
@@ -1427,7 +1437,9 @@ function nativeShape(
       }
       i += 1;
     } else {
-      parts.push(shapeWord(t));
+      // A word only a group keeps names the thing asked for: an id says nothing as "_", so it stays apart as its hash.
+      const said = shapeWord(t);
+      parts.push(kept >= plain && said === "_" ? shapeHashSpace(t) : said);
       kept += 1;
       i += 1;
       end = i;
@@ -4514,14 +4526,16 @@ function trapOn(sig: string, body: string): string {
 function termTrap(boundS: number, key: string, slackS: number): string {
   const elapsed = "__fleet_n=${EPOCHREALTIME/[.,]/}; __fleet_z=${__fleet_t0/[.,]/}; "
     + "__fleet_e=$(( (${__fleet_n:-0} - ${__fleet_z:-0}) / 1000000 )); ";
-  const plain = "echo \"fleet: a SIGTERM from an unknown sender stopped this call after ${__fleet_e}s; "
-    + "it was not the bound of this call\" >&2; ";
+  // The guard's own stop note (<id>.stop, cat'd by the EXIT trap) already names why it stopped this call, so the
+  // unknown-sender line is left out whenever one is present; it stands only for a SIGTERM no guard note explains.
+  const plain = "[ -s \"$__fleet_f.stop\" ] || echo \"fleet: a SIGTERM from an unknown sender stopped this call after "
+    + "${__fleet_e}s; it was not the bound of this call\" >&2; ";
   if (boundS > 0) {
     const floor = Math.max(0, boundS - slackS);
     const escapedKey = key.replace(/([\\"$`])/g, "\\$1");
     const said = "echo \"fleet: this call reached its bound (" + escapedKey + "=" + boundS
-      + "s) after ${__fleet_e}s; a wait that must run longer declares its own sleep in the loop, "
-      + "re-arms in under that, or uses a persistent Monitor\" >&2; ";
+      + "s) after ${__fleet_e}s; " + (key === "hub_cost.walk_wall_s" ? "name a smaller folder, or run the read on a node"
+        : "a wait that must run longer declares its own sleep in the loop, re-arms in under that, or uses a persistent Monitor") + "\" >&2; ";
     return trapOn("TERM", elapsed + "if (( __fleet_e >= " + floor + " )); then " + said + "else " + plain + "fi; exit 143");
   }
   return trapOn("TERM", elapsed + plain + "exit 143");
@@ -4533,6 +4547,7 @@ function nativeTrapPlan(
   declared: number,
   trapEnv: { readonly state_root: string | null; readonly cgroup_root: string; readonly self_cgroup: string },
   setting: (key: string) => Json,
+  walk = false,
 ): TrapPlan | null {
   if (!toolUseId || !trapEnv.state_root) return null;
   const folder = trapEnv.state_root.replace(/\/+$/, "") + "/.state/hub-cost";
@@ -4563,6 +4578,11 @@ function nativeTrapPlan(
       const asked = !Number.isFinite(declared) ? callMax : Math.ceil(declared);
       boundS = callMax > 0 ? Math.min(asked, callMax) : asked;
       boundKey = boundS === asked ? "the declared sleep of the loop" : "callbound.call_max_s";
+    }
+    const walkWall = walk ? Math.trunc(Number(setting("hub_cost.walk_wall_s"))) : 0;
+    if (walkWall > 0 && !(boundS > 0 && boundS <= walkWall)) {
+      boundS = walkWall;
+      boundKey = "hub_cost.walk_wall_s";
     }
     const props: string[] = ["PIDs au 1 $$", "Slice s $__fleet_s", "CollectMode s inactive-or-failed"];
     if (boundS > 0) props.push("RuntimeMaxUSec t " + (boundS * 1000000));
@@ -4618,11 +4638,21 @@ function nativeTrapPlan(
   const exitBody = "{ times; echo \"$__fleet_t0 $EPOCHREALTIME\"; " + usage("u") + "; } 2>/dev/null >>\"$__fleet_f\"; "
     + "[ -s \"$__fleet_f.stop\" ] && cat \"$__fleet_f.stop\" >&2";
   const slackS = Math.trunc(Number(setting("callbound.bound_slack_s")));
+  // A walk of unproven size: behind every other call for the disk and the cores, a few at a time on the whole machine (the
+  // lock goes with the last process that holds it), and never without the scope its stops are set on.
+  const slots = walk ? Math.max(1, Math.trunc(Number(setting("hub_cost.walk_max_at_once")))) : 0;
+  const queued = !walk ? "" : "__fleet_w=; for ((__fleet_i=1; __fleet_i<=" + slots + "; __fleet_i++)); do exec {__fleet_l}>" + folder
+    + "/.walk.$__fleet_i; flock -n $__fleet_l && { __fleet_w=1; break; }; exec {__fleet_l}>&-; done; [ -n \"$__fleet_w\" ] || { "
+    + "echo \"[fleet] not started: " + slots + " walks of unproven size already run on this machine (hub_cost.walk_max_at_once). "
+    + "Try again when one has ended, or name a smaller folder.\" >&2; exit 75; }; "
+    + "ionice -c 3 -p $$ 2>/dev/null; renice -n 10 -p $$ >/dev/null 2>&1; ";
+  const held = !walk ? "" : "case ${__fleet_c##*/} in fleet-call-*) ;; *) echo \"[fleet] not started: a walk of unproven size runs only in a "
+    + "scope that can stop it, and this call got none. Name a smaller folder.\" >&2; exit 75;; esac; ";
   const body = "__fleet_t0=$EPOCHREALTIME; __fleet_f=" + path + "; read -r __fleet_c <" + me + " 2>/dev/null; "
-    + "__fleet_c=${__fleet_c#0::}; " + oom + adopt + "{ echo \"c $__fleet_c\"; " + usage("s") + "; } >\"$__fleet_f\" 2>/dev/null; "
+    + "__fleet_c=${__fleet_c#0::}; " + queued + oom + adopt + held + "{ echo \"c $__fleet_c\"; " + usage("s") + "; } >\"$__fleet_f\" 2>/dev/null; "
     + trapOn("EXIT", exitBody) + termTrap(boundS, boundKey, slackS);
   const script = folder + "/scripts/" + toolUseId + ".sh";
-  const text = "if [ -d " + shQuote(folder) + " ]; then " + body + "fi\neval \"$1\"\n\n";
+  const text = "if [ -d " + shQuote(folder) + " ]; then " + body + (walk ? "else exit 75; " : "") + "fi\neval \"$1\"\n\n";
   return { path, folder, script, text, prefix: "bash " + shQuote(script) + " " };
 }
 
@@ -4642,14 +4672,14 @@ function cpuHeavy(cpu: number, wall: number, conf: BookConf, rate: number): bool
   return cpu >= conf.heavy_cpu_s;
 }
 
-/* * Dear in most of its runs, or on its average price beside half a dear run of its own: calls that were not dear can
- * average to one that is, and a refused command never runs to lower it. Dear runs
- * wear out evenly over hub_cost.stale_s, so every price that refuses is tried again: one lone run after half of it. */
+/** Dear in most of its runs, or on its average price, and in either case dear more than once (hub_cost.min_runs): one dear
+ *  run says what that call asked, not what the command costs (`cv show` of one long session, 318 s, closed it for every
+ *  seat). A refused command never runs to lower its price, so dear runs wear out evenly over hub_cost.stale_s. */
 function cellHeavy(cell: readonly number[], conf: BookConf, now: number): boolean {
   const worn = conf.stale_s > 0 ? Math.max(0, now - cell[T_H]) / conf.stale_s : 0;
   const dear = cell[H_IDX] * Math.max(0, 1 - worn);
-  return (dear >= conf.min_runs && cell[H_IDX] >= conf.share * cell[N_H])
-    || (dear >= conf.share && cpuHeavy(cell[E_H], cell[E_W], conf, cell[E_R]));
+  return dear >= conf.min_runs && (cell[H_IDX] >= conf.share * cell[N_H]
+    || cpuHeavy(cell[E_H], cell[E_W], conf, cell[E_R]));
 }
 
 function cellCleared(
@@ -4705,6 +4735,25 @@ function judgedBucket(
   }
   if (!bestCell) return [null, false];
   return [cellCleared(bestCell, credit, stamp, now, conf), true];
+}
+
+/** Whether a script the priced shape names was written after its last dear run: that price is an older text's, kept under
+ *  the same name, and says nothing about the text that is there now. */
+function scriptRewritten(host: Host, found: readonly KeyedCommand[], hit: HeavyHit, cwd: string | null): boolean {
+  if (hit.why !== "measured") return false;
+  const members = new Set(hit.key[0].split(CALL).flatMap((one) => one.split(PIPE)));
+  const home = host.fact("env", "HOME");
+  return found.some((entry) => {
+    if (!members.has(entry.shape[0] as string) || entry.words.length === 0) return false;
+    const program = entry.words[0].text.split("/").pop() || "";
+    if (!PYTHON_PROGRAM.test(program) && !INTERPRETERS.has(program) && !SHELLS.has(program)) return false;
+    const at = entry.words.findIndex((w: ShellReadWord, i: number) => i > 0 && (!w.text.startsWith("-") || w.text === "-c" || w.text === "-m" || w.text === "-e"));
+    if (at < 0 || entry.words[at].dynamic || entry.words[at].text.startsWith("-")) return false;
+    const path = expandUserPath(entry.words[at].text, entry.cwd || cwd, home);
+    if (path === null || path.includes("\u0000")) return false;
+    const st = host.fact("path.stat", { path, follow: true });
+    return st.kind === "file" && st.mtime_ns !== null && st.mtime_ns / 1e9 > hit.cell[T_H];
+  });
 }
 
 type BookCells = Omit<Extract<HubcostBookEntries, { status: "ok" }>, "status">;
@@ -5715,6 +5764,156 @@ function journalReason(program: string, args: readonly ScanWord[]): string | nul
     + "(`--since -1h -n 500`)";
 }
 
+/** Extract literal unit glob patterns from a `journalctl` command when unit glob(s) are its only journal refusal. */
+function journalUnitGlobs(args: readonly ScanWord[]): { readonly user: boolean; readonly patterns: readonly string[] } | null {
+  const [opts] = journalOptions(args);
+  const names = new Set(opts.map(([name]) => name));
+  if ([...names].some((n) => JOURNAL_NOREAD.has(n))) return null;
+  const user = names.has("--user");
+  const patterns: string[] = [];
+  for (const [name, value] of opts) {
+    if (JOURNAL_UNIT.has(name) && value !== null && !value.dynamic && !value.split && /[*?[]/.test(value.text)) {
+      if (!patterns.includes(value.text)) patterns.push(value.text);
+    }
+  }
+  return patterns.length > 0 ? { user, patterns } : null;
+}
+
+const JCTL_SKIP_WRAPPERS: ReadonlySet<string> = new Set(["timeout", "nice", "ionice", "time", "nohup", "command", "stdbuf", "env"]);
+const JCTL_UNIT_GLOB_CAP = 32;
+
+interface JctlTok {
+  readonly start: number;
+  readonly end: number;
+  readonly text: string;
+  readonly sep: boolean;
+}
+
+interface JctlEdit {
+  readonly start: number;
+  readonly end: number;
+  readonly repl: string;
+}
+
+/** Replace exact `-u <glob>` / `--unit=<glob>` / `--user-unit <glob>` spans inside `journalctl` commands in `text`.
+ *  Returns null (fail closed) unless every expected glob pattern was cleanly rewritten outside quotes/comments. */
+function rewriteJournalUnitGlobs(text: string, replacements: ReadonlyMap<string, readonly string[]>): string | null {
+  const toks: JctlTok[] = [];
+  let i = 0;
+  const n = text.length;
+  while (i < n) {
+    const ch = text[i];
+    if (ch === " " || ch === "\t" || ch === "\r") { i += 1; continue; }
+    if (ch === "#") { while (i < n && text[i] !== "\n") i += 1; continue; }
+    if (ch === "\n" || ch === ";" || ch === "(" || ch === ")") {
+      toks.push({ start: i, end: i + 1, text: ch, sep: true });
+      i += 1;
+      continue;
+    }
+    if (ch === "&" || ch === "|") {
+      const end = i + 1 < n && text[i + 1] === ch ? i + 2 : i + 1;
+      toks.push({ start: i, end, text: text.slice(i, end), sep: true });
+      i = end;
+      continue;
+    }
+    const start = i;
+    let val = "";
+    while (i < n) {
+      const c = text[i];
+      if (c === " " || c === "\t" || c === "\r" || c === "\n" || c === ";" || c === "&" || c === "|" || c === "(" || c === ")") break;
+      if (c === "'") {
+        i += 1;
+        while (i < n && text[i] !== "'") val += text[i++];
+        if (i >= n) return null;
+        i += 1;
+      } else if (c === '"') {
+        i += 1;
+        while (i < n && text[i] !== '"') {
+          if (text[i] === "\\" && i + 1 < n) { i += 1; val += text[i++]; }
+          else val += text[i++];
+        }
+        if (i >= n) return null;
+        i += 1;
+      } else if (c === "\\" && i + 1 < n) {
+        i += 1;
+        val += text[i++];
+      } else {
+        val += text[i++];
+      }
+    }
+    toks.push({ start, end: i, text: val, sep: false });
+  }
+  const edits: JctlEdit[] = [];
+  const matched: Set<string> = new Set();
+  let segStart = 0;
+  while (segStart < toks.length) {
+    let segEnd = segStart;
+    while (segEnd < toks.length && !toks[segEnd].sep) segEnd += 1;
+    let k = segStart;
+    while (k < segEnd) {
+      const t = toks[k].text;
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(t)) { k += 1; continue; }
+      const base = t.includes("/") ? t.slice(t.lastIndexOf("/") + 1) : t;
+      if (JCTL_SKIP_WRAPPERS.has(base)) {
+        k += 1;
+        while (k < segEnd && (toks[k].text.startsWith("-") || /^[0-9][0-9.]*[smhd]?$/.test(toks[k].text) || (base === "env" && /^[A-Za-z_][A-Za-z0-9_]*=/.test(toks[k].text)))) {
+          if (base === "env" && toks[k].text === "-u" && k + 1 < segEnd) k += 2;
+          else k += 1;
+        }
+        continue;
+      }
+      break;
+    }
+    if (k < segEnd) {
+      const cmdTok = toks[k].text;
+      const base = cmdTok.includes("/") ? cmdTok.slice(cmdTok.lastIndexOf("/") + 1) : cmdTok;
+      if (base === "journalctl") {
+        let j = k + 1;
+        while (j < segEnd) {
+          const w = toks[j];
+          if (w.text === "--") break;
+          if ((w.text === "-u" || w.text === "--unit" || w.text === "--user-unit") && j + 1 < segEnd) {
+            const v = toks[j + 1];
+            const units = replacements.get(v.text);
+            if (units) {
+              const flag = w.text === "--user-unit" ? "--user-unit" : "-u";
+              edits.push({ start: w.start, end: v.end, repl: units.map((u) => flag + " " + shQuote(u)).join(" ") });
+              matched.add(v.text);
+            }
+            j += 2;
+            continue;
+          }
+          if (w.text.startsWith("--unit=") || w.text.startsWith("--user-unit=")) {
+            const eq = w.text.indexOf("=");
+            const pat = w.text.slice(eq + 1);
+            const units = replacements.get(pat);
+            if (units) {
+              const flag = w.text.startsWith("--user-unit=") ? "--user-unit" : "-u";
+              edits.push({ start: w.start, end: w.end, repl: units.map((u) => flag + " " + shQuote(u)).join(" ") });
+              matched.add(pat);
+            }
+          } else if (w.text.startsWith("-u") && w.text.length > 2) {
+            const pat = w.text.slice(2);
+            const units = replacements.get(pat);
+            if (units) {
+              edits.push({ start: w.start, end: w.end, repl: units.map((u) => "-u " + shQuote(u)).join(" ") });
+              matched.add(pat);
+            }
+          }
+          j += 1;
+        }
+      }
+    }
+    segStart = segEnd + 1;
+  }
+  if (edits.length === 0 || matched.size !== replacements.size) return null;
+  let out = text;
+  for (let e = edits.length - 1; e >= 0; e -= 1) {
+    out = out.slice(0, edits[e].start) + edits[e].repl + out.slice(edits[e].end);
+  }
+  return out;
+}
+
 /** `_UNSETTLED_WALK`: the note of a walk let run without being settled. */
 function unsettledWalk(program: string): string {
   return "`" + program + "` has recursive work at an unresolved root or through followed symlinks";
@@ -5784,19 +5983,81 @@ function walkPaths(host: Host, c: ShellCommand, byCwd: ReadonlyMap<string | null
   return reached ? here : paths;
 }
 
+/** The walk a call is let run with because the call is stopped at hub_cost.walk_cpu_s: the refusal it would have got, kept
+ *  for the parts of the rule after the scan, which refuse with it where the stop could not be set. */
+interface BoundedWalk {
+  /** Whether this call can be stopped at all: a Bash call with a scope of its own and a watch that ends it. */
+  may(): boolean;
+  /** The call's own directory: where a root nobody can read may fall back to. */
+  readonly cwd: string | null;
+  why: string | null;
+}
+
+/** The folders of every seat's sessions, and fleet's own state: no bound makes a read of all of them worth its cost. */
+const WHOLE_TRANSCRIPTS = [".claude/projects", ".codex/sessions", ".fleet/fleet-claude-home/projects"];
+const FLEET_STATE = ".fleet/_global";
+
+function atOrUnder(path: string, dir: string): boolean {
+  return path === dir || path.startsWith(dir + "/");
+}
+
+/** Find's and fd's words that write, or start a program for what they find, and rg's that starts one per file. */
+const WALK_ACTS = /^(?:-(?:delete|exec|execdir|ok|okdir|fprint|fprint0|fprintf|fls)|-[a-zA-Z]*[xX]|--exec(?:-batch)?(?:=.*)?|--pre(?:=.*)?)$/;
+
+/** Whether the call does something for each name a walk of it prints: by the walker's own words, an `xargs`, a `read` loop,
+ *  or a `for` over what a command prints. */
+function actsPerName(parsed: Pick<ShellRead, "commands" | "loop_bodies">): boolean {
+  return parsed.commands.some((c: ShellCommand) => ["xargs", "parallel", "read", "mapfile", "readarray"].includes(c.program)
+      || c.wrapped.some((w: string) => w === "xargs" || w === "parallel")
+      || (["find", "bfs", "fd", "rg"].includes(c.program)
+        && c.args.some((w: ShellReadWord) => (c.program === "fd" || !/^-[a-zA-Z]*[xX]$/.test(w.text)) && WALK_ACTS.test(w.text))))
+    || (parsed.loop_bodies ?? []).some((b: { readonly items: readonly ShellReadWord[] | null }) => (b.items ?? []).some((w: ShellReadWord) => /\$\(|`/.test(w.text)));
+}
+
+/** Whether a walk past what may be measured runs under the call's CPU stop instead of being refused. A root nobody can
+ *  read runs too, unless the call stands in a protected folder it may fall back to. */
+function boundable(host: Host, program: string, checked: readonly (string | null)[], maxDepth: number | null, follows: boolean,
+  bounded: BoundedWalk, setting: (key: string) => Json): boolean {
+  if (follows || !(Number(setting("hub_cost.walk_cpu_s")) > 0) || !bounded.may()) return false;
+  const home = host.fact("env", "HOME");
+  const pr = protectedRootsOf(host);
+  if (checked.includes(null) && (bounded.cwd === null || scanBroad(bounded.cwd, pr))) return false;
+  const under = (rel: string): string[] => {
+    if (!home) return [];
+    const said = pyJoin(home, rel);
+    const real = host.fact("path.realpath", said);
+    return typeof real === "string" && real !== said ? [said, real] : [said];
+  };
+  const whole = WHOLE_TRANSCRIPTS.flatMap(under);
+  const state = under(FLEET_STATE);
+  const listed = stringList(setting("hub_cost.walk_refused_roots"), "hub_cost.walk_refused_roots").map((w) => {
+    const said = w.trim().startsWith("~/") && home ? pyJoin(home, w.trim().slice(2)) : w.trim();
+    return { dir: said.replace(/\/+$/, ""), below: said.endsWith("/") };
+  }).filter((row) => row.dir.startsWith("/"));
+  return checked.every((p) => {
+    if (p === null) return true;
+    if (["/proc", "/sys", "/dev"].some((dir) => atOrUnder(p, dir)) && !atOrUnder(p, "/dev/shm")) return false;
+    if (whole.some((dir) => atOrUnder(dir, p))) return false;
+    if (listed.some((row) => atOrUnder(row.dir, p) || (row.below && atOrUnder(p, row.dir)))) return false;
+    // Fleet's state: a names-only walk with a depth of its own, never a read of what is in it.
+    if (state.some((dir) => atOrUnder(p, dir))) return !WALK_CONTENT.has(program) && maxDepth !== null;
+    return true;
+  });
+}
+
 /** `_walk_reason`: a tree walk with no proven depth bound, judged by its roots. A walk the argv spells runs only from
  *  roots inside ONE git checkout; otherwise refused under hub_cost.unsettled_recursive=refuse, noted under =note. */
 function walkReason(host: Host, program: string, args: readonly ScanWord[], paths: readonly (string | null)[],
-  follows: boolean, setting: (key: string) => Json, unsettled: Unsettled[], maxDepth: number | null = null): string | null {
+  follows: boolean, setting: (key: string) => Json, unsettled: Unsettled[], maxDepth: number | null, bounded: BoundedWalk): string | null {
   if (!recursionSpelled(program, args)) return null;
-  return rootsReason(host, program, paths, follows, setting, unsettled, maxDepth);
+  return rootsReason(host, program, paths, follows, setting, unsettled, maxDepth, bounded);
 }
 
 /** `_roots_reason`: THE ROOT RULE for a walk with no proven bound, the shell's and a built-in search tool's alike: it
  *  runs only from roots inside ONE git checkout; otherwise refused under hub_cost.unsettled_recursive=refuse, noted
  *  under =note. A root that walks nothing (missing, or an existing non-directory: a regular file) is not judged. */
 function rootsReason(host: Host, program: string, paths: readonly (string | null)[], follows: boolean,
-  setting: (key: string) => Json, unsettled: Unsettled[], maxDepth: number | null = null): string | null {
+  setting: (key: string) => Json, unsettled: Unsettled[], maxDepth: number | null = null, bounded: BoundedWalk | null = null): string | null {
   // A root that does not exist walks nothing (`os.path.exists`), and an existing root that is not a directory walks
   // nothing either: the same rule searchToolReason applies (st.kind !== "dir" returns null). Only existing directory
   // roots and the unresolved null root are judged.
@@ -5841,7 +6102,10 @@ function rootsReason(host: Host, program: string, paths: readonly (string | null
     } else {
       where = "roots in more than one git checkout";
     }
-    return "`" + program + "` walks the tree from " + where + " " + WALK_MARK;
+    const why = "`" + program + "` walks the tree from " + where + " " + WALK_MARK;
+    if (bounded === null || !boundable(host, program, checked, maxDepth, follows, bounded, setting)) return why;
+    bounded.why ??= why;
+    return null;
   }
   unsettled.push(["recursive", unsettledWalk(program)]);
   return null;
@@ -5851,6 +6115,16 @@ function rootsReason(host: Host, program: string, paths: readonly (string | null
  *  built-in Glob read names and metadata only. */
 const WALK_CONTENT: ReadonlySet<string> = new Set(["grep", "rg", "Grep"]);
 
+/** A walk the root rule would refuse for starting outside every checkout, MEASURED instead of refused by where it
+ *  starts. Rebalance 12-21 (fleet-demonc-expert, friction ledger 12-14..12-21): 131 of the two most-refused seats' 481
+ *  refusals were hub_cost.unsettled_recursive, and of the 48 refused roots that could be re-read, 15 held at most 2000
+ *  entries (a receipts folder, a temp fixture, one premise folder): legitimate small reads retried as `git grep` or not
+ *  at all. Each root outside every checkout is walked here by the host (`path.walk`: names only, never contents),
+ *  bounded at hub_cost.walk_max_entries entries and, for a content reader, hub_cost.walk_max_bytes of regular files (a
+ *  2835-entry log folder holds 1.9 GB, so entries alone do not bound a grep). Answers null when every such root
+ *  measured under its bounds (the walk runs); otherwise the clause the refusal adds, "" when nothing was measured: an
+ *  unresolved root, roots in two checkouts, a bound of 0 (the 12-03 shape: every such walk refuses), or a host that
+ *  does not answer sizes. A protected root never reaches here (`protectedWalk` decides it first). */
 function measuredWalk(host: Host, program: string, checked: readonly (string | null)[], memo: Map<string, string | null>,
   follows: boolean, setting: (key: string) => Json, maxDepth: number | null = null): string | null {
   const maxEntries = Math.trunc(Number(setting("hub_cost.walk_max_entries")));
@@ -6199,7 +6473,8 @@ function loopWords(said: SaidPlaces, parsed: Pick<ShellRead, "commands" | "loop_
 /** `scan_reason(scan_commands(call), call.environ, call.read.cwd_unsettled)` on the host's reads: the refusal reason,
  *  null when the scan passes, or SCAN_DEFER (thrown) where only a read this host does not make could say. */
 function nativeScanReason(host: Host, parsed: Pick<ShellRead, "commands" | "loop_bodies" | "cwd_unsettled">, told: () => SaidPlaces,
-  setting: (key: string) => Json, unsettled: Unsettled[], cv: { freeze: boolean; readonly rewritable: boolean }, advice: string[]): string | null {
+  setting: (key: string) => Json, unsettled: Unsettled[], cv: { freeze: boolean; readonly rewritable: boolean }, advice: string[],
+  journalRewrites: Map<string, readonly string[]>, bounded: BoundedWalk): string | null {
   let protectedRoots: string[] | null = null;
   const getProtectedRoots = (): readonly string[] => {
     if (protectedRoots === null) protectedRoots = protectedRootsOf(host);
@@ -6234,7 +6509,32 @@ function nativeScanReason(host: Host, parsed: Pick<ShellRead, "commands" | "loop
     named += braced;
     const args = recursionSpelled(c.program, typed) ? typed.map(setsAsAny) : typed;
     const journal = journalReason(c.program, args);
-    if (journal) return journal;
+    if (journal) {
+      const globs = cv.rewritable && c.origin === "top" ? journalUnitGlobs(args) : null;
+      if (globs !== null) {
+        let allExpanded = true;
+        const expandedHere: [string, readonly string[]][] = [];
+        for (const pat of globs.patterns) {
+          const ans = host.fact("hubcost.unit_glob", { user: globs.user, patterns: [pat], cap: JCTL_UNIT_GLOB_CAP });
+          if (ans && ans.ok === true && Array.isArray(ans.units) && ans.units.length > 0 && ans.units.length <= JCTL_UNIT_GLOB_CAP) {
+            expandedHere.push([pat, ans.units]);
+          } else {
+            allExpanded = false;
+            break;
+          }
+        }
+        if (allExpanded && expandedHere.length === globs.patterns.length) {
+          const totalUnits = expandedHere.reduce((acc, [, u]) => acc + u.length, 0);
+          if (totalUnits <= JCTL_UNIT_GLOB_CAP) {
+            for (const [pat, units] of expandedHere) journalRewrites.set(pat, units);
+            const summary = expandedHere.map(([pat, units]) => "`" + pat + "` -> " + units.map((u) => "-u " + u).join(" ")).join(", ");
+            advice.push("[fleet] expanded journalctl unit glob (" + summary + "): runs in milliseconds instead of scanning every journal file.");
+            continue;
+          }
+        }
+      }
+      return journal;
+    }
     const roots = scanRoots(c.program, args);
     if (roots === null && c.program !== "grep") continue;
     let cwds = cwdCandidates(c);
@@ -6324,7 +6624,7 @@ function nativeScanReason(host: Host, parsed: Pick<ShellRead, "commands" | "loop
     if (depth === null) {
       // A walk with no proven -maxdepth 0/1 bound: judged by where it starts (`walkReason`), bounded by `maxDepth` when spelled.
       for (const starts of anyOf !== null ? [...byCwd.values()] : [effective]) {
-        const walk = walkReason(host, c.program, args, starts, follows, setting, unsettled, maxDepth);
+        const walk = walkReason(host, c.program, args, starts, follows, setting, unsettled, maxDepth, bounded);
         if (walk !== null) return walk;
       }
       continue;
@@ -6440,7 +6740,8 @@ function scanRefusal(reason: string, scanMax: Json, globMax: Json): Verdict {
         + "inside one git checkout. Inside a repo, `git grep -n PATTERN -- PATH` or `git ls-files PATH` reads "
         + "the index, never the tree; or name the walk's root as a literal path inside the checkout. Run a "
         + "heavy read on a node: `fab test --repo <path> -- <cmd>`. A read of files named by a variable is not "
-        + "a walk: drop -r (`grep -n PATTERN \"$f\"`).",
+        + "a walk: drop -r (`grep -n PATTERN \"$f\"`)."
+        + (reason.startsWith("`du`") ? " To size a large folder, read what the disk watch already counted (`journalctl --user -u drive-map-check.service -n 40`)." : ""),
     };
   }
   if (reason.includes("(hub_cost.glob_max_entries)")) {
@@ -7318,13 +7619,32 @@ function judgeNative(facts: Facts, host: Host, toolUseId: string | null, unsettl
   const told = (): SaidPlaces => (places ??= saidPlaces(host, parsed, facts.command ?? "", facts.cwd, stringOrNull(host.fact("env", "HOME"))));
   const cv = { freeze: false, rewritable: facts.tool === "Bash" };
   const scanAdvice: string[] = [];
+  const bounded: BoundedWalk = {
+    may: () => facts.tool === "Bash" && toolUseId !== null && Boolean(setting("hub_cost.cap")) && Boolean(setting("hub_cost.scope"))
+      && !actsPerName({ commands: scanCommands, loop_bodies: parsed.loop_bodies }),
+    cwd: facts.cwd,
+    why: null,
+  };
+  const walkRefused = (): Verdict => scanRefusal(bounded.why as string, setting("hub_cost.scan_max_entries"), setting("hub_cost.glob_max_entries"));
+  const journalRewrites: Map<string, readonly string[]> = new Map();
   try {
-    scanWhy = nativeScanReason(host, { commands: scanCommands, loop_bodies: parsed.loop_bodies, cwd_unsettled: parsed.cwd_unsettled }, told, setting, unsettled, cv, scanAdvice);
+    scanWhy = nativeScanReason(host, { commands: scanCommands, loop_bodies: parsed.loop_bodies, cwd_unsettled: parsed.cwd_unsettled }, told, setting, unsettled, cv, scanAdvice, journalRewrites, bounded);
   } catch (raised) {
     if (raised === SCAN_DEFER) {
       unsettled.push(["scan", "filesystem metadata could not be read for scan precheck"]);
     } else {
       throw raised;
+    }
+  }
+  let journalRewritten: string | null = null;
+  if (scanWhy === null && journalRewrites.size > 0) {
+    journalRewritten = rewriteJournalUnitGlobs(facts.command ?? "", journalRewrites);
+    if (journalRewritten === null) {
+      // Fail closed if the exact token span could not be rewritten unambiguously.
+      const firstPat = [...journalRewrites.keys()][0];
+      scanWhy = "`journalctl -u " + firstPat + "` names units by a glob, and journalctl expands a glob against every unit name in "
+        + "every journal file before it reads one entry, so -n, --since, timeout and a pipe (| tail, | grep, "
+        + "| head) do not bound it (measured on the hub: 17 s of CPU in 20 s, nothing printed). Name the units exactly";
     }
   }
   // Only the existing CV observation arm continues to charging. Other positive checks still apply.
@@ -7410,9 +7730,9 @@ function judgeNative(facts: Facts, host: Host, toolUseId: string | null, unsettl
 
   const needs = nodeNeeds(found, setting("hub_cost.needs"));
   const hasNeeds = needs === null || anyNeeds(needs);
-  let rewritten: string | null = null;
+  let rewritten: string | null = journalRewritten;
   let saidReroute: string | null = null;
-  if (!hasNeeds && facts.tool === "Bash") {
+  if (!hasNeeds && facts.tool === "Bash" && rewritten === null) {
     const rerouteLaunchers = stringList(setting("hub_cost.test_reroute_launchers"), "hub_cost.test_reroute_launchers")
       .map((w) => w.trim()).filter(Boolean);
     const localProgs = localCommands.map((x) => x.program);
@@ -7530,6 +7850,8 @@ function judgeNative(facts: Facts, host: Host, toolUseId: string | null, unsettl
       host: null,
     });
   }
+  // The stop ends the whole call, so a walk never runs under it beside a step that must not be cut short.
+  if (bounded.why !== null && must.length > 0) return walkRefused();
   // A call of several commands is judged by its own shape too, the one price a dear run of it left (book.rs credit). One
   // that holds a hub_cost.hub_only or must_run command is not: that command's price is allowed here.
   let whole: Key | null = null;
@@ -7617,7 +7939,14 @@ function judgeNative(facts: Facts, host: Host, toolUseId: string | null, unsettl
       const transport = wantsHelp(entry.words.slice(1))
         ? null
         : (rawCmd ? nativeHostStep(host, rawCmd, entry.cwd || facts.cwd, launchers, want, transportShapes, transportHelpers, scriptCap, unsettled, readMemo) : null);
-      if (!transport) break;
+      if (!transport) {
+        if (!scriptRewritten(host, found, hit, facts.cwd)) break;
+        const dropped = judged.findIndex((k) => sameKey(k, hit!.key));
+        if (dropped < 0) break;
+        judged.splice(dropped, 1);
+        hit = judged.length > 0 ? bookHeavy(judged, book, conf, now, priors) : null;
+        continue;
+      }
       notes.push("[fleet] " + whyText(hit.why, hit.key, hit.cell) + ", over hub_cost.heavy_cpu_s (" + limit
         + "), but it runs `" + transport + "` transport (hub_cost.transport_shapes), so its cost is noted without recursive Fab-to-Fab.");
       const dropAt = judged.findIndex((k) => sameKey(k, hit!.key));
@@ -7717,13 +8046,20 @@ function judgeNative(facts: Facts, host: Host, toolUseId: string | null, unsettl
   const loop = facts.tool === "Bash" && loops && (background || poll);
   const loose = scanNotes(host, unsettled, scanWhy, "cv");
   notes.unshift(...loose.notes);
+  if (bounded.why !== null) {
+    if (keys.length === 0) return walkRefused();
+    notes.push("[fleet] " + bounded.why.slice(0, -WALK_MARK.length - 1) + ": it runs, and the whole call is stopped at "
+      + pyFloatStr(Number(setting("hub_cost.walk_cpu_s"))) + " s of CPU (hub_cost.walk_cpu_s) or " + pyFloatStr(Number(setting("hub_cost.walk_wall_s")))
+      + " s in all (hub_cost.walk_wall_s). Inside a repo `git grep` reads the index and needs no stop.");
+  }
   if (keys.length === 0 && !loop && rewritten === null && notes.length === 0) {
     return { kind: "abstain" };
   }
 
   const trapEnv = host.fact("hubcost.trap_env");
-  const plan = (keys.length > 0 || loop) ? nativeTrapPlan(toolUseId, loop, declared, trapEnv, setting) : null;
+  const plan = (keys.length > 0 || loop) ? nativeTrapPlan(toolUseId, loop, declared, trapEnv, setting, bounded.why !== null) : null;
   const prefix = plan === null ? "" : plan.prefix;
+  if (bounded.why !== null && !prefix) return walkRefused();
   const effects: Effect[] = loose.effects.slice();
   if (plan !== null && prefix) {
     effects.push({
@@ -7742,6 +8078,7 @@ function judgeNative(facts: Facts, host: Host, toolUseId: string | null, unsettl
           root: firstRoot,
           bg: background || loop,
           ...(hubOnlyWhole(parsed, facts.command ?? "", onlyRows, transportHelpers) ? { hub_only: true } : {}),
+          ...(bounded.why !== null ? { walk: true } : {}),
         },
       });
     }

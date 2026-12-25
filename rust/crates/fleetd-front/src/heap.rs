@@ -203,6 +203,10 @@ pub fn append(path: &Path, max_bytes: u64, line: &Value) -> std::io::Result<()> 
 /// The census thread's one pass: build the line, append it, keep it for ops.stats.
 pub fn pass(front: &HeapCensus, duties: &[Arc<dyn Duty>], release: Option<&str>, path: &Path, max_bytes: u64, budget: Duration) -> Value {
     let mut line = line(front, duties, release, budget);
+    // Only in a process whose allocator was started to profile: what each call site holds, beside what the census can name.
+    if let Some(profile) = path.parent().and_then(|p| fleetd_infra::alloc::dump_heap_profile(&p.join("heap-profiles"))) {
+        line["heap_profile"] = profile.map_or_else(|e| json!({"error": e}), |p| json!(p));
+    }
     if let Err(e) = append(path, max_bytes, &line) {
         line["write_error"] = json!(format!("{}: {e}", path.display()));
     }
@@ -352,11 +356,10 @@ fn report(trims: &Mutex<Trims>) -> Value {
 const SETTINGS_LOOK: Duration = Duration::from_secs(1);
 
 /// The host override's identity: a change to any of these is a write, and the census reads its settings again.
-type Stamp = Option<(u64, u64, i64, i64)>;
+type Stamp = Option<fleetd_infra::filecache::FileStamp>;
 
 fn stamp(path: &Path) -> Stamp {
-    use std::os::unix::fs::MetadataExt;
-    std::fs::metadata(path).ok().map(|m| (m.ino(), m.len(), m.mtime(), m.mtime_nsec()))
+    std::fs::metadata(path).ok().map(|m| fleetd_infra::filecache::FileStamp::from_meta(&m))
 }
 
 /// When the census writes its next line, under the settings as the host override reads now

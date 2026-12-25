@@ -114,6 +114,7 @@ fi
 [ ! -e "$dest/bin/fleetd" ] && [ ! -L "$dest/bin/fleetd" ] &&
     [ ! -e "$dest/bin/fabd" ] && [ ! -L "$dest/bin/fabd" ] &&
     [ ! -e "$dest/bin/fab-gate-mint" ] && [ ! -L "$dest/bin/fab-gate-mint" ] &&
+    [ ! -e "$dest/bin/fleet-land" ] && [ ! -L "$dest/bin/fleet-land" ] &&
     [ ! -e "$dest/bin/fleetc" ] && [ ! -L "$dest/bin/fleetc" ] &&
     [ ! -e "$dest/bin/fabc-client" ] && [ ! -L "$dest/bin/fabc-client" ] &&
     [ ! -e "$dest/bin/fabclient" ] && [ ! -L "$dest/bin/fabclient" ] &&
@@ -255,6 +256,14 @@ if [ -f "$mint" ] && [ -x "$mint" ]; then
     stage_bin "$mint" "$dest/bin/fab-gate-mint"
 else
     printf 'stage-fleetd: no fab-gate-mint beside %s: this release ships no bin/fab-gate-mint\n' "$binary" >&2
+fi
+# bin/fleet-land (fleetd-gates), built beside FLEETD: the landing engine, one process per project.
+# None beside FLEETD: this release ships none and says so.
+land=$(dirname -- "$binary")/fleet-land
+if [ -f "$land" ] && [ -x "$land" ]; then
+    stage_bin "$land" "$dest/bin/fleet-land"
+else
+    printf 'stage-fleetd: no fleet-land beside %s: this release ships no bin/fleet-land\n' "$binary" >&2
 fi
 if [ -n "$client" ]; then
     stage_bin "$built/fleetc" "$dest/bin/fleetc"

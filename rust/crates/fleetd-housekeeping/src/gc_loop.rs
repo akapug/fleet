@@ -21,9 +21,9 @@ pub const STALE_ALARM_TITLE: &str = "resident gc loop stale";
 /// This owner's name in the pieces off document.
 pub const PIECE: &str = "gc";
 
-pub const ALL_STEPS: [&str; 13] = ["retention", "work-gc", "work-reap", "worktree-gc", "retire-rooms", "disk", "pack-index",
+pub const ALL_STEPS: [&str; 14] = ["retention", "work-gc", "work-reap", "worktree-gc", "retire-rooms", "disk", "pack-index",
                                    "trash-reap", "ledger-verify", "memory-gc", crate::seat_archive::STEP, crate::settings_lapse::STEP,
-                                   ORCA_PROJECTS];
+                                   ORCA_PROJECTS, crate::devin_stores::STEP];
 /// The step that removes the pane host's projects whose folder is gone (fleetd_seats::hostprojects).
 pub const ORCA_PROJECTS: &str = "orca-projects";
 /// The scheduled-pass gates of the two steps that move data into the trash: off, a scheduled pass only reports what it
@@ -47,7 +47,7 @@ pub const GC_USAGE: &str = concat!(
     "usage: fleet gc [--dry | --apply] [--json] [--wait]\n",
     "       fleet gc --status [--json]\n",
     "       fleet gc --pass ID [--json]\n",
-    "       fleet gc --step STEP [--apply | --dry] [--json] [--wait]      (STEP: retention, work-gc, work-reap, worktree-gc, retire-rooms, disk, pack-index, trash-reap, ledger-verify, memory-gc, seat-archive, settings-lapse, orca-projects)\n",
+    "       fleet gc --step STEP [--apply | --dry] [--json] [--wait]      (STEP: retention, work-gc, work-reap, worktree-gc, retire-rooms, disk, pack-index, trash-reap, ledger-verify, memory-gc, seat-archive, settings-lapse, orca-projects, devin-stores)\n",
     "       fleet gc --step trash-reap [--apply | --dry] [--early] [--json] [--wait]\n",
     "       fleet gc --step disk --apply [--manifest PATH --manifest-sha256 HEX] [--json] [--wait]\n",
     "       fleet gc --step trash-reap --manifest PATH --manifest-sha256 HEX --only LIST [--json]   (deletes nothing)\n",
@@ -65,6 +65,8 @@ pub const GC_USAGE: &str = concat!(
     "  value it replaced, one settings-changes ledger row a key.\n",
     "  orca-projects removes each Orca project whose folder is gone through Orca's own remove call (a scheduled pass\n",
     "  only reports unless seats.orca_prune_missing_projects is on; off reads nothing).\n",
+    "  devin-stores counts each Devin session store's size, conversations and dead-unnamed-idle sessions once a day,\n",
+    "  read-only; past devin.stores.alarm_gb or devin.stores.dead_alarm one line goes to the store's seat lead.\n",
     "  A step runs under the resident that owns gc: the verb answers a receipt at once (`started`, or `joined` the\n",
     "  pass already running) and never waits for work that outlasts the request. --wait follows the pass's events up\n",
     "  to gcloop.wait_s and prints its verdicts if it ends in time; --pass ID reads a pass's result after it ends."
@@ -281,6 +283,9 @@ pub fn render_status_text(doc: &Map<String, Value>, period: i64, scheduled: &str
         lines.push(format!("  {name:<12} {}", bits.join("; ")));
         if let Some(counts) = rec.and_then(|r| r.get("counts")).and_then(Value::as_object) {
             lines.extend(count_lines(counts));
+        }
+        if let Some(doc) = rec.and_then(|r| r.get("devin_stores")).filter(|d| d.is_object()) {
+            lines.extend(crate::devin_stores::status_lines(doc, now));
         }
     }
     if let Some(post) = doc.get("last_post").filter(|p| p.get("sent").and_then(Value::as_bool) == Some(false)) {
@@ -932,6 +937,28 @@ impl GcHome {
                     out.error = Some(format!("{} seat book{} unreadable", got.errors, plural(got.errors, "", "s")));
                 }
             }
+            crate::devin_stores::STEP => {
+                // Read-only count, once a day (devin.stores.count_every_s); past the bar one line goes to the
+                // store's seat lead, once per episode. `apply` persists the doc and posts; a dry look recounts.
+                let prev = self.step_record(crate::devin_stores::STEP).get("devin_stores").cloned();
+                let post = |room: &str, text: &str| match &self.post {
+                    Some(p) => p(room, text),
+                    None => Ok(()),
+                };
+                let got = crate::devin_stores::run(
+                    &self.global,
+                    &self.chat_root.join("seats"),
+                    &self.global.join(".state").join("seat-archive"),
+                    Some(self.chat_dir.as_path()),
+                    settings, now, apply, prev.as_ref(), &post,
+                );
+                out.acts = got.acts.iter().map(|(a, b)| pair(a, b)).collect();
+                out.lines = got.lines;
+                out.extra.insert("devin_stores".into(), got.doc);
+                if got.errors > 0 {
+                    out.error = Some(format!("{} devin store{} unreadable", got.errors, plural(got.errors, "", "s")));
+                }
+            }
             ORCA_PROJECTS => {
                 let duty = fleetd_seats::SeatsDuty::new(&self.global, &self.chat_root, Some(self.chat_dir.clone()));
                 let (mode, bad) = duty.host_projects_mode();
@@ -1266,7 +1293,7 @@ impl GcHome {
                         if let Some(told) = kept.get("told") {
                             rec.insert("told".into(), told.clone());
                         }
-                        for key in ["skipped_rows", "counts", "refusals", "cpu_budget_alarm", "partial", "failed", "landed", "pushed", "slices", "ending"] {
+                        for key in ["skipped_rows", "counts", "refusals", "cpu_budget_alarm", "partial", "failed", "landed", "pushed", "slices", "ending", "devin_stores"] {
                             if let Some(value) = got.extra.get(key) {
                                 rec.insert(key.into(), value.clone());
                             }
@@ -1804,6 +1831,8 @@ impl GcCli {
         let home = self.home.clone();
         let running = Arc::clone(&pass);
         let spawned = std::thread::Builder::new().name("fleetd-gcloop".into()).spawn(move || {
+            // The git calls a step makes inherit it.
+            fleetd_infra::isolation::background();
             let guard = CompleteOnDrop::new(Arc::clone(&running));
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let r = &running.request;

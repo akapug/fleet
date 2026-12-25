@@ -263,6 +263,25 @@ pub(crate) fn chains(text: &str, door: &str) -> bool {
     })
 }
 
+/// The lines a project's own `door` needs to run the chained guard first. Git gives a pre-push its refs once, on stdin, and
+/// the guard reads them all, so the pre-push form reads them once and hands the same refs to the guard and to the rest.
+/// A push of nothing gives no refs: there is nothing to judge, and the guard refuses the blank line a here-document makes.
+fn chain_lines(door: &str) -> String {
+    let at = format!("fab_chain=\"$(git rev-parse --path-format=absolute --git-common-dir)/{CHAINED_VENUE}/{door}\"");
+    if door != "pre-push" {
+        return format!("add this line to it, before anything that execs or reads stdin: {at}; if [ -x \"$fab_chain\" ]; then \"$fab_chain\" \"$@\" || exit $?; fi");
+    }
+    format!("add these lines to it, before anything that execs or reads stdin:
+fab_in=; [ -t 0 ] || fab_in=$(cat) || exit $?
+{at}
+if [ -n \"$fab_in\" ] && [ -x \"$fab_chain\" ]; then \"$fab_chain\" \"$@\" <<FAB_IN || exit $?; fi
+$fab_in
+FAB_IN
+if [ -n \"$fab_in\" ]; then exec <<FAB_IN; else exec </dev/null; fi
+$fab_in
+FAB_IN")
+}
+
 fn chained_notices(runs: &Path, venue_dir: &Path) -> Vec<String> {
     let mut out = Vec::new();
     for door in CHAINED_DOORS {
@@ -271,8 +290,8 @@ fn chained_notices(runs: &Path, venue_dir: &Path) -> Vec<String> {
             _ => false,
         };
         if !chained {
-            out.push(format!("{} does not chain the guard at {}; add this line to it, before anything that execs or reads stdin: fab_chain=\"$(git rev-parse --path-format=absolute --git-common-dir)/{CHAINED_VENUE}/{door}\"; if [ -x \"$fab_chain\" ]; then \"$fab_chain\" \"$@\" || exit $?; fi",
-                runs.join(door).display(), venue_dir.join(door).display()));
+            out.push(format!("{} does not chain the guard at {}; {}",
+                runs.join(door).display(), venue_dir.join(door).display(), chain_lines(door)));
         }
     }
     out
@@ -576,6 +595,17 @@ fn installer_lock(repo: &Repo, apply: bool, who: &str) -> Result<Option<fleetd_i
 const DROPPED_PRE_PUSH: &str = "pre-push.push-tests-preimage";
 const DOWNGRADE_LOG: &str = "guard-downgrades.log";
 
+/// The program an earlier native pre-push runs its push-tests rung with, when it is gone: that rung tests nothing any more, so
+/// refusing to replace the hook would keep a dead file and no check. The rung runs from `release=`, the hook's own first
+/// check from `native_release=`; each one the hook names must be gone. Only "not found" counts; any other read is no proof.
+fn push_tests_program_gone(text: &str) -> Option<PathBuf> {
+    let program = |release: &str| Path::new(release).join("land/pushhook/cli.py");
+    let gone = |p: &Path| matches!(std::fs::metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    let native = program(&baked_value(text, "native_release")?);
+    let runs = baked_value(text, "release").map_or_else(|| native.clone(), |r| program(&r));
+    (gone(&native) && gone(&runs)).then_some(runs)
+}
+
 /// Whether git runs the land door's pre-push (scripts/land-door-hook) ahead of the chained `own` hooks: the door runs the
 /// push-tests rung itself, so the chained pre-push loses nothing by not running it.
 fn land_door_runs_tests(repo: &Repo, own: &Path) -> Result<bool, String> {
@@ -623,7 +653,8 @@ pub fn install(root: &Path, estate: &Path, global: &Path, fab_home: &Path, apply
     let new_push = &rendered.iter().find(|(d, _)| *d == "pre-push").ok_or("the leak profile rendered no pre-push")?.1;
     if let Some(old) = read_hook(&hooks_dir.join("pre-push"))?.filter(|t| runs_push_tests(t) && !runs_push_tests(new_push)) {
         if !land_door_runs_tests(&repo, &hooks_dir)? {
-            if !downgrade_push_tests {
+            let gone = push_tests_program_gone(&old);
+            if gone.is_none() && !downgrade_push_tests {
                 return Err(format!("{} runs the push-tests rung and the leak profile's pre-push does not, so every push would go out untested; keep it (the rail profile runs the rung), or drop the rung by name with --downgrade-push-tests, which keeps the hook as {DROPPED_PRE_PUSH} and logs the drop in {DOWNGRADE_LOG}",
                     hooks_dir.join("pre-push").display()));
             }
@@ -634,7 +665,8 @@ pub fn install(root: &Path, estate: &Path, global: &Path, fab_home: &Path, apply
                 None => steps.insert(0, (keep.clone(), old.clone(), "keep the pre-push whose push-tests rung is dropped as its rollback preimage".to_owned())),
             }
             let when = fleetd_infra::time::UtcTimestamp::now().map_or_else(|| "UNKNOWN-time".to_owned(), |t| t.format_utc_seconds());
-            let line = format!("{when} pre-push: push-tests rung dropped by --downgrade-push-tests (profile leak); the dropped hook (sha256 {}) is kept as {}\n",
+            let by = gone.map_or_else(|| "--downgrade-push-tests".to_owned(), |p| format!("the loss of its program {}, without which it ran no test", p.display()));
+            let line = format!("{when} pre-push: push-tests rung dropped by {by} (profile leak); the dropped hook (sha256 {}) is kept as {}\n",
                 fleetd_infra::crypto::sha256_hex(old.as_bytes()), keep.display());
             let log = hooks_dir.join(DOWNGRADE_LOG);
             let prior = read_hook(&log)?.unwrap_or_default();

@@ -47,6 +47,8 @@ type cliAnswer struct {
 		To       string `json:"to"`
 		BytesMax int    `json:"bytes_max"`
 	} `json:"watch"`
+	// Ask is the question of `fleet land yes` only (land_yes.go): what a person is shown, and the code of a yes.
+	Ask *landQuestion `json:"ask"`
 }
 
 // Consumed stdin cannot be replayed by a fallback; distinguish unsent from uncertain outcomes.

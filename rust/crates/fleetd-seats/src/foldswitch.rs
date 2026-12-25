@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const WAITING_WORDS: [&str; 2] = ["waiting on its own background work", "waiting on its own background"];
-const WAITER_WORDS: [&str; 2] = ["fleet chat wait", "chat wait --seat"];
+pub(crate) const WAITER_WORDS: [&str; 2] = ["fleet chat wait", "chat wait --seat"];
 const FAILED_CALL: [&str; 2] = ["Error:", "InputValidationError:"];
 const MCP_CONTENT: [&str; 5] = ["text", "image", "resource", "resource_link", "audio"];
 

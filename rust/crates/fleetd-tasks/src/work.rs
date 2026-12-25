@@ -874,7 +874,7 @@ fn full_sha(s: &str) -> bool {
 }
 
 /// The trunk a new room is cut from: reads ONLY this repository's trunk declaration/refs directly via `Kept::direct` (in-process `gitfiles` with live git fallback), never acquiring `tasks.board`'s shared resident lock or waiting on a `work.list` refill.
-fn trunk(_tasks: &crate::Tasks, st: &Settings, git: &Git, root: &Path, at: Option<&str>) -> Result<String, String> {
+fn trunk(_tasks: &crate::Tasks, st: &Settings, git: &Git, root: &Path, lane: &str) -> Result<String, String> {
     let reference = {
         let (_, common) = crate::vcs::common_of(root)
             .ok_or("the checkout's git directory does not read, so a fresh room has no base")?;
@@ -895,6 +895,8 @@ fn trunk(_tasks: &crate::Tasks, st: &Settings, git: &Git, root: &Path, at: Optio
     let full = crate::vcs::trunk_ref_full(&reference)
         .filter(|r| valid_full_ref(r))
         .ok_or_else(|| format!("fab work claim: the trunk {reference} names an unsafe remote or branch; nothing claimed."))?;
+    let at = crate::vcs::shlex_quote(&root.display().to_string());
+    let qlane = crate::vcs::shlex_quote(lane);
     if let Some(rest) = full.strip_prefix("refs/remotes/") {
         let (remote, branch) = rest.split_once('/').ok_or_else(|| {
             format!("fab work claim: the trunk {reference} names an unsafe remote or branch; nothing claimed.")
@@ -908,12 +910,18 @@ fn trunk(_tasks: &crate::Tasks, st: &Settings, git: &Git, root: &Path, at: Optio
         };
         if let Err(said) = fleetd_infra::trunk::past_other_fetches(fetch, || held() != before, None) {
             let first = said.lines().next().map(str::trim).unwrap_or_default();
+            if said.contains("couldn't find remote ref") {
+                return Err(format!(
+                    "fab work claim: remote {remote} has no branch {branch} ({first}), so the trunk {reference} cannot be fetched; nothing claimed. Next: cut from a commit here (`fab work claim {qlane} --at <sha> --repo {at}`), or set this repository's trunk (`git -C {at} config --local fab.trunkRef refs/heads/<branch>`, and `fab.trunkRemote <remote>|.` if not on {remote})"
+                ));
+            }
+            if !git.run(root, &["config", "--get", &format!("remote.{remote}.url")]).ok() {
+                return Err(format!(
+                    "fab work claim: remote {remote} is not configured here ({first}), so the trunk {reference} cannot be fetched; nothing claimed. Next: cut from a commit here (`fab work claim {qlane} --at <sha> --repo {at}`), or set this repository's trunk (`git -C {at} config --local fab.trunkRemote <remote>` and `fab.trunkRef refs/heads/<branch>`)"
+                ));
+            }
             return Err(format!("fab work claim: the trunk {reference} could not be fetched ({first}), and a room cut from this checkout's last fetch may be behind the trunk; nothing claimed. Next: git fetch {remote}"));
         }
-    }
-    // `--at` names the start itself: the room stands on the commit asked for and not on the trunk's tip.
-    if let Some(at) = at {
-        return Ok(at.to_owned());
     }
     // Fetched above: the start every home and room shares, unless this repository declares a trunk of its own.
     if let Some(start) = fleetd_infra::trunk::start_from(root, None)?.filter(|t| t.name == full && full_sha(&t.sha)) {
@@ -921,7 +929,9 @@ fn trunk(_tasks: &crate::Tasks, st: &Settings, git: &Git, root: &Path, at: Optio
     }
     let proved = git.run(root, &["rev-parse", "--verify", "-q", "--end-of-options", &format!("{full}^{{commit}}")]);
     if !proved.ok() || !full_sha(&proved.out) {
-        return Err(format!("fab work claim: the trunk {reference} ({full}) did not resolve to a commit; nothing claimed."));
+        return Err(format!(
+            "fab work claim: the trunk {reference} ({full}) did not resolve to a commit; nothing claimed. Next: cut from a commit here (`fab work claim {qlane} --at <sha> --repo {at}`), or set this repository's trunk (`git -C {at} config --local fab.trunkRef refs/heads/<branch>`)"
+        ));
     }
     Ok(proved.out)
 }
@@ -992,10 +1002,16 @@ fn claim_lane(
     caller: &Caller,
     notes: &mut Vec<String>,
 ) -> Result<Vec<String>, Stop> {
-    if pos.len() != 1 || !lane_ok(&pos[0]) || pos[0].starts_with('-') {
+    if pos.len() != 1 || pos[0].starts_with('-') {
         return refused(shape_refusal(pos, opts), 2);
     }
-    let lane = pos[0].as_str();
+    // `lane/NAME` is the branch the claim derives for NAME; everywhere else fleet prints lanes with that
+    // prefix, so a caller who copies it is met here by taking the name without it, not refused.
+    let lane = match pos[0].strip_prefix("lane/") {
+        Some(bare) if lane_ok(bare) => bare,
+        _ if lane_ok(&pos[0]) => pos[0].as_str(),
+        _ => return refused(shape_refusal(pos, opts), 2),
+    };
     let (whole, part) = (opts.contains_key("--whole"), opts.contains_key("--part"));
     if lane.bytes().all(|b| b.is_ascii_digit()) && (whole || part) {
         return refused(format!("fab work claim: {} reads as the LANE, not a value for --part/--whole (both are booleans that take none); nothing claimed. Name the lane first: fab work claim <lane> --task task/N --part. A lane literally named {} is claimed with --task alone, no --part/--whole", repr(lane), repr(lane)), 2);
@@ -1061,7 +1077,14 @@ fn claim_lane(
                     2,
                 );
             }
-            Some(git.run(&root, &["rev-parse", "--verify", "-q", "--end-of-options", &format!("{sha}^{{commit}}")]).out.trim().to_owned())
+            let resolved = git.run(&root, &["rev-parse", "--verify", "-q", "--end-of-options", &format!("{sha}^{{commit}}")]);
+            if !resolved.ok() || !full_sha(resolved.out.trim()) {
+                return refused(
+                    format!("fab work claim: --at {sha} did not resolve to a commit; nothing claimed. A room is cut from a commit, so name one this repository holds (`git rev-parse <ref>` proves it)"),
+                    2,
+                );
+            }
+            Some(resolved.out.trim().to_owned())
         }
     };
     let token_of = root
@@ -1179,7 +1202,7 @@ fn claim_lane(
                 }
                 let want_tasks = crate::custody::grant_task_ids(lane, task.map(String::as_str));
                 if !want_tasks.is_empty() {
-                    let mut conflicts: Vec<(String, String)> = Vec::new();
+                    let mut candidates: Vec<(String, String)> = Vec::new();
                     for (r, existing) in g.all_live() {
                         if r == res {
                             continue;
@@ -1192,9 +1215,25 @@ fn claim_lane(
                         for tid in &want_tasks {
                             if other_tasks.iter().any(|t| t == tid) {
                                 let pair = (tid.clone(), other_lane.to_owned());
-                                if !conflicts.contains(&pair) {
-                                    conflicts.push(pair);
+                                if !candidates.contains(&pair) {
+                                    candidates.push(pair);
                                 }
+                            }
+                        }
+                    }
+                    let mut conflicts: Vec<(String, String)> = Vec::new();
+                    if !candidates.is_empty() {
+                        let mut cache = crate::resident::lanefill::StandingLaneCache::default();
+                        let mut blocking_by_tid: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+                        for (tid, other_lane) in candidates {
+                            let still_blocking = blocking_by_tid.entry(tid.clone()).or_insert_with(|| {
+                                crate::resident::lanefill::blocking_lanes_for_row(&tasks.root, &g.rows, g.now, &tid, Some(seat), &mut cache)
+                                    .into_iter()
+                                    .map(|(l, _)| l)
+                                    .collect()
+                            });
+                            if still_blocking.iter().any(|l| l == &other_lane) {
+                                conflicts.push((tid, other_lane));
                             }
                         }
                     }
@@ -1342,7 +1381,14 @@ fn claim_lane(
         let has = git.run(&root, &["rev-parse", "--verify", "-q", &format!("refs/heads/{branch}")]).ok();
         let claim = How { env: &[("FAB_WORK_CLAIM", "1")], ..How::default() };
         let out = left_out(&settings.claim_leave_out, &token_of);
-        let base = if has { None } else { Some(trunk(tasks, settings, &git, &root, at.as_deref()).map_err(&give_back)?) };
+        // `--at` names the start itself: the room stands on the commit asked for and needs no trunk or remote fetch.
+        let base = if has {
+            None
+        } else if let Some(commit) = at {
+            Some(commit)
+        } else {
+            Some(trunk(tasks, settings, &git, &root, lane).map_err(&give_back)?)
+        };
         let spare = if out.is_empty() && settings.retire.spare_rooms > 0 { crate::vcs::common_of(&root).and_then(|(_, common)| crate::spare::take(&git, &common, notes)) } else { None };
         let mut add = vec!["worktree", "add"];
         add.extend(if out.is_empty() && spare.is_none() { None } else { Some("--no-checkout") });
@@ -2180,7 +2226,7 @@ fn retire_room(st: &Settings, state: &Path, root: &Path, path: &str, kind: &'sta
     let custody = || -> Result<(), Keep> {
         let pids = crate::retire::occupants(room)?;
         if !pids.is_empty() {
-            return Err(Keep::Refused("live-work", format!("OCCUPIED by cwd pid(s) {}", pids.join(","))));
+            return Err(Keep::Refused("live-work", format!("OCCUPIED by pid(s) {}", pids.join(","))));
         }
         match panes().map_err(|why| Keep::Unknown(format!("cannot prove the room is pane-free: {why}")))?.at(room) {
             bound if bound.is_empty() => Ok(()),
@@ -2315,38 +2361,95 @@ mod tests {
             work_at(&crate::Tasks::open(&root), verb, &args, repo.to_str().unwrap(), &caller, &|| Ok(Default::default()), std::time::SystemTime::now())
                 .expect("the work door answers")
         };
-        assert_eq!(ask("fleet-demozb", "claim", &["neon-14583-helper-count-agy-devin-1224"]).code, 0);
+        assert_eq!(ask("fleet-demobc", "claim", &["neon-14583-helper-count-agy-devin-1224"]).code, 0);
 
-        let second = ask("fleet-demozb", "claim", &["helper-fleet-demozb-task-14583"]);
+        let second = ask("fleet-demobc", "claim", &["helper-fleet-demobc-task-14583"]);
         assert_ne!(second.code, 0, "second lane without --because must be refused");
         assert!(second.stderr().contains("neon-14583-helper-count-agy-devin-1224"), "{}", second.stderr());
         assert!(second.stderr().contains("task/24583"), "{}", second.stderr());
         assert!(second.stderr().contains("--because"), "{}", second.stderr());
-        assert!(!repo.with_file_name("proj-wt").join("helper-fleet-demozb-task-14583").exists());
+        assert!(!repo.with_file_name("proj-wt").join("helper-fleet-demobc-task-14583").exists());
 
-        assert_eq!(ask("fleet-demozb", "claim", &["helper-fleet-demozb-task-14583", "--because", "   "]).code, 2);
+        assert_eq!(ask("fleet-demobc", "claim", &["helper-fleet-demobc-task-14583", "--because", "   "]).code, 2);
 
-        let sliced = ask("fleet-demozb", "claim", &["helper-fleet-demozb-task-14583", "--because", "slice 2: docs"]);
+        let sliced = ask("fleet-demobc", "claim", &["helper-fleet-demobc-task-14583", "--because", "slice 2: docs"]);
         assert_eq!(sliced.code, 0, "{}", sliced.stderr());
         assert!(sliced.stderr().contains("neon-14583-helper-count-agy-devin-1224"), "{}", sliced.stderr());
         assert!(sliced.stderr().contains("slice 2: docs"), "{}", sliced.stderr());
         let claims: Value = serde_json::from_slice(&std::fs::read(root.join("chat/.claims.json")).unwrap()).unwrap();
-        assert_eq!(claims["worktree:proj:helper-fleet-demozb-task-14583"]["because"], "slice 2: docs");
+        assert_eq!(claims["worktree:proj:helper-fleet-demobc-task-14583"]["because"], "slice 2: docs");
 
-        assert_eq!(ask("fleet-democc-qwen-2", "claim", &["qwen2-14583-review"]).code, 0, "other seat allowed");
+        assert_eq!(ask("fleet-demofc-qwen-2", "claim", &["qwen2-14583-review"]).code, 0, "other seat allowed");
 
-        assert_eq!(ask("fleet-demozb", "claim", &["custom-slice", "--task", "task/24582"]).code, 0);
-        let dup_task = ask("fleet-demozb", "claim", &["helper-fleet-demozb-task-14582"]);
+        assert_eq!(ask("fleet-demobc", "claim", &["custom-slice", "--task", "task/24582"]).code, 0);
+        let dup_task = ask("fleet-demobc", "claim", &["helper-fleet-demobc-task-14582"]);
         assert_ne!(dup_task.code, 0);
         assert!(dup_task.stderr().contains("custom-slice"), "{}", dup_task.stderr());
 
-        assert_eq!(ask("fleet-democc-qwen-2", "claim", &["helper-fleet-democc-qwen-2-task-14564"]).code, 0);
-        assert_eq!(ask("fleet-democc-qwen-2", "claim", &["helper-fleet-democc-qwen-2-task-14565"]).code, 0);
-        assert_eq!(ask("fleet-demozb", "claim", &["neon-alpha-1224"]).code, 0);
-        assert_eq!(ask("fleet-demozb", "claim", &["neon-beta-1224"]).code, 0);
+        assert_eq!(ask("fleet-demofc-qwen-2", "claim", &["helper-fleet-demofc-qwen-2-task-14564"]).code, 0);
+        assert_eq!(ask("fleet-demofc-qwen-2", "claim", &["helper-fleet-demofc-qwen-2-task-14565"]).code, 0);
+        assert_eq!(ask("fleet-demobc", "claim", &["neon-alpha-1224"]).code, 0);
+        assert_eq!(ask("fleet-demobc", "claim", &["neon-beta-1224"]).code, 0);
 
-        assert_eq!(ask("fleet-demozb", "release", &["custom-slice"]).code, 0);
-        assert_eq!(ask("fleet-demozb", "claim", &["helper-fleet-demozb-task-14582"]).code, 0);
+        assert_eq!(ask("fleet-demobc", "release", &["custom-slice"]).code, 0);
+        assert_eq!(ask("fleet-demobc", "claim", &["helper-fleet-demobc-task-14582"]).code, 0);
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn a_landed_standing_lane_does_not_block_claiming_a_followup_lane_for_the_same_task() {
+        let (root, repo) = estate("standing-landed");
+        let now = std::time::SystemTime::now();
+        let settled_ts = now.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs().saturating_sub(7200);
+        let settled_date = format!("{settled_ts} +0000");
+        let ask = |seat: &str, verb: &str, extra: &[&str]| {
+            let caller = Caller { principal_id: seat, name: Some(seat), project_id: None, session_id: None };
+            let mut args: Vec<String> = extra.iter().map(|s| (*s).to_owned()).collect();
+            args.extend(["--repo".to_owned(), repo.to_str().unwrap().to_owned()]);
+            work_at(&crate::Tasks::open(&root), verb, &args, repo.to_str().unwrap(), &caller, &|| Ok(Default::default()), now)
+                .expect("the work door answers")
+        };
+        let git_at_date = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(cwd)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_DATE", &settled_date)
+                .env("GIT_COMMITTER_DATE", &settled_date)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+
+        assert_eq!(ask("fleet-demobc", "claim", &["neon-14721-first"]).code, 0);
+        let room = repo.with_file_name("proj-wt").join("neon-14721-first");
+        std::fs::write(room.join("done.txt"), b"done\n").unwrap();
+        git_at_date(&room, &["add", "done.txt"]);
+        git_at_date(&room, &["commit", "-q", "-m", "done 14721"]);
+        git_at_date(&repo, &["merge", "-q", "--no-ff", "--no-edit", "lane/neon-14721-first"]);
+
+        // Follow-up helper lane for the same task must be admitted without --because.
+        let followup = ask("fleet-demobc", "claim", &["helper-fleet-demobc-task-14721"]);
+        assert_eq!(followup.code, 0, "landed lane must not block follow-up claim: {}", followup.stderr());
+
+        // A freshly cut lane with no commit yet must still block a second claim without --because.
+        assert_eq!(ask("fleet-demobc", "claim", &["neon-14722-fresh"]).code, 0);
+        let blocked_fresh = ask("fleet-demobc", "claim", &["helper-fleet-demobc-task-14722"]);
+        assert_ne!(blocked_fresh.code, 0, "fresh lane without commits must still block duplicate claim");
+        assert!(blocked_fresh.stderr().contains("neon-14722-fresh"), "{}", blocked_fresh.stderr());
+
+        // An unlanded lane with a commit not on main must still block a second claim without --because.
+        assert_eq!(ask("fleet-demobc", "claim", &["neon-14723-wip"]).code, 0);
+        let wip_room = repo.with_file_name("proj-wt").join("neon-14723-wip");
+        std::fs::write(wip_room.join("wip.txt"), b"wip\n").unwrap();
+        git_at_date(&wip_room, &["add", "wip.txt"]);
+        git_at_date(&wip_room, &["commit", "-q", "-m", "wip 14723"]);
+        let blocked_wip = ask("fleet-demobc", "claim", &["helper-fleet-demobc-task-14723"]);
+        assert_ne!(blocked_wip.code, 0, "unlanded lane must still block duplicate claim");
+        assert!(blocked_wip.stderr().contains("neon-14723-wip"), "{}", blocked_wip.stderr());
+
         let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
@@ -2522,6 +2625,130 @@ mod tests {
         abs_repo.insert("--repo", "/elsewhere/repo".into());
         assert_eq!(start_path(&abs_repo, "rel/sub"), PathBuf::from("/elsewhere/repo"));
     }
+
+    #[test]
+    fn an_at_claim_needs_no_main_branch_and_no_at_names_a_working_next_step() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("fleetd-work-nomain-{}-{nanos}", std::process::id()));
+        let (root, upstream, repo) = (dir.join("state"), dir.join("upstream.git"), dir.join("proj"));
+        std::fs::create_dir_all(root.join("chat")).unwrap();
+        std::fs::create_dir_all(&upstream).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+
+        // Bare upstream whose only branch is `master` (no `main` branch at all).
+        assert!(git_in(&upstream, &["init", "-q", "--bare", "-b", "master"]).status.success());
+        let seed = dir.join("seed");
+        std::fs::create_dir_all(&seed).unwrap();
+        assert!(git_in(&seed, &["init", "-q", "-b", "master"]).status.success());
+        std::fs::write(seed.join("upstream.txt"), b"from master\n").unwrap();
+        assert!(git_in(&seed, &["add", "upstream.txt"]).status.success());
+        assert!(git_in(&seed, &["commit", "-qm", "upstream master"]).status.success());
+        let upstream_master = String::from_utf8(git_in(&seed, &["rev-parse", "HEAD"]).stdout).unwrap().trim().to_owned();
+        assert!(git_in(&seed, &["push", "-q", upstream.to_str().unwrap(), "master"]).status.success());
+
+        // Checkout with `origin` pointing at the no-main upstream, on a local branch `dev` (no local `main`,
+        // no `master`, no `origin/HEAD`, no `fab.trunkRef` — e.g. a sibling project whose upstream uses master/tags).
+        assert!(git_in(&repo, &["init", "-q", "-b", "dev"]).status.success());
+        std::fs::write(repo.join("dev.txt"), b"local commit\n").unwrap();
+        assert!(git_in(&repo, &["add", "dev.txt"]).status.success());
+        assert!(git_in(&repo, &["commit", "-qm", "local dev"]).status.success());
+        let local_sha = String::from_utf8(git_in(&repo, &["rev-parse", "HEAD"]).stdout).unwrap().trim().to_owned();
+        assert!(git_in(&repo, &["remote", "add", "origin", upstream.to_str().unwrap()]).status.success());
+
+        let ask = |extra: &[&str]| {
+            let caller = Caller { principal_id: "seat-me", name: Some("seat-me"), project_id: None, session_id: None };
+            let mut args: Vec<String> = extra.iter().map(|s| (*s).to_owned()).collect();
+            args.extend(["--repo".to_owned(), repo.to_str().unwrap().to_owned()]);
+            work_at(&crate::Tasks::open(&root), "claim", &args, repo.to_str().unwrap(), &caller, &|| Ok(Default::default()), std::time::SystemTime::now())
+                .expect("the work door answers")
+        };
+
+        // 1. With `--at FULLSHA`: gives a room at that commit without needing `origin/main`.
+        let with_at = ask(&["on-at", "--at", &local_sha]);
+        assert_eq!(with_at.code, 0, "claim --at must succeed without a remote main: {}", with_at.stderr());
+        let room = repo.with_file_name("proj-wt").join("on-at");
+        assert!(room.is_dir(), "room must exist");
+        let room_head = String::from_utf8(git_in(&room, &["rev-parse", "HEAD"]).stdout).unwrap().trim().to_owned();
+        assert_eq!(room_head, local_sha, "room HEAD must be the --at commit");
+        let lane_tip = String::from_utf8(git_in(&repo, &["rev-parse", "refs/heads/lane/on-at"]).stdout).unwrap().trim().to_owned();
+        assert_eq!(lane_tip, local_sha, "lane branch must point to the --at commit");
+
+        // 2. Without `--at`: refuses, does NOT tell the user `Next: git fetch origin`, and names a next step that works.
+        let without_at = ask(&["no-at"]);
+        assert_eq!(without_at.code, 1, "claim without --at must refuse when remote has no main: {}", without_at.stdout());
+        let err = without_at.stderr();
+        assert!(!err.contains("Next: git fetch origin"), "refusal must not suggest futile `git fetch origin`: {err}");
+        assert!(err.contains("--at <sha>"), "refusal must name --at next step: {err}");
+        assert!(err.contains("fab.trunkRef"), "refusal must name fab.trunkRef next step: {err}");
+        assert!(!repo.with_file_name("proj-wt").join("no-at").exists(), "refused claim leaves no room");
+        assert!(!git_in(&repo, &["rev-parse", "--verify", "-q", "refs/heads/lane/no-at"]).status.success(), "refused claim leaves no branch");
+
+        // 3. Proving the refusal's named next steps actually work:
+        //    (a) `fab work claim no-at --at <local_sha>` succeeds and cuts at `local_sha`.
+        let via_at = ask(&["no-at", "--at", &local_sha]);
+        assert_eq!(via_at.code, 0, "named --at next step must work: {}", via_at.stderr());
+        let no_at_head = String::from_utf8(git_in(&repo.with_file_name("proj-wt").join("no-at"), &["rev-parse", "HEAD"]).stdout).unwrap().trim().to_owned();
+        assert_eq!(no_at_head, local_sha);
+
+        //    (b) `git -C <repo> config --local fab.trunkRef refs/heads/master` makes plain `fab work claim` work.
+        assert!(git_in(&repo, &["config", "--local", "fab.trunkRef", "refs/heads/master"]).status.success());
+        let via_trunk = ask(&["on-master"]);
+        assert_eq!(via_trunk.code, 0, "named fab.trunkRef next step must work: {}", via_trunk.stderr());
+        let master_head = String::from_utf8(git_in(&repo.with_file_name("proj-wt").join("on-master"), &["rev-parse", "HEAD"]).stdout).unwrap().trim().to_owned();
+        assert_eq!(master_head, upstream_master);
+
+        // 4. Tag-only remote (no branches on origin at all, plus non-origin remote case).
+        let tag_up = dir.join("tag-only.git");
+        let tag_repo = dir.join("tag-proj");
+        std::fs::create_dir_all(&tag_up).unwrap();
+        std::fs::create_dir_all(&tag_repo).unwrap();
+        assert!(git_in(&tag_up, &["init", "-q", "--bare"]).status.success());
+        assert!(git_in(&tag_repo, &["init", "-q", "-b", "dev"]).status.success());
+        std::fs::write(tag_repo.join("f.txt"), b"tag\n").unwrap();
+        assert!(git_in(&tag_repo, &["add", "f.txt"]).status.success());
+        assert!(git_in(&tag_repo, &["commit", "-qm", "tag commit"]).status.success());
+        let tag_sha = String::from_utf8(git_in(&tag_repo, &["rev-parse", "HEAD"]).stdout).unwrap().trim().to_owned();
+        assert!(git_in(&tag_repo, &["tag", "v1"]).status.success());
+        assert!(git_in(&tag_repo, &["remote", "add", "origin", tag_up.to_str().unwrap()]).status.success());
+        assert!(git_in(&tag_repo, &["push", "-q", "origin", "tag", "v1"]).status.success());
+        let ask_in = |r: &Path, extra: &[&str]| {
+            let caller = Caller { principal_id: "seat-me", name: Some("seat-me"), project_id: None, session_id: None };
+            let mut args: Vec<String> = extra.iter().map(|s| (*s).to_owned()).collect();
+            args.extend(["--repo".to_owned(), r.to_str().unwrap().to_owned()]);
+            work_at(&crate::Tasks::open(&root), "claim", &args, r.to_str().unwrap(), &caller, &|| Ok(Default::default()), std::time::SystemTime::now())
+                .expect("the work door answers")
+        };
+        assert_eq!(ask_in(&tag_repo, &["tag-at", "--at", &tag_sha]).code, 0);
+        let tag_no_at = ask_in(&tag_repo, &["tag-no-at"]);
+        assert_eq!(tag_no_at.code, 1);
+        assert!(!tag_no_at.stderr().contains("Next: git fetch origin"), "{}", tag_no_at.stderr());
+        assert!(tag_no_at.stderr().contains("--at <sha>") && tag_no_at.stderr().contains("fab.trunkRemote"), "{}", tag_no_at.stderr());
+        assert!(git_in(&tag_repo, &["config", "--local", "fab.trunkRemote", "."]).status.success());
+        assert!(git_in(&tag_repo, &["config", "--local", "fab.trunkRef", "refs/heads/dev"]).status.success());
+        assert_eq!(ask_in(&tag_repo, &["tag-local"]).code, 0);
+
+        // 5. Missing commit with `--at` is refused cleanly without touching remote.
+        let missing_at = ask(&["bad-at", "--at", "0000000000000000000000000000000000000000"]);
+        assert_eq!(missing_at.code, 2, "{}", missing_at.stderr());
+        assert!(!repo.with_file_name("proj-wt").join("bad-at").exists());
+
+        // 6. Repo whose only remote is non-`origin` (no `origin` configured): `--at` works, no-`--at` does not advise `git fetch origin`.
+        let non_orig = dir.join("non-origin-proj");
+        std::fs::create_dir_all(&non_orig).unwrap();
+        assert!(git_in(&non_orig, &["init", "-q", "-b", "dev"]).status.success());
+        std::fs::write(non_orig.join("g.txt"), b"non-origin\n").unwrap();
+        assert!(git_in(&non_orig, &["add", "g.txt"]).status.success());
+        assert!(git_in(&non_orig, &["commit", "-qm", "c"]).status.success());
+        let non_orig_sha = String::from_utf8(git_in(&non_orig, &["rev-parse", "HEAD"]).stdout).unwrap().trim().to_owned();
+        assert!(git_in(&non_orig, &["remote", "add", "upstream", upstream.to_str().unwrap()]).status.success());
+        assert_eq!(ask_in(&non_orig, &["up-at", "--at", &non_orig_sha]).code, 0);
+        let non_orig_no_at = ask_in(&non_orig, &["up-no-at"]);
+        assert_eq!(non_orig_no_at.code, 1);
+        assert!(!non_orig_no_at.stderr().contains("Next: git fetch origin"), "{}", non_orig_no_at.stderr());
+        assert!(non_orig_no_at.stderr().contains("--at <sha>") && non_orig_no_at.stderr().contains("fab.trunkRemote"), "{}", non_orig_no_at.stderr());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
@@ -2563,7 +2790,7 @@ mod security_tests {
         let tasks = Tasks::open(&state);
         let st = Settings::from_values(&serde_json::Map::new()).unwrap();
         let git = Git { timeout: Duration::from_secs(10) };
-        let res = trunk(&tasks, &st, &git, &root, None);
+        let res = trunk(&tasks, &st, &git, &root, "lane-x");
         let pwned = marker.exists();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(!pwned, "work::trunk executed attacker --upload-pack via git fetch!");
@@ -2595,12 +2822,12 @@ mod security_tests {
         let tasks = Tasks::open(&state);
         let st = Settings::from_values(&serde_json::Map::new()).unwrap();
         let git = Git { timeout: Duration::from_secs(10) };
-        let got = trunk(&tasks, &st, &git, &root, None)
+        let got = trunk(&tasks, &st, &git, &root, "lane-x")
             .expect("work::trunk must accept legal nested branch component release/-v1");
         assert_eq!(got, want, "trunk must return the proven fetched commit SHA");
 
         run_git(&["-C", root.to_str().unwrap(), "config", "fab.trunkRef", "refs/heads/-leading"]);
-        let bad = trunk(&tasks, &st, &git, &root, None);
+        let bad = trunk(&tasks, &st, &git, &root, "lane-x");
         assert!(bad.is_err(), "work::trunk must refuse leading-dash branch name, got {bad:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2639,7 +2866,7 @@ mod security_tests {
         let tasks = Tasks::open(&state);
         let st = Settings::from_values(&serde_json::Map::new()).unwrap();
         let git = Git { timeout: Duration::from_secs(10) };
-        let base = trunk(&tasks, &st, &git, &root, None).expect("single-branch trunk fetch must succeed");
+        let base = trunk(&tasks, &st, &git, &root, "lane-x").expect("single-branch trunk fetch must succeed");
         assert_eq!(base, d2, "trunk must prove and return fetched commit d2, not stale ref");
         assert_eq!(run_git(&["-C", root.to_str().unwrap(), "rev-parse", "refs/remotes/origin/dev"]), d2);
 
@@ -2649,13 +2876,13 @@ mod security_tests {
         run_git(&["-C", upstream.to_str().unwrap(), "add", "d"]);
         run_git(&["-C", upstream.to_str().unwrap(), "commit", "-qm", "d3"]);
         let d3 = run_git(&["-C", upstream.to_str().unwrap(), "rev-parse", "HEAD"]);
-        let base2 = trunk(&tasks, &st, &git, &root, None).expect("shadowed-ref trunk fetch must succeed");
+        let base2 = trunk(&tasks, &st, &git, &root, "lane-x").expect("shadowed-ref trunk fetch must succeed");
         assert_eq!(base2, d3, "trunk must return proven fetched commit SHA, immune to local ref shadowing");
 
         // Unresolvable local trunk ref must be refused rather than returned unproven.
         run_git(&["-C", root.to_str().unwrap(), "config", "fab.trunkRemote", "."]);
         run_git(&["-C", root.to_str().unwrap(), "config", "fab.trunkRef", "refs/heads/does-not-exist"]);
-        let missing = trunk(&tasks, &st, &git, &root, None);
+        let missing = trunk(&tasks, &st, &git, &root, "lane-x");
         assert!(missing.is_err(), "trunk must refuse unresolvable local trunk ref, got {missing:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }

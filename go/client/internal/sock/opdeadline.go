@@ -52,7 +52,6 @@ var DefaultOpDeadlines = map[string]int{
 	"meld.block":           OpDeadlineWriteMs,
 	"owner.run":            OpDeadlineWriteMs,
 	"pause.cmd":            OpDeadlineWriteMs,
-	"room.relay":           OpDeadlineWriteMs,
 	"session.open":         OpDeadlineWriteMs,
 	"settings.cli_write":   OpDeadlineWriteMs,
 	"settings.revert":      OpDeadlineWriteMs,

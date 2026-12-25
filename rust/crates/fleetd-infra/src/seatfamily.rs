@@ -28,7 +28,7 @@ pub fn reading_family<'a>(seat: &str, record: &'a Map<String, Value>) -> Option<
 
 /// Whether two family words name the same models' eyes, so that a read under one is no other family's read of a change
 /// under the other. The register and the log hold `anthropic` and `anthropic-api-opus` beside `claude`, `gemini-agy` beside
-/// `gemini`, `openai-api-astra` beside `codex` and `demojb` beside `deepseek`.
+/// `gemini`, `openai-api-astra` beside `codex` and `demokb` beside `deepseek`.
 pub fn same_eyes(one: &str, two: &str) -> bool {
     let eyes = |word: &str| {
         let word = word.trim().to_ascii_lowercase();
@@ -37,7 +37,7 @@ pub fn same_eyes(one: &str, two: &str) -> bool {
             "anthropic" => "claude".to_owned(),
             "gemini" => "gemini".to_owned(),
             "openai" => "codex".to_owned(),
-            "demojb" => "deepseek".to_owned(),
+            "demokb" => "deepseek".to_owned(),
             _ => word,
         }
     };

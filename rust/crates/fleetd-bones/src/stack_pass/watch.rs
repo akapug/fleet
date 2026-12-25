@@ -21,6 +21,10 @@ pub struct ResidentSettings {
     pub growth_mb_h: f64,
     pub growth_warmup_s: f64,
     pub call_cores_pct: f64,
+    /// `stack.hub.children_cpu_window_s` (default 1800): the 30-min window the front's own children's CPU is judged over.
+    pub children_cpu_window_s: f64,
+    /// `stack.hub.children_cpu_bars`: the per-script CPU-s/h bars, each word `script=number`, `*` the fallback.
+    pub children_cpu_bars: Vec<(String, f64)>,
 }
 
 impl Default for ResidentSettings {
@@ -35,6 +39,7 @@ type ResidentProcMem = (Option<u64>, Option<u64>);
 type ResidentProcIo = (Option<u64>, Option<u64>);
 /// Per-process `(pid, start_ticks) -> (rchar, wchar)` map for one resident unit look.
 type ResidentProcIoMap = BTreeMap<(u32, u64), ResidentProcIo>;
+type ChildrenCpuLook = BTreeMap<(u32, u64), (String, Option<u64>)>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResidentUnitSample {
@@ -50,6 +55,9 @@ pub struct ResidentUnitSample {
     /// for legacy struct literals.
     #[allow(clippy::type_complexity)]
     pub proc_io: Option<BTreeMap<(u32, u64), (Option<u64>, Option<u64>)>>,
+    /// Per-process `(pid, start_ticks) -> (script, cpu ticks so far)` of every process of the unit's cgroup but the front itself: the utime+stime of the ONE `/proc/<pid>/stat` read the identity already takes, beside the script from `/proc/<pid>/cmdline`.
+    #[allow(clippy::type_complexity)]
+    pub proc_cpu: Option<BTreeMap<(u32, u64), (String, Option<u64>)>>,
 }
 
 #[derive(Clone, Debug)]
@@ -119,6 +127,18 @@ pub struct CheckChildrenRate {
     pub total_fallback_runs: u64,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChildrenCpu {
+    /// The script this row is: the argv[1] of `/proc/<pid>/cmdline` when the process runs a script, else its own
+    /// program name.
+    pub script: String,
+    /// CPU seconds this script's processes spent per hour over `span_s`.
+    pub cpu_s_h: f64,
+    pub span_s: f64,
+    /// Processes of this script counted in the delta (a script can run several at once).
+    pub procs: usize,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ResidentState {
     pub ring: Vec<(f64, BTreeMap<String, ResidentUnitSample>)>,
@@ -132,6 +152,9 @@ pub struct ResidentState {
     pub has_call_usec: bool,
     pub check_ring: Vec<(f64, CheckChildrenSample)>,
     pub check_io: Option<CheckChildrenRate>,
+    pub children_ring: Vec<(f64, ChildrenCpuLook)>,
+    /// Each script's CPU-s/h over the judged window: the `children cpu` item's reading.
+    pub children_cpu: Option<Vec<ChildrenCpu>>,
 }
 
 fn floor_slope_bounded(
@@ -333,6 +356,35 @@ fn unit_read_warm_from(cur: &ResidentUnitSample, uptime_s: Option<f64>, now: f64
     } else {
         f64::NEG_INFINITY
     }
+}
+
+/// The bar one script is judged on: the last word of `stack.hub.children_cpu_bars` whose pattern fnmatches the
+/// script's basename, `*` standing for "any script no word names". `None` when no word matches and no `*` is set.
+fn children_bar<'a>(script: &str, bars: &'a [(String, f64)]) -> Option<(f64, &'a str)> {
+    let name = script.rsplit('/').next().unwrap_or(script);
+    let mut named = None;
+    let mut fallback = None;
+    for (pat, bar) in bars {
+        if pat == "*" {
+            fallback = Some((*bar, pat.as_str()));
+        } else if fleetd_infra::glob::fnmatch_case(name, pat) {
+            named = Some((*bar, pat.as_str()));
+        }
+    }
+    named.or(fallback)
+}
+
+/// A span in whole minutes, as the readings print it: `19m`.
+fn mins_words(span_s: f64) -> String {
+    format!("{}m", (span_s / 60.0).round() as i64)
+}
+
+/// The CPU seconds per hour of a script's processes over the minutes it was measured: `3600 * delta / span`, or None
+/// where nothing was measured between two looks (a zero span). A child that joined mid-window is judged over the
+/// minutes it was there, never refused for being shorter than the whole window: `children_cpu_window_s` bounds how
+/// far back the looks reach, not how long a script must have been live to have a rate.
+fn children_cpu_s_h(delta_s: f64, span_s: f64) -> Option<f64> {
+    (span_s > 0.0).then(|| 3600.0 * delta_s / span_s)
 }
 
 impl ResidentState {
@@ -540,10 +592,12 @@ impl ResidentState {
             self.resident_read = Some(read);
             self.resident_write = Some(write);
             self.resident_growth = Some(growth);
+            self.derive_children_cpu(snap.at, res, settings);
         } else {
             self.resident_read = None;
             self.resident_write = None;
             self.resident_growth = None;
+            self.children_cpu = None;
         }
         self.call_cores = match (&snap.call_usec, &self.last_call_usec, self.last_call_at) {
             (Some(usec), Some(prev), Some(was)) if snap.at > was => {
@@ -571,6 +625,91 @@ impl ResidentState {
         };
         self.last_call_at = Some(snap.at);
         self.last_call_usec = snap.call_usec.clone();
+    }
+
+    pub fn derive_children_cpu(
+        &mut self,
+        at: f64,
+        res: &BTreeMap<String, ResidentUnitSample>,
+        settings: &ResidentSettings,
+    ) {
+        let cur: ChildrenCpuLook = res
+            .values()
+            .filter_map(|s| s.proc_cpu.as_ref())
+            .flatten()
+            .map(|(k, v)| (*k, v.clone()))
+            .collect();
+        if cur.is_empty() {
+            self.children_cpu = None;
+            return;
+        }
+        self.children_ring.push((at, cur));
+        let keep = settings.children_cpu_window_s;
+        self.children_ring.retain(|(t, _)| at - *t <= keep);
+        if self.children_ring.len() > RESIDENTS_RING_MAX {
+            let drop_n = self.children_ring.len() - RESIDENTS_RING_MAX;
+            self.children_ring.drain(0..drop_n);
+        }
+        // Walk the looks backwards from the newest, charging each script the CPU its processes spent between two
+        // looks that both read the same `(pid, start_ticks)`. A script's span is the time since it last contributed,
+        // so a child that joined mid-window is judged over the minutes it was actually there, never over the whole
+        // window, and a front restart (a new pid, or a reused pid with new start ticks) simply stops contributing
+        // instead of charging a negative delta.
+        let newest = self.children_ring.last().expect("pushed above");
+        let mut delta: BTreeMap<String, f64> = BTreeMap::new();
+        let mut oldest: BTreeMap<String, f64> = BTreeMap::new();
+        let mut chain: Option<(ChildrenCpuLook, f64)> = None;
+        let mut measured = false;
+        for look in self.children_ring.iter().rev() {
+            let cur = look.1.clone();
+            let Some((prev, _)) = &chain else {
+                chain = Some((cur, look.0));
+                continue;
+            };
+            let mut contributed = false;
+            for (key, (script, last)) in &cur {
+                let Some((_, first)) = prev.get(key) else {
+                    continue;
+                };
+                let (Some(f), Some(l)) = (*first, *last) else {
+                    continue;
+                };
+                // `f` is the newer look's counter and `l` the older one's: the walk runs backwards, so the spend is
+                // the newer less the older, never the other way (which saturates to zero and reads a quiet front).
+                *delta.entry(script.clone()).or_insert(0.0) += f.saturating_sub(l) as f64 / CLK_TCK;
+                // The walk runs from the newest look back, so the last write is the oldest look this script spent
+                // on: `or_insert` would keep the newest, and a script whose spend ran the whole window would be
+                // judged over one interval and read a rate of nothing.
+                oldest.insert(script.clone(), look.0);
+                contributed = true;
+            }
+            if !contributed {
+                // No process of this look was measured on the look after it: the population changed underneath
+                // (a restart, or every child gone), so the episode ends here.
+                break;
+            }
+            measured = true;
+            chain = Some((cur, look.0));
+        }
+        if !measured {
+            self.children_cpu = None;
+            return;
+        }
+        let live = newest.1.clone();
+        let rows: Vec<ChildrenCpu> = delta
+            .keys()
+            .map(|script| ChildrenCpu {
+                span_s: newest.0 - oldest.get(script).copied().unwrap_or(newest.0),
+                cpu_s_h: children_cpu_s_h(
+                    *delta.get(script).unwrap_or(&0.0),
+                    newest.0 - oldest.get(script).copied().unwrap_or(newest.0),
+                )
+                .unwrap_or(0.0),
+                procs: live.values().filter(|(s, _)| s == script).count(),
+                script: script.clone(),
+            })
+            .collect();
+        self.children_cpu = (!rows.is_empty()).then_some(rows);
     }
 
     /// Fold one look's cumulative isolated check-child I/O counters over the same `read_window_s` span as
@@ -730,6 +869,62 @@ impl ResidentState {
                     "tracked separately from resident",
                 ));
             }
+        }
+        if let Some(rows) = &self.children_cpu {
+            let mut sorted: Vec<&ChildrenCpu> = rows.iter().collect();
+            sorted.sort_by(|a, b| b.cpu_s_h.total_cmp(&a.cpu_s_h).then_with(|| a.procs.cmp(&b.procs)));
+            let bar_of = |c: &ChildrenCpu| children_bar(&c.script, &settings.children_cpu_bars).map(|(b, _)| b);
+            let over: Vec<&&ChildrenCpu> = sorted
+                .iter()
+                .filter(|c| bar_of(c).is_some_and(|b| c.cpu_s_h >= b))
+                .collect();
+            let span_str = mins_words(sorted.iter().map(|c| c.span_s).fold(0.0, f64::max));
+            let rows_txt = sorted
+                .iter()
+                .map(|c| match bar_of(c) {
+                    Some(b) if c.cpu_s_h >= b => {
+                        format!("{} {:.0} CPU-s/h over its {:.0}", c.script, c.cpu_s_h, b)
+                    }
+                    _ => format!(
+                        "{} {:.0} CPU-s/h over {} x{}",
+                        c.script,
+                        c.cpu_s_h,
+                        mins_words(c.span_s),
+                        c.procs
+                    ),
+                })
+                .collect::<Vec<_>>();
+            let head = rows_txt.iter().take(5).cloned().collect::<Vec<_>>().join("; ");
+            let named = if rows_txt.len() > 5 {
+                format!("{head} and {} more", rows_txt.len() - 5)
+            } else {
+                head
+            };
+            let bar = if settings.children_cpu_bars.is_empty() {
+                "no per-script bar is set".to_string()
+            } else {
+                "each script under its stack.hub.children_cpu_bars bar".to_string()
+            };
+            let (state, reading) = if over.is_empty() {
+                (
+                    LayerState::Ok,
+                    format!("{} script(s) over {span_str}: {named}", sorted.len()),
+                )
+            } else {
+                (
+                    LayerState::Broken,
+                    format!(
+                        "{} of {} script(s) over their bar in {span_str}: {named}",
+                        over.len(),
+                        sorted.len()
+                    ),
+                )
+            };
+            out.push(
+                StackItem::new("children cpu", state, reading, bar).from_source(
+                    "stack.hub.resident_slice cgroup.procs; /proc/<pid>/stat utime+stime; /proc/<pid>/cmdline",
+                ),
+            );
         }
         if let (Some((from, first)), Some((to, last))) = (self.check_ring.first(), self.check_ring.last()) {
             if to > from && last.own != (0, 0) {
@@ -918,6 +1113,7 @@ mod resident_growth_tests {
                     wchar: Some(0),
                     procs: Some(procs),
                     proc_io: None,
+                    proc_cpu: None,
                 },
             );
         }
@@ -1336,6 +1532,8 @@ mod resident_growth_tests {
             growth_mb_h: 200.0,
             growth_warmup_s: 0.0,
             call_cores_pct: 50.0,
+            children_cpu_window_s: 1800.0,
+            children_cpu_bars: vec![("*".to_string(), 600.0)],
         };
         let mut st = ResidentState::default();
         let make_res = |at: f64, rchar: u64, wchar: u64| ResidentSnapshot {
@@ -1351,6 +1549,7 @@ mod resident_growth_tests {
                     smaps_rss_kb: Some(100_000),
                     procs: Some(BTreeMap::from([((10, 100), (Some(100_000), Some(100_000)))])),
                     proc_io: Some(BTreeMap::from([((10, 100), (Some(rchar), Some(wchar)))])),
+                    proc_cpu: None,
                 },
             )])),
             call_usec: None,
@@ -1415,6 +1614,8 @@ mod resident_growth_tests {
             growth_mb_h: 200.0,
             growth_warmup_s: 0.0,
             call_cores_pct: 50.0,
+            children_cpu_window_s: 1800.0,
+            children_cpu_bars: vec![("*".to_string(), 600.0)],
         };
         let mb = 1024 * 1024u64;
 

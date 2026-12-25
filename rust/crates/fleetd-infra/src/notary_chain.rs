@@ -316,10 +316,13 @@ struct Tip {
     last_head_at: f64,
 }
 
+/// The canonical file stamp, reused here rather than a private twin.
+use crate::filecache::FileStamp;
+
+/// Left as its own shape on purpose: it is the canonical `FileStamp` projected without dev/ino
+/// (those are the append-ring key), built via `from_stamp`, not a second stat reader.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FileStamp {
-    dev: u64,
-    ino: u64,
+struct StampPoint {
     len: u64,
     mtime: i64,
     mtime_nsec: i64,
@@ -327,17 +330,85 @@ struct FileStamp {
     ctime_nsec: i64,
 }
 
-impl FileStamp {
+impl StampPoint {
+    fn from_stamp(s: FileStamp) -> Self {
+        Self {
+            len: s.len,
+            mtime: s.mtime,
+            mtime_nsec: s.mtime_nsec,
+            ctime: s.ctime,
+            ctime_nsec: s.ctime_nsec,
+        }
+    }
+
     fn from_meta(meta: &fs::Metadata) -> Self {
         Self {
-            dev: meta.dev(),
-            ino: meta.ino(),
             len: meta.len(),
             mtime: meta.mtime(),
             mtime_nsec: meta.mtime_nsec(),
             ctime: meta.ctime(),
             ctime_nsec: meta.ctime_nsec(),
         }
+    }
+}
+
+const APPEND_RECENT_CAP: usize = 16;
+
+/// Writer-backed proof of an unbroken sequence of pure in-process `O_APPEND` writes (and an
+/// optional closing `rename_in_dir_noreplace`) on one inode `(dev, ino)` under `.notary.lock`.
+///
+/// Any external modification advances `ctime`/`mtime` or changes `len`, breaking `pre == last` on
+/// the next write (bumping `gen` and resetting `base` + `recent`) and failing `contains(new)`
+/// immediately on reads before the next write. Fixed-size inline ring: zero dynamic allocations.
+#[derive(Clone, Debug)]
+struct AppendChain {
+    tick: u64,
+    gen: u64,
+    base: StampPoint,
+    last: StampPoint,
+    recent: [StampPoint; APPEND_RECENT_CAP],
+    recent_len: usize,
+    recent_head: usize,
+}
+
+impl AppendChain {
+    fn new(tick: u64, gen: u64, base: StampPoint, last: StampPoint) -> Self {
+        let mut recent = [base; APPEND_RECENT_CAP];
+        let recent_len = if last == base {
+            1
+        } else {
+            recent[1] = last;
+            2
+        };
+        Self {
+            tick,
+            gen,
+            base,
+            last,
+            recent,
+            recent_len,
+            recent_head: 0,
+        }
+    }
+
+    fn contains(&self, pt: StampPoint) -> bool {
+        pt == self.last || pt == self.base || self.recent[..self.recent_len].contains(&pt)
+    }
+
+    fn push_recent(&mut self, pt: StampPoint) {
+        if self.recent_len < APPEND_RECENT_CAP {
+            self.recent[self.recent_len] = pt;
+            self.recent_len += 1;
+        } else {
+            self.recent[self.recent_head] = pt;
+            self.recent_head = (self.recent_head + 1) % APPEND_RECENT_CAP;
+        }
+    }
+}
+
+impl crate::heap::HeapSize for AppendChain {
+    fn heap_bytes(&self) -> usize {
+        0
     }
 }
 
@@ -357,6 +428,8 @@ crate::heap_size!(CachedTip; pk_hex, tip);
 struct TipCache {
     tick: u64,
     entries: HashMap<PathBuf, CachedTip>,
+    next_append_gen: u64,
+    append_proofs: HashMap<(u64, u64), AppendChain>,
 }
 
 impl TipCache {
@@ -403,6 +476,40 @@ impl TipCache {
     fn remove(&mut self, path: &Path) {
         self.entries.remove(path);
     }
+
+    fn record_append(&mut self, pre: FileStamp, post: FileStamp) {
+        let key = (pre.dev, pre.ino);
+        let pre_pt = StampPoint::from_stamp(pre);
+        let post_pt = StampPoint::from_stamp(post);
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        if let Some(chain) = self.append_proofs.get_mut(&key) {
+            if chain.last == pre_pt {
+                chain.tick = tick;
+                chain.last = post_pt;
+                chain.push_recent(post_pt);
+                return;
+            }
+        }
+        if !self.append_proofs.contains_key(&key) && self.append_proofs.len() >= TIP_CACHE_CAP {
+            if let Some(oldest) = self
+                .append_proofs
+                .iter()
+                .min_by_key(|(_, c)| c.tick)
+                .map(|(k, _)| *k)
+            {
+                self.append_proofs.remove(&oldest);
+            }
+        }
+        self.next_append_gen = self.next_append_gen.wrapping_add(1).max(1);
+        let gen = self.next_append_gen;
+        self.append_proofs
+            .insert(key, AppendChain::new(tick, gen, pre_pt, post_pt));
+    }
+
+    fn invalidate_inode(&mut self, dev: u64, ino: u64) {
+        self.append_proofs.remove(&(dev, ino));
+    }
 }
 
 static TIP_CACHE: OnceLock<Mutex<TipCache>> = OnceLock::new();
@@ -416,7 +523,7 @@ fn tip_cache() -> &'static Mutex<TipCache> {
 
 /// Heap-census reading for `notary_chain.rs:TIP_CACHE` (reported via `crate::heap::registered`).
 fn tip_cache_census() -> crate::heap::Reading {
-    use crate::heap::Reading;
+    use crate::heap::{HeapSize, Reading};
     let r = Reading::new(
         "infra.notary_chain.tip_cache",
         "notary_chain.rs:TIP_CACHE",
@@ -426,7 +533,97 @@ fn tip_cache_census() -> crate::heap::Reading {
     let Some(held) = TIP_CACHE.get() else {
         return r.entries(0).bytes(0);
     };
-    r.read(held, |r, c| r.of(c.entries.len(), &c.entries))
+    r.read(held, |r, c| {
+        r.entries(c.entries.len())
+            .bytes(c.entries.heap_bytes().saturating_add(c.append_proofs.heap_bytes()) as u64)
+    })
+}
+
+fn append_proof_record(pre: FileStamp, post: FileStamp) {
+    let mut cache = tip_cache().lock().unwrap_or_else(|p| p.into_inner());
+    cache.record_append(pre, post);
+}
+
+fn append_proof_invalidate(dev: u64, ino: u64) {
+    if let Some(held) = TIP_CACHE.get() {
+        let mut cache = held.lock().unwrap_or_else(|p| p.into_inner());
+        cache.invalidate_inode(dev, ino);
+    }
+}
+
+/// Return the active in-process append-chain generation if `meta` matches a stamp produced by this
+/// process's unbroken append-only `notary_chain` writer on `(dev, ino)`.
+pub fn current_append_gen(meta: &fs::Metadata) -> Option<u64> {
+    let held = TIP_CACHE.get()?;
+    let pt = StampPoint::from_meta(meta);
+    let cache = held.lock().unwrap_or_else(|p| p.into_inner());
+    let chain = cache.append_proofs.get(&(meta.dev(), meta.ino()))?;
+    chain.contains(pt).then_some(chain.gen)
+}
+
+/// Prove that the transition from `old_meta` (optionally stamped with `old_gen`) to `new_meta` on
+/// the same inode consisted exclusively of unbroken in-process `O_APPEND` writes (and an optional
+/// closing rename) performed by `notary_chain` with zero intervening external modifications.
+///
+/// Returns `Some(gen)` only when proven; any external write, tamper, truncation, or inode change
+/// fails closed with `None` so the caller falls back to full SHA-256 prefix verification.
+pub fn prove_append_only(
+    old_meta: &fs::Metadata,
+    old_gen: Option<u64>,
+    new_meta: &fs::Metadata,
+) -> Option<u64> {
+    if (old_meta.dev(), old_meta.ino()) != (new_meta.dev(), new_meta.ino())
+        || new_meta.len() < old_meta.len()
+    {
+        return None;
+    }
+    let held = TIP_CACHE.get()?;
+    let old_pt = StampPoint::from_meta(old_meta);
+    let new_pt = StampPoint::from_meta(new_meta);
+    let cache = held.lock().unwrap_or_else(|p| p.into_inner());
+    let chain = cache.append_proofs.get(&(new_meta.dev(), new_meta.ino()))?;
+    if !chain.contains(new_pt) {
+        return None;
+    }
+    if old_gen == Some(chain.gen) || chain.contains(old_pt) {
+        Some(chain.gen)
+    } else {
+        None
+    }
+}
+
+/// Write `batch` to an `O_APPEND` notary log under `.notary.lock`, sync it, and record the exact
+/// `pre -> post` metadata transition into the in-process writer append proof when the resulting
+/// length matches `pre.len + batch.len()`. Fails closed (invalidating the inode proof) on any
+/// I/O error or unexpected concurrent length delta.
+fn write_batch_and_record_append(file: &mut fs::File, batch: &[u8]) -> io::Result<fs::Metadata> {
+    let pre_meta = file.metadata()?;
+    if !pre_meta.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "notary log is not a regular file"));
+    }
+    let pre = FileStamp::from_meta(&pre_meta);
+    if let Err(err) = file
+        .write_all(batch)
+        .and_then(|()| file.flush())
+        .and_then(|()| file.sync_data())
+    {
+        append_proof_invalidate(pre.dev, pre.ino);
+        return Err(err);
+    }
+    let post_meta = file.metadata()?;
+    let post = FileStamp::from_meta(&post_meta);
+    if !batch.is_empty()
+        && (pre.dev, pre.ino) == (post.dev, post.ino)
+        && Some(post.len) == pre.len.checked_add(batch.len() as u64)
+    {
+        append_proof_record(pre, post);
+    } else {
+        append_proof_invalidate(pre.dev, pre.ino);
+        if (post.dev, post.ino) != (pre.dev, pre.ino) {
+            append_proof_invalidate(post.dev, post.ino);
+        }
+    }
+    Ok(post_meta)
 }
 
 fn tip_cache_insert(path: PathBuf, stamp: FileStamp, tail_sha256: [u8; 32], pk_hex: String, tip: Tip) {
@@ -777,6 +974,7 @@ fn append_row_bytes(buf: &mut Vec<u8>, row: &PyJson) {
     buf.push(b'\n');
 }
 
+#[cfg(test)]
 fn write_row(file: &mut fs::File, row: &PyJson) -> io::Result<()> {
     let mut buf = Vec::new();
     append_row_bytes(&mut buf, row);
@@ -842,9 +1040,9 @@ fn rotate_open_log(
 
     if tip.last_head_seq < tip.last_seq {
         let close_head = signed_head_row(key, &tip.log_id, box_id, tip.last_seq, &tip.last_fp, at)?;
-        write_row(&mut file, &close_head)?;
-        file.flush()?;
-        file.sync_data()?;
+        let mut close_buf = Vec::new();
+        append_row_bytes(&mut close_buf, &close_head);
+        let _ = write_batch_and_record_append(&mut file, &close_buf)?;
     }
     drop(file);
 
@@ -857,8 +1055,23 @@ fn rotate_open_log(
             "notary log changed or became a symlink before rotation",
         ));
     }
+    let pre_rename = FileStamp::from_meta(&path_meta);
 
     crate::fs::rename_in_dir_noreplace(parent, base, std::ffi::OsStr::new(&seg_name))?;
+    if let Ok(post_rename_meta) = fs::symlink_metadata(parent.join(&seg_name)) {
+        let post_rename = FileStamp::from_meta(&post_rename_meta);
+        if post_rename_meta.file_type().is_file()
+            && (post_rename.dev, post_rename.ino) == (pre_rename.dev, pre_rename.ino)
+            && post_rename.len == pre_rename.len
+            && (post_rename.mtime, post_rename.mtime_nsec) == (pre_rename.mtime, pre_rename.mtime_nsec)
+        {
+            append_proof_record(pre_rename, post_rename);
+        } else {
+            append_proof_invalidate(pre_rename.dev, pre_rename.ino);
+        }
+    } else {
+        append_proof_invalidate(pre_rename.dev, pre_rename.ino);
+    }
     tip_cache_remove(log_path);
 
     let mut create_opts = OpenOptions::new();
@@ -1016,14 +1229,11 @@ fn append_signed_inner(
     } else {
         (prev_head_seq, prev_head_at)
     };
-    file.write_all(&batch)?;
-    file.flush()?;
-    file.sync_data()?;
+    let meta = write_batch_and_record_append(&mut file, &batch)?;
     if created_new_file {
         crate::fs::sync_dir(parent)?;
     }
 
-    let meta = file.metadata()?;
     let tail_sha256 = read_tail_sha256(&mut file, meta.len())?;
     let stamp = FileStamp::from_meta(&meta);
     let new_tip = Tip {
@@ -1192,11 +1402,9 @@ fn sign_head_for_non_proxy_seat_inner(
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "notary log is not a regular file"));
     }
     let head = signed_head_row(&key, &tip.log_id, seat, tip.last_seq, &tip.last_fp, at)?;
-    write_row(&mut file, &head)?;
-    file.flush()?;
-    file.sync_data()?;
-
-    let meta = file.metadata()?;
+    let mut head_buf = Vec::new();
+    append_row_bytes(&mut head_buf, &head);
+    let meta = write_batch_and_record_append(&mut file, &head_buf)?;
     let tail_sha256 = read_tail_sha256(&mut file, meta.len())?;
     let stamp = FileStamp::from_meta(&meta);
     let signed_seq = tip.last_seq;
@@ -2061,6 +2269,54 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        tip_cache_remove(&log_path);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // danger: false-green: external 1-byte tamper of an active notary log must break writer append proof so Checker runs full SHA-256 prefix verification
+    #[test]
+    fn append_proof_tracks_unbroken_appends_and_rotation_and_rejects_external_tamper() {
+        let root = tmp_root("append-proof");
+        let seat = "proof-seat";
+        let notary_dir = root.join("seats").join(seat).join("notary");
+        let log_path = notary_dir.join("notary.jsonl");
+        let _pk = write_test_128f_key(&notary_dir);
+        let at = 1_765_200_000.0;
+        let append = |call: &str, t: f64, rot: u64| {
+            let body = PyJson::obj([("tool", PyJson::str("Read")), ("call", PyJson::str(call))]);
+            append_for_non_proxy_seat_with_cadence_and_rotate(&root, seat, body, t, 60.0, rot).unwrap()
+        };
+
+        assert_eq!(append("p1", at, 0), Some(1));
+        let m1 = fs::metadata(&log_path).unwrap();
+        let g1 = current_append_gen(&m1).expect("first write must stamp append gen");
+        for i in 2..=5i64 {
+            assert_eq!(append(&format!("p{i}"), at + i as f64, 0), Some(i));
+        }
+        assert_eq!(sign_head_for_non_proxy_seat(&root, seat, at + 6.0).unwrap(), Some(5));
+        let m5 = fs::metadata(&log_path).unwrap();
+        assert_eq!(prove_append_only(&m1, Some(g1), &m5), Some(g1));
+        assert_eq!(prove_append_only(&m1, None, &m5), Some(g1));
+
+        // External 1-byte pwrite must immediately break proof before AND after a later write.
+        let mut f = OpenOptions::new().write(true).open(&log_path).unwrap();
+        f.seek(SeekFrom::Start(0)).unwrap();
+        f.write_all(b"{").unwrap();
+        f.flush().unwrap();
+        drop(f);
+        assert_eq!(prove_append_only(&m5, Some(g1), &fs::metadata(&log_path).unwrap()), None);
+
+        assert_eq!(append("p6", at + 7.0, 0), Some(6));
+        let m6 = fs::metadata(&log_path).unwrap();
+        assert_eq!(prove_append_only(&m5, Some(g1), &m6), None);
+        let g2 = current_append_gen(&m6).expect("new gen after external write");
+        assert_ne!(g2, g1);
+
+        // Rotation preserves unbroken proof across close_head + rename_in_dir_noreplace.
+        assert_eq!(append("p7", at + 8.0, 1), Some(7));
+        let seg_meta = fs::metadata(notary_dir.join("notary.jsonl.1-6")).unwrap();
+        assert_eq!(prove_append_only(&m6, Some(g2), &seg_meta), Some(g2));
 
         tip_cache_remove(&log_path);
         let _ = fs::remove_dir_all(&root);

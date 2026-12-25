@@ -123,6 +123,59 @@ pub(crate) fn jemalloc_stats() -> Option<JemallocStats> {
     Some(JemallocStats { allocated, active, resident, muzzy })
 }
 
+/// The most heap profiles one folder keeps, and the most bytes they may hold: past either the oldest go first.
+const PROFILES_MAX: usize = 12;
+const PROFILES_MAX_BYTES: u64 = 256 << 20;
+
+/// Writes jemalloc's own heap profile (call sites by address with their live bytes, and the mapped libraries; no contents)
+/// into `folder`, where the process was started with `MALLOC_CONF=prof:true`. None: it was not, and nothing is written. The
+/// folder is held to its bounds here, because the allocator's own `lg_prof_interval` has none and every child would obey it.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn dump_heap_profile(folder: &std::path::Path) -> Option<Result<std::path::PathBuf, String>> {
+    use std::os::unix::ffi::OsStrExt;
+    let mallctl = jemalloc_mallctl()?;
+    let (mut on, mut sz) = (false, std::mem::size_of::<bool>());
+    // SAFETY: `opt.prof` is a bool; `on` and `sz` are stack-owned and valid for the call.
+    #[allow(unsafe_code)]
+    let rc = unsafe { mallctl(c"opt.prof".as_ptr(), (&mut on as *mut bool).cast(), &mut sz, std::ptr::null(), 0) };
+    if rc != 0 || !on {
+        return None;
+    }
+    let dump = || -> std::io::Result<std::path::PathBuf> {
+        std::fs::create_dir_all(folder)?;
+        let mut kept = Vec::new();
+        for entry in std::fs::read_dir(folder)? {
+            let (entry, meta) = entry.and_then(|e| e.metadata().map(|m| (e, m)))?;
+            if entry.path().extension().is_some_and(|x| x == "heap") {
+                kept.push((meta.modified()?, meta.len(), entry.path()));
+            }
+        }
+        kept.sort();
+        let mut bytes: u64 = kept.iter().map(|k| k.1).sum();
+        for (n, (_, len, path)) in kept.iter().enumerate() {
+            if kept.len() - n < PROFILES_MAX && bytes < PROFILES_MAX_BYTES {
+                break;
+            }
+            std::fs::remove_file(path)?;
+            bytes -= len;
+        }
+        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+        let path = folder.join(format!("{at}.{}.heap", std::process::id()));
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+        let ptr = name.as_ptr();
+        // SAFETY: `prof.dump` takes a pointer to a NUL-terminated name, both alive for the call.
+        #[allow(unsafe_code)]
+        let rc = unsafe { mallctl(c"prof.dump".as_ptr(), std::ptr::null_mut(), std::ptr::null_mut(), (&ptr as *const *const libc::c_char).cast(), std::mem::size_of_val(&ptr)) };
+        if rc == 0 { Ok(path) } else { Err(std::io::Error::from_raw_os_error(rc)) }
+    };
+    Some(dump().map_err(|e| format!("{}: {e}", folder.display())))
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+pub fn dump_heap_profile(_: &std::path::Path) -> Option<Result<std::path::PathBuf, String>> {
+    None
+}
+
 /// Number of times [`trim`] reported releasing memory to the OS in this process.
 pub fn trim_count() -> u64 {
     TRIM_COUNT.load(Ordering::Relaxed)

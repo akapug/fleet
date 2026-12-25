@@ -4,8 +4,8 @@
 //! (ScratchBook::programs_prior). What cannot be read (a variable as the program, an unbalanced quote, code on stdin)
 //! sets `unread`, which keeps the unseen default under the prior.
 
-use crate::compiler_use::split_shell_commands;
-use crate::kind_identity::{command_flag, is_assign, is_program, is_subword, masked_word, py_space};
+use crate::compiler_use::{split_shell_commands, tokenize_shell};
+use crate::kind_identity::{command_flag, family_of, is_assign, is_program, is_subword, masked_word, py_space};
 use fleetd_infra::crypto::sha256_hex;
 use fleetd_infra::shell::basename;
 
@@ -25,6 +25,7 @@ const RUNNERS: [&str; 14] = ["exec", "time", "nohup", "command", "setsid", "nice
 /// job's room, from nothing.
 const COMPILES_NO_RUST: [&str; 8] = ["go", "gofmt", "git", "mount", "curl", "tar", "gzip", "zstd"];
 const FAMILY_WORDS: usize = 3;
+const WHOLE_MAX: usize = 160;
 const MAX_DEPTH: usize = 4;
 
 /// What a command runs: each program once in the order met, and whether part of it could not be read.
@@ -72,6 +73,16 @@ impl Programs {
         if argv.iter().any(|w| ["cargo", "rustc"].iter().any(|may| w.contains(may))) { return None; }
         let programs = Self::of(argv);
         programs.primary().filter(|_| !programs.unread).map(str::to_owned)
+    }
+
+    /// The whole line as one name, its programs in the order met; None when it names none. Past WHOLE_MAX characters the
+    /// rest stands as its hash.
+    pub fn whole(&self) -> Option<String> {
+        let line = self.names.join(" && ");
+        match line.char_indices().nth(WHOLE_MAX) {
+            Some((cut, _)) => Some(format!("{}\u{2026}{}", &line[..cut], &sha256_hex(line.as_bytes())[..8])),
+            None => (!line.is_empty()).then_some(line),
+        }
     }
 
     fn add(&mut self, name: Option<String>) {
@@ -148,6 +159,29 @@ impl Programs {
 fn substitution(rest: &str) -> Option<&str> {
     let mut depth = 1;
     rest.char_indices().find(|(_, c)| { depth += match c { '(' => 1, ')' => -1, _ => 0 }; depth == 0 }).map(|(end, _)| &rest[..end])
+}
+
+pub fn family(argv: &[String]) -> Option<String> {
+    let (programs, first) = (Programs::of(argv), family_of(argv));
+    let word = |n: &str| n.split(' ').next().unwrap_or_default().to_owned();
+    // Of a line that runs more than git, git names nothing (Programs::of), and neither does a builtin.
+    let nameless = first.as_deref().map(word).is_none_or(|w| NAMELESS.split_whitespace().any(|n| n == w) || (w == "git" && programs.names.iter().any(|n| word(n) != "git")));
+    if programs.names.len() > 1 || nameless { programs.whole().or(first) } else { first }
+}
+
+pub fn derived_family(family: &str, argv: &[String]) -> bool {
+    family_of(argv).as_deref() == Some(family) || self::family(argv).as_deref() == Some(family)
+}
+
+/// The first file a shell line sends its output to, as it names it; None when all of it reaches the job's log.
+pub fn output_file(argv: &[String]) -> Option<String> {
+    let script = argv.iter().zip(argv.iter().skip(1)).find(|(flag, _)| command_flag(flag)).map(|(_, script)| without_heredocs(script))?;
+    let tokens = tokenize_shell(&script)?;
+    tokens.windows(2).find_map(|pair| {
+        let ((op, operator), (file, sign)) = (&pair[0], &pair[1]);
+        (*operator && op.contains('>') && !op.contains('<') && !op.ends_with(">&") && !sign && !file.starts_with("/dev/") && !file.starts_with('&'))
+            .then(|| file.clone())
+    })
 }
 
 /// `words` past every shell keyword, assignment and wrapper before the program it runs; None when it runs none.

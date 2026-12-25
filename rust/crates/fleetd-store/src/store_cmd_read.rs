@@ -475,6 +475,7 @@ pub(crate) fn cmd_pinned(
                 && matches!(e.status.as_str(), STATUS_LIVE | STATUS_PROVISIONAL)
                 && !expired(e, now)
                 && (e.pin || e.load_class == "always")
+                && project.is_none_or(|p| e.injects_into(Some(p), true))
         })
         .map(|(_, e)| e)
         .collect();
@@ -492,7 +493,11 @@ pub(crate) fn cmd_pinned(
                 0,
             );
         }
-        let budget = 2400usize;
+        let budget = crate::settings::products::fleet_at(state_root)
+            .lookup_at("inject.pinned_budget", project, now)
+            .and_then(|(v, _)| crate::settings::val::as_i64(&v))
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(1860);
         let width = always.iter().map(|e| e.id.len()).max().unwrap_or(1);
         let mut out = format!(
             "pinned lane ({} always, budget {budget}B, walk: confidence > recency > id):\n",

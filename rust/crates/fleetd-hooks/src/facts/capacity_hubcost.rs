@@ -37,6 +37,7 @@ pub(crate) static READERS: &[(&str, LiveReader)] = &[
     ("hubcost.unit_main_pids", read_hubcost_unit_main_pids),
     ("hubcost.release_daemons", read_hubcost_release_daemons),
     ("hubcost.script_spawns", read_hubcost_script_spawns),
+    ("hubcost.unit_glob", read_hubcost_unit_glob),
     ("capacity.read", read_capacity_read), ("capacity.line", read_capacity_line),
     ("capacity.seat_record", |c, a| Ok(read_capacity_read(c, a)?.get("seat_record").cloned().unwrap_or(Value::Null))),
     ("stack.board", read_stack_board),
@@ -449,6 +450,103 @@ fn read_hubcost_unit_main_pids(ctx: &LiveFactContext, args: &Value) -> Result<Va
         return Ok(Value::Object(Map::new()));
     }
     Ok(Value::Object(parse_systemctl_unit_main_pids(&got.out_text())))
+}
+
+fn read_hubcost_unit_glob(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
+    let Some(obj) = args.as_object() else {
+        return Ok(json!({ "ok": false }));
+    };
+    let user = obj.get("user").and_then(Value::as_bool).unwrap_or(false);
+    let cap = obj.get("cap").and_then(Value::as_u64).unwrap_or(32).clamp(1, 64) as usize;
+    let Some(raw_patterns) = obj.get("patterns").and_then(Value::as_array) else {
+        return Ok(json!({ "ok": false }));
+    };
+    let mut patterns: Vec<&str> = Vec::new();
+    for p in raw_patterns {
+        let Some(s) = p.as_str() else {
+            return Ok(json!({ "ok": false }));
+        };
+        if s.is_empty()
+            || s.len() > 128
+            || s.starts_with('-')
+            || s.bytes().any(|b| b.is_ascii_whitespace() || b == 0)
+        {
+            return Ok(json!({ "ok": false }));
+        }
+        patterns.push(s);
+    }
+    if patterns.is_empty() {
+        return Ok(json!({ "ok": false }));
+    }
+    let timeout = ctx
+        .deadline
+        .map(|d| d.saturating_duration_since(Instant::now()))
+        .unwrap_or(Duration::from_secs(2))
+        .min(Duration::from_secs(2));
+    if timeout.is_zero() {
+        return Ok(json!({ "ok": false }));
+    }
+    let wants_other_type = patterns
+        .iter()
+        .any(|p| ["scope", "slice", "mount", "target", "device", "swap"].iter().any(|t| p.contains(t)));
+    let systemctl_bin = ctx
+        .environ
+        .get("PATH")
+        .and_then(|path| {
+            use std::os::unix::fs::PermissionsExt;
+            path.split(':').find_map(|dir| {
+                if !dir.starts_with('/') {
+                    return None;
+                }
+                let exe = Path::new(dir).join("systemctl");
+                let meta = fs::metadata(&exe).ok()?;
+                (meta.is_file() && meta.permissions().mode() & 0o111 != 0).then_some(exe)
+            })
+        })
+        .unwrap_or_else(|| PathBuf::from("systemctl"));
+    let run_list = |sub: &str| -> Option<Vec<String>> {
+        let mut cmd = std::process::Command::new(&systemctl_bin);
+        if let Some(path) = ctx.environ.get("PATH") {
+            cmd.env("PATH", path);
+        }
+        if user {
+            cmd.arg("--user");
+        }
+        cmd.arg(sub);
+        if sub == "list-units" {
+            cmd.arg("--all");
+        }
+        cmd.args(["--plain", "--no-legend"]);
+        if !wants_other_type {
+            cmd.arg("--type=service,timer,socket,path");
+        }
+        cmd.arg("--").args(&patterns);
+        let got = fleetd_infra::child::capped(&mut cmd, None, timeout, 64 << 10).ok()?;
+        if !got.ok() {
+            return None;
+        }
+        let mut out = Vec::new();
+        for line in got.out_text().lines() {
+            let Some(unit) = line.split_whitespace().next() else { continue };
+            if is_safe_unit_name(unit) {
+                out.push(unit.to_owned());
+            }
+        }
+        Some(out)
+    };
+    let mut found = BTreeSet::new();
+    if let Some(units) = run_list("list-units") {
+        found.extend(units);
+    }
+    if found.is_empty() {
+        if let Some(units) = run_list("list-unit-files") {
+            found.extend(units);
+        }
+    }
+    if found.is_empty() || found.len() > cap {
+        return Ok(json!({ "ok": false }));
+    }
+    Ok(json!({ "ok": true, "units": found.into_iter().collect::<Vec<_>>() }))
 }
 
 /// Most target pids one call's `hubcost.release_daemons` read looks at (a command names one or two).

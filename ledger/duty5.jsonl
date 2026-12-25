@@ -205,7 +205,7 @@
 {"id":"timer:kernel:sub:sensor-look","kind":"kernel-subscription","producer_duty":5,"prior_source":"fleetd/bones/sensors.py:574","status":"tested","class":"timer","duty":5}
 {"id":"timer:kernel:sub:sensor-disagree","kind":"kernel-subscription","producer_duty":5,"prior_source":"fleetd/bones/sensors.py:599","status":"tested","class":"timer","duty":5}
 {"id":"timer:kernel:sub:stack-wake","kind":"kernel-subscription","producer_duty":5,"prior_source":"fleetd/bones/stack.py:1843","status":"mapped","class":"timer","duty":5}
-{"id":"timer:kernel:sub:wall-park-deadlines","kind":"kernel-subscription","producer_duty":2,"prior_source":"fleetd/bones/wallpark.py:323","status":"gap","class":"timer","duty":5}
+{"id":"timer:kernel:sub:wall-park-deadlines","kind":"kernel-subscription","producer_duty":2,"prior_source":"fleetd/bones/wallpark.py:323","status":"delete","class":"timer","duty":5}
 {"id":"timer:kernel:sub:under-width","kind":"kernel-subscription","producer_duty":10,"prior_source":"fleetd/bones/width.py:306","status":"tested","class":"timer","duty":5}
 {"id":"timer:kernel:sub:lane-owing","kind":"kernel-subscription","producer_duty":10,"prior_source":"fleetd/bones/width.py:358","status":"tested","class":"timer","duty":5}
 {"id":"timer:kernel:sub:landmeter-cap","kind":"kernel-subscription","producer_duty":4,"prior_source":"fleetd/landmeter.py:770","status":"delete","class":"timer","duty":5}
@@ -229,7 +229,7 @@
 {"id":"timer:kernel:remedy:seat-health-reread","kind":"kernel-remedy","producer_duty":2,"prior_source":"fleetd/bones/seathealth.py:945","status":"gap","class":"timer","duty":5}
 {"id":"timer:kernel:remedy:sensor-page","kind":"kernel-remedy","producer_duty":5,"prior_source":"fleetd/bones/sensors.py:626","status":"tested","class":"timer","duty":5}
 {"id":"timer:kernel:remedy:stack-wake","kind":"kernel-remedy","producer_duty":5,"prior_source":"fleetd/bones/stack.py:1859","status":"mapped","class":"timer","duty":5}
-{"id":"timer:kernel:remedy:wall-wake","kind":"kernel-remedy","producer_duty":2,"prior_source":"fleetd/bones/wallpark.py:338","status":"gap","class":"timer","duty":5}
+{"id":"timer:kernel:remedy:wall-wake","kind":"kernel-remedy","producer_duty":2,"prior_source":"fleetd/bones/wallpark.py:338","status":"delete","class":"timer","duty":5}
 {"id":"timer:kernel:remedy:width-post","kind":"kernel-remedy","producer_duty":10,"prior_source":"fleetd/bones/width.py:314","status":"tested","class":"timer","duty":5}
 {"id":"timer:kernel:remedy:lane-owing-post","kind":"kernel-remedy","producer_duty":10,"prior_source":"fleetd/bones/width.py:366","status":"tested","class":"timer","duty":5}
 {"id":"timer:kernel:obligations","kind":"kernel-settle","producer_duty":5,"prior_source":"fleetd/bones/kernel.py:542","status":"tested","class":"timer","duty":5}
@@ -241,7 +241,7 @@
 {"id":"timer:kernel:source:keeper-record (KeeperRecord)","kind":"kernel-source","producer_duty":4,"prior_source":"fleetd/bones/land.py:331","status":"delete","class":"timer","duty":5}
 {"id":"timer:kernel:source:seat-value-prices","kind":"kernel-source","producer_duty":2,"prior_source":"fleetd/bones/seatvalue.py:236","status":"tested","class":"timer","duty":5}
 {"id":"timer:kernel:source:cv","kind":"kernel-source","producer_duty":2,"prior_source":"fleetd/bones/sessions.py:32","clock":"look","status":"gap","class":"timer","duty":5}
-{"id":"timer:kernel:source:wall-park","kind":"kernel-source","producer_duty":2,"prior_source":"fleetd/bones/wallpark.py:32","status":"mapped","class":"timer","duty":5}
+{"id":"timer:kernel:source:wall-park","kind":"kernel-source","producer_duty":2,"prior_source":"fleetd/bones/wallpark.py:32","status":"delete","class":"timer","duty":5}
 {"id":"timer:pass:friction","kind":"resident-pass","producer_duty":14,"interval_setting":"frictionpilot.*","prior_source":"fleetd/compose.py:518","status":"gap","class":"timer","duty":5}
 {"id":"timer:pass:gc","kind":"resident-pass","producer_duty":13,"interval_setting":"gcloop.*","prior_source":"fleetd/gcloop.py:790","status":"mapped","class":"timer","duty":5}
 {"id":"timer:pass:pace","kind":"resident-pass","producer_duty":10,"interval_setting":"paceloop.poll_s","prior_source":"fleetd/paceloop.py:219","status":"mapped","class":"timer","duty":5}

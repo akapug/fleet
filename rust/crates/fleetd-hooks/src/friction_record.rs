@@ -32,6 +32,8 @@ pub struct Call<'a> {
     pub settings: &'a BTreeMap<String, Value>,
     pub name: Option<&'a str>,
     pub session: Option<&'a str>,
+    /// The agent within the session the caller's environment names (a headless helper's `FLEET_HELPER_AGENT`, read off the peer env the front hands a `friction record` call): its tries count apart from the session's other agents, so a helper's first refusal is never a repeat of tries it did not make.
+    pub agent: Option<&'a str>,
     pub cwd: Option<&'a str>,
     pub now: f64,
 }
@@ -118,10 +120,18 @@ pub fn serve(call: &Call<'_>, args: &[String]) -> CliAnswer {
     let rc = if try_append_counted(call.global_dir, row, call.now).is_ok() { 0 } else { 3 };
     let mut lines = Vec::new();
     if repeat.is_some_and(|n| n >= number(call.settings, "friction.repeat_stop", 3.0) as u64) {
-        lines.push(format!("[fleet {}] RETRY STOP: this exact refusal already fired {} times this session \u{2014} retrying it \
+        let whose = match counted_agent(call) {
+            Some(agent) => format!("for agent {agent} this session"),
+            None => "this session, its helpers included".to_owned(),
+        };
+        lines.push(format!("[fleet {}] RETRY STOP: this exact refusal already fired {} times {whose} \u{2014} retrying it \
                             unchanged cannot pass; the door is the one the refusal names.", args.guard, repeat.unwrap_or(0)));
     }
     CliAnswer::out(rc, lines)
+}
+
+fn counted_agent<'a>(call: &Call<'a>) -> Option<&'a str> {
+    call.agent.filter(|a| token(a))
 }
 
 fn seat_of(call: &Call<'_>, session: Option<&str>) -> Option<String> {
@@ -215,7 +225,8 @@ fn repeat_bump(call: &Call<'_>, session: Option<&str>, rung: &str, key: Option<&
     let (Some(session), Some(key)) = (session.filter(|s| token(s)), key.filter(|k| !k.is_empty())) else {
         return (None, None);
     };
-    let digest = blake2b_hex(format!("{session}\0{rung}\0{key}").as_bytes(), 16);
+    let scope = counted_agent(call).map_or_else(|| session.to_owned(), |a| format!("{session}\u{0}{a}"));
+    let digest = blake2b_hex(format!("{scope}\u{0}{rung}\u{0}{key}").as_bytes(), 16);
     let sess = blake2b_hex(session.as_bytes(), 8);
     let bumped = || -> Option<u64> {
         fleetd_infra::fs::create_private_dirs(call.chat_dir).ok()?;
@@ -643,6 +654,7 @@ mod hardening_w3_tests {
             settings: &settings,
             name: Some("alpha"),
             session: Some("sess-1"),
+            agent: None,
             cwd: None,
             now: 1_700_000_000.0,
         };
@@ -676,6 +688,7 @@ mod hardening_w3_tests {
             settings: &settings,
             name: Some("alpha"),
             session: Some("sess-1"),
+            agent: None,
             cwd: Some(&cwd),
             now: 1_700_000_000.0,
         };
@@ -712,6 +725,7 @@ mod hardening_w3_tests {
             settings: &settings,
             name: Some("alpha"),
             session: Some("sess-1"),
+            agent: None,
             cwd: Some(&cwd),
             now,
         };
@@ -786,6 +800,135 @@ mod hardening_w3_tests {
         std::os::unix::fs::symlink(&target, &packed_path).unwrap();
         assert_eq!(head(&repo), None, "symlinked packed-refs must fail closed");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod repeat_agent_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn fresh_dir(tag: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("g5-fricrec-agent-{tag}-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".git")).unwrap();
+        dir
+    }
+
+    /// One `friction record edit-checks --reason pre-commit` whose cwd's `.git` holds a fresh refusal
+    /// note for the guard. The note is consumed by the read, so each call rewrites it; `now` is the
+    /// real clock, inside `friction.why_fresh_s` of the note's mtime.
+    fn record(dir: &Path, chat: &Path, settings: &BTreeMap<String, Value>, cwd: &str,
+               session: &str, agent: Option<&str>) -> CliAnswer {
+        fs::write(dir.join(".git").join("FAB_REFUSAL_WHY"), b"edit-checks\tsome reason\n").unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        let call = Call {
+            global_dir: dir,
+            chat_dir: chat,
+            settings,
+            name: Some("seat-a"),
+            session: Some(session),
+            agent,
+            cwd: Some(cwd),
+            now,
+        };
+        serve(&call, &["edit-checks".to_owned(), "--reason".to_owned(), "pre-commit".to_owned()])
+    }
+
+    /// The `facts.repeat` the last ledger row carries (None when the count is still one).
+    fn last_repeat(dir: &Path) -> Option<u64> {
+        let text = fs::read_to_string(dir.join(".state/friction.jsonl")).unwrap();
+        let row: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+        row["facts"]["repeat"].as_u64()
+    }
+
+    // danger: refusal: a helper's first refusal counted as the session's fifth stops it before it ever retried.
+    #[test]
+    fn a_helpers_first_refusal_is_not_a_session_repeat_and_the_line_names_the_agent() {
+        let dir = fresh_dir("scope");
+        let chat = dir.join("chat");
+        let settings = BTreeMap::new();
+        let cwd = dir.to_string_lossy().into_owned();
+
+        // helper-9's own three tries stop it, and the line names ITS id, not the session's.
+        for _ in 0..2 {
+            let early = record(&dir, &chat, &settings, &cwd, "sess-1", Some("helper-seat-a-9"));
+            assert!(early.lines.is_empty(), "helper-9's early tries print nothing: {early:?}");
+        }
+        let third = record(&dir, &chat, &settings, &cwd, "sess-1", Some("helper-seat-a-9"));
+        assert_eq!(third.lines.len(), 1, "{third:?}");
+        assert!(third.lines[0].contains("helper-seat-a-9"), "the line names whose tries it counted: {}", third.lines[0]);
+        assert!(third.lines[0].contains("3 times"), "helper-9's own count is three: {}", third.lines[0]);
+
+        // helper-2's FIRST try in the same session is a first try, never helper-9's fourth.
+        let first = record(&dir, &chat, &settings, &cwd, "sess-1", Some("helper-seat-a-2"));
+        assert!(first.lines.is_empty(), "helper-2's first refusal is not a session repeat: {first:?}");
+        assert_eq!(last_repeat(&dir), None, "helper-2's first try counts one: {first:?}");
+        // And its own repeats still count: second is two, third stops it under ITS name.
+        record(&dir, &chat, &settings, &cwd, "sess-1", Some("helper-seat-a-2"));
+        assert_eq!(last_repeat(&dir), Some(2), "helper-2's second try is ITS second, not the session's fifth");
+        let stop = record(&dir, &chat, &settings, &cwd, "sess-1", Some("helper-seat-a-2"));
+        assert_eq!(stop.lines.len(), 1, "{stop:?}");
+        assert!(stop.lines[0].contains("helper-seat-a-2") && stop.lines[0].contains("3 times"), "{}", stop.lines[0]);
+
+        // The session's own count (a caller carrying no agent id) shares none of the helpers' latches:
+        // its first try counts one, and its STOP line says the count includes the session's helpers.
+        let session_first = record(&dir, &chat, &settings, &cwd, "sess-1", None);
+        assert!(session_first.lines.is_empty(), "{session_first:?}");
+        assert_eq!(last_repeat(&dir), None);
+        record(&dir, &chat, &settings, &cwd, "sess-1", None);
+        let session_stop = record(&dir, &chat, &settings, &cwd, "sess-1", None);
+        assert_eq!(session_stop.lines.len(), 1, "{session_stop:?}");
+        assert!(
+            session_stop.lines[0].contains("this session, its helpers included"),
+            "a count with no agent id says it includes the session's helpers: {}",
+            session_stop.lines[0]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // danger: refusal: a count that cannot name its agents tells a helper's first try was a session repeat.
+    /// Where the hook carries no agent id the count stays the session's — and the line says so, naming
+    /// the helpers it includes rather than implying the session alone retried.
+    #[test]
+    fn a_session_count_with_no_agent_id_says_its_helpers_are_included() {
+        let dir = fresh_dir("session");
+        let chat = dir.join("chat");
+        let settings = BTreeMap::new();
+        let cwd = dir.to_string_lossy().into_owned();
+        for _ in 0..2 {
+            assert!(record(&dir, &chat, &settings, &cwd, "sess-2", None).lines.is_empty());
+        }
+        let stop = record(&dir, &chat, &settings, &cwd, "sess-2", None);
+        assert_eq!(stop.lines.len(), 1, "{stop:?}");
+        let line = &stop.lines[0];
+        assert!(line.contains("already fired 3 times this session, its helpers included"), "{line}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // danger: refusal: an agent mark that is no token must fall back to the session count, never print.
+    /// An agent mark that is no ledger token names no agent: the count stays the session's, helpers
+    /// included, and the line never prints the untrusted string.
+    #[test]
+    fn an_agent_mark_that_is_no_token_counts_as_the_session() {
+        let dir = fresh_dir("junkagent");
+        let chat = dir.join("chat");
+        let settings = BTreeMap::new();
+        let cwd = dir.to_string_lossy().into_owned();
+        for _ in 0..2 {
+            assert!(record(&dir, &chat, &settings, &cwd, "sess-3", Some("not a token!")).lines.is_empty());
+        }
+        let stop = record(&dir, &chat, &settings, &cwd, "sess-3", Some("not a token!"));
+        assert_eq!(stop.lines.len(), 1, "{stop:?}");
+        assert!(stop.lines[0].contains("this session, its helpers included"), "{}", stop.lines[0]);
+        assert!(!stop.lines[0].contains("not a token"), "the junk mark is never printed: {}", stop.lines[0]);
         let _ = fs::remove_dir_all(&dir);
     }
 }

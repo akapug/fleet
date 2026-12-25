@@ -5,10 +5,11 @@ use crate::wake::live_set::{HOLD_MARKER, LIVE_DIR, RECORD};
 use crate::SeatsDuty;
 use fleetd_bones::clock::{hold, Body, Ctx, Mount, Outcome};
 use fleetd_bones::Bones;
+use fleetd_infra::filecache::FileStamp;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, UNIX_EPOCH};
 
 pub const TICK: &str = "timer:kernel:tick:seat-wake";
@@ -318,12 +319,133 @@ pub fn write_live_set(global: &Path, boot: &str, btime: Option<f64>, live: &Live
     }
 }
 
-fn read_record(global: &Path) -> Result<Map<String, Value>, String> {
-    match crate::wake::read::read_regular(&state_dir(global).join(RECORD))? {
-        None => Ok(Map::new()),
+const WAKE_RECORD_CACHE_CAP: usize = 32;
+const WAKE_RECORD_CACHE_MAX_BYTES: usize = 2 << 20;
+
+fn json_value_heap_bytes(v: &Value) -> usize {
+    match v {
+        Value::Null | Value::Bool(_) | Value::Number(_) => 0,
+        Value::String(s) => s.capacity(),
+        Value::Array(items) => items
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Value>())
+            .saturating_add(items.iter().map(json_value_heap_bytes).fold(0usize, usize::saturating_add)),
+        Value::Object(map) => json_map_heap_bytes(map),
+    }
+}
+
+fn json_map_heap_bytes(map: &Map<String, Value>) -> usize {
+    map.iter().fold(0usize, |acc, (k, v)| {
+        acc.saturating_add(std::mem::size_of::<(String, Value)>() + 32)
+            .saturating_add(k.capacity())
+            .saturating_add(json_value_heap_bytes(v))
+    })
+}
+
+struct WakeRecordEntry {
+    path: PathBuf,
+    stamp: FileStamp,
+    doc: Arc<Map<String, Value>>,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct WakeRecordCache {
+    /// Most-recently-used at the back; bounded by `WAKE_RECORD_CACHE_CAP` and `WAKE_RECORD_CACHE_MAX_BYTES`.
+    entries: Vec<WakeRecordEntry>,
+    total_bytes: usize,
+}
+
+impl WakeRecordCache {
+    fn get(&mut self, path: &Path, stamp: FileStamp) -> Option<Arc<Map<String, Value>>> {
+        let pos = self.entries.iter().position(|e| e.path == path && e.stamp == stamp)?;
+        let doc = Arc::clone(&self.entries[pos].doc);
+        fleetd_infra::filecache::touch(&mut self.entries, pos);
+        Some(doc)
+    }
+
+    fn remove(&mut self, path: &Path) {
+        if let Some(pos) = self.entries.iter().position(|e| e.path == path) {
+            let old = self.entries.remove(pos);
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+        }
+    }
+
+    fn put(&mut self, path: PathBuf, stamp: FileStamp, doc: Arc<Map<String, Value>>) {
+        self.remove(&path);
+        let bytes = std::mem::size_of::<WakeRecordEntry>()
+            .saturating_add(path.as_os_str().len())
+            .saturating_add(std::mem::size_of::<Map<String, Value>>())
+            .saturating_add(json_map_heap_bytes(&doc));
+        if bytes > WAKE_RECORD_CACHE_MAX_BYTES {
+            return;
+        }
+        while self.entries.len() >= WAKE_RECORD_CACHE_CAP
+            || self.total_bytes.saturating_add(bytes) > WAKE_RECORD_CACHE_MAX_BYTES
+        {
+            let evicted = self.entries.remove(0);
+            self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.entries.push(WakeRecordEntry { path, stamp, doc, bytes });
+    }
+}
+
+fn wake_record_cache() -> &'static Arc<Mutex<WakeRecordCache>> {
+    static CACHE: OnceLock<Arc<Mutex<WakeRecordCache>>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let inner = Arc::new(Mutex::new(WakeRecordCache::default()));
+        let weak = Arc::downgrade(&inner);
+        fleetd_infra::heap::register(move || {
+            let cache = weak.upgrade()?;
+            Some(vec![fleetd_infra::heap::Reading::new(
+                "seats.waketick.record",
+                "waketick.rs:WAKE_RECORD_CACHE",
+                "settled FileStamp LRU cache for .state/seat-wake.json",
+            )
+            .bound(WAKE_RECORD_CACHE_CAP)
+            .bound_bytes(WAKE_RECORD_CACHE_MAX_BYTES as u64)
+            .read(&cache, |r, c| r.entries(c.entries.len()).bytes(c.total_bytes as u64))])
+        });
+        inner
+    })
+}
+
+fn invalidate_record_cache(global: &Path) {
+    let path = state_dir(global).join(RECORD);
+    wake_record_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(&path);
+}
+
+fn read_record(global: &Path) -> Result<Arc<Map<String, Value>>, String> {
+    let path = state_dir(global).join(RECORD);
+    let pre = FileStamp::of_file(&path);
+    if let Some(stamp) = pre.filter(FileStamp::settled) {
+        if let Some(doc) = wake_record_cache().lock().unwrap_or_else(|e| e.into_inner()).get(&path, stamp) {
+            return Ok(doc);
+        }
+    }
+    match crate::wake::read::read_regular(&path)? {
+        None => {
+            wake_record_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(&path);
+            Ok(Arc::new(Map::new()))
+        }
         Some(bytes) => match serde_json::from_slice::<Value>(&bytes) {
-            Ok(Value::Object(m)) => Ok(m),
-            _ => Err(format!("the seat-wake record .state/{RECORD} does not read as an object")),
+            Ok(Value::Object(m)) => {
+                let doc = Arc::new(m);
+                if let (Some(pre_stamp), Some(post_stamp)) = (pre, FileStamp::of_file(&path)) {
+                    if pre_stamp == post_stamp && post_stamp.settled() {
+                        wake_record_cache()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .put(path, post_stamp, Arc::clone(&doc));
+                    }
+                }
+                Ok(doc)
+            }
+            _ => {
+                wake_record_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(&path);
+                Err(format!("the seat-wake record .state/{RECORD} does not read as an object"))
+            }
         },
     }
 }
@@ -403,7 +525,7 @@ impl BootProgress {
         }
         // reserve_try writes under this same record lock. The outer boot-pass lock protects the wave, not `tries`.
         let _record = crate::wake::lock_file(&state_dir(global).join(format!("{RECORD}.lock")))?;
-        let mut record = read_record(global)?;
+        let mut record = (*read_record(global)?).clone();
         record.insert("v".into(), json!(1));
         if let Some(at) = done {
             record.remove(BOOT_PROGRESS);
@@ -415,7 +537,9 @@ impl BootProgress {
         } else {
             record.insert(BOOT_PROGRESS.into(), json!(self));
         }
-        crate::wake::write_atomic_json(&state_dir(global).join(RECORD), &Value::Object(record))
+        let res = crate::wake::write_atomic_json(&state_dir(global).join(RECORD), &Value::Object(record));
+        invalidate_record_cache(global);
+        res
     }
 }
 
@@ -429,7 +553,7 @@ fn mark_boot(global: &Path, boot: &str) -> Result<(), String> {
     let marked = |record: &Map<String, Value>| {
         done_this_boot(record, boot).is_some() || record.get(BOOT_PROGRESS).and_then(|p| p.get("boot")).and_then(Value::as_str) == Some(boot)
     };
-    if marked(&read_record(global)?) {
+    if marked(read_record(global)?.as_ref()) {
         return Ok(());
     }
     let Some(_wave) = boot_lock(global)? else { return Ok(()) };
@@ -809,10 +933,12 @@ impl Tick {
         let said = (|| -> Result<(), String> {
             crate::home::create_private_dir(&state_dir(global)).map_err(|e| e.to_string())?;
             let _fence = crate::wake::lock_file(&state_dir(global).join(format!("{RECORD}.lock")))?;
-            let mut fresh = read_record(global)?;
+            let mut fresh = (*read_record(global)?).clone();
             fresh.insert("width_boot".into(), json!(boot));
             fresh.insert("width_at".into(), json!(stamp(now)));
-            crate::wake::write_atomic_json(&state_dir(global).join(RECORD), &Value::Object(fresh))
+            let res = crate::wake::write_atomic_json(&state_dir(global).join(RECORD), &Value::Object(fresh));
+            invalidate_record_cache(global);
+            res
         })();
         match said {
             Ok(()) => format!("{resumed} resumed seat(s) reported, 0 with idle resources and ready work, {resumed} unmeasured"),
@@ -848,6 +974,13 @@ impl Tick {
             return Outcome::Unchanged;
         }
         let now = ctx.now.duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+        if crate::fleet::soft_drain_due(&self.duty).is_some() {
+            let (duty, state) = (Arc::clone(&self.duty), Arc::clone(&self.state));
+            let spawned = std::thread::Builder::new().name("fleet-soft-drain".into()).spawn(move || {
+                if let Some(line) = crate::fleet::soft_drain_look(&duty) { hold(&state).relaunch = Some(line.chars().take(400).collect()); }
+            });
+            if let Err(why) = spawned { hold(&self.state).relaunch = Some(format!("the soft drain did not start: {why}")); }
+        }
         let mut lost = self.duty.lost_relaunches_as_kernel();
         lost.extend(self.duty.queued_relaunches_as_kernel());
         // A NODE UNDER MAINTENANCE (crate::nodedrain): a node whose hold marker names a drain gen drained, and one whose
@@ -1215,7 +1348,7 @@ mod carry_bound_tests {
             rows: [slot("lost", RESERVED), slot("made", "start accepted; process not present yet"), slot("ambiguous", RESERVED)].into(),
             booted: None,
         }.save(&root, None).unwrap();
-        let mut record = read_record(&root).unwrap();
+        let mut record = (*read_record(&root).unwrap()).clone();
         record.insert("tries".into(), json!({"boot": boot, "seats": {
             "lost": [{"at": stamp(80.0), "by": BOOT_BY}],
             "made": [{"at": stamp(100.0), "by": BOOT_BY}],
@@ -1993,5 +2126,65 @@ mod start_reads_no_live_set_tests {
         assert!(said.contains("relaunched now"), "the seat is gone, so the look starts it once: the seat's log said {said:?}");
         assert_eq!(estate.pending_names().len(), 0, "the intent is finished, so it is removed: {}", estate.pending_names().join("; "));
         assert!(estate.bones.job(TICK).map_or(0, |j| j.runs) > runs, "the look that found it ran: runs {} against {runs}", estate.bones.job(TICK).map_or(0, |j| j.runs));
+    }
+
+    // danger: stuck: seat-wake calls read_record three times every 30 s; uncached reads of a 40 KiB seat-wake.json inflate steady-state front read rates.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn seat_wake_record_reads_zero_warm_bytes_and_invalidates_on_save() {
+        let root = std::env::temp_dir().join(format!(
+            "g5-seat-wake-rec-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(state_dir(&root)).unwrap();
+        let boot = "boot-steady-72";
+        let pad_rows: Vec<Value> = (0..180)
+            .map(|i| json!({"seat": format!("seat-{i:03}"), "action": "skip", "why": "x".repeat(160)}))
+            .collect();
+        let rec_path = state_dir(&root).join(RECORD);
+        std::fs::write(
+            &rec_path,
+            json!({
+                "v": 1,
+                "boot_id": boot,
+                "done_at": "2026-12-16T00:43:56Z",
+                "width_boot": boot,
+                "width_at": "2026-12-16T00:54:02Z",
+                "boot": pad_rows,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let rec_len = std::fs::metadata(&rec_path).unwrap().len();
+        assert!(rec_len > 35_000, "fixture too small: {rec_len}");
+
+        let _clk = fleetd_infra::time::advance_test_clock(Duration::from_secs(3));
+        let mut ready = None;
+        mark_boot(&root, boot).unwrap();
+        assert!(boot_due(&root, boot, 1_000.0, || Ok(()), &mut ready, 90.0).is_err());
+
+        let mark = fleetd_infra::proc::thread_read_mark();
+        for _ in 0..10 {
+            mark_boot(&root, boot).unwrap();
+            let err = boot_due(&root, boot, 1_000.0, || Ok(()), &mut ready, 90.0).unwrap_err();
+            assert!(err.contains("ran this boot"), "{err}");
+            let r = read_record(&root).unwrap();
+            assert_eq!(r.get("width_boot").and_then(Value::as_str), Some(boot));
+        }
+        let warm_rchar = fleetd_infra::proc::thread_read_delta(mark).unwrap_or(0);
+        assert!(
+            warm_rchar < 4 * 1024,
+            "10 steady-state ticks (30 read_record calls) over {rec_len}-byte seat-wake.json read {warm_rchar} B (must be < 4 KiB)"
+        );
+
+        // Saving new boot progress invalidates the cache immediately.
+        let mut prog = BootProgress { boot: "boot-next-72".into(), ..BootProgress::default() };
+        prog.save(&root, Some(2_000.0)).unwrap();
+        let after = read_record(&root).unwrap();
+        assert_eq!(after.get("boot_id").and_then(Value::as_str), Some("boot-next-72"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

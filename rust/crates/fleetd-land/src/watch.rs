@@ -4,7 +4,7 @@
 //! A part is judged by the work it shows, never by a round that ended: one listing and one round can last longer than any
 //! limit that is of use here, so whoever is at a long step says so meanwhile ([Busy]).
 
-use crate::behind::{NO_ROUND, OWN, PART, SILENT};
+use crate::behind::{NO_ANSWER_FROM, NO_ROUND, OWN, PART, SILENT};
 use crate::clocks::Clocks;
 use crate::desk::branch_of;
 use crate::kinds::{Answer, Change, ChangeId, Check, Oid, Refusal, TestId};
@@ -146,7 +146,8 @@ impl UnansweredState {
             let since_ms = self.zero_since_ms.unwrap_or(*at_ms);
             return Some(format!("RED: asked {asked}, answered 0 by the round that ended {} min ago, and so since {} min: nothing is proven by it: {did}", ago(*at_ms), ago(since_ms)));
         }
-        (*answered < *asked).then(|| format!("asked {asked}, answered {answered} by the round that ended {} min ago: the others prove nothing and are asked again", ago(*at_ms)))
+        let named = did.split_once(NO_ANSWER_FROM).map(|(_, first)| format!(": no answer from {first}")).unwrap_or_default();
+        (*answered < *asked).then(|| format!("asked {asked}, answered {answered} by the round that ended {} min ago: the others prove nothing and are asked again{named}", ago(*at_ms)))
     }
 }
 

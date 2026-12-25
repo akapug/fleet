@@ -21,6 +21,13 @@ use std::sync::Mutex;
 pub const DIR: &str = "fleet_drain";
 pub const MANIFEST_V: i64 = 1;
 pub const STAYS_DOWN: &str = "stays-down";
+/// The phase before a drain (`drain --soft-until`): no new helper starts, nothing else is touched.
+pub const SOFT: &str = "soft";
+/// A soft phase `fleet fleet wake` ended: nobody was rested or stopped.
+pub const CALLED_OFF: &str = "called-off";
+/// Past its time by this much, a soft phase refuses nobody and drains nobody: a seat waker that was away that long
+/// does not stop the fleet by surprise, and no record can hold every helper start for ever.
+pub const SOFT_LAPSE_S: f64 = 3600.0;
 
 const RESOLVED_WAKES: [&str; 3] = ["woken", "kept-resting", "dormant"];
 const TRANSITION_LOCK: &str = ".transition.lock";
@@ -199,6 +206,12 @@ pub struct Member {
     pub idle: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stay_down_rest: Option<String>,
+    /// How many helpers the seat runs, or "unknown": read for one `--dry-run` or `--status` answer, never kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub helpers: Option<Value>,
+    /// The helpers this drain's exit cut, by name and id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cut: Vec<String>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -237,6 +250,9 @@ pub struct Manifest {
     pub wake_held: Vec<HeldEntry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recalls: Vec<Value>,
+    /// When a soft phase becomes the drain at the latest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soft_until: Option<f64>,
 }
 
 impl Manifest {
@@ -244,6 +260,43 @@ impl Manifest {
         self.woken_at.is_none()
             || !self.wake_held.is_empty()
             || self.members.iter().any(|m| m.wake.as_deref() == Some("admitting"))
+    }
+
+    /// A soft phase that still stands at `now`.
+    pub fn soft_stands(&self, now: f64) -> bool {
+        self.phase == SOFT && self.woken_at.is_none() && self.soft_until.is_some_and(|until| now <= until + SOFT_LAPSE_S)
+    }
+
+    /// Whether its drain runs at `now`. One that died on the way is over after [`SOFT_LAPSE_S`], as a soft phase is.
+    fn runs(&self, now: f64) -> bool {
+        matches!(self.phase.as_str(), "admitted" | "rests" | "exits") && self.woken_at.is_none() && now <= self.at + SOFT_LAPSE_S
+    }
+
+    /// Per seat how many helpers run, for the members a count was read for.
+    pub fn helper_lines(&self) -> Vec<String> {
+        let mut none = Vec::new();
+        let mut lines = self.cut_lines();
+        for m in self.members.iter().filter(|m| m.cut.is_empty()) {
+            match m.helpers.as_ref().map(|h| h.as_u64()) {
+                Some(Some(0)) => none.push(m.seat.as_str()),
+                Some(Some(n)) => lines.push(format!("  {}: {n} helper(s) run", m.seat)),
+                Some(None) => lines.push(format!("  {}: its helpers cannot be counted", m.seat)),
+                None => {}
+            }
+        }
+        if !none.is_empty() {
+            lines.push(format!("  no helper runs: {}", none.join(", ")));
+        }
+        lines
+    }
+
+    /// Per seat the helpers the drain cut, and how the seat hears of them.
+    pub fn cut_lines(&self) -> Vec<String> {
+        self.members
+            .iter()
+            .filter(|m| !m.cut.is_empty())
+            .map(|m| format!("  {}: the drain cut {} helper(s): {}; its first turn back names the call that continues each", m.seat, m.cut.len(), m.cut.join(", ")))
+            .collect()
     }
 
     /// One-line human summary for `fleet fleet drain` (`fleetdrain.py:_summary`).
@@ -303,6 +356,7 @@ impl Manifest {
                 m.wake_why.as_deref().map(|w| format!(" ({w})")).unwrap_or_default(),
             ));
         }
+        lines.extend(self.helper_lines());
         lines
     }
 }
@@ -611,6 +665,10 @@ pub trait DrainPorts {
     fn confirm_exit_dialog(&self, _seat: &str, _record: &Map<String, Value>, _step_s: f64) -> bool {
         false
     }
+    /// The helpers the exit of `seat` cut, as its list names them.
+    fn cut_helpers(&self, _seat: &str) -> Vec<String> {
+        Vec::new()
+    }
     fn boot_id(&self) -> Option<String>;
     fn now(&self) -> f64;
     fn sleep(&self, seconds: f64);
@@ -653,10 +711,98 @@ pub struct WakeRequest {
 
 /// Execute whole-fleet drain (`fleet fleet drain`).
 pub fn drain(ports: &dyn DrainPorts, global: &Path, req: &DrainRequest, cfg: &DrainConfig) -> Result<Manifest, String> {
+    drain_step(ports, global, req, cfg, Step::Now)
+}
+
+/// The soft phase (`drain --soft-until T`): the one drain manifest, written and nothing more. [`refusal`] holds new
+/// helpers from it to the end of the drain, and the seat waker goes on with it ([`go_on`]).
+pub fn soft(ports: &dyn DrainPorts, global: &Path, req: &DrainRequest, cfg: &DrainConfig, until: f64) -> Result<Manifest, String> {
+    drain_step(ports, global, req, cfg, Step::Soft(until))
+}
+
+/// The drain the soft phase `epoch` was asked for, under its epoch and in its asker's words. The asker's own seat is
+/// exited like any other: it is not in the middle of this call.
+pub fn go_on(ports: &dyn DrainPorts, global: &Path, epoch: &str, cfg: &DrainConfig) -> Result<Manifest, String> {
+    let Reader::Read(asked) = read_latest(global) else { return Err("the soft phase does not read".to_owned()) };
+    let scope = asked.scope.clone().map(serde_json::from_value::<Scope>).transpose().map_err(|e| format!("the soft phase's scope does not read ({e})"))?;
+    let req = DrainRequest { by: asked.by, because: asked.because, until: asked.until, scope, dry: false };
+    drain_step(ports, global, &req, cfg, Step::GoOn(epoch))
+}
+
+/// The epoch of a soft phase whose drain is due at `now`: its time has come, or `none_runs` of its members.
+pub fn soft_due(global: &Path, now: f64, none_runs: impl FnOnce(&[Member]) -> bool) -> Option<String> {
+    let Reader::Read(m) = read_latest(global) else { return None };
+    (m.soft_stands(now) && (m.soft_until.is_some_and(|until| now >= until) || none_runs(&m.members))).then_some(m.epoch)
+}
+
+/// Why a helper start of `seat` is refused, or None: from the soft phase until the drain is done, as a seat still in its
+/// turn when the drain comes would start one that no rest holds. A wake ends it, and so does the lapse. A manifest that
+/// does not read refuses nobody: it names no asker and no end, and would hold every seat's helpers until somebody mended a file.
+pub fn refusal(global: &Path, seat: &str, tool: &str, now: f64) -> Option<String> {
+    if !crate::helperdoor::SPAWNS.contains(&tool) {
+        return None;
+    }
+    let Reader::Read(m) = read_latest(global) else { return None };
+    let runs = m.runs(now);
+    if !(runs || m.soft_stands(now)) || (m.scope.is_some() && !m.members.iter().any(|x| x.seat.eq_ignore_ascii_case(seat))) {
+        return None;
+    }
+    if runs {
+        return Some(format!("{}'s fleet drain ({}) is running, so no new helper of {seat} starts now: the drain would cut it. Commit what you have and end your turn; do not call the drain off.", m.by, m.because));
+    }
+    let at = crate::helperdoor::clock(m.soft_until?);
+    Some(format!("{} asked for a fleet drain ({}), so no new helper of {seat} starts now. Helpers that already run go on, and nothing of yours is stopped before the drain, which comes as soon as none runs in the seats it drains, and by {at} at the latest. Do this work yourself and commit it before then; do not call the drain off.", m.by, m.because))
+}
+
+/// `fleet fleet wake` over a soft phase: it is called off, under the transition lock. None when the manifest is none, so
+/// that the wake of a drain goes on.
+pub fn call_off(global: &Path, epoch: Option<&str>, scoped: bool, by: &str, now: f64, dry: bool) -> Result<Option<String>, String> {
+    let soft = || match read_latest(global) {
+        Reader::Read(m) if matches!(m.phase.as_str(), SOFT | CALLED_OFF) && epoch.is_none_or(|e| e == m.epoch) => Some(m),
+        _ => None,
+    };
+    if soft().is_none() {
+        return Ok(None);
+    }
+    if scoped {
+        return Err("a soft phase ends whole: run it without --seat, --family, --idle or --others-stay-down".to_owned());
+    }
+    let _guard = if dry { None } else { Some(acquire_transition(global, "wake")?) };
+    let Some(mut m) = soft() else { return Err("the soft phase became a drain meanwhile: ask the wake again".to_owned()) };
+    let said = |how: &str| Ok(Some(format!("epoch {} - soft phase {how}; nobody was rested or stopped", m.epoch)));
+    if m.phase == CALLED_OFF {
+        return said("was called off before");
+    }
+    if dry {
+        return said("would be called off");
+    }
+    let out = said("called off, new helpers start again");
+    m.phase = CALLED_OFF.to_owned();
+    m.woken_at = Some(now);
+    m.recalls.push(json!({"by": by, "at": now}));
+    write_manifest(global, &m, true)?;
+    out
+}
+
+/// What [`drain_step`] does: the drain, the soft phase before it, or the drain a soft phase was asked for.
+#[derive(Clone, Copy)]
+enum Step<'a> {
+    Now,
+    Soft(f64),
+    GoOn(&'a str),
+}
+
+fn drain_step(ports: &dyn DrainPorts, global: &Path, req: &DrainRequest, cfg: &DrainConfig, step: Step<'_>) -> Result<Manifest, String> {
     let _guard = if req.dry { None } else { Some(acquire_transition(global, "drain")?) };
     match read_latest(global) {
         Reader::Unknown(why) => return Err(format!("previous drain custody is UNKNOWN ({why}); nothing changed")),
-        Reader::Read(prev) if prev.is_unresolved() => {
+        Reader::Read(prev) if matches!(step, Step::GoOn(epoch) if prev.epoch == epoch && prev.soft_stands(ports.now())) => {}
+        _ if matches!(step, Step::GoOn(_)) => return Err("that soft phase no longer stands".to_owned()),
+        Reader::Read(prev) if prev.soft_stands(ports.now()) => {
+            return Err(format!("a soft phase stands (epoch {}, by {}); `fleet fleet wake` calls it off", prev.epoch, prev.by));
+        }
+        // A lapsed soft phase holds nothing.
+        Reader::Read(prev) if prev.is_unresolved() && prev.phase != SOFT => {
             return Err("an unresolved drain already owns these seats; duplicate park refused".to_owned());
         }
         Reader::Read(_) | Reader::Absent => {}
@@ -682,11 +828,11 @@ pub fn drain(ports: &dyn DrainPorts, global: &Path, req: &DrainRequest, cfg: &Dr
         }
     }
     let started_at = ports.now();
-    let epoch = slug_epoch(&req.by, started_at);
+    let epoch = match step { Step::GoOn(epoch) => epoch.to_owned(), _ => slug_epoch(&req.by, started_at) };
     let Some(ep_path) = epoch_path(global, &epoch) else {
         return Err("drain epoch is UNKNOWN".to_owned());
     };
-    if !req.dry && std::fs::symlink_metadata(&ep_path).is_ok() {
+    if !req.dry && !matches!(step, Step::GoOn(_)) && std::fs::symlink_metadata(&ep_path).is_ok() {
         return Err("this drain epoch already exists; duplicate park refused".to_owned());
     }
     let mut members: Vec<Member> = selected
@@ -722,9 +868,17 @@ pub fn drain(ports: &dyn DrainPorts, global: &Path, req: &DrainRequest, cfg: &Dr
         woken_at: None,
         wake_held: Vec::new(),
         recalls: Vec::new(),
+        soft_until: None,
     };
+    if let Step::Soft(until) = step {
+        manifest.phase = SOFT.to_owned();
+        manifest.soft_until = Some(until);
+    }
     if !req.dry {
         write_manifest(global, &manifest, true)?;
+    }
+    if matches!(step, Step::Soft(_)) {
+        return Ok(manifest);
     }
 
     // Phase RESTS: mark every member before stopping any seat, persisting after each rest
@@ -846,7 +1000,7 @@ pub fn drain(ports: &dyn DrainPorts, global: &Path, req: &DrainRequest, cfg: &Dr
             members[idx].exit = Some("held-busy".to_owned());
             continue;
         }
-        if seat.eq_ignore_ascii_case(&req.by) {
+        if !matches!(step, Step::GoOn(_)) && seat.eq_ignore_ascii_case(&req.by) {
             members[idx].exit = Some(if req.dry { "would-self" } else { "self" }.to_owned());
             continue;
         }
@@ -937,6 +1091,7 @@ pub fn drain(ports: &dyn DrainPorts, global: &Path, req: &DrainRequest, cfg: &Dr
         }
         if gone {
             members[idx].exit = Some("exited".to_owned());
+            members[idx].cut = ports.cut_helpers(&seat);
         } else {
             members[idx].exit = Some("unverified".to_owned());
             held.push(HeldEntry {

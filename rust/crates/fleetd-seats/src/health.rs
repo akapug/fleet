@@ -53,6 +53,11 @@ impl Reading {
 /// The seat passes' clocks, sign words and sign readers: one home in duty 5, which the Tick, the page and the fold share.
 pub use fleetd_bones::seat_passes::{clock_day_hm, clock_hm};
 pub use fleetd_bones::seat_passes::health::{is_upstream_overload, oversize_of, refusal_of, HOLD_CLASS, OVERSIZE_CLASS, SPINNER_SAYS};
+pub use crate::agy_signin::{
+    active_agy_signin_refusal, agy_login_refusal_text, agy_pane_login_refusal, agy_seat_home,
+    agy_signin_path, clear_agy_signin_refusal, is_agy_record, record_agy_signin_refusal,
+    AgySignInRefusal, AGY_SIGNIN_RECORD, NEEDS_SIGNIN,
+};
 
 pub const GATE_HEADER: &str = "X-Fleet-Keygate";
 
@@ -313,11 +318,27 @@ fn reset_clock(wall: &str, dated_rx: &fleetd_infra::regex::Regex, clock_rx: &fle
 
 /// How far behind the ending a printed reset clock may be and still be the one that just passed.
 const JUST_PASSED_S: f64 = 3600.0;
+const HALF_DAY_S: f64 = 43_200.0;
+
+/// The instant a clock with no date names at `now`, the one dating every reader of one shares ([`next_reset_clock`],
+/// both clock forms of [`pane_reset`]). Yesterday's when it passed within [`JUST_PASSED_S`] (read across midnight);
+/// else today's, unless that passed `stays_passed_s` or more ago, which makes it tomorrow's.
+fn bare_clock(tz: &fleetd_infra::time::Zone, hour: i64, minute: i64, now: f64, stays_passed_s: f64) -> Option<f64> {
+    use fleetd_infra::time::{civil_from_days, days_from_civil};
+    let (year, month, day) = tz.date_at(now.floor() as i64);
+    if !(1..=9999).contains(&year) { return None; }
+    let on = |add: i64| {
+        let (y, m, d) = civil_from_days(days_from_civil(year, month, day) + add);
+        local_to_utc(tz, y, m, d, hour, minute)
+    };
+    if let Some(at) = on(-1).filter(|at| now - at < JUST_PASSED_S) { return Some(at); }
+    on(0).filter(|at| now - at < stays_passed_s).or_else(|| on(1))
+}
 
 /// A short clock in an error is relative to the observation, unlike a pane that can stay up past its reset.
 /// Share the pane grammars, but choose the next local day/year before converting (tomorrow's offset can differ).
 fn next_reset_clock(clause: &str, now: f64, fallback: Option<&str>) -> Option<f64> {
-    use fleetd_infra::time::{Zone, civil_from_days, days_from_civil};
+    use fleetd_infra::time::Zone;
     let dated = fleetd_infra::regex::python(DATED_RESET_RE).ok()?;
     let clock = fleetd_infra::regex::python(RESET_CLOCK_RE).ok()?;
     let ResetClock { hour, minute, zone: printed, end, raw, is_dated, date_ymd, .. } = reset_clock(clause, &dated, &clock).ok()??;
@@ -333,28 +354,22 @@ fn next_reset_clock(clause: &str, now: f64, fallback: Option<&str>) -> Option<f6
         fallback?
     };
     let tz = Zone::load(std::path::Path::new(ZONEINFO_DIR), name).ok()?;
-    let t = now.floor() as i64;
-    let (year, month, day) = tz.date_at(t);
+    let (year, _, _) = tz.date_at(now.floor() as i64);
     if !(1..=9999).contains(&year) { return None; }
-    let passed = hour * 3600 + minute * 60 <= (t + tz.offset_at(t)).rem_euclid(86_400);
     // The ending is stamped after the provider answered: a clock just behind it is the reset that just passed (the
     // caller reads it as passed), never the same clock tomorrow; a page's month and day name the nearest such date,
     // so "Jan 2" read on Dec 31 is next year's and a date just behind is not a year's rest.
-    let (y, mo, d) = match date_ymd {
+    let at = match date_ymd {
         Some((_, m, d)) if is_dated => {
             let gap = |y: i64| local_to_utc(&tz, y, m, d, hour, minute).map_or(f64::INFINITY, |at| (at - now).abs());
-            ((year - 1)..=(year + 1)).min_by(|a, b| gap(*a).total_cmp(&gap(*b))).map(|y| (y, m, d))?
+            let y = ((year - 1)..=(year + 1)).min_by(|a, b| gap(*a).total_cmp(&gap(*b)))?;
+            local_to_utc(&tz, y, m, d, hour, minute)?
         }
-        Some(date) => date,
-        None => {
-            let today = local_to_utc(&tz, year, month, day, hour, minute).filter(|at| now - at < JUST_PASSED_S);
-            civil_from_days(days_from_civil(year, month, day) + i64::from(passed && today.is_none()))
-        }
+        Some((y, m, d)) => local_to_utc(&tz, y, m, d, hour, minute)?,
+        None => bare_clock(&tz, hour, minute, now, JUST_PASSED_S)?,
     };
-    let at = local_to_utc(&tz, y, mo, d, hour, minute)?;
     // Zone::wall_to_utc resolves spring gaps with the old offset. A skipped clock is not an instant.
-    let wall = days_from_civil(y, mo, d) * 86_400 + hour * 3600 + minute * 60;
-    (at as i64 + tz.offset_at(at as i64) == wall).then_some(at)
+    ((at as i64 + tz.offset_at(at as i64)).rem_euclid(86_400) == hour * 3600 + minute * 60).then_some(at)
 }
 
 /// THE ONE RESET READING (wall refactor step 2a, docs-scratch/wall-model-1221.md): what a wall's own words say of its end.
@@ -484,10 +499,14 @@ fn is_api_error(line: &str) -> bool {
     false
 }
 
-/// Match the login-prompt screen (`Please run /login|Invalid API key|Select login method`).
+/// Match the login-prompt screen (`Please run /login|Invalid API key|Select login method`, plus `agy` sign-in refusals
+/// starting the line after `trim_warning_prefix`).
 fn is_login(line: &str) -> bool {
     let l = line.to_lowercase();
-    l.contains("please run /login") || l.contains("invalid api key") || l.contains("select login method")
+    l.contains("please run /login")
+        || l.contains("invalid api key")
+        || l.contains("select login method")
+        || crate::agy_signin::agy_signin_line_refusal(line).is_some()
 }
 
 /// Match the connection-error screen (`Connection error|ECONNREFUSED|ENOTFOUND|socket hang up`).
@@ -790,6 +809,11 @@ pub fn pane_mark(tail: &str, settings: &PaneSettings) -> Option<(String, String)
     // A HELPER'S PAGE FIRST: its exact last line says what the pane is, whatever the chat it covers still shows above.
     if let Some(page) = crate::cliprompt::asking(tail, prompts).filter(|p| p.helper_page()) {
         return Some(("prompt".to_owned(), crate::cliprompt::blocked(page)));
+    }
+    if settings.agy_signin {
+        if let Some(why) = agy_pane_login_refusal(tail) {
+            return Some(("error".to_owned(), format!("{NEEDS_SIGNIN}: {why}")));
+        }
     }
     let lines: Vec<&str> = tail.lines().filter(|l| !l.trim().is_empty()).collect();
     // AT ITS EMPTY PROMPT: the turn reader's own reader decides first, so no bar under the box is ever the row found.
@@ -1263,6 +1287,7 @@ const NO_RETRY: &[&str] = &[
     "authentication_failed",
     "authentication_error",
     "unauthenticated",
+    "vendor_unauthenticated",
     "permission_error",
     "permission_denied",
     "login_required",
@@ -1999,6 +2024,7 @@ pub struct PaneSettings {
     /// Claude Code's account question, as (the rows a page may end above, its pages), for a seat that can stand at it: its pane is
     /// read though no row is owed to it. None: another CLI's seat, read only with rows owed.
     pub account: Option<(usize, crate::accountpage::Pages)>,
+    pub agy_signin: bool,
 }
 
 /// The one width under which a pane is too narrow to read: the pane host fits a narrower one (host/orca/fit.rs), and a
@@ -2011,7 +2037,7 @@ pub const MIN_COLS_DEFAULT: usize = 40;
 
 impl Default for PaneSettings {
     fn default() -> Self {
-        PaneSettings { pane_every_s: 60.0, pane_min_s: 600.0, prompts: Vec::new(), prompt_stall_s: 60.0, prompt_repeat_s: 900.0, page_still_s: 600.0, chrome: PaneChrome::default(), idle: Vec::new(), min_cols: MIN_COLS_DEFAULT, account: None }
+        PaneSettings { pane_every_s: 60.0, pane_min_s: 600.0, prompts: Vec::new(), prompt_stall_s: 60.0, prompt_repeat_s: 900.0, page_still_s: 600.0, chrome: PaneChrome::default(), idle: Vec::new(), min_cols: MIN_COLS_DEFAULT, account: None, agy_signin: false }
     }
 }
 
@@ -2061,13 +2087,21 @@ where
         note_asked(watch, seat, now, settings, Err(owed_why.clone().unwrap_or_else(|| "the tasks did not read".to_owned())));
         return PaneRecord { firing: None, why: owed_why, ..Default::default() };
     };
-    let at_account = |tail: &str| settings.account.as_ref().map(|(rows, pages)| crate::accountpage::read(tail, *rows, pages).is_some());
+    let at_account = |tail: &str| settings.account.as_ref().map(|(rows, pages)| {
+        crate::accountpage::read(tail, *rows, pages).is_some()
+            || crate::accountpage::unknown(tail, 1, pages, &settings.prompts).is_some()
+    });
+    let at_agy_signin = |tail: &str| settings.agy_signin && agy_pane_login_refusal(tail).is_some();
     watch.account.remove(seat);
-    let first = (!held && (settings.account.is_some() || !settings.prompts.is_empty())).then(&mut *look);
+    let first = (!held && (settings.account.is_some() || settings.agy_signin || !settings.prompts.is_empty())).then(&mut *look);
     if let Some((tail, why)) = &first {
         note_asked(watch, seat, now, settings, tail.as_deref().ok_or_else(|| why.clone().unwrap_or_else(|| "the pane did not read".to_owned())));
     }
-    if !held && !first.as_ref().and_then(|(tail, _)| at_account(tail.as_deref()?)).unwrap_or(false) {
+    let urgent_unowed = first.as_ref().and_then(|(tail, _)| {
+        let t = tail.as_deref()?;
+        Some(at_account(t).unwrap_or(false) || at_agy_signin(t))
+    }).unwrap_or(false);
+    if !held && !urgent_unowed {
         if settings.account.is_some() && first.is_some_and(|(tail, _)| tail.is_some_and(|t| !t.trim().is_empty())) { watch.account.insert(seat.to_owned(), false); }
         watch.stuck.remove(seat);
         return benign("no rows are owed to it");
@@ -2803,8 +2837,8 @@ pub fn pane_reset(tail: &str, now: f64, pattern: Option<&str>, fallback_zone: Op
     let Ok(tz) = fleetd_infra::time::Zone::load(std::path::Path::new(ZONEINFO_DIR), &zname) else {
         return none(format!("the reset clause names a zone zoneinfo cannot load ({zname})"), Some(wall));
     };
-    let (now_y, now_mo, now_d) = tz.date_at(now.floor() as i64);
     if is_dated {
+        let (now_y, _, _) = tz.date_at(now.floor() as i64);
         let Some((_, mo, d)) = date_ymd else { return none(format!("the reset clause names a day this reader cannot date ({m_raw})"), Some(wall)); };
         let best = [now_y - 1, now_y, now_y + 1].into_iter()
             .filter_map(|y| local_to_utc(&tz, y, mo, d, hour, minute))
@@ -2815,23 +2849,20 @@ pub fn pane_reset(tail: &str, now: f64, pattern: Option<&str>, fallback_zone: Op
             None => none(format!("the reset clause names a day this reader cannot date ({m_raw})"), Some(wall)),
         };
     }
-    if is_at {
-        let (y, mo, d) = date_ymd.unwrap_or((now_y, now_mo, now_d));
-        let Some(at) = local_to_utc(&tz, y, mo, d, hour, minute) else {
-            return none(format!("the reset clause names a day that is no date ({m_raw})"), Some(wall));
-        };
-        return if at <= now {
-            WallReset { at: None, zone: Some(zname.clone()), why: format!("its reset {} ({zname}) has passed", crate::pytext::epoch_ts(at)), banner: Some(wall), passed: true, stated: Some(at) }
-        } else {
-            ok(at, &zname, wall)
-        };
-    }
-    let today = local_to_utc(&tz, now_y, now_mo, now_d, hour, minute).unwrap_or(now);
-    let at = if today > now { today } else {
-        let (ny, nmo, nd) = fleetd_infra::time::civil_from_days(fleetd_infra::time::days_from_civil(now_y, now_mo, now_d) + 1);
-        local_to_utc(&tz, ny, nmo, nd, hour, minute).unwrap_or(today + 86_400.0)
+    // "resets at 4pm" stays up past its end, so it reads passed until tomorrow's is the nearer instant; "resets 4pm"
+    // names the next one.
+    let at = match date_ymd {
+        Some((y, mo, d)) => local_to_utc(&tz, y, mo, d, hour, minute),
+        None => bare_clock(&tz, hour, minute, now, if is_at { HALF_DAY_S } else { JUST_PASSED_S }),
     };
-    ok(at, &zname, wall)
+    let Some(at) = at else {
+        return none(format!("the reset clause names a day that is no date ({m_raw})"), Some(wall));
+    };
+    if at <= now {
+        WallReset { at: None, zone: Some(zname.clone()), why: format!("its reset {} ({zname}) has passed", crate::pytext::epoch_ts(at)), banner: Some(wall), passed: true, stated: Some(at) }
+    } else {
+        ok(at, &zname, wall)
+    }
 }
 
 /// How many trailing pane lines can hold the CURRENT wall of a CLI that prints no turn-end line (agy, grok, cursor).
@@ -3114,7 +3145,7 @@ mod prompt_block_tests {
     fn pane_settings() -> PaneSettings {
         PaneSettings {
             pane_every_s: 0.0, pane_min_s: 600.0, prompts: rows(), prompt_stall_s: 300.0, prompt_repeat_s: 900.0, page_still_s: 600.0, chrome: PaneChrome::default(),
-            idle: crate::cliprompt::markers_for(&idle_words(), Some("devin")), min_cols: MIN_COLS_DEFAULT, account: None,
+            idle: crate::cliprompt::markers_for(&idle_words(), Some("devin")), min_cols: MIN_COLS_DEFAULT, account: None, agy_signin: false,
         }
     }
 
@@ -3397,7 +3428,7 @@ mod prompt_block_tests {
         assert!(answered.answer.is_some() && named.answer.is_none(), "the fixture rows: {answered:?} {named:?}");
         let settings = PaneSettings {
             pane_every_s: 0.0, pane_min_s: 600.0,
-            prompts: vec![answered, named.clone()], prompt_stall_s: 300.0, prompt_repeat_s: 900.0, page_still_s: 600.0, chrome: PaneChrome::default(), idle: Vec::new(), min_cols: MIN_COLS_DEFAULT, account: None,
+            prompts: vec![answered, named.clone()], prompt_stall_s: 300.0, prompt_repeat_s: 900.0, page_still_s: 600.0, chrome: PaneChrome::default(), idle: Vec::new(), min_cols: MIN_COLS_DEFAULT, account: None, agy_signin: false,
         };
         let typed = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
         let log = typed.clone();
@@ -3506,5 +3537,34 @@ mod prompt_block_tests {
             "memory_kb must refuse a symlinked proc status file"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // danger: login: health.rs's older login matcher must not treat mid-line prose quoting agy sign-in sentences as a login prompt.
+    #[test]
+    fn is_login_requires_line_start_for_agy_signin_sentences() {
+        for prose in [
+            "I cured the case where agy says: You are not logged into Antigravity",
+            "Handled: Authentication required. Please visit the URL to log in",
+            "Note: Launch the CLI without arguments to sign in is printed on stderr",
+            "When agy says please sign in to view account usage, mark red",
+        ] {
+            assert!(!is_login(prose), "mid-line prose must not match is_login: {prose:?}");
+            assert_ne!(error_screen(prose), Some("login prompt"), "error_screen must not call prose a login prompt: {prose:?}");
+        }
+        for genuine in [
+            "You are not logged into Antigravity.",
+            "⚠ You are not logged into Antigravity.",
+            "Authentication required. Please visit the URL to log in:",
+            "⚠ Authentication required. Please visit the URL to log in:",
+            "Launch the CLI without arguments to sign in.",
+            "⚠ Launch the CLI without arguments to sign in.",
+            "Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.",
+            "Please sign in to view account usage.",
+            "Please run /login",
+            "Invalid API key",
+            "Select login method",
+        ] {
+            assert!(is_login(genuine), "genuine login prompt must match is_login: {genuine:?}");
+        }
     }
 }

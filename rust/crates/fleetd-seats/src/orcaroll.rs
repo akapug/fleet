@@ -30,12 +30,21 @@ use std::sync::Arc;
 
 /// The record this pass keeps under `<fleet global>/.state/`.
 pub const RECORD: &str = "orca-roll.json";
+/// The `fleet q` projection reading this pass's record.
+pub const PROJECTION: &str = crate::relaunchwatch::ORCA_ROLL_PROJECTION;
 /// The clock mount (ledger/duty5.jsonl).
 pub const TICK: &str = "timer:kernel:tick:orca-roll";
 /// The event every ask, refusal, move, stuck seat and retire row is filed as.
 pub const EVENT: &str = "seat.orca_roll";
 /// The act's switch: whether seats on an old Orca daemon are asked to relaunch, one at a time.
 pub const ENABLED_KEY: &str = "orca.roll_old_daemon_seats";
+/// How this rule's own ask begins its reason, by which its queued restart is known ([`asked`]).
+const ASKS: &str = "orca roll: ";
+
+/// Whether the words of a relaunch are this rule's ask: its reason, naming its switch.
+pub(crate) fn asked(args: &[String]) -> bool {
+    args.windows(2).any(|w| w[0] == "--why" && w[1].starts_with(ASKS) && w[1].contains(ENABLED_KEY))
+}
 /// How many of this pass's relaunches may be in flight at once.
 pub const MAX_INFLIGHT_KEY: &str = "orca.roll_max_inflight";
 /// How often the pass looks.
@@ -157,8 +166,7 @@ impl<R: Readers> Watch<R> {
 
     /// Who a row of this pass is addressed to: the lead, else the trunk keeper's escalation seat.
     fn page_to(&self) -> Option<String> {
-        let s = &self.seams.setting;
-        [text(s, LEAD_KEY), text(s, "tasks.trunk_keeper.escalation_seat")].into_iter().find(|t| !t.is_empty())
+        crate::relaunchwatch::escalation_seat(&self.seams.setting, &[LEAD_KEY])
     }
 
     /// One keyed row; the answer is what happened to it.
@@ -167,10 +175,9 @@ impl<R: Readers> Watch<R> {
             return Err(format!("no row target ({LEAD_KEY}, tasks.trunk_keeper.escalation_seat)"));
         };
         let Some(tell) = &self.seams.tell else { return Err("no delivery is bound here".into()) };
-        match tell(&to, &body.replace("@{to}", &format!("@{to}")), key) {
-            Ok(()) => Ok(format!("posted to {to}")),
-            // An earlier look already delivered this key, even if it did not save the receipt.
-            Err(e) if e.contains(fleetd_bones::bnw::REUSED) => Ok(format!("already posted to {to} ({e})")),
+        match crate::relaunchwatch::deliver_once(tell, &to, &body.replace("@{to}", &format!("@{to}")), key) {
+            Ok(false) => Ok(format!("posted to {to}")),
+            Ok(true) => Ok(format!("already posted to {to} ({})", fleetd_bones::bnw::REUSED)),
             Err(e) => Err(format!("row to {to} not delivered ({e})")),
         }
     }
@@ -182,9 +189,8 @@ impl<R: Readers> Watch<R> {
         let ver = row.get("daemon_version").and_then(Value::as_str).unwrap_or("UNKNOWN");
         let current = row.get("current_version").and_then(Value::as_str).unwrap_or("UNKNOWN");
         let dpid = daemon["daemon_pid"].as_u64().map_or_else(|| "UNKNOWN".to_owned(), |p| p.to_string());
-        let why = format!("orca roll: {seat} runs on the old Orca daemon {ver} (pid {dpid}) while {current} is current; it is relaunched at its idle onto the current one ({ENABLED_KEY})");
-        let args: Vec<String> = vec!["--expect-pid".into(), pid.to_string(), "--why".into(), why];
-        let (rc, line) = self.seams.relaunch(seat, &args);
+        let why = format!("{ASKS}{seat} runs on the old Orca daemon {ver} (pid {dpid}) while {current} is current; it is relaunched at its idle onto the current one ({ENABLED_KEY})");
+        let (rc, line) = crate::relaunchwatch::ask_relaunch(&self.seams, seat, pid, false, &why);
         let accepted = rc == Some(0);
         out.push((EVENT.to_owned(), format!("{seat}@{pid}"),
                   json!({"seat": seat, "action": if accepted { "relaunch" } else { "refused" }, "pid": pid, "daemon_pid": daemon["daemon_pid"],
@@ -252,10 +258,16 @@ impl<R: Readers> Watch<R> {
                     roll.rolled.insert(seat.clone(), done);
                     out.push((EVENT.to_owned(), seat.clone(), json!({"seat": seat, "action": "moved", "from": daemon_of(&ask)})));
                 }
-                // Not proven on the current daemon (its hosting does not read, or it is still the asked process): the
-                // slot stays held, and the first look that reads it so says it once.
-                None if proof.unproven.contains_key(&seat) || proven.is_some() => {
-                    let pid = proof.unproven.get(&seat).map(|(p, _)| *p).or(proven);
+                // The process that was asked is itself proven on a current daemon: it never had to move, the ask was wrong. It
+                // would hold its slot for good.
+                None if proven.is_some() => {
+                    held.remove(&seat);
+                    out.push((EVENT.to_owned(), seat.clone(), json!({"seat": seat, "action": "let go", "pid": asked_pid, "from": daemon_of(&ask)})));
+                }
+                // Not proven on the current daemon (its hosting does not read): the slot stays held, and the first look that
+                // reads it so says it once.
+                None if proof.unproven.contains_key(&seat) => {
+                    let pid = proof.unproven.get(&seat).map(|(p, _)| *p);
                     if ask.get("unproven_pid").and_then(Value::as_u64) != pid {
                         let why = proof.unproven.get(&seat).map_or("it is still the process asked to relaunch", |(_, w)| w.as_str());
                         let said = format!("{seat} pid {} is not on the old daemon's list but not proven on the current one ({why}); \
@@ -293,8 +305,8 @@ impl<R: Readers> Watch<R> {
             let pid = wait.get("pid").and_then(Value::as_u64).unwrap_or(0);
             let ver = wait.get("daemon_version").and_then(Value::as_str).unwrap_or("UNKNOWN");
             let dpid = wait.get("daemon_pid").and_then(Value::as_u64).map_or_else(|| "UNKNOWN".to_owned(), |p| p.to_string());
-            let body = format!("[ACT] @{{to}} the Orca roll asked {seat} (pid {pid}) a draining relaunch and its turn has not ended past \
-                                {DRAIN_KEY} ({drain}s), so it still runs on the old Orca daemon {ver} (pid {dpid}). It now waits on its \
+            let body = format!("[FYI] @{{to}} the Orca roll asked {seat} (pid {pid}) a draining relaunch and it had no moment without a \
+                                turn, a helper or background work within {DRAIN_KEY} ({drain}s), so it still runs on the old Orca daemon {ver} (pid {dpid}). It now waits on its \
                                 drain without holding the roll, which asks the next seat; its queued relaunch stands and it is not \
                                 asked again. Nothing was interrupted: `fleet seat relaunch {seat} --now \"WHY\"` interrupts its turn.");
             let result = self.post(&body, &format!("bones/orca-roll/waiting/{seat}/{pid}"));
@@ -504,8 +516,10 @@ pub fn mount_of<R: Readers + 'static>(watch: Watch<R>) -> Mount {
     }
 }
 
-/// Mount the Orca seat roll beside duty 2's other seat passes.
+/// Mount the Orca seat roll and its `fleet q orca-roll` projection beside duty 2's other seat passes.
 pub fn mount(bones: &Bones, duty: Arc<SeatsDuty>, seams: Seams) -> Result<(), String> {
+    let global = duty.fleet_global().to_path_buf();
     let readers = Live { duty: Arc::clone(&duty), setting: seams.setting.clone() };
-    bones.mount(TICK, mount_of(Watch { global: duty.fleet_global().to_path_buf(), seams, readers, why: None }))
+    bones.mount(TICK, mount_of(Watch { global: global.clone(), seams, readers, why: None }))?;
+    crate::relaunchwatch::mount_orca_roll_projection(bones, global)
 }

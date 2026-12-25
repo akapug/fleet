@@ -18,12 +18,17 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
+use crate::powercompact::{answers, step, Step};
 use fleetd_infra::fs::read_regular;
+use fleetd_infra::lines::Lines;
 use fleetd_infra::ownerwords::ReadState;
 use fleetd_tasks::secondtime::{How, Landed, Matter, Said};
 use serde_json::{json, Value};
 
 pub const ENABLED_KEY: &str = "repeat.enabled";
+pub const ALIGNMENT_MODEL_KEY: &str = "repeat.alignment_model";
+/// Seats or families skipped by the second-time reader (recorded by time only; never read by any model or shown as context).
+pub const SKIP_SEATS_KEY: &str = "repeat.skip_seats";
 /// Messages one pass reads, so a backlog never holds the slow lane for long; the next Stop takes the next ones.
 const PER_PASS: usize = 3;
 /// Unusable answers to one message before it is passed and counted unread.
@@ -40,9 +45,14 @@ const TASKS_ALIKE: usize = 20;
 const DIRECTIVES_ALIKE: usize = 12;
 const MECHANISMS_ALIKE: usize = 12;
 const LISTED_CHARS: usize = 200;
+/// How far past an earlier message's transcript line a reading looks for its answer: a pair is told within it, never past it.
+/// A pair is not thrown apart for spanning a long stretch of work: the answer is looked for beside the message it answers.
+const LOOK_BYTES: u64 = 8 << 20;
 pub const ROWS_KEY: &str = "repeat.rows_per_day";
 /// Who writes the rows.
 pub const BY: &str = "second-time";
+/// The carry's own rule of what answers a message of his, read here so one ask and two are told the same way.
+const REPLY_CHARS: &str = "carry.check_reply_chars";
 
 pub const QUESTION: &str = "You read one new message that a person, the owner, typed to an AI agent, and some of his earlier messages. \
 Decide one thing: does he himself say, in the new message, that this came up before? That means he says he already asked for it, \
@@ -61,6 +71,62 @@ Answer with one JSON line:
 empty\", \"subject\": \"what came up before, in at most 12 plain words, or empty\", \"earlier\": \"the 8-character id of the earlier \
 message where it came up, or empty if none listed is the same matter\"}";
 
+pub const ALIGNMENT_KINDS: &[(&str, &str)] = &[
+    ("history", "Did not look up what was built or decided"),
+    ("slow_or_idle", "Too slow, or places idle beside a queue"),
+    ("too_tight", "A check, limit or permission too tight"),
+    ("one_case_or_low_aim", "Cured one case, or aimed too low"),
+    ("wrong_agent", "Wrong agent or model, or the lead did the work itself"),
+    ("unfinished_or_off", "Left unfinished or switched off"),
+    ("unchecked_claim", "Stated something unchecked"),
+    ("asked_him", "Asked him, or left him the work"),
+    ("built_unused", "Built, but agents do not use it"),
+    ("old_names_times", "Old names, times"),
+    ("overread_words", "Read more into his words than he said"),
+    ("wasteful_method", "Wasteful method"),
+];
+
+pub const ALIGNMENT_QUESTION: &str = "You read one new message that a person, the owner, typed to an AI agent, and some of his earlier messages.
+Answer two closed questions and pick one kind:
+1. \"does this correct what an agent said or did?\" (\"corrects_agent\"): true if he corrects, pushes back on, or points out \
+something an agent got wrong, missed, forgot to look up, left unfinished/off, claimed without checking, made too slow/idle, \
+restricted too tightly, routed to the wrong agent, left for him to do, or over-interpreted. false if it is his own new idea, \
+new task, next step, status update, factual answer, praise, plain question, or change of his mind.
+2. \"had an agent already agreed to this?\" (\"already_agreed\"): false whenever corrects_agent is false. When corrects_agent is true, \
+answer true if ANY of these holds: (a) an earlier message in EARLIER MESSAGES raised the same rule, ask, or problem; \
+(b) his new message states or implies this was already decided, agreed, built, or asked before (e.g. \"still\", \"again\", \
+\"already\", \"we decided\", \"I thought we\", \"supposed to\", \"why didn't\"); or (c) it corrects a repeat breach of an \
+established standing rule (look up prior work/decisions before acting; keep machines/seats busy beside a queue; keep checks/permissions \
+loose unless proven harm; fix the class not one case; delegate to the right expert/worker; verify live state before claiming; \
+finish and enable what was built; do not push agent work onto the owner). Answer false when he is correcting a new, one-off mistake \
+or first-time issue rather than a previously agreed rule or prior ask.
+3. \"kind\": when corrects_agent is false, answer \"none\". When corrects_agent is true, pick the single best key (follow the tie-breakers):
+- history: Did not look up what was already built, decided, discussed, or exists in code/docs/history/sessions (choose history over unchecked_claim when the gap is forgetting or failing to search prior work or decisions)
+- slow_or_idle: Too slow, stalled queue/landing, low throughput, or machines/cores/seats sitting idle beside work (choose slow_or_idle over unfinished_or_off when the complaint is speed, backlog, or idle capacity)
+- too_tight: A check, guard, limit, cap, refusal, or permission is too tight or blocking valid work (choose too_tight over slow_or_idle when a specific rule/limit/gate is what blocks or throttles)
+- one_case_or_low_aim: Cured only one case/symptom instead of the general class, aimed too low, or took a timid workaround
+- wrong_agent: Wrong agent, seat, project, or model/family took the work, or the lead did worker implementation itself instead of delegating
+- unfinished_or_off: Left a feature, fix, rollout, or service half-finished, unmerged, unwired, or switched off
+- unchecked_claim: Stated a live fact, number, status, or guess without checking the live system/logs/files (use only for unverified current-state claims, not missed history)
+- asked_him: Asked the owner a question or left manual work for him that an agent should have resolved or done itself
+- built_unused: Built a tool, feature, rule, or page, but agents or the system do not actually use it
+- old_names_times: Used outdated names/labels or wrong timestamps/time zones (e.g. UTC instead of Pacific time)
+- overread_words: Read more into the owner's words than he actually said, or invented a constraint he did not state
+- wasteful_method: Used a wasteful, noisy, or overly expensive method when a simpler one exists
+4. \"earlier_id\": when already_agreed is true, the 8-character id in brackets from EARLIER MESSAGES where the same rule, ask, or \
+problem came up earlier, or empty \"\" if none listed is the same matter.
+
+Answer with one JSON line only:
+{\"corrects_agent\": true or false, \"already_agreed\": true or false, \"kind\": \"<kind or none>\", \"earlier_id\": \"<8-char id or empty>\"}";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Alignment {
+    pub corrects_agent: bool,
+    pub already_agreed: bool,
+    pub kind: String,
+    pub earlier_id: Option<String>,
+}
+
 /// One message of the owner's record.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Message {
@@ -72,6 +138,8 @@ pub struct Message {
     pub end: u64,
     /// A DM he typed in the console, or his words to a seat only a local model may read: read, and never quoted on a row.
     pub private: bool,
+    /// Where the session transcript holds this message, as (file, byte offset): what tells one ask from two ([`answered`]).
+    pub place: Option<(String, u64)>,
 }
 
 /// Each row of the record that is his, as (the row, his own words in it, the byte offset just past it).
@@ -97,8 +165,39 @@ pub fn messages(record: &[u8], withdrawn: &BTreeSet<String>) -> Vec<Message> {
     let mut seen = BTreeSet::new();
     his_rows(record, withdrawn).into_iter().filter(|(_, words, _)| seen.insert(words.clone())).map(|(row, words, end)| {
         let text = |k: &str| row.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
-        Message { id: text("id"), at: text("at"), words, end, private: fleetd_infra::ownerwords::private(&row) }
+        let place = row.get("place").and_then(Value::as_object).and_then(|place| {
+            let (file, offset) = (place.get("file").and_then(Value::as_str)?, place.get("offset").and_then(Value::as_u64)?);
+            Some((file.to_owned(), offset))
+        });
+        Message { id: text("id"), at: text("at"), words, end, private: fleetd_infra::ownerwords::private(&row), place }
     }).collect()
+}
+
+/// Whether the seat had finished answering `earlier` by the time `new` arrived: a main-thread text of
+/// `carry.check_reply_chars` or more that ends its turn ([`answers`]), read off the transcript both messages name, within
+/// the bytes between them. Only what the transcript shows counts: no reading of it, a line past the bound, or an earlier
+/// message that names no transcript leaves the message unanswered, and the pair one ask.
+fn answered(earlier: &Message, new: &Message, reply_chars: usize) -> bool {
+    let Some((file, at)) = &earlier.place else { return false };
+    let Some((to_file, to)) = &new.place else { return false };
+    if to_file != file || *to <= *at { return false; }
+    let Ok(file) = fleetd_infra::transcript::open(file) else { return false };
+    let Ok(mut lines) = Lines::from_offset(file, *at) else { return false };
+    // The line at the offset is the message itself: what follows it is the seat's work on it.
+    if lines.skip_line().is_err() { return false; }
+    // How far past his message the reading goes: the pair's own span, or the bound, whichever comes first.
+    let until = (*to).min(at.saturating_add(LOOK_BYTES));
+    while lines.offset() < until {
+        let Ok(Some(line)) = lines.next_line() else { return false };
+        let Ok(line) = std::str::from_utf8(line.bytes()) else { return false };
+        match step(line) {
+            // A new prompt: the turn the message started ended without a text that answers.
+            Some(Step::Prompt) => return false,
+            Some(Step::Said { chars, last, .. }) if answers(chars, last, reply_chars) => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 fn terms(words: &str) -> BTreeSet<String> {
@@ -139,6 +238,8 @@ pub struct Shelf<'a> {
     df: HashMap<String, usize>,
     /// The messages only a local model may read, and whether a hosted route is named beside the local ones.
     kept: BTreeSet<usize>,
+    /// The messages skipped by `repeat.skip_seats`: never shown as context for any message.
+    skipped: BTreeSet<usize>,
     hosted: bool,
 }
 
@@ -146,12 +247,13 @@ impl<'a> Shelf<'a> {
     pub fn new(all: &'a [Message]) -> Self {
         let terms: Vec<BTreeSet<String>> = all.iter().map(|m| terms(&m.words)).collect();
         let df = frequencies(&terms);
-        Shelf { all, terms, df, kept: BTreeSet::new(), hosted: false }
+        Shelf { all, terms, df, kept: BTreeSet::new(), skipped: BTreeSet::new(), hosted: false }
     }
 
-    /// Whether a reading of message `n` may be shown message `j`: another's reading can go to a hosted route.
+    /// Whether a reading of message `n` may be shown message `j`: skipped messages are never shown; another's reading can go
+    /// to a hosted route.
     fn may_show(&self, n: usize, j: usize) -> bool {
-        !self.hosted || !self.kept.contains(&j) || self.kept.contains(&n)
+        !self.skipped.contains(&j) && (!self.hosted || !self.kept.contains(&j) || self.kept.contains(&n))
     }
 
     /// The messages before `n` a reading is shown, oldest first: the newest [`RECENT`], and the [`ALIKE`] older ones that share
@@ -196,6 +298,37 @@ pub fn build_prompt(new: &Message, earlier: &[&Message]) -> String {
     }
     out.push_str(&format!("\nTHE NEW MESSAGE ({}):\n{}\n\nAnswer with the one JSON line only.", minute(&new.at), clip(&new.words, NEW_CHARS)));
     out
+}
+
+pub fn build_alignment_prompt(new: &Message, earlier: &[&Message]) -> String {
+    let mut out = format!("{ALIGNMENT_QUESTION}\n\nEARLIER MESSAGES (oldest first):\n");
+    for m in earlier {
+        out.push_str(&format!("[{}] {} {}\n", short(&m.id), minute(&m.at), clip(&m.words, EARLIER_CHARS)));
+    }
+    out.push_str(&format!("\nTHE NEW MESSAGE ({}):\n{}\n\nAnswer with the one JSON line only.", minute(&new.at), clip(&new.words, NEW_CHARS)));
+    out
+}
+
+/// Parse the model's alignment-number answer about a message: `None` when unusable or carrying an unknown kind.
+/// An `earlier_id` not present among `earlier` (or shorter than 8 characters) is dropped; `!corrects_agent` normalises
+/// `already_agreed` to false, `kind` to `"none"`, and `earlier_id` to `None`.
+pub fn parse_alignment(answer: &str, earlier: &[&Message]) -> Option<Alignment> {
+    let doc = answer_json(answer, "corrects_agent")?;
+    let corrects_agent = doc.get("corrects_agent")?.as_bool()?;
+    let already_agreed = doc.get("already_agreed")?.as_bool()?;
+    if !corrects_agent {
+        return Some(Alignment { corrects_agent: false, already_agreed: false, kind: "none".into(), earlier_id: None });
+    }
+    let raw_kind = doc.get("kind").and_then(Value::as_str)?.trim().to_ascii_lowercase();
+    let kind = ALIGNMENT_KINDS.iter().find(|(k, _)| *k == raw_kind).map(|(k, _)| (*k).to_owned())?;
+    let earlier_id = if already_agreed {
+        let raw_id = doc.get("earlier_id").and_then(Value::as_str).unwrap_or("").trim();
+        let id = raw_id.trim_matches(['[', ']']);
+        (id.len() >= 8).then(|| earlier.iter().find(|m| m.id.starts_with(id)).map(|m| m.id.clone())).flatten()
+    } else {
+        None
+    };
+    Some(Alignment { corrects_agent, already_agreed, kind, earlier_id })
 }
 
 fn answer_json(answer: &str, field: &str) -> Option<Value> {
@@ -366,9 +499,41 @@ enum Read {
 impl Reader<'_> {
     fn routes(&self) -> Vec<String> { crate::aftlog::Knobs::from_settings(self.settings).routes }
 
+    fn alignment_routes(&self) -> Vec<String> {
+        let mut routes: Vec<String> = match self.settings.get(ALIGNMENT_MODEL_KEY).or_else(|| crate::facts::catalog_default(ALIGNMENT_MODEL_KEY)) {
+            Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect(),
+            Some(Value::String(s)) => s.split([',', ' ']).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect(),
+            _ => Vec::new(),
+        };
+        routes.dedup();
+        if routes.is_empty() { self.routes() } else { routes }
+    }
+
+    fn skip_seats(&self) -> Vec<String> {
+        self.settings.get(SKIP_SEATS_KEY).or_else(|| crate::facts::catalog_default(SKIP_SEATS_KEY)).and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect())
+            .unwrap_or_default()
+    }
+
     /// Ask the routes in order; a `kept` message's only those shown local.
     fn ask(&self, kept: bool, prompt: &str) -> Result<String, String> {
         ask(self.routes().iter().filter(|r| !kept || self.local.shown_local(r)), self.judge, prompt)
+    }
+
+    /// Ask the alignment routes in order; a `kept` message's only those shown local.
+    fn ask_alignment(&self, kept: bool, prompt: &str) -> Result<String, String> {
+        ask(self.alignment_routes().iter().filter(|r| !kept || self.local.shown_local(r)), self.judge, prompt)
+    }
+
+    /// Run the alignment-number questions once on `new`. Returns `None` when no allowed route exists (e.g. a `kept` seat with
+    /// no local alignment route), when the judge errors, or when the answer cannot be parsed, so alignment never holds up the
+    /// repeat cursor.
+    fn read_alignment(&self, kept: bool, new: &Message, earlier: &[&Message]) -> Option<Alignment> {
+        if kept && self.alignment_routes().iter().all(|r| !self.local.shown_local(r)) {
+            return None;
+        }
+        let prompt = build_alignment_prompt(new, earlier);
+        self.ask_alignment(kept, &prompt).ok().and_then(|answer| parse_alignment(&answer, earlier))
     }
 
     /// One question over a list, asked once more when the answer cannot be read. None: nothing on the list, or still no
@@ -412,7 +577,20 @@ impl Reader<'_> {
     }
 
     /// Count `said` on the open row it belongs to, or open one that names what should have caught it.
-    fn count(&self, said: &mut Said, shelf: &Shelf<'_>, n: usize) -> Result<Landed, String> {
+    fn count(&self, said: &mut Said, shelf: &Shelf<'_>, n: usize) -> Result<Option<Landed>, String> {
+        if let Some((id, _, _)) = &said.earlier {
+            let earlier = shelf.all.iter().find(|m| m.id == *id);
+            let reply_chars = self.settings.get(REPLY_CHARS).or_else(|| crate::facts::catalog_default(REPLY_CHARS))
+                .and_then(Value::as_u64).unwrap_or(400) as usize;
+            // A same-session pair: both messages name the transcript they stand in, and the transcript shows the seat
+            // had not answered the first by the time the second arrived. A message with no transcript is not a same-session
+            // pair: it was never one ask to begin with, and opens a row as it always has.
+            let one_ask = match earlier {
+                Some(m) if m.place.is_some() && shelf.all[n].place.is_some() => !answered(m, &shelf.all[n], reply_chars),
+                _ => false,
+            };
+            if one_ask { return Ok(None); }
+        }
         let matters = self.rows.matters()?;
         let held = |said: &Said| said.earlier.as_ref().is_some_and(|e| matters.iter().any(|m| !m.closed && m.ids.contains(&e.0)));
         if !held(said) {
@@ -440,7 +618,7 @@ impl Reader<'_> {
         let per_day = self.settings.get(ROWS_KEY).or_else(|| crate::facts::catalog_default(ROWS_KEY)).and_then(Value::as_u64).unwrap_or(5);
         // Every seat reads the rows; a DM is his and one seat's. The count goes there, his words and what they were about do not.
         redact_private(said, shelf, n);
-        self.rows.say(said, per_day as usize)
+        Ok(Some(self.rows.say(said, per_day as usize)?))
     }
 
     /// "none found" with the search, when no running setting or rule was built for it; empty when the reader names one.
@@ -457,23 +635,38 @@ impl Reader<'_> {
         Ok(format!("none found ({} settings and rules searched for \"{}\")", known.len(), clip(&said.subject, 80)))
     }
 
-    /// One ledger line for one message: what was read, and where it was counted.
-    fn write_down(&self, new: &Message, outcome: &str, said: Option<&Said>, landed: Option<&Landed>) {
+    /// One ledger line for one message: what was read, where it was counted, and its alignment-number classification.
+    fn write_down(&self, new: &Message, outcome: &str, said: Option<&Said>, landed: Option<&Landed>, alignment: Option<&Alignment>) {
         let line = json!({"v": 1, "ts": crate::settle::prompt::now_iso(), "id": new.id, "at": new.at, "outcome": outcome,
             "subject": said.map(|s| s.subject.as_str()), "earlier": said.and_then(|s| s.earlier.as_ref()).map(|e| e.0.as_str()),
             "row": landed.map(|l| l.row.as_str()), "times": landed.map(|l| l.times),
-            "how": landed.map(|l| match l.how { How::Joined => "joined", How::Opened => "opened", How::DayRow => "day-row" })});
+            "how": landed.map(|l| match l.how { How::Joined => "joined", How::Opened => "opened", How::DayRow => "day-row" }),
+            "corrects_agent": alignment.map(|a| a.corrects_agent),
+            "already_agreed": alignment.map(|a| a.already_agreed),
+            "kind": alignment.map(|a| a.kind.as_str()),
+            "earlier_id": alignment.and_then(|a| a.earlier_id.as_deref())});
         crate::aftlog::append_bounded(&ledger_path(self.global_dir), format!("{line}\n").as_bytes());
     }
 
-    /// Which of `all` he typed into a seat only a local model may read, in any copy of the message.
-    fn kept(&self, record: &[u8], withdrawn: &BTreeSet<String>, all: &[Message]) -> BTreeSet<usize> {
-        if !self.local.on() { return BTreeSet::new(); }
-        let rows: Vec<_> = his_rows(record, withdrawn).into_iter().map(|(row, words, _)| {
+    fn seat_rows(record: &[u8], withdrawn: &BTreeSet<String>) -> Vec<(Option<String>, Option<String>, String)> {
+        his_rows(record, withdrawn).into_iter().map(|(row, words, _)| {
             let text = |k: &str| row.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
             (text("seat"), text("session"), words)
-        }).collect();
-        let texts = self.local.kept_texts(&rows);
+        }).collect()
+    }
+
+    /// Which of `all` he typed into a seat only a local model may read, in any copy of the message.
+    fn kept(&self, rows: &[(Option<String>, Option<String>, String)], all: &[Message]) -> BTreeSet<usize> {
+        if !self.local.on() { return BTreeSet::new(); }
+        let texts = self.local.kept_texts(rows);
+        all.iter().enumerate().filter(|(_, m)| texts.contains(&m.words)).map(|(n, _)| n).collect()
+    }
+
+    /// Which of `all` belong to a seat or family named by `repeat.skip_seats` (recorded by time only; never read by any model).
+    fn skipped(&self, rows: &[(Option<String>, Option<String>, String)], all: &[Message]) -> BTreeSet<usize> {
+        let list = self.skip_seats();
+        if list.is_empty() { return BTreeSet::new(); }
+        let texts = self.local.matches_listed(&list, rows);
         all.iter().enumerate().filter(|(_, m)| texts.contains(&m.words)).map(|(n, _)| n).collect()
     }
 
@@ -493,32 +686,56 @@ impl Reader<'_> {
         }
         let withdrawn = crate::facts::ownerwords::withdrawn_ids(self.record);
         let mut all = messages(&bytes[..whole as usize], &withdrawn);
-        let kept = self.kept(&bytes[..whole as usize], &withdrawn, &all);
+        let seat_rows = Self::seat_rows(&bytes[..whole as usize], &withdrawn);
+        let kept = self.kept(&seat_rows, &all);
+        let skipped = self.skipped(&seat_rows, &all);
         for n in &kept { all[*n].private = true; }
-        let hosted = self.routes().iter().any(|r| !self.local.shown_local(r));
+        let hosted = self.routes().iter().chain(self.alignment_routes().iter()).any(|r| !self.local.shown_local(r));
         let unreadable = self.routes().iter().all(|r| !self.local.shown_local(r));
         let from = all.partition_point(|m| m.end <= state.offset);
-        let shelf = Shelf { kept, hosted, ..Shelf::new(&all) };
+        let shelf = Shelf { kept, skipped, hosted, ..Shelf::new(&all) };
         let mut counted = Vec::new();
         for (n, new) in all.iter().enumerate().skip(from).take(PER_PASS) {
+            if shelf.skipped.contains(&n) {
+                self.write_down(new, "skipped", None, None, None);
+                state.why.clear();
+                state.held.clear();
+                state.tries = 0;
+                state.offset = new.end;
+                state.save(self.global_dir)?;
+                continue;
+            }
             // The cursor stays on a message until it is answered and, for a repeat, counted: the next pass asks again.
             let kept = shelf.kept.contains(&n);
+            let earlier = shelf.earlier_for(n);
             // No route may read it, now or at the next pass: passed at once and counted unread, so nothing waits behind it.
             if kept && unreadable { state.tries = TRIES; }
-            let read = if kept && unreadable { Ok(Read::Unusable) } else { self.read(kept, new, &shelf.earlier_for(n), &mut state.held) };
+            let read = if kept && unreadable { Ok(Read::Unusable) } else { self.read(kept, new, &earlier, &mut state.held) };
             let done = read.and_then(|read| Ok(match read {
-                Read::Yes(mut said) => {
-                    let landed = self.count(&mut said, &shelf, n).map_err(|why| format!("a repeat of his was read and not recorded: {why}"))?;
-                    self.write_down(new, "yes", Some(&said), Some(&landed));
-                    counted.push(landed);
-                    true
-                }
+                Read::Yes(mut said) => match self.count(&mut said, &shelf, n).map_err(|why| format!("a repeat of his was read and not recorded: {why}"))? {
+                    None => {
+                        let alignment = self.read_alignment(kept, new, &earlier);
+                        self.write_down(new, "one-ask", Some(&said), None, alignment.as_ref());
+                        true
+                    }
+                    Some(landed) => {
+                        let alignment = self.read_alignment(kept, new, &earlier);
+                        self.write_down(new, "yes", Some(&said), Some(&landed), alignment.as_ref());
+                        counted.push(landed);
+                        true
+                    }
+                },
                 Read::Unsure(mut said) => {
                     redact_private(&mut said, &shelf, n);
-                    self.write_down(new, "unsure", Some(&said), None);
+                    let alignment = self.read_alignment(kept, new, &earlier);
+                    self.write_down(new, "unsure", Some(&said), None, alignment.as_ref());
                     true
                 }
-                Read::No => { self.write_down(new, "no", None, None); true }
+                Read::No => {
+                    let alignment = self.read_alignment(kept, new, &earlier);
+                    self.write_down(new, "no", None, None, alignment.as_ref());
+                    true
+                }
                 Read::Unusable => false,
             }));
             match done {
@@ -535,7 +752,7 @@ impl Reader<'_> {
                     return Ok(counted);
                 }
                 Ok(false) => {
-                    self.write_down(new, "unread", None, None);
+                    self.write_down(new, "unread", None, None, None);
                     *state.unread_days.entry(new.at.chars().take(10).collect()).or_insert(0) += 1;
                 }
                 Ok(true) => {}

@@ -85,6 +85,9 @@ impl<'a> DutyPorts<'a> {
         env.get(super::start_env::PLUGIN_DIRS_ENV).cloned()
     }
 
+    /// `carry.plugin_dir` is none: no seat loads the plugin, so none is missing it.
+    fn carry_off(&self) -> bool { super::settings::start_settings_map(&self.duty.global_dir).is_ok_and(|s| super::start_env::carry_off(&s)) }
+
     /// The carry folder a start hands the harness (start_env::carry_folder: `carry.plugin_dir`, else the release's own,
     /// a sealed one moved to its writable copy), so a seat loading the copy proves its carry.
     fn carry_dir(&self) -> Option<String> {
@@ -104,7 +107,7 @@ impl<'a> DutyPorts<'a> {
             // No vendor CLI is measured to hold a typed exit to its turn end, so it is stopped only between turns; the
             // next look asks again while its turn runs.
             between_turns(duty, seat).map_err(|why| format!("its turn has not ended ({why}); a vendor CLI is stopped only between turns, and the next look asks again"))?;
-            return end_seat_pane(duty, seat, record, "drain", &|| Ok(())).map(|stopped| if stopped { "stopped between turns".to_owned() } else { "already stopped".to_owned() });
+            return end_seat_pane(duty, seat, record, "drain", &|| Ok(())).map(|stopped| stopped.map_or_else(|| "already stopped".to_owned(), |left| ["stopped between turns".to_owned()].into_iter().chain(left).collect::<Vec<_>>().join("; ")));
         }
         let exit = crate::relaunchstop::exit_text(record, &self.settings());
         let census = self.census().clone();
@@ -219,6 +222,7 @@ impl Ports for DutyPorts<'_> {
                     match self.carry_dir() {
                         Some(carry) if dirs.split(':').any(|d| d == carry) => {}
                         Some(carry) => failures.push(format!("its process {pid} loads no carry plugin {carry} (CLAUDE_CODE_PLUGIN_DIRS={dirs})")),
+                        None if self.carry_off() => {}
                         None => failures.push("the carry plugin folder does not resolve (carry.plugin_dir, else the release's own), so its carry is UNKNOWN".to_owned()),
                     }
                     let stale = self.stale_roots();

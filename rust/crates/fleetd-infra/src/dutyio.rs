@@ -2,6 +2,9 @@
 //! owns: the thread's own `rchar` delta across one unit of work, booked under the name its spawn
 //! gave it, so `ops.stats` `duty_io` names each reader by bytes instead of leaving them dark.
 //! The fold measures only; it never changes what the work does.
+//!
+//! [`spent`] books a named part's CPU alone, for a part too frequent or too small for two procfs reads: ops.stats
+//! names each part of the front by its CPU too.
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
@@ -10,6 +13,7 @@ use std::sync::{Mutex, OnceLock};
 struct Totals {
     runs: u64,
     rchar: u64,
+    cpu_us: u64,
 }
 
 static TOTALS: OnceLock<Mutex<BTreeMap<String, Totals>>> = OnceLock::new();
@@ -23,25 +27,61 @@ fn totals() -> &'static Mutex<BTreeMap<String, Totals>> {
 /// (`thread_read_delta` answers `None`), the run still counts and its bytes stay unknown, never 0.
 pub fn fold<T>(name: &str, f: impl FnOnce() -> T) -> T {
     let mark = crate::proc::thread_read_mark();
+    let from = crate::time::thread_cpu();
     let out = f();
     let bytes = crate::proc::thread_read_delta(mark);
-    let mut held = totals().lock().unwrap_or_else(|e| e.into_inner());
-    let row = held.entry(name.to_owned()).or_default();
-    row.runs += 1;
-    if let Some(bytes) = bytes {
-        row.rchar = row.rchar.saturating_add(bytes);
-    }
+    book(name, bytes, from);
     out
 }
 
+/// Run `f` and add this thread's CPU across it to `name`'s totals: two reads of the thread's clock, no file.
+pub fn spent<T>(name: &str, f: impl FnOnce() -> T) -> T {
+    let from = crate::time::thread_cpu();
+    let out = f();
+    book(name, None, from);
+    out
+}
+
+/// [`spent`] until it is dropped, for a part that is no closure's.
+pub struct Part {
+    name: &'static str,
+    from: Option<std::time::Duration>,
+}
+
+impl Part {
+    #[must_use]
+    pub fn new(name: &'static str) -> Self {
+        Self { name, from: crate::time::thread_cpu() }
+    }
+}
+
+impl Drop for Part {
+    fn drop(&mut self) {
+        book(self.name, None, self.from);
+    }
+}
+
+/// Book one run of `name`: the bytes it read, where known, and this thread's CPU since `from`.
+pub fn book(name: &str, bytes: Option<u64>, from: Option<std::time::Duration>) {
+    let cpu = from.zip(crate::time::thread_cpu()).map_or(0, |(a, b)| b.saturating_sub(a).as_micros() as u64);
+    let mut held = totals().lock().unwrap_or_else(|e| e.into_inner());
+    if !held.contains_key(name) {
+        held.insert(name.to_owned(), Totals::default());
+    }
+    let Some(row) = held.get_mut(name) else { return };
+    row.runs += 1;
+    row.rchar = row.rchar.saturating_add(bytes.unwrap_or(0));
+    row.cpu_us = row.cpu_us.saturating_add(cpu);
+}
+
 /// Every named duty thread's folded totals since this process started, for ops.stats `duty_io`:
-/// `name -> {runs, rchar}` sorted by name.
-pub fn snapshot() -> Vec<(String, u64, u64)> {
+/// `name -> (runs, rchar, cpu_us)` sorted by name.
+pub fn snapshot() -> Vec<(String, u64, u64, u64)> {
     totals()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
-        .map(|(name, t)| (name.clone(), t.runs, t.rchar))
+        .map(|(name, t)| (name.clone(), t.runs, t.rchar, t.cpu_us))
         .collect()
 }
 
@@ -81,8 +121,8 @@ mod tests {
         fold("dutyio-a", || {});
         fold("dutyio-b", || {});
         let snap = snapshot();
-        let a = snap.iter().find(|(n, _, _)| n == "dutyio-a").expect("a recorded");
-        let b = snap.iter().find(|(n, _, _)| n == "dutyio-b").expect("b recorded");
+        let a = snap.iter().find(|(n, ..)| n == "dutyio-a").expect("a recorded");
+        let b = snap.iter().find(|(n, ..)| n == "dutyio-b").expect("b recorded");
         assert_eq!(a.1, 2);
         assert_eq!(b.1, 1);
     }

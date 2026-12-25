@@ -12,7 +12,8 @@ pub mod tree_verdict;
 mod select;
 
 use super::git;
-use super::lander::{over, override_doc, readycost, repogate};
+use super::repogate;
+use super::shared::{over, override_doc};
 use crate::gate_reuse;
 use fleetd_infra::time::UtcTimestamp;
 use serde_json::Value;
@@ -48,17 +49,14 @@ pub fn warm_push(root: &Path, base: &str, head: &str, s: &RungSettings) -> Resul
         return Err(format!("only the tree audit is reached ({})", names.join(", ")));
     }
     let cores = s.cores.max(WARM_CORES_MIN);
-    job::warm_detached(root, head, head, base, &picked, cores, s, None)
+    job::warm_detached(root, head, head, base, &picked, cores, s)
 }
 pub use judge::{judge, Receipt, Verdict};
 pub use select::{audit_of, select, Audit, Unit, CHECKS_KEY};
 
 pub const TEST_RUNG: &str = "[fab push-tests]";
-pub const LAND_ENV: &str = "FAB_PUSH_IS_LAND";
-pub const TRAIN_ENV: &str = "FAB_PUSH_TRAIN";
 pub const REPLACED_PREFIX: &str = "PUSH-REPLACED";
 pub const HOLD_END_ENV: &str = "FAB_PUSH_HOLD_END_NS";
-pub const TRAIN_SPEED_KEY: &str = "push.train_min_core_speed";
 pub const ZERO_RUN: &str = "push.zero_run_answer";
 const ZERO_RUN_REFUSE: &str = "refuse";
 const ZERO_RUN_KEEPER: &str = "keeper";
@@ -112,12 +110,10 @@ pub struct RungSettings {
     pub reuse_age_s: u64,
     /// Opaque digest of the hook's remote and URL, never the URL itself. None for local in-process calls.
     pub destination: Option<String>,
-    pub train_min_core_speed: f64,
     /// push.gate_priority ("p0"): fabd priority class for a land's or lease holder's rung ("default" omits --priority).
     pub gate_priority: String,
     pub lease_gate_priority: bool,
-    pub declare_blocks: bool,
-    /// Fab home passed to `RungSettings::read`, if any (reused by `rung_blocks` before falling back to `FAB_HOME`).
+    /// Fab home passed to `RungSettings::read`, if any (before falling back to `FAB_HOME`).
     pub fab_home: Option<PathBuf>,
     /// Fleet home the hook's request names, if any (the registry the declared gate's project is read from; else FLEET_HOME).
     pub fleet_home: Option<PathBuf>,
@@ -125,8 +121,6 @@ pub struct RungSettings {
     pub chat_name: Option<String>,
     /// Resolved per-push priority passed to `fab test --priority` (computed by `push_tests`).
     pub run_priority: Option<String>,
-    /// Resolved per-push `serves.blocks` value passed to `fab test --serves blocks=...` (computed by `push_tests`).
-    pub run_serves_blocks: Option<String>,
     pub cancel_wait_s: u64,
     pub hold_end_ns: Option<u64>,
     pub parts_max: usize,
@@ -218,15 +212,12 @@ impl Default for RungSettings {
             reuse: true,
             reuse_age_s: 3600,
             destination: None,
-            train_min_core_speed: 0.3,
             gate_priority: "p0".into(),
             lease_gate_priority: true,
-            declare_blocks: false,
             fab_home: None,
             fleet_home: None,
             chat_name: None,
             run_priority: None,
-            run_serves_blocks: None,
             cancel_wait_s: 30,
             hold_end_ns: None,
             parts_max: 0,
@@ -325,9 +316,6 @@ impl RungSettings {
         if over(&doc, "push.tests_reuse_max_age_s", at).is_some() {
             s.reuse_age_s = int("push.tests_reuse_max_age_s", 1, 86400).unwrap_or(0) as u64;
         }
-        if let Some(floor) = over(&doc, TRAIN_SPEED_KEY, at).and_then(Value::as_f64).filter(|f| f.is_finite() && (0.0..=100.0).contains(f)) {
-            s.train_min_core_speed = floor;
-        }
         if let Some(p) = choice(
             super::pushhook::export::GATE_PRIORITY_KEY,
             &["p0", "normal", "background", super::pushhook::export::PRIORITY_KEEP],
@@ -336,9 +324,6 @@ impl RungSettings {
         }
         if let Some(on) = over(&doc, "push.lease_gate_priority", at).and_then(Value::as_bool) {
             s.lease_gate_priority = on;
-        }
-        if let Some(on) = over(&doc, "push.tests_declare_blocks", at).and_then(Value::as_bool) {
-            s.declare_blocks = on;
         }
         if let Some(n) = int("land.fast.fab_cancel_wait_s", 1, 600) {
             s.cancel_wait_s = n as u64;
@@ -434,14 +419,6 @@ impl RungSettings {
 
 }
 
-fn train_floor(s: &RungSettings, train: bool) -> Option<f64> {
-    if !train {
-        return None;
-    }
-    let floor = s.train_min_core_speed;
-    (floor.is_finite() && floor >= 0.001).then_some(floor)
-}
-
 pub(super) fn env_home(var: &str, dot: &str) -> PathBuf {
     std::env::var(var)
         .ok()
@@ -535,23 +512,12 @@ fn rung_priority(push: &Push<'_>, s: &RungSettings, now: f64) -> (Option<String>
     }
 }
 
-fn rung_blocks(push: &Push<'_>, s: &RungSettings, now: f64) -> Option<String> {
-    if !s.declare_blocks {
-        return None;
-    }
-    let fleet_home = s.fleet_home.clone().unwrap_or_else(|| env_home("FLEET_HOME", ".fleet"));
-    let fab_home = s.fab_home.clone().unwrap_or_else(|| env_home("FAB_HOME", ".fab"));
-    let cost = readycost::read(push.root, &fleet_home, &fab_home, now, &[]);
-    readycost::serves_blocks(&cost.tips)
-}
-
 /// One push the rung judges: the checkout it runs in (the hook's cwd), the destination's trunk ref
-/// (`refs/heads/<trunk>`, lander::trunk_of), and whether `fleet land` marked it.
+/// (`refs/heads/<trunk>`, lander::trunk_of), and whether the hook's request calls it a land.
 pub struct Push<'a> {
     pub root: &'a Path,
     pub trunk_ref: &'a str,
     pub land: bool,
-    pub train: bool,
 }
 
 /// What the rung said: every line (each opens with TEST_RUNG) and its exit, which git reads as the hook's.
@@ -685,11 +651,7 @@ pub fn push_tests(push: &Push<'_>, refs: &str, s: &RungSettings) -> Said {
             priority.as_deref().unwrap_or("default")
         ));
     }
-    let blocks = if push.land || holder.is_some() { rung_blocks(push, s, now) } else { None };
-    if let Some(ref b) = blocks {
-        said.note(format!("BLOCKED WAIT {b}: ready tips waiting on this rung, declared to fab as serves.blocks (push.tests_declare_blocks)"));
-    }
-    let s = &RungSettings { run_priority: priority, run_serves_blocks: blocks, ..s.clone() };
+    let s = &RungSettings { run_priority: priority, ..s.clone() };
     if let Some(reused_said) = check_tree_verdict_reuse(push, s, &fleet_home, &base, &head, &tree, &order, now, bound, &mut said) {
         return reused_said;
     }
@@ -738,13 +700,6 @@ pub fn push_tests(push: &Push<'_>, refs: &str, s: &RungSettings) -> Said {
             timing.join(" ")
         ));
     }
-    let floor = if push.land { train_floor(s, push.train) } else { None };
-    if let Some(floor) = floor {
-        said.note(format!(
-            "TRAIN FLOOR: this land train's rung jobs ask a node of core speed {} or more ({TRAIN_SPEED_KEY}; fabd relaxes it after node.floor_patience_s)",
-            job::speed_words(floor)
-        ));
-    }
     let mut relay = |line: &str| {
         use std::io::Write as _;
         let _ = writeln!(std::io::stderr(), "{line}");
@@ -761,7 +716,6 @@ pub fn push_tests(push: &Push<'_>, refs: &str, s: &RungSettings) -> Said {
         &rung_memo,
         job_cores,
         s,
-        floor,
         Duration::from_secs(wall),
         now,
         &mut relay,
@@ -828,7 +782,6 @@ pub fn push_tests(push: &Push<'_>, refs: &str, s: &RungSettings) -> Said {
             s.refusal_widen,
             s.widen_proof,
             push.land,
-            push.train,
             s.fix_door,
         );
         if widened {
@@ -841,7 +794,7 @@ pub fn push_tests(push: &Push<'_>, refs: &str, s: &RungSettings) -> Said {
             ..s.clone()
         };
         let ans_wall = Duration::from_secs(s.answer_s.max(wall));
-        let answered = job::run(push.root, &head, &tree, &base, "answer", &asked, ans_cores, &ans_settings, floor, ans_wall, &mut relay);
+        let answered = job::run(push.root, &head, &tree, &base, "answer", &asked, ans_cores, &ans_settings, ans_wall, &mut relay);
         answers = answered.answers();
     }
     let judge_opts = judge::JudgeOptions {
@@ -867,7 +820,7 @@ pub fn push_tests(push: &Push<'_>, refs: &str, s: &RungSettings) -> Said {
         let counter = serde_json::json!({"at": now, "base": base, "head": head, "job": id,
             "outcome": if kept == 0 { "ran" } else { "partial" }, "selected": rerun + kept,
             "rerun": rerun, "rung_s": start.elapsed().as_secs_f64()});
-        if let Err(why) = super::lander::meter::record_rung(common, &counter, Duration::from_secs(s.tests_reuse_lock_s)) {
+        if let Err(why) = super::meter::record_rung(common, &counter, Duration::from_secs(s.tests_reuse_lock_s)) {
             said.note(format!("reuse counter unavailable: {why}"));
         }
     }
@@ -1002,12 +955,10 @@ pub fn tree_verdict_gate_id(push: &Push<'_>, s: &RungSettings, policy: &str) -> 
         push.trunk_ref,
         s.destination.as_deref().unwrap_or("origin"),
         push.land,
-        push.train,
         &s.runner,
         s.reruns,
         s.rust_test_threads,
         &s.run_priority,
-        &s.run_serves_blocks,
         s.tests_itemise,
         s.fix_door,
         s.widen_proof,
@@ -1172,11 +1123,7 @@ fn record_green_verdict(
                 gate_id: tree_verdict_gate_id(push, s, policy),
                 head: head.to_owned(),
                 job_id: jobs.join(" "),
-                kind: if push.train {
-                    tree_verdict::VerdictKind::Train
-                } else {
-                    tree_verdict::VerdictKind::Builder
-                },
+                kind: tree_verdict::VerdictKind::Builder,
                 at,
                 expected_parts: modules.clone(),
                 parts: tree_parts.clone(),
@@ -1352,7 +1299,6 @@ fn unchecked(mut said: Said, push: &Push<'_>, s: &RungSettings, why: &str, case:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::land::lander::{project_root, repo_state_dir, train_root, LEDGER};
     use serde_json::json;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
@@ -1459,7 +1405,7 @@ echo "test result: ok. 1 passed; 0 failed; 0 ignored"
 
         // Lease holder's plain push runs in land gate's class (default "p0").
         let s = settings_for(&root, &fleet, &fab, Some("fixer-1"), now);
-        let said = push_tests(&Push { root: &work, trunk_ref: "refs/heads/main", land: false, train: false }, &refs, &s);
+        let said = push_tests(&Push { root: &work, trunk_ref: "refs/heads/main", land: false }, &refs, &s);
         assert_eq!(said.rc, 0, "lease push failed: {:?}", said.lines);
         let line = last_fab_line(&root);
         assert!(line.contains("--priority p0"), "lease holder plain push must pass --priority p0: {line}");
@@ -1476,7 +1422,7 @@ echo "test result: ok. 1 passed; 0 failed; 0 ignored"
         )
         .unwrap();
         let s_off = settings_for(&root, &fleet, &fab, Some("fixer-1"), now);
-        let said_off = push_tests(&Push { root: &work, trunk_ref: "refs/heads/main", land: false, train: false }, &refs, &s_off);
+        let said_off = push_tests(&Push { root: &work, trunk_ref: "refs/heads/main", land: false }, &refs, &s_off);
         assert_eq!(said_off.rc, 0);
         let line_off = last_fab_line(&root);
         assert!(!line_off.contains("--priority"), "off setting must omit --priority: {line_off}");
@@ -1488,12 +1434,12 @@ echo "test result: ok. 1 passed; 0 failed; 0 ignored"
         )
         .unwrap();
         let s_other = settings_for(&root, &fleet, &fab, Some("other-seat"), now);
-        let _ = push_tests(&Push { root: &work, trunk_ref: "refs/heads/main", land: false, train: false }, &refs, &s_other);
+        let _ = push_tests(&Push { root: &work, trunk_ref: "refs/heads/main", land: false }, &refs, &s_other);
         let line_other = last_fab_line(&root);
         assert!(!line_other.contains("--priority"), "non-holder plain push must omit --priority: {line_other}");
 
         // Land push takes push.gate_priority unless set to "default".
-        let _ = push_tests(&Push { root: &work, trunk_ref: "refs/heads/main", land: true, train: false }, &refs, &s_other);
+        let _ = push_tests(&Push { root: &work, trunk_ref: "refs/heads/main", land: true }, &refs, &s_other);
         assert!(last_fab_line(&root).contains("--priority p0"), "land push must pass --priority p0");
         std::fs::write(
             fab.join("_global/settings.json"),
@@ -1501,77 +1447,8 @@ echo "test result: ok. 1 passed; 0 failed; 0 ignored"
         )
         .unwrap();
         let s_default = settings_for(&root, &fleet, &fab, Some("other-seat"), now);
-        let _ = push_tests(&Push { root: &work, trunk_ref: "refs/heads/main", land: true, train: false }, &refs, &s_default);
+        let _ = push_tests(&Push { root: &work, trunk_ref: "refs/heads/main", land: true }, &refs, &s_default);
         assert!(!last_fab_line(&root).contains("--priority"), "push.gate_priority=default must omit --priority");
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn a_land_and_lease_rung_declare_blocked_ready_tips_when_enabled() {
-        let (root, work, fleet, fab, base, head) = fixture("declare-blocks");
-        let refs = format!("refs/heads/main {head} refs/heads/main {base}\n");
-        let now = job::now();
-        let t1 = (now - 300.0).floor();
-        let t2 = (now - 100.0).floor();
-        let expected_mean = (t1 + t2) / 2.0;
-        let expected_flag = format!("--serves blocks=2@{expected_mean:.3}");
-
-        std::fs::write(
-            fleet.join("_global/settings.json"),
-            serde_json::to_string(&json!({
-                "land.bnw_lease": "seat=fixer-1; fix=d11; granted_by=owner; expires=2099-01-01T00:00Z"
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        let state_dir = repo_state_dir(&fab, &train_root(&project_root(&work), &fleet))
-            .join(".state")
-            .join("landfast");
-        std::fs::create_dir_all(&state_dir).unwrap();
-        let rows = [
-            json!({"kind": "land", "apply": true, "ts": t1, "lane": "lane/a", "tip": "1111111111111111111111111111111111111111", "outcome": "refused:busy", "trunk_ref": "refs/heads/main"}),
-            json!({"kind": "land", "apply": true, "ts": t2, "lane": "lane/b", "tip": "2222222222222222222222222222222222222222", "outcome": "refused:busy", "trunk_ref": "refs/heads/main"}),
-        ];
-        let body: String = rows.iter().map(|r| format!("{}\n", serde_json::to_string(r).unwrap())).collect();
-        std::fs::write(state_dir.join(LEDGER), body).unwrap();
-
-        // Default off: declares nothing.
-        let s_off = settings_for(&root, &fleet, &fab, Some("fixer-1"), now);
-        let said_off = push_tests(&Push { root: &work, trunk_ref: "refs/heads/main", land: true, train: false }, &refs, &s_off);
-        assert_eq!(said_off.rc, 0);
-        let line_off = last_fab_line(&root);
-        assert!(!line_off.contains("--serves"), "default off must not declare serves.blocks: {line_off}");
-
-        // Enabled: land rung declares serves.blocks=2@<mean>.
-        std::fs::write(
-            fab.join("_global/settings.json"),
-            serde_json::to_string(&json!({"push.tests_declare_blocks": true})).unwrap(),
-        )
-        .unwrap();
-        let s_on = settings_for(&root, &fleet, &fab, Some("fixer-1"), now);
-        let said_on = push_tests(&Push { root: &work, trunk_ref: "refs/heads/main", land: true, train: false }, &refs, &s_on);
-        assert_eq!(said_on.rc, 0, "land rung failed: {:?}", said_on.lines);
-        let line_on = last_fab_line(&root);
-        assert!(line_on.contains(&expected_flag), "land rung must declare {expected_flag}: {line_on}");
-        assert!(
-            said_on.lines.iter().any(|l| l.contains("BLOCKED WAIT 2@")),
-            "expected BLOCKED WAIT note: {:?}",
-            said_on.lines
-        );
-
-        // Lease holder plain push also declares serves.blocks.
-        let said_lease = push_tests(&Push { root: &work, trunk_ref: "refs/heads/main", land: false, train: false }, &refs, &s_on);
-        assert_eq!(said_lease.rc, 0);
-        let line_lease = last_fab_line(&root);
-        assert!(line_lease.contains(&expected_flag), "lease holder push must declare {expected_flag}: {line_lease}");
-
-        // Non-holder plain push does NOT declare serves.blocks.
-        let s_other = settings_for(&root, &fleet, &fab, Some("other-seat"), now);
-        let _ = push_tests(&Push { root: &work, trunk_ref: "refs/heads/main", land: false, train: false }, &refs, &s_other);
-        let line_other = last_fab_line(&root);
-        assert!(!line_other.contains("--serves"), "non-holder plain push must not declare serves.blocks: {line_other}");
 
         let _ = std::fs::remove_dir_all(&root);
     }

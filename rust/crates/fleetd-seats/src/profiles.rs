@@ -2,7 +2,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use fleetd_infra::scoped_words::{self as words, Takes, Who, ARMS, PROFILES, PROFILE_KEYS, PROFILE_OF, SUMMARY, WINDOWS};
+use fleetd_infra::scoped_words::{self as words, Takes, Who, ARMS, PROFILES, PROFILE_KEYS, PROFILE_OF, RUNNER_ARM, SUMMARY, WINDOWS};
 use serde_json::{Map, Value};
 
 use crate::duty::shipped_defaults;
@@ -52,7 +52,7 @@ pub fn value<'a>(get: impl Fn(&str) -> Option<&'a Value>, who: Who<'_>, key: &st
 /// The whole-number keys the seat's profile sets, to lay over the settings its compaction reads. The window and the head
 /// start are words with a seat's own word before them: [`arm`], `fleet seat window`.
 pub fn over<'a>(get: impl Fn(&str) -> Option<&'a Value>, who: Who<'_>) -> Vec<(String, Value)> {
-    PROFILE_KEYS.iter().filter(|(k, takes)| matches!(takes, Takes::Whole(..)) && *k != WINDOWS)
+    PROFILE_KEYS.iter().filter(|(k, takes)| matches!(takes, Takes::Whole(..)) && *k != WINDOWS && !k.starts_with("gate."))
         .filter_map(|(k, _)| Some(((*k).to_owned(), Value::from(value(&get, who, k)?.1.parse::<i64>().ok()?)))).collect()
 }
 
@@ -106,6 +106,21 @@ pub fn arm<'a>(get: impl Fn(&str) -> Option<&'a Value>, who: Who<'_>) -> Option<
         .or_else(|| words::pick(said, Who { tier: None, ..who }, words::fraction).map(|f| (f, ARMS.to_owned())))
 }
 
+/// The two head starts a home is written: its seat's ([`arm`]), and that of the runners, which is the same unless the
+/// profile sets [`RUNNER_ARM`]. None when no word names the seat's: Claude Code reads a row only with both in it.
+pub fn arms<'a>(get: impl Fn(&str) -> Option<&'a Value>, who: Who<'_>) -> Option<(f64, f64)> {
+    let (own, _) = arm(&get, who)?;
+    Some((own, value(&get, who, RUNNER_ARM).and_then(|(_, v)| words::fraction(v)).unwrap_or(own)))
+}
+
+/// The seat's whole profile as one JSON object, its values as they are written: what a program outside fleet reads (the seat
+/// gate). No profile: `profile` null and no values.
+pub fn whole<'a>(get: impl Fn(&str) -> Option<&'a Value>, who: Who<'_>) -> Value {
+    let set: Vec<(&str, &str, &str)> = PROFILE_KEYS.iter().filter_map(|(k, _)| value(&get, who, k).map(|(name, v)| (*k, name, v))).collect();
+    let values: Map<String, Value> = set.iter().map(|(k, _, v)| ((*k).to_owned(), Value::from(*v))).collect();
+    serde_json::json!({"seat": who.seat, "family": who.family, "tier": who.tier, "profile": set.first().map(|(_, name, _)| *name), "values": values})
+}
+
 /// The words of both settings that do nothing, each with why: `knows` answers whether a name is a seat, a family or a tier.
 pub fn unheard<'a>(get: impl Fn(&str) -> Option<&'a Value>, seat: impl Fn(&str) -> bool, other: impl Fn(&str) -> bool) -> Vec<String> {
     let rows = list(get(PROFILES));
@@ -155,6 +170,15 @@ mod tests {
         assert_eq!(start(named("own", "eta", "paced")), Some(0.4), "its own word in the key");
         assert_eq!(start(named("one", "zeta", "x")), Some(0.25), "its profile's before its family's word in the key");
         assert_eq!(start(named("x", "zeta", "x")), Some(0.3), "a profile that does not set it leaves the key's");
+        assert_eq!(arms(get, named("one", "zeta", "x").who()), Some((0.25, 0.25)), "runners start as their seat does");
+        let mut gate = held.clone();
+        gate.insert(PROFILES.to_owned(), json!(["short:precompute.arm_fractions=0.25", "short:precompute.runner_arm_fraction=0.45", "short:gate.compact_main_tokens=12000", "short:gate.compact_facts_first=2"]));
+        let get_gate = |k: &str| gate.get(k);
+        assert_eq!(arms(get_gate, named("one", "zeta", "x").who()), Some((0.25, 0.45)), "a runner's own");
+        let whole = whole(get_gate, named("one", "zeta", "x").who());
+        assert_eq!(whole["values"], json!({"precompute.arm_fractions": "0.25", "precompute.runner_arm_fraction": "0.45", "gate.compact_main_tokens": "12000"}), "a value out of range is no word");
+        assert_eq!(whole["profile"], json!("short"));
+        assert_eq!(over(get_gate, named("one", "zeta", "x").who()), vec![], "the gate's values are no compaction setting of fleet's");
         let named_words = unheard(get, |s| ["one", "two", "own"].contains(&s), |n| ["zeta", "paced"].contains(&n)).join("\n");
         assert!(named_words.contains("two=gone") && named_words.contains("carry_max_pct=99") && named_words.lines().count() == 2, "{named_words}");
         let text = |t: String| words::profile_row(&format!("short:{SUMMARY}={t}")).map(|(_, _, v)| v.to_owned());

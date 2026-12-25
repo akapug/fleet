@@ -41,6 +41,7 @@ pub(crate) mod devin;
 pub mod facts;
 mod gz;
 mod key429;
+pub mod lend;
 pub mod familyboard;
 mod keyspend;
 pub mod keybudget;

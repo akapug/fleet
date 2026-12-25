@@ -840,13 +840,13 @@ pub(crate) fn gate10_culture_reading(sc: &Value) -> Value {
     make_reading(CULTURE_LABEL, summary, ok, basis, why, &bar, CULTURE_SWEEP)
 }
 
-/// Where a release's boot in a virtual machine is filed (fleetd-release `export::follow::VM_BOOT_DIR`).
+/// Where a release's boot in a virtual machine is filed (fleetd-release `proofs::VM_BOOT_DIR`).
 const VM_BOOT_DIR: &str = ".state/release-vm-boot";
 const VM_BOOT_MAX_BYTES: u64 = 256 * 1024;
 pub(crate) const VM_BOOT_MAX_AGE_KEY: &str = "goal.bar.vm_boot_max_age_h";
 
-/// The newest finished boot in a virtual machine (scripts/release-vm-boot) that speaks for the live release. The export
-/// follow's timer starts one per release once it is live, but releases can follow each other faster than one runs, so a
+/// The newest finished boot in a virtual machine (scripts/release-vm-boot) that speaks for the live release. The
+/// proofs pass starts one per release once it is live, but releases can follow each other faster than one runs, so a
 /// receipt of a release the live one descends from (`under`) counts too, for [`VM_BOOT_MAX_AGE_KEY`] hours. The live
 /// release's own green has no age: nothing boots it a second time. A red counts at any age until a newer green. A receipt
 /// that does not read, or whose release cannot be placed, is no proof and hides the older ones.
@@ -864,8 +864,13 @@ pub(crate) fn read_vm_boot(global: &Path, live: Option<&str>, max_age_h: f64, no
     };
     let mut receipts: Vec<(f64, String, std::path::PathBuf, Result<Value, String>)> = names.into_iter().filter_map(|path| {
         let sha = path.file_name()?.to_str()?.strip_suffix(".json").filter(|s| is_sha(s))?.to_owned();
-        let doc = read_no_follow(&path, VM_BOOT_MAX_BYTES, false).map_err(|e| e.to_string())
-            .and_then(|(bytes, _)| serde_json::from_slice::<Value>(&bytes).map_err(|e| format!("parse error: {e}")))
+        let bytes = if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+            Err(format!("symlinked vm-boot receipt refused: {}", path.display()))
+        } else {
+            crate::backing::read_cached_bounded_bytes(&path, VM_BOOT_MAX_BYTES as usize).map_err(|e| e.to_string())
+        };
+        let doc = bytes
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).map_err(|e| format!("parse error: {e}")))
             .and_then(|doc| match doc["at"].as_f64().filter(|at| *at <= now + 60.0) {
                 Some(_) if doc["schema_version"] == json!(1) && doc["release"] == json!(sha) => Ok(doc),
                 _ => Err("parse error: not that release's receipt (schema_version 1) with an end that is past".into()),
@@ -1761,6 +1766,58 @@ mod tests {
             "{r}"
         );
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// danger: false-green: uncached release-vm-boot reads re-read every receipt on every /health draw
+    #[test]
+    fn vm_boot_warm_read_serves_settled_receipts_from_cache_and_refuses_symlinks() {
+        let root = tmp("vm-boot-cached");
+        let global = root.join("global");
+        let dir = global.join(".state/release-vm-boot");
+        std::fs::create_dir_all(&dir).unwrap();
+        let pad = "x".repeat(2048);
+        let mut live_sha = String::new();
+        for i in 0..32u32 {
+            let sha = format!("{i:040x}");
+            if i == 31 {
+                live_sha = sha.clone();
+            }
+            let doc = json!({
+                "schema_version": 1,
+                "release": sha,
+                "at": 1_700_000_000.0 + f64::from(i),
+                "ok": true,
+                "job": format!("j-{i}"),
+                "pad": pad,
+                "planted": {"red": true},
+                "starts": [{"start": "reboot", "back": true}, {"start": "power", "back": true}],
+            })
+            .to_string();
+            put(&dir.join(format!("{sha}.json")), &doc);
+        }
+        let settled = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
+        let under = |_: &str, _: &str| Ok(true);
+        let first = super::read_vm_boot(&global, Some(&live_sha), 6.0, 1_700_000_100.0, &under);
+        assert_eq!(first["ok"], json!(true), "{first}");
+
+        #[cfg(target_os = "linux")]
+        {
+            let b = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+            let second = super::read_vm_boot(&global, Some(&live_sha), 6.0, 1_700_000_100.0, &under);
+            let d = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(b);
+            assert_eq!(second["ok"], json!(true), "{second}");
+            assert!(d < 8192, "warm read_vm_boot must serve settled receipts from cache (rchar={d})");
+        }
+
+        drop(settled);
+        // Symlinked receipt for the live release must still fail closed (UNKNOWN).
+        let live_path = dir.join(format!("{live_sha}.json"));
+        let outside = root.join("outside.json");
+        std::fs::rename(&live_path, &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, &live_path).unwrap();
+        let sym = super::read_vm_boot(&global, Some(&live_sha), 6.0, 1_700_000_100.0, &under);
+        assert_eq!(sym["state"], json!("UNKNOWN"), "symlinked vm-boot receipt must fail closed: {sym}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -12,7 +12,6 @@
 .sheet h3{margin-top:14px}
 .sheet table{font-size:var(--t-sm)}
 .sheet :is(td,th){padding:4px 8px 4px 0;overflow-wrap:break-word}
-.sheet code{white-space:nowrap;overflow-wrap:normal}
 .sheet>p.sub{font-size:var(--t-xs);margin:8px 0 0}
 .lines{margin:4px 0;padding-left:18px}
 .sheet .lines li{max-width:none;margin:2px 0;font-size:var(--t-sm);overflow-wrap:anywhere}
@@ -63,6 +62,10 @@
 .readout{position:fixed;z-index:9;pointer-events:none;padding:5px 9px;font-size:12px;line-height:1.4;white-space:pre;color:var(--fg);background:var(--elev);border:1px solid var(--line2);border-radius:5px}
 @media (max-width:760px){.track{grid-template-columns:minmax(0,1fr)}.track .says{flex-direction:row;flex-wrap:wrap;gap:0 12px}.plot{height:66px}}
 @media (max-width:760px){.hours .six,.dates .wide,.names .wide{display:none}.legend{display:grid;grid-template-columns:max-content 1fr;gap:4px 12px;font-size:var(--t-xs)}}
+/* A mood, wherever one is drawn: its face; pale with its age when it is not now's; the reason it gave under one press. */
+.mf.old{color:var(--mut)}.mf.old:not(details),.mf.old>summary{filter:grayscale(1);opacity:.6}.mf small{display:block;font-size:var(--t-xs);line-height:1}
+.mf>summary{list-style:none;cursor:pointer;font-weight:400;text-align:center}.mf>summary::-webkit-details-marker{display:none}
+details.mf{position:relative;text-align:center}.mf>p{position:absolute;z-index:5;left:0;top:100%;width:min(76vw,28rem);margin:0;padding:8px 10px;text-align:left;font-size:var(--t-sm);line-height:1.4;white-space:normal;overflow-wrap:anywhere;color:var(--fg);background:var(--elev);border:1px solid var(--line2);border-radius:6px}
 /* The page's answer in one line, by its tone (crate::look_feed::verdict). */
 .verdict{border-left:4px solid var(--line2);padding:2px 0 2px 12px;font-size:var(--t-md);overflow-wrap:anywhere}
 .verdict small{display:block}
@@ -74,4 +77,4 @@ details.verdict{margin:8px 0;font-size:var(--t-base)}
 .verdict summary{font-weight:400}
 .verdict ul{margin:6px 0;padding-left:18px;font-size:var(--t-sm);color:var(--mut)}
 /* On a phone a row is one block: its first cell on its own line, the others side by side under it. */
-@media (max-width:760px){.sheet td code{white-space:normal;overflow-wrap:anywhere}.verdict{font-size:var(--t-base)}.sheet .scroll>table.cols tr:has(>th){display:none}.sheet .scroll>table.cols td[data-l]{display:inline-block;width:auto;padding:0 14px 2px 0}}
+@media (max-width:760px){.verdict{font-size:var(--t-base)}.sheet .scroll>table.cols tr:has(>th){display:none}.sheet .scroll>table.cols td[data-l]{display:inline-block;width:auto;max-width:100%;padding:0 14px 2px 0}}

@@ -127,7 +127,7 @@ impl Book {
 }
 
 /// Both unplaced pages and booking-end providers accept one message on stdin.
-pub(super) fn provider(argv: &[String], text: &str, timeout: Duration) -> Result<(), String> {
+pub(crate) fn provider(argv: &[String], text: &str, timeout: Duration) -> Result<(), String> {
     let (program, rest) = argv.split_first().ok_or("not configured")?;
     let mut cmd = Command::new(program);
     cmd.args(rest).env_clear().env("PATH", "/bin:/usr/bin:/usr/local/bin").env("LANG", "C");

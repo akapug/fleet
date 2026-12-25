@@ -1,4 +1,4 @@
-//! ONE judge for every reader: `pending`'s owed flag and `refresh_at`, `owedasks`' re-tell gate, and the
+//! ONE judge for every reader: `pending`'s owed flag, `owedasks`' re-tell gate, and the
 //! comms leg's oldest-unanswered through `inbox::owed_batch` all ask [`owed_from`]; needs.rs's
 //! `unanswered_max_s` judge keeps its own bar on the instant the batch hands it.
 

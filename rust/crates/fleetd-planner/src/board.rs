@@ -517,11 +517,11 @@ fn board(
         unread.push(format!("task fold: {why}"));
     }
     // The modes and the pools, over the round's one read.
-    let refused: Vec<Option<String>> = memos.iter().map(|m| reading::refused_of(inputs, &m.name)).collect();
+    let refused: Vec<Option<String>> = memos.iter().map(|m| reading::refused_of(&room, &m.name)).collect();
     let spenders = reading::spenders(&memos, &refused, s);
     let pools: &[crate::pools::Pool] = room.pools.as_deref().unwrap_or_default();
     let roster = fresh.is_ok().then(|| reading::spend_roster(inputs, &room, s)).flatten();
-    let modes = modes::modes_with_lanes(pools, &spenders, roster.as_deref(), room.prev.as_ref().map_err(String::as_str), &inputs.budgets, Some(room.lane_samples.as_ref()), s, now);
+    let modes = modes::modes_with_lanes(call.state_root, pools, &spenders, roster.as_deref(), room.prev.as_ref().map_err(String::as_str), &inputs.budgets, Some(room.lane_samples.as_ref()), s, now);
     let mut resolver = ProjectResolver::new(call.state_root);
     let want_key = want.map(|p| resolver.canonical(p));
     let register = inputs.register.as_ref().ok();
@@ -638,7 +638,7 @@ fn board(
                               fleetd_seats::wake::Reader::Read(rec) if !fleetd_seats::wake::rest::over(&rec, now));
         let stopped = live.as_ref().and_then(|l| l.get(x.name.as_str())).and_then(|w| w.as_ref().ok())
             .is_some_and(|w| HIDDEN.contains(&w.trim().to_lowercase().as_str()));
-        let parked = rested || stopped || reading::refused_of(inputs, &x.name).is_some();
+        let parked = rested || stopped || reading::refused_of(&room, &x.name).is_some();
         let ran = room.seat_helpers.get(&x.name).and_then(|points| {
             let hour: Vec<f64> = points.iter().filter(|(at, _)| *at >= now - 3600.0).map(|(_, n)| *n).collect();
             (!hour.is_empty()).then(|| (hour.iter().sum::<f64>() / hour.len() as f64).ceil() as i64)
@@ -647,7 +647,8 @@ fn board(
         let asks = ran.is_some() && !parked && memo.and_then(|m| m.running).is_some();
         let ready = open.as_ref().ok().filter(|_| asks).map(|rows| {
             let project = resolver.place(x, &memos);
-            startable_rows(rows, &x.name, &project, &mut resolver, &ready_words)
+            let fam = memo.and_then(|m| m.family.as_deref()).or_else(|| x.family.as_deref().ok());
+            startable_rows_for(rows, &x.name, &project, fam, x.record.as_ref(), &mut resolver, &ready_words, s)
         });
         let need = ran.zip(ready).map(|(ran, rows)| ran + rows);
         let word = inputs.own_word(&x.name).is_some();
@@ -734,9 +735,7 @@ fn board(
         });
         let held = mine.as_ref().map(|m| m.len() as i64);
         let rested = match fleetd_seats::wake::read::rest_record(call.state_root, name) {
-            fleetd_seats::wake::Reader::Read(rec) if !fleetd_seats::wake::rest::over(&rec, now) => {
-                Some(fleetd_seats::wake::rest::phrase_named(&rec, &fleetd_seats::wake::rest::owner_names(call.state_root)))
-            }
+            fleetd_seats::wake::Reader::Read(rec) if !fleetd_seats::wake::rest::over(&rec, now) => Some(rec),
             _ => None,
         };
         let ceiling = ceilings.get(name).cloned()
@@ -754,15 +753,26 @@ fn board(
         };
         let seat_project = resolver.place(seat, &memos);
         let ready: ReadyRows = open.as_ref().ok()
-            .map(|rows| startable_rows(rows, name, &seat_project, &mut resolver, &s.words("capacity.width_ready_statuses")));
+            .map(|rows| startable_rows_for(rows, name, &seat_project, family.as_deref(), seat.record.as_ref(), &mut resolver, &s.words("capacity.width_ready_statuses"), s));
         let fresh_drain = fleetd_seats::relaunchqueue::fresh_start_drain(&front_seats, name, now, drain_h);
+        // Why every place it has free is held, whatever its pool gives: a rest, no way to wake it, a fresh start, its waits.
+        let mut hold = match (&rested, &stalled, &fresh_drain) {
+            (Some(rest), ..) => Some(rest_hold(rest)),
+            _ if reading::refused_of(&room, name).is_some() => Some(("walled", None)),
+            (None, Some(_), _) => Some(("unreachable", None)),
+            (None, None, Some(fleetd_seats::relaunchqueue::FreshStartDrain::Draining { .. })) => Some(("fresh-start", None)),
+            _ => None,
+        };
+        let rested = rested.map(|rest| fleetd_seats::wake::rest::phrase_named(&rest, &fleetd_seats::wake::rest::owner_names(call.state_root)));
         let (load, load_why, load_more) = match &rested {
             Some(r) => (if fleetd_seats::wake::rest::says_answers(r) { ANSWERS } else { "PARKED" }.to_owned(), r.clone(), None),
             None if stalled.is_some() => ("STALLED".to_owned(), stalled.clone().unwrap_or_default(), None),
             None => match &fresh_drain {
                 Some(fleetd_seats::relaunchqueue::FreshStartDrain::Draining { why, .. }) => ("OK".to_owned(), why.clone(), None),
                 other => {
-                    let (word, mut why, more) = match finish_first(running, parked, s) {
+                    let finish = finish_first(running, parked, s);
+                    if finish.is_some() { hold = Some(("machine", None)); }
+                    let (word, mut why, more) = match finish {
                         Some(why) => ("OK".to_owned(), why, None),
                         None => {
                             let role = seat.record.as_ref().and_then(|r| r["role"].as_str());
@@ -796,6 +806,11 @@ fn board(
             "load": load, "load_why": load_why, "load_more": load_more,
         });
         row["cap_provenance"] = json!(cap_provenance(&row));
+        // Not for a seat that does not run here: no place of it stands free, and nothing holds one.
+        let away = rested.is_none() && word.as_deref().map(str::trim).is_some_and(|w| w == fleetd_seats::state::ELSEWHERE || HIDDEN.contains(&w.to_lowercase().as_str()));
+        if let Some(places) = free_places(&row, &ceiling, parked_x, ready, th.own, hold).filter(|_| !away) {
+            row["free_places"] = places;
+        }
         if let Some(drain) = &fresh_drain {
             row["fresh_start_drain"] = match drain {
                 fleetd_seats::relaunchqueue::FreshStartDrain::Draining { why, since, bound_h } => {
@@ -861,6 +876,25 @@ fn board(
         row["mood_asks"] = mood_asks.get(name).cloned().unwrap_or(Value::Null);
         projects.entry(seat_project).or_default().push(row);
     }
+    let lend_rules = crate::lend::parse_rules(call.state_root, s);
+    let borrowing = if lend_rules.is_empty() {
+        BTreeMap::new()
+    } else {
+        let mut seat_lend_info: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
+        for x in &spenders {
+            let memo = memos.iter().find(|m| m.name.eq_ignore_ascii_case(&x.name));
+            let proj = resolver.place(x, &memos);
+            let fam = memo.and_then(|m| m.family.clone()).or_else(|| x.family.clone().ok());
+            seat_lend_info.insert(x.name.clone(), (proj, fam));
+        }
+        let borrowing = crate::lend::project_borrowing(call.state_root, &lend_rules, open.as_deref().ok(), &seat_lend_info, s);
+        for proj in borrowing.keys() {
+            if want_key.as_deref().is_none_or(|p| p == proj) {
+                projects.entry(proj.clone()).or_default();
+            }
+        }
+        borrowing
+    };
     let mut by_project: BTreeMap<String, Vec<&Value>> = BTreeMap::new();
     for r in open.as_ref().map_or(&[][..], Vec::as_slice) {
         let key = r["project"]
@@ -884,8 +918,12 @@ fn board(
             Ok(_) => (json!(mine.len()), priorities(mine, &totals, s)),
             Err(_) => (Value::Null, Value::Null),
         };
-        groups.insert(key, json!({"seats": rows, "totals": totals, "counts": counts, "needs_work": needs, "ledger": ledger,
-                                  "priorities": priorities}));
+        let mut group_doc = json!({"seats": rows, "totals": totals, "counts": counts, "needs_work": needs, "ledger": ledger,
+                                   "priorities": priorities});
+        if let Some(pb) = borrowing.get(&key) {
+            group_doc["borrowing"] = pb.to_json();
+        }
+        groups.insert(key, group_doc);
     }
     let shown: Vec<&crate::pools::Pool> = pools.iter().filter(|p| shown(p)).collect();
     // The unread pools of retired accounts, folded into one line at render (--all lists each): the modes judged above keep
@@ -1189,17 +1227,30 @@ pub(crate) fn shown(p: &crate::pools::Pool) -> bool {
     p.scope.as_deref() == Some(SHARED) || p.state != "UNKNOWN" || p.homed || p.room.get("quota_group").is_some_and(|g| !g.is_null())
 }
 
+/// A row's project label: its own `project` field, else `UNPLACED` when it names none.
+fn project_label(row: &Map<String, Value>) -> &str {
+    row.get("project")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty())
+        .unwrap_or(UNPLACED)
+}
+
 /// Per-board project-id canonicalizer: maps aliases, retired successors, checkout paths/worktrees, and unique
 /// checkout directory basenames to canonical registry project id via `registry.json`, falling back to the raw label
-/// when no registry entry claims it.
+/// when no registry entry claims it. Also caches the seat rename lineage once per pass.
 struct ProjectResolver<'a> {
     root: &'a std::path::Path,
     cache: BTreeMap<String, Option<String>>,
+    seat_aliases: Option<Arc<BTreeMap<String, String>>>,
 }
 
 impl<'a> ProjectResolver<'a> {
     fn new(root: &'a std::path::Path) -> Self {
-        Self { root, cache: BTreeMap::new() }
+        Self { root, cache: BTreeMap::new(), seat_aliases: None }
+    }
+
+    fn seat_aliases(&mut self) -> Arc<BTreeMap<String, String>> {
+        Arc::clone(self.seat_aliases.get_or_insert_with(|| fleetd_seats::record::current_names(self.root)))
     }
 
     fn resolve(&mut self, label: &str) -> Option<String> {
@@ -1286,8 +1337,50 @@ pub fn load_verdict(running: Option<i64>, available: Option<i64>, held: Option<i
 }
 
 /// The held rows `seat` could start now, over the open rows the board already read: owned, in the seat's project, in a ready status (`capacity.width_ready_statuses`), with no open close proposal waiting on the lead and nothing `row_reason` names (another's claim, a dispatch, a lane, a blocker).
+#[cfg(test)]
 fn startable_rows(rows: &[Value], seat: &str, seat_project: &str, resolver: &mut ProjectResolver<'_>, ready_statuses: &[String]) -> i64 {
-    startable_mask(rows, seat, seat_project, resolver, ready_statuses).into_iter().filter(|ok| *ok).count() as i64
+    startable_rows_for(rows, seat, seat_project, None, None, resolver, ready_statuses, &Settings::empty())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn startable_rows_for(
+    rows: &[Value],
+    seat: &str,
+    seat_project: &str,
+    seat_family: Option<&str>,
+    seat_record: Option<&Value>,
+    resolver: &mut ProjectResolver<'_>,
+    ready_statuses: &[String],
+    s: &Settings,
+) -> i64 {
+    startable_mask(rows, seat, seat_project, seat_family, seat_record, resolver, ready_statuses, s).into_iter().filter(|ok| *ok).count() as i64
+}
+
+pub(crate) struct StartablePass<'a> {
+    resolver: ProjectResolver<'a>,
+}
+
+impl<'a> StartablePass<'a> {
+    pub(crate) fn new(root: &'a std::path::Path) -> Self {
+        Self { resolver: ProjectResolver::new(root) }
+    }
+
+    pub(crate) fn resolve(&mut self, label: &str) -> Option<String> {
+        self.resolver.resolve(label)
+    }
+
+    pub(crate) fn canonical(&mut self, label: &str) -> String {
+        self.resolver.canonical(label)
+    }
+
+    pub(crate) fn seat_aliases(&mut self) -> Arc<BTreeMap<String, String>> {
+        self.resolver.seat_aliases()
+    }
+
+    /// THE board's own readiness test over one row map in place (no row clone).
+    pub(crate) fn is_startable_map(&mut self, row: &Map<String, Value>, seat: &str, seat_project: &str, ready_statuses: &[String]) -> bool {
+        is_startable_map(row, seat, seat_project, &mut self.resolver, ready_statuses)
+    }
 }
 
 /// Which of `rows` `seat` could start now, in their order, for a caller that hands them out (lane-fill): the board's own
@@ -1299,25 +1392,71 @@ pub fn startable(held: &crate::resident::Held, root: &std::path::Path, seat: &st
     let memos: Vec<&reading::Memo> = held.room.memos.as_ref().map_or_else(|_| Vec::new(), |m| m.iter().collect());
     let mut resolver = ProjectResolver::new(root);
     let project = resolver.place(own, &memos);
-    Ok(startable_mask(rows, seat, &project, &mut resolver, &settings.words("capacity.width_ready_statuses")))
+    let memo_fam = memos.iter().find(|m| m.name.eq_ignore_ascii_case(seat)).and_then(|m| m.family.as_deref());
+    let family = memo_fam.or_else(|| own.family.as_deref().ok());
+    Ok(startable_mask(rows, seat, &project, family, own.record.as_ref(), &mut resolver, &settings.words("capacity.width_ready_statuses"), settings))
 }
 
-fn startable_mask(rows: &[Value], seat: &str, seat_project: &str, resolver: &mut ProjectResolver<'_>, ready_statuses: &[String]) -> Vec<bool> {
-    let seat_aliases = fleetd_seats::record::current_names(resolver.root);
-    rows.iter().map(|r| {
-        let Some(row) = r.as_object() else { return false };
-        let owned = row.get("owner").and_then(Value::as_str).is_some_and(|o| o.eq_ignore_ascii_case(seat));
-        fleetd_tasks::record::work_status(row).is_some_and(|st| ready_statuses.iter().any(|w| w == st))
-            && owned
-            && resolver.canonical(row.get("project").and_then(Value::as_str).unwrap_or_default()) == seat_project
-            && !fleetd_bones::seat_passes::awaiting_close_confirmation(
-                row,
-                seat,
-                &seat_aliases,
-                |p| p == seat_project || resolver.canonical(p) == seat_project,
-            )
-            && fleetd_tasks::actuator::row_reason(r, seat).is_ok_and(|why| why.is_none())
-    }).collect()
+fn is_startable_map(row: &Map<String, Value>, seat: &str, seat_project: &str, resolver: &mut ProjectResolver<'_>, ready_statuses: &[String]) -> bool {
+    let owned = row.get("owner").and_then(Value::as_str).is_some_and(|o| o.eq_ignore_ascii_case(seat));
+    if !owned || !fleetd_tasks::record::work_status(row).is_some_and(|st| ready_statuses.iter().any(|w| w == st)) {
+        return false;
+    }
+    if resolver.canonical(project_label(row)) != seat_project {
+        return false;
+    }
+    let seat_aliases = resolver.seat_aliases();
+    !fleetd_bones::seat_passes::awaiting_close_confirmation(
+        row,
+        seat,
+        &seat_aliases,
+        |p| p == seat_project || resolver.canonical(p) == seat_project,
+    ) && fleetd_tasks::actuator::row_reason_map(row, seat).is_ok_and(|why| why.is_none())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn startable_mask(
+    rows: &[Value],
+    seat: &str,
+    seat_project: &str,
+    seat_family: Option<&str>,
+    seat_record: Option<&Value>,
+    resolver: &mut ProjectResolver<'_>,
+    ready_statuses: &[String],
+    s: &Settings,
+) -> Vec<bool> {
+    let lend_rules = crate::lend::parse_rules(resolver.root, s);
+    let can_lend = !lend_rules.is_empty()
+        && crate::lend::is_lender_seat(seat, s)
+        && seat_record.and_then(fleetd_seats::record::chats_to_training_why).is_none();
+    if !can_lend {
+        return rows
+            .iter()
+            .map(|r| r.as_object().is_some_and(|row| is_startable_map(row, seat, seat_project, resolver, ready_statuses)))
+            .collect();
+    }
+    let seat_aliases = resolver.seat_aliases();
+    rows.iter()
+        .map(|r| {
+            let Some(row) = r.as_object() else { return false };
+            let owned = row.get("owner").and_then(Value::as_str).is_some_and(|o| o.eq_ignore_ascii_case(seat));
+            if !owned || !fleetd_tasks::record::work_status(row).is_some_and(|st| ready_statuses.iter().any(|w| w == st)) {
+                return false;
+            }
+            let row_project = resolver.canonical(project_label(row));
+            let project_ok = row_project == seat_project
+                || (!row_project.is_empty()
+                    && seat_family.is_some_and(|fam| crate::lend::limit_for(&lend_rules, &row_project, fam, s).is_some()));
+            project_ok
+                && !fleetd_bones::seat_passes::awaiting_close_confirmation(
+                    row,
+                    seat,
+                    &seat_aliases,
+                    |p| p == row_project || resolver.canonical(p) == row_project,
+                )
+                && fleetd_tasks::actuator::row_reason_map(row, seat).is_ok_and(|why| why.is_none())
+        })
+        .collect()
 }
 
 /// The words for a start offer of zero: what the raw custody count was made of, so the reader sees why nothing starts.
@@ -1330,6 +1469,35 @@ fn capped_why(ready: ReadyRows, held: i64, running: i64) -> String {
 
 /// The eligible rows a seat could actually start, when the caller counted them: owned, same project, in a ready status, with no blocker and no open close proposal waiting on the lead (`width.rs` counts the same rows).
 pub type ReadyRows = Option<i64>;
+
+/// What holds a resting seat's places, and until when, from its rest record.
+fn rest_hold(rest: &fleetd_seats::wake::rest::RestRecord) -> (&'static str, Option<f64>) {
+    let why = if rest.kind.as_deref() == Some("wall") { "empty" } else if fleetd_seats::wake::rest::answers_only(rest) { "past-pace" } else { "rest" };
+    (why, rest.until)
+}
+
+/// Why a seat does not use its free helper places, as facts for a reader that draws words (the console's Agents page): the
+/// verdict's own numbers (`row`'s `load` and [`free_of`](crate::ceilings::free_of)), never a judgement beside them.
+/// `parked` of its `running` helpers only wait for a machine and take no place; `free` places it may fill now; `tasks` that wait with no helper and how many of them could `start`; `idle`, whether the
+/// verdict asks it for more helpers; `held`, the places of its limit it may not fill now, with why. `{unread}` names what
+/// did not read. None: no place of its limit is free, or it has no limit.
+fn free_places(row: &Value, ceiling: &crate::ceilings::Ceiling, parked_x: f64, ready: ReadyRows, own: Option<i64>, hold: Option<(&str, Option<f64>)>) -> Option<Value> {
+    let limit = row["cap"].as_i64()?;
+    let (running, parked) = (row["running"].as_i64(), row["parked"].as_i64());
+    let Some(run) = running else { return Some(json!({"unread": "its helpers"})) };
+    let of_limit = crate::ceilings::free_of(Some(limit), running, parked, parked_x).filter(|n| *n > 0)?;
+    let held = |places: i64, why: &str, until: Option<f64>, most: Option<i64>| json!({"places": places, "why": why, "until": until, "most": most});
+    let parked = parked.unwrap_or(0);
+    if let Some((why, until)) = hold {
+        return Some(json!({"running": run, "parked": parked, "free": 0, "held": held(of_limit, why, until, None)}));
+    }
+    let Some(free) = row["available"].as_i64().map(|n| n.min(of_limit)) else { return Some(json!({"unread": "the pace of its account"})) };
+    let why = match ceiling.mode.as_deref() { Some("WALLED") => "walled", Some("EMPTY") => "empty", Some("RESERVED") => "reserve", Some(_) => "pace", None => "speed" };
+    let held = (free < of_limit).then(|| held(of_limit - free, why, ceiling.until, ceiling.cap));
+    let (Some(rows), Some(own), Some(ready)) = (row["held_rows"].as_i64(), own, ready) else { return Some(json!({"unread": "its tasks"})) };
+    let tasks = (rows - own - run).max(0);
+    Some(json!({"running": run, "parked": parked, "free": free, "tasks": tasks, "start": ready.clamp(0, tasks), "idle": row["load"] == "IDLE LANES", "held": held}))
+}
 
 struct RowLoad {
     running: i64,
@@ -1529,6 +1697,11 @@ fn key429_read(state_root: &std::path::Path) -> Value {
 }
 
 fn go_limits_read(state_root: &std::path::Path, s: &Settings, now: f64) -> Value {
+    if matches!(crate::golimits::record_path(state_root).try_exists(), Ok(false))
+        && !crate::vendorread::go_account(&crate::vendorread::credentials(state_root, s))
+    {
+        return Value::Null;
+    }
     let (rec, why) = crate::golimits::read(state_root, s, now);
     json!({ "record": rec, "why": why })
 }
@@ -1571,10 +1744,12 @@ fn lines(got: &Value, s: &Settings) -> Vec<String> {
     out.extend(strs(&got["api_credit"]["lines"]));
     out.extend(crate::familyboard::lines(got["family_lanes"].as_array().map(Vec::as_slice).unwrap_or_default()));
     let go_limits = &got["go_limits"];
-    out.extend(crate::golimits::lines(
-        go_limits.get("record").filter(|r| !r.is_null()),
-        go_limits["why"].as_str(),
-    ));
+    if !go_limits.is_null() {
+        out.extend(crate::golimits::lines(
+            go_limits.get("record").filter(|r| !r.is_null()),
+            go_limits["why"].as_str(),
+        ));
+    }
     let projects = got["projects"].as_object().cloned().unwrap_or_default();
     if projects.is_empty() {
         out.push("  no seats to show".into());
@@ -1590,7 +1765,9 @@ fn lines(got: &Value, s: &Settings) -> Vec<String> {
             .chain(seats.iter().filter(|r| !r["cap_why"].is_null()).map(|r| format!("{} cap unread", seat(r))))
             .chain(seats.iter().filter(|r| r["authorized_uncapped"] == true).map(|r| format!("{} uncapped", seat(r)))).collect();
         let cap = sum_text(totals, "authorized_cap");
-        out.push(format!("{key}  ({} seat{}, {} running {}{})", seats.len(), if seats.len() == 1 { "" } else { "s" },
+        let borrow_clause = crate::lend::ProjectBorrow::line_clause(&group["borrowing"])
+            .map_or_else(String::new, |c| format!("; {c}"));
+        out.push(format!("{key}  ({} seat{}, {} running {}{}{borrow_clause})", seats.len(), if seats.len() == 1 { "" } else { "s" },
                          sum_text(totals, "running"),
                          if cap != "none" { format!("of {cap} authorized") } else { "and no authorized cap".into() },
                          if unknowns.is_empty() { String::new() } else { format!("; {}", unknowns.join(", ")) }));

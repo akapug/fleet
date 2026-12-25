@@ -141,11 +141,11 @@ fn amend_note(verb: &str, got: &argv::Parsed) -> String {
     }
 }
 
-fn resolve_single_id(record: &Record, verb: &str, words: &[String], bare_tail: &str) -> Result<String, String> {
+fn resolve_single_id(record: &Record, verb: &str, words: &[String], bare_tail: &str, root: &Path, cwd: Option<&str>) -> Result<String, String> {
     if words.len() != 1 {
         return Err(format!("fab task {verb}: name one ID\n{TASK_USAGE}"));
     }
-    match task_id(&words[0], record) {
+    match task_id(&words[0], record, root, cwd) {
         Err(why) => Err(format!("fab task {verb}: {why}{bare_tail}")),
         Ok(None) => Err(not_an_id(verb, &words[0])),
         Ok(Some(rid)) => Ok(rid),
@@ -286,8 +286,8 @@ fn cmd_task(
     }
     match verb {
         "add" => add(record, root, domain, say, fields, words, caller, roster, union, cwd),
-        "show" => show(record, say, &fields, &words, union),
-        "history" => history(record, say, &fields, &words),
+        "show" => show(record, root, say, &fields, &words, union, cwd),
+        "history" => history(record, root, say, &fields, &words, cwd),
         _ => list(record, say, verb, &fields, &words, caller, union),
     }
 }
@@ -315,22 +315,35 @@ pub(crate) fn task_number(id: &str) -> Option<u64> {
         .and_then(|n| n.parse::<u64>().ok())
 }
 
-fn task_id(token: &str, record: &Record) -> Result<Option<String>, String> {
+fn task_id(token: &str, record: &Record, root: &Path, cwd: Option<&str>) -> Result<Option<String>, String> {
     let t = token.trim();
     let digits = t.strip_prefix('#').unwrap_or(t);
     if !number(digits) {
         return Ok((goal_id(t) || full_task_id(t)).then(|| t.to_owned()));
     }
-    let mut named: Vec<&str> = record.ids().filter(|id| id.rsplit('/').next() == Some(digits)).map(String::as_str).collect();
-    named.sort_by(|a, b| (!a.starts_with("task/"), *a).cmp(&(!b.starts_with("task/"), *b)));
-    let named = if named.is_empty() { format!("none: no record is numbered {digits}") } else { named.join(", ") };
-    Err(format!("{t} is a bare number, and a bare number names only a record of your own project: no cwd named the caller's project. Name the full id: {named}"))
+    let mut numbered: Vec<&str> = record.ids().filter(|id| id.rsplit('/').next() == Some(digits)).map(String::as_str).collect();
+    numbered.sort_by(|a, b| (!a.starts_with("task/"), *a).cmp(&(!b.starts_with("task/"), *b)));
+    match numbered.len() {
+        1 => return Ok(Some(numbered[0].to_owned())),
+        0 => {
+            return Err(format!("{t} is a bare number: no record is numbered {digits}. Name the full id"));
+        }
+        _ => {}
+    }
+    // More than one record is numbered N: name them all so the caller can pick.
+    let named = numbered.join(", ");
+    let project = cwd.and_then(|cwd| fleetd_store::ProjectLens::new(root).project_for_cwd(cwd));
+    let hint = match project {
+        Some(project) => format!(" your project is {project}"),
+        None => String::new(),
+    };
+    Err(format!("{t} is a bare number, and more than one record is numbered {digits}:{hint} Name the full id: {named}"))
 }
 
 /// `task_id` for a door that names its own message on a token no record reads: the resolved id, or why it is not one
 /// (`task_id`'s bare-number refusal, or this verb's "not a task id" for a word that names no id shape).
-pub(crate) fn resolve_task_id(token: &str, record: &Record) -> Result<String, String> {
-    match task_id(token, record)? {
+pub(crate) fn resolve_task_id(token: &str, record: &Record, root: &Path, cwd: Option<&str>) -> Result<String, String> {
+    match task_id(token, record, root, cwd)? {
         Some(rid) => Ok(rid),
         None => Err(format!(
             "{} is not a task id: want task/N, N, #N or goal/N",
@@ -370,10 +383,10 @@ fn not_an_id(verb: &str, word: &str) -> String {
 // ---- reads ----------------------------------------------------------------------------------------------------
 
 fn show(
-    record: &Record, mut say: Say, fields: &Map<String, Value>, words: &[String],
-    union: Option<&Result<std::sync::Arc<crate::union::Rows>, String>>,
+    record: &Record, root: &Path, mut say: Say, fields: &Map<String, Value>, words: &[String],
+    union: Option<&Result<std::sync::Arc<crate::union::Rows>, String>>, cwd: Option<&str>,
 ) -> Say {
-    let rid = match resolve_single_id(record, "show", words, ". Nothing was read") {
+    let rid = match resolve_single_id(record, "show", words, ". Nothing was read", root, cwd) {
         Ok(rid) => rid,
         Err(msg) => return say.fail(2, &msg),
     };
@@ -430,8 +443,8 @@ fn show(
     say
 }
 
-fn history(record: &Record, mut say: Say, fields: &Map<String, Value>, words: &[String]) -> Say {
-    let rid = match resolve_single_id(record, "history", words, "") {
+fn history(record: &Record, root: &Path, mut say: Say, fields: &Map<String, Value>, words: &[String], cwd: Option<&str>) -> Say {
+    let rid = match resolve_single_id(record, "history", words, "", root, cwd) {
         Ok(rid) => rid,
         Err(msg) => return say.fail(2, &msg),
     };
@@ -462,7 +475,7 @@ fn rank<'a>(record: &Record, row: &'a Row) -> (usize, f64, f64, &'a str) {
     )
 }
 
-pub(crate) fn tagged_project(row: &Row) -> Option<&str> {
+pub fn tagged_project(row: &Row) -> Option<&str> {
     [s(row, "about"), s(row, "project")]
         .into_iter()
         .find(|p| !p.is_empty())
@@ -722,11 +735,16 @@ pub(crate) fn show_lines(record: &Record, rec: &Row) -> Vec<String> {
     let mut out = vec![
         head,
         format!("  owner     {}{}", s(rec, "owner"), if priority.is_empty() { String::new() } else { format!("  priority {priority}") }),
+    ];
+    if !s(rec, "lander").is_empty() {
+        out.push(format!("  lander    {}", s(rec, "lander")));
+    }
+    out.extend([
         format!("  next      {}", nonempty(rec, "next", "not named")),
         format!("  due       {}", if state == STALE { "none".to_owned() } else { f(rec, "due").map_or("none".into(), |d| format!("{} ({})", iso(d), ago(now - d))) }),
         format!("  recheck   {}", f(rec, "recheck_s").filter(|r| *r != 0.0).map_or("none".into(), |r| format!("every {}", ago(-r).replace(" from now", "")))),
         format!("  clock     {}", if state == STALE { format!("stopped ({state})") } else { deadline(rec).map_or(format!("stopped ({state})"), |(at, what)| format!("{what} at {}", iso(at))) }),
-    ];
+    ]);
     if let Some(c) = obj(rec, "check") {
         let (bar, repo) = (obj(c, "bar"), s(c, "repo"));
         out.push(format!("  check     {}  bar {}{}{}", s(c, "cmd"), bar.map_or("", |b| s(b, "op")),
@@ -843,6 +861,16 @@ fn filed_from(root: &Path, ours: &[String], cwd: Option<&str>) -> Result<Option<
     }
 }
 
+/// The project the registry gives `cwd`'s checkout when it is not the owner's `about`; fleet's own tags are one. None where
+/// no checkout claims the folder: there is nothing to disagree with.
+fn other_project(root: &Path, ours: &[String], cwd: Option<&str>, about: &str) -> Option<String> {
+    let claimed = fleetd_store::ProjectLens::new(root).project_for_cwd(cwd?)?;
+    let projects = crate::lanes::projects(root).ok()?;
+    let folder = projects.get(&claimed)?.get("path")?.as_str()?;
+    let group = |p: &str| if ours.iter().any(|o| o == p) { crate::update::OWN_PROJECT.to_owned() } else { p.to_owned() };
+    (Path::new(folder).join(".git").exists() && group(&claimed) != group(about)).then_some(claimed)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn add(
     record: &mut Record, root: &Path, domain: Option<&crate::custodyserve::Domain>, mut say: Say, mut fields: Map<String, Value>, words: Vec<String>,
@@ -854,6 +882,7 @@ fn add(
     let title = flag(&fields, "title").filter(|t| !t.is_empty()).map(str::to_owned).unwrap_or_else(|| words.join(" "));
     if title.is_empty() { return say.fail(2, &format!("fab task add: a task needs a title\n{TASK_USAGE}")); }
     fields.insert("title".into(), Value::from(title));
+    let mut folder_says = None;
     if let Some(project) = flag(&fields, "project").map(str::to_owned) {
         let project = match crate::update::moved_project(root, &project) {
             Ok(project) => project,
@@ -862,13 +891,20 @@ fn add(
         fields.insert("about".into(), Value::from(project.as_str()));
         fields.insert("project".into(), Value::from(project));
     } else {
-        match filed_by_seat(root, domain, by) {
-            Some(about) => { fields.insert("about".into(), Value::from(about)); }
+        let owner = flag(&fields, "owner").filter(|o| !o.is_empty() && !o.eq_ignore_ascii_case("unowned")).unwrap_or(by);
+        let about = match filed_by_seat(root, domain, owner) {
+            Some(about) => {
+                folder_says = other_project(root, &record.settings.ledger_seat_projects, cwd, &about);
+                Some(about)
+            }
             None => match filed_from(root, &record.settings.ledger_seat_projects, cwd) {
-                Ok(Some(about)) => { fields.insert("about".into(), Value::from(about)); }
-                Ok(None) => {}
+                Ok(about) => about,
                 Err(e) => return say.fail(2, &format!("fab task add: {e}. Nothing was written")),
             },
+        };
+        if let Some(about) = about {
+            fields.insert("about".into(), Value::from(about.as_str()));
+            fields.insert("project".into(), Value::from(about));
         }
     }
     let now = now();
@@ -905,6 +941,9 @@ fn add(
             say.out(&format!("  about {}", if about.is_empty() { "UNKNOWN" } else { about }));
             if !about.is_empty() {
                 say.out(&format!("  retag with fab task update {} --project NAME --because TEXT", s(&row, "id")));
+            }
+            if let Some(folder) = &folder_says {
+                say.out(&format!("  this folder is project {folder}, the row's owner stands in {about}: the owner's is written"));
             }
             if let Some(offer) = crate::duetruth::offer(record.records(), s(&row, "owner"), 10) {
                 let (n, median) = offer;
@@ -1234,7 +1273,7 @@ fn fenced(t: &Tasks, mut say: Say, verb: &str, args: &[String], caller: &Caller,
         // anything and the proof is owed by the lead's own repeat, not by this call.
         let filing = decision.as_ref().is_some_and(|d| d.proposal.is_some() && open && d.lead_word.is_none())
             && !row.contains_key("close_proposal");
-        match commit_proof(t, row, &own, cwd, flag(&got.opts, "repo"), &st, &git, purpose) {
+        match commit_proof(t, row, &own, cwd, flag(&got.opts, "repo"), &st, &git, purpose, Some(by)) {
             Ok(Some(proof)) => Some(proof),
             // Every cited token was a posted chat row: a close the zero-commit door already passed owes no commit.
             Ok(None) if decision.as_ref().is_some_and(|d| d.zero_commit) => None,

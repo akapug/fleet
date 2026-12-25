@@ -601,6 +601,7 @@ pub fn scan(store: &ChatStore, seat: &str, names: &[String], state: &mut Map<Str
     let first = !truthy(cur.get("rooms")) && !truthy(cur.get("baselined")) && floor.is_empty();
     let horizon_floor = now - s.horizon_s as f64;
     let mut ans = settle(state, names, now, s.horizon_s)?;
+    let ack_gate = crate::ackop::AckGate::for_seat(store, seat);
     let (mut asks, mut proofs, mut read) = (take_obj(state, "asks"), take_obj(state, "proofs"), 0);
     let (lanes, whole) = lanes(store);
     let listed: BTreeSet<&str> = lanes.iter().map(String::as_str).collect();
@@ -666,17 +667,22 @@ pub fn scan(store: &ChatStore, seat: &str, names: &[String], state: &mut Map<Str
                 };
                 read += 1;
                 let aid = m.get("id").filter(|v| truthy(Some(v))).map(py_str).unwrap_or_default();
+                let ackable = ack_gate.allows(room, m);
                 if let Some(Value::Object(a)) = asks.get_mut(&aid) {
                     if str_of(a.get("room")) == Some(room.as_str()) {
-                        a.insert("generation".to_string(), generation.clone());
+                        if !ackable {
+                            asks.remove(&aid);
+                        } else {
+                            a.insert("generation".to_string(), generation.clone());
+                        }
                     }
                 }
-                if names_match(str_of(m.get("from")).unwrap_or(""), names) {
+                if names_match(str_of(m.get("from")).unwrap_or(""), names) && !crate::deliverable::is_helper_dm(m) {
                     ans.add(m, &place, *end);
                     continue;
                 }
                 let ask = is_ask(m, names);
-                if !(ask || crate::inbox::is_invite(m, names)) || aid.is_empty() || (epoch(m.get("ts")).unwrap_or(0) as f64) < horizon_floor {
+                if !(ask || crate::inbox::is_invite(m, names)) || aid.is_empty() || !ackable || (epoch(m.get("ts")).unwrap_or(0) as f64) < horizon_floor {
                     continue;
                 }
                 // An obligation's page of this seat would be bound (no row this seat wrote answers it): see FLOORS.
@@ -717,6 +723,18 @@ pub fn scan(store: &ChatStore, seat: &str, names: &[String], state: &mut Map<Str
         rooms.insert(room.clone(), at_json(dev, ino, off));
         floor.insert(room.clone(), at_json(dev, ino, trusted));
     }
+    // Prune any pre-existing held asks in foreign DM lanes whose row on disk is not ackable by this seat.
+    asks.retain(|aid, val| {
+        let Some(room) = val.as_object().and_then(|a| str_of(a.get("room"))) else { return true };
+        if !room.starts_with(DM_PREFIX) || crate::readop::dm_lane_allowed_for(store, &ack_gate.my_lanes, room) {
+            return true;
+        }
+        let path = store.room_key_path(&slug(room));
+        match crate::span_index::find_first_obj_by_id_path(&path, aid) {
+            Ok(Some(row)) => ack_gate.allows(room, &row),
+            _ => true,
+        }
+    });
     state.insert("asks".into(), Value::Object(asks));
     keep(state, &ans);
     settle(state, names, now, s.horizon_s)?;
@@ -982,6 +1000,7 @@ pub fn due(store: &ChatStore, seat: &str, names: impl FnOnce() -> Vec<String>, n
     let mut rooms: BTreeMap<String, Arc<Acks>> = BTreeMap::new();
     let ask_zone = crate::askdue::zone(&store.settings());
     let mut engagement: Option<Engagement<'_>> = None;
+    let mut ack_gate: Option<crate::ackop::AckGate<'_>> = None;
     for (aid, ask) in order {
         let Some(at) = epoch(ask.get("ts")).map(|e| e as f64) else { continue };
         let told = float_or_zero(ask.get("told")).ok_or("ValueError: an owed ask's told is not a number")?;
@@ -1004,6 +1023,17 @@ pub fn due(store: &ChatStore, seat: &str, names: impl FnOnce() -> Vec<String>, n
             continue;
         }
         let room = text_or(ask.get("room"), "");
+        if room.starts_with(DM_PREFIX) {
+            let gate = ack_gate.get_or_insert_with(|| crate::ackop::AckGate::for_seat(store, seat));
+            if !crate::readop::dm_lane_allowed_for(store, &gate.my_lanes, &room) {
+                let path = store.room_key_path(&slug(&room));
+                if let Ok(Some(row)) = crate::span_index::find_first_obj_by_id_path(&path, aid) {
+                    if !gate.allows(&room, &row) {
+                        continue;
+                    }
+                }
+            }
+        }
         if let Some(read) = names.take() {
             known = with_aliases(store, seat, &read(), now as i64);
         }
@@ -1749,6 +1779,71 @@ mod tests {
         assert!(work(&store, "bob", &names, &[], true, NOW + 30.0, &cap_lim).unwrap());
         let faulted = load(&ledger_path(&store, "bob", "owed")).unwrap();
         assert_eq!(faulted["gaps"], json!(["main"]), "room with prior fault must rescan from 0, not carry forward");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// danger: refusal: without this guard, OWED ASK shows rows that `fleet chat ack` refuses as "not yours", training seats to ignore alarms.
+    #[test]
+    fn owed_ask_goes_only_to_a_seat_whose_ack_the_chat_door_accepts() {
+        let (root, store) = chat("task-14838-real-1a9f66f74846");
+        let settings = crate::settings::Settings::new(&root);
+        let acker = crate::ackop::Acker { store: &store, settings: &settings };
+        let (a, b) = ("seat-alpha", "seat-beta");
+        crate::roster::join(&store, a, "ops").unwrap();
+        crate::roster::join(&store, b, "ops").unwrap();
+        let (dm_a, dm_b) = (crate::store::dm_room(a), crate::store::dm_room(b));
+        let append_dm = |lane: &str, row: &Value| {
+            let p = store.room_path(lane);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            writeln!(fs::OpenOptions::new().create(true).append(true).open(p).unwrap(), "{row}").unwrap();
+        };
+
+        assert!(work(&store, b, &[b.into()], &[], true, NOW, &limits(0)).unwrap());
+        let at = ts(NOW + 10.0);
+
+        for (lane, who) in [(&dm_a, a), (&dm_b, b)] {
+            append_dm(lane, &json!({
+                "ts": at, "from": "bones", "id": "1a9f66f74846", "to": [who], "origin": "fleetd",
+                "text": format!("[ACT] @{who} the check behind main is red; landed: lane/x of {b}, lane/y of {a}")
+            }));
+        }
+        // (2) Foreign private DM leading with @b while `to` names only `a`.
+        append_dm(&dm_a, &json!({
+            "ts": at, "from": "bones", "id": "aaaa14838001", "to": [a], "origin": "fleetd",
+            "text": format!("[ACT] @{b} private notice in another seat's lane")
+        }));
+        // (3) Foreign private DM invite leading with @b while `to` names only `a` (refused by ack as private DM).
+        append_dm(&dm_a, &json!({
+            "ts": at, "from": "bones", "id": "aaaa14838002", "to": [a], "origin": "fleetd",
+            "text": format!("@{b} [MELD-INVITE e:9] room=x JOIN")
+        }));
+
+        assert!(work(&store, b, &[b.into()], &[], true, NOW + 20.0, &limits(0)).unwrap());
+        let shown = due_ids(&store, b, NOW + 2000.0);
+        assert_eq!(shown, ["1a9f66f74846"], "only ackable asks may be shown: {shown:?}");
+        // Control: chat ack itself refuses the suppressed foreign-lane rows as "not yours".
+        for foreign_id in ["aaaa14838001", "aaaa14838002"] {
+            let (_l, notes, rc) = acker.render(&[foreign_id.into(), "done".into()], b, None, None);
+            assert_ne!(rc, 0, "foreign DM {foreign_id} must be refused by ack: {notes:?}");
+        }
+
+        let (_lines, notes, rc) = acker.render(&["1a9f66f74846".into(), "done".into()], b, Some("ok"), None);
+        assert_eq!(rc, 0, "ack of shown OWED ASK must succeed: {notes:?}");
+        let reader = crate::readop::Reader { store: &store, settings: &settings, seat: b, root: &root };
+        let read = crate::readop::read_op(&reader, json!({"id": "1a9f66f74846", "full": true}).as_object().unwrap(), false).unwrap();
+        assert_eq!(read["rc"], 0, "{read:?}");
+        assert!(read["lines"].to_string().contains(&format!("@{b}")), "{read:?}");
+
+        // Stale pre-existing ledger entry pointing at foreign private DM lane must also stay silent in due().
+        let owed_path = ledger_path(&store, b, "owed");
+        let mut stale = load(&owed_path).unwrap();
+        stale["asks"].as_object_mut().unwrap().insert("aaaa14838001".into(), json!({
+            "room": dm_a, "from": "bones", "ts": at, "text": format!("[ACT] @{b} foreign"), "generation": 1, "told": 0
+        }));
+        stale["proofs"].as_object_mut().unwrap().insert(dm_a, json!({"availability": "observed", "generation": 1, "complete": true}));
+        save(&owed_path, &stale).unwrap();
+        assert!(!due_ids(&store, b, NOW + 2100.0).contains(&"aaaa14838001".into()));
 
         let _ = fs::remove_dir_all(&root);
     }

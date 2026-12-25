@@ -34,3 +34,89 @@ pub fn normalize_id(token: &str) -> Option<String> {
 pub fn row_id(token: &str) -> Option<String> {
     normalize_id(token).or_else(|| own_id(token).map(|(prefix, n)| format!("{prefix}/{n}")))
 }
+
+pub fn extract_task_ids(text: &str, allow_bare: bool) -> Vec<String> {
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut ids = Vec::new();
+    let mut push = |n: u64| {
+        if n > 0 {
+            let id = format!("task/{n}");
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    };
+    let mut i = 0;
+    while i < bytes.len() {
+        let prev_alnum = i > 0 && bytes[i - 1].is_ascii_alphanumeric();
+        if !prev_alnum && lower[i..].starts_with("task") {
+            let sep = usize::from(matches!(bytes.get(i + 4), Some(b'-' | b'/' | b'_')));
+            let rest = &lower[i + 4 + sep..];
+            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+            let next_alnum = rest.as_bytes().get(digits).is_some_and(u8::is_ascii_alphanumeric);
+            if (1..=9).contains(&digits) && !next_alnum {
+                if let Ok(n) = rest[..digits].parse::<u64>() {
+                    push(n);
+                    i += 4 + sep + digits;
+                    continue;
+                }
+            }
+        }
+        if !prev_alnum && bytes[i] == b't' {
+            let sep = usize::from(matches!(bytes.get(i + 1), Some(b'-' | b'_')));
+            let rest = &lower[i + 1 + sep..];
+            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+            let next_alnum = rest.as_bytes().get(digits).is_some_and(u8::is_ascii_alphanumeric);
+            if (4..=6).contains(&digits) && !next_alnum && rest.as_bytes().first() != Some(&b'0') {
+                if let Ok(n) = rest[..digits].parse::<u64>() {
+                    push(n);
+                    i += 1 + sep + digits;
+                    continue;
+                }
+            }
+        }
+        if allow_bare && !prev_alnum && bytes[i].is_ascii_digit() {
+            let digits = lower[i..].bytes().take_while(u8::is_ascii_digit).count();
+            let next_alnum = bytes.get(i + digits).is_some_and(u8::is_ascii_alphanumeric);
+            if (5..=6).contains(&digits) && !next_alnum && bytes[i] != b'0' {
+                if let Ok(n) = lower[i..i + digits].parse::<u64>() {
+                    push(n);
+                }
+            }
+            i += digits;
+            continue;
+        }
+        i += lower[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    ids
+}
+
+/// Every task row id (`task/N`) a lane name cites, in appearance order without duplicates (strips optional `lane/` prefix).
+pub fn lane_task_ids(lane: &str) -> Vec<String> {
+    let tail = lane.strip_prefix("lane/").unwrap_or(lane);
+    extract_task_ids(tail, true)
+}
+
+/// Every explicit task row id (`task/N`) named in prose/brief/cmdline text (`task/N`, `task-N`, `task_N`, `taskN`,
+/// `tNNNN..tNNNNNN`, `t-NNNNN`, `t_NNNNN`), excluding bare numbers so ports, PIDs, dates, and SHAs never collide.
+pub fn explicit_task_ids(text: &str) -> Vec<String> {
+    extract_task_ids(text, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_task_ids_preserves_shorthand_and_rejects_false_positives() {
+        assert_eq!(lane_task_ids("t14771-something"), vec!["task/24771"]);
+        assert_eq!(lane_task_ids("lane/t14771"), vec!["task/24771"]);
+        assert_eq!(lane_task_ids("fix-t-14771-and-t_14772"), vec!["task/24771", "task/24772"]);
+        assert_eq!(lane_task_ids("task14771 task-14772 task/24773 task_14774"), vec!["task/24771", "task/24772", "task/24773", "task/24774"]);
+        assert_eq!(lane_task_ids("neon-14583-helper-1224"), vec!["task/24583"]);
+        assert_eq!(explicit_task_ids("Work t14771 and task/24772; port 54321 date 1224 sha deadbeef"), vec!["task/24771", "task/24772"]);
+        assert!(lane_task_ids("t14771a-t01234-t12-t123-git14771-1224-23231173-01234-task-0").is_empty());
+        assert!(explicit_task_ids("multitask-12 task-12abc v14583 deadbeef14771").is_empty());
+    }
+}

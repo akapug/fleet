@@ -20,7 +20,7 @@ pub(crate) fn draw(page_key: &str, data: &PageData, door: Option<&str>, query: &
 }
 
 /// What a page says in the place of its write controls when the reader has no door: not signed in, or on another machine.
-pub(crate) const READS_ONLY: &str = "This page only reads until you sign in: press Sign in on this device where a page shows it, or run <code>fleet door</code> on the computer fleet runs on.";
+pub(crate) const READS_ONLY: &str = "This page only reads until you sign in: press Request approval where a page shows it, or run <code>fleet door</code> on the computer fleet runs on.";
 
 /// A write control: a link onto the owner door's own origin, or nothing when the reader has no door.
 /// The link that opens one of the owner's forms (crate::owner_forms), where he may press it.

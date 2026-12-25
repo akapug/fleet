@@ -67,6 +67,8 @@ pub const PROFILES: &str = "compaction.profiles";
 pub const PROFILE_OF: &str = "compaction.profile_of";
 pub const WINDOWS: &str = "compaction.seat_windows";
 pub const ARMS: &str = "precompute.arm_fractions";
+/// The head start of the sessions fleet starts for one row (Claude Code's `sdk` row), when it is not their seat's own.
+pub const RUNNER_ARM: &str = "precompute.runner_arm_fraction";
 pub const SUMMARY: &str = "compaction.summary_instructions_text";
 
 /// The longest text a profile gives a key, in characters (the shared setting states no bound of its own).
@@ -85,17 +87,27 @@ pub enum Takes {
 
 /// The working tail counts in its first 2,048 tokens (fleetd-hooks powercompact/fallback.rs, 8,192 bytes). At least
 /// one day, one percent and 4,000 bytes of carry always stay: no profile takes the owner's words out of a
-/// compaction.
-pub const PROFILE_KEYS: [(&str, Takes); 9] = [
+/// compaction. The `gate.` names are those of the gate a local model's seat stands behind (its program reads them
+/// from `fleet settings explain compaction.profiles --seat S`): no fleet code reads one, and only a seat behind
+/// that gate has them.
+pub const PROFILE_KEYS: [(&str, Takes); 17] = [
     (WINDOWS, Takes::Whole(100_000, 2_000_000)),
     (ARMS, Takes::Fraction),
     ("compaction.carry_max_pct", Takes::Whole(1, 80)),
     ("compaction.carry_days", Takes::Whole(1, 31)),
     ("compaction.powercompact_inline_max_bytes", Takes::Whole(4_000, 262_144)),
     ("compaction.powercompact_tail_tokens", Takes::Whole(0, 2_048)),
-    ("compaction.rules_chars", Takes::Whole(0, 4_000)),
+    ("compaction.rules_chars", Takes::Whole(0, 8_000)),
     ("compaction.practices_chars", Takes::Whole(0, 4_000)),
     (SUMMARY, Takes::Text(TEXT_CHARS)),
+    (RUNNER_ARM, Takes::Fraction),
+    ("gate.compact_main_tokens", Takes::Whole(3_000, 32_000)),
+    ("gate.compact_helper_tokens", Takes::Whole(3_000, 32_000)),
+    ("gate.compact_runner_tokens", Takes::Whole(3_000, 32_000)),
+    ("gate.compact_helper_lead_chars", Takes::Whole(0, 20_000)),
+    ("gate.compact_facts_first", Takes::Whole(0, 1)),
+    ("gate.tool_result_max_tokens", Takes::Whole(512, 32_768)),
+    ("gate.system_msg_max_tokens", Takes::Whole(512, 32_768)),
 ];
 
 /// One `compaction.profiles` word, `<name>:<key>=<value>`, or why it is none. The value is all that follows the first

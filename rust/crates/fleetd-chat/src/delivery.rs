@@ -32,18 +32,44 @@ pub const MARKED: &str = "a delegate of this session (a subagent or a Workflow a
 /// request field. A call without it is as unproven as before: inside the mark it delivers nothing.
 pub const OWN_CALL: &str = "FLEET_CHAT_OWN_CALL";
 
+pub const HELPER_CALL: &str = "FLEET_CHAT_HELPER";
+
+/// The launch environment variable carried by headless helpers (`fleetd-seats` `start::env::HELPER_AGENT_ENV`);
+/// a seat's own start always unsets it, and PreToolUse blocks the seat from setting either helper env var on chat calls.
+pub const HELPER_AGENT_ENV: &str = "FLEET_HELPER_AGENT";
+
+pub fn valid_helper_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
 /// What the hook puts in front of a whole command, whatever its pipes and joins: the name reaches every program of this one
 /// shell call and no other, and the command keeps its own quoting and exit code.
 pub fn own_call_prefix(session: &str) -> String {
     std::format!("export {OWN_CALL}={session}; ")
 }
 
-/// `command` as the seat wrote it, without [`own_call_prefix`]: Claude Code hands PostToolUse the changed line.
+/// What the hook puts in front of a helper's chat post/DM command so duty 9 sees its `agent_id` via `Duty::caller_env`.
+pub fn helper_call_prefix(agent_id: &str) -> String {
+    std::format!("export {HELPER_CALL}={agent_id}; ")
+}
+
+/// `command` as the seat or helper wrote it, without [`own_call_prefix`] or [`helper_call_prefix`]:
+/// Claude Code hands PostToolUse the changed line.
 pub fn without_own_call(command: &str) -> &str {
-    command.strip_prefix("export ").and_then(|c| c.strip_prefix(OWN_CALL)).and_then(|c| c.strip_prefix('='))
-        .and_then(|c| c.split_once("; "))
-        .filter(|(session, _)| session.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')))
-        .map_or(command, |(_, rest)| rest)
+    let strip = |var: &str, valid: fn(&str) -> bool| {
+        command
+            .strip_prefix("export ")
+            .and_then(|c| c.strip_prefix(var))
+            .and_then(|c| c.strip_prefix('='))
+            .and_then(|c| c.split_once("; "))
+            .filter(|(val, _)| valid(val))
+            .map(|(_, rest)| rest)
+    };
+    strip(OWN_CALL, |s| s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')))
+        .or_else(|| strip(HELPER_CALL, valid_helper_id))
+        .unwrap_or(command)
 }
 
 /// `DELIVERS[(cut, marked)]`: how the rows reach the seat when the discharge delivers nothing.
@@ -493,8 +519,8 @@ fn int_field(cur: &Value, key: &str) -> Option<u64> {
 /// nothing to read. The offset is trusted only on the file it names: a rotated or replaced file restarts at zero and parks
 /// every row through the row the cursor names. A complete pass reaching EOF without the row resets once to zero: duplicate
 /// replay is accepted, loss is forbidden.
-const TAIL_CACHE_MAX_ENTRIES: usize = 512;
-const TAIL_CACHE_MAX_BYTES: usize = 24 << 20;
+const TAIL_CACHE_MAX_ENTRIES: usize = 1024;
+const TAIL_CACHE_MAX_BYTES: usize = 48 << 20;
 const TAIL_CACHE_MAX_ENTRY_BYTES: usize = 1 << 20;
 const TAIL_CACHE_WINDOWS_PER_ROOM: usize = 4;
 const TAIL_PROBE_BYTES: usize = 64;
@@ -962,10 +988,8 @@ fn read_cached_slice(
     fh.seek(std::io::SeekFrom::Start(off))?;
     let mut buf = Vec::with_capacity(want);
     fh.by_ref().take(want as u64).read_to_end(&mut buf)?;
-    if !buf.is_empty()
-        && buf.len() <= TAIL_CACHE_MAX_ENTRY_BYTES
-        && fh.metadata().ok().map(|after| crate::statkey::stamp_of(&after)) == Some(open_stamp)
-    {
+    let same_stamp = fh.metadata().ok().map(|after| crate::statkey::stamp_of(&after)) == Some(open_stamp);
+    if !buf.is_empty() && buf.len() <= TAIL_CACHE_MAX_ENTRY_BYTES && same_stamp {
         let head_len = fsize.min(TAIL_PROBE_BYTES as u64) as usize;
         // fail-open-allow: cache head probe failure only skips populating the cache; the read succeeded
         let file_head = if off == 0 && buf.len() >= head_len {
@@ -990,8 +1014,10 @@ fn read_cached_slice(
                 held.insert(path.to_path_buf(), entry);
             }
         }
-    } else if let Ok(mut held) = room_tails().lock() {
-        held.remove(path);
+    } else if buf.is_empty() || !same_stamp {
+        if let Ok(mut held) = room_tails().lock() {
+            held.remove(path);
+        }
     }
     Ok(Some(buf))
 }
@@ -1195,10 +1221,8 @@ pub fn window(
             }
             let mut buf = Vec::with_capacity(cap.min(fsize.saturating_sub(off) as usize));
             fh.by_ref().take(cap as u64).read_to_end(&mut buf)?;
-            if !buf.is_empty()
-                && buf.len() <= TAIL_CACHE_MAX_ENTRY_BYTES
-                && fh.metadata().ok().map(|after| crate::statkey::stamp_of(&after)) == Some(open_stamp)
-            {
+            let same_stamp = fh.metadata().ok().map(|after| crate::statkey::stamp_of(&after)) == Some(open_stamp);
+            if !buf.is_empty() && buf.len() <= TAIL_CACHE_MAX_ENTRY_BYTES && same_stamp {
                 let head_len = fsize.min(TAIL_PROBE_BYTES as u64) as usize;
                 // fail-open-allow: cache head probe failure only skips populating the cache; the read itself already succeeded
                 let file_head = if off == 0 && buf.len() >= head_len {
@@ -1223,8 +1247,10 @@ pub fn window(
                         held.insert(path, entry);
                     }
                 }
-            } else if let Ok(mut held) = room_tails().lock() {
-                held.remove(&path);
+            } else if buf.is_empty() || !same_stamp {
+                if let Ok(mut held) = room_tails().lock() {
+                    held.remove(&path);
+                }
             }
             buf
         }

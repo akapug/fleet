@@ -22,7 +22,7 @@ const FLEET_LEVERS: [(&str, &str); 6] = [
 ];
 
 const USAGE: &str = "usage: fleet fleet [--json] | drain [flags] | wake [flags]";
-const DRAIN_USAGE: &str = "usage: fleet fleet drain [--because TEXT] [--until T] [--seat S]... [--family F]... [--dry-run] [--json] [--status]";
+const DRAIN_USAGE: &str = "usage: fleet fleet drain [--because TEXT] [--until T] [--soft-until T] [--seat S]... [--family F]... [--dry-run] [--json] [--status]\n--soft-until T: from now no seat of the scope starts a new helper and running ones go on; the drain comes when none runs, at T at the latest. `fleet fleet wake` calls it off.";
 const WAKE_USAGE: &str = "usage: fleet fleet wake [--epoch E] [--seat S]... [--family F]... [--others-stay-down TEXT] [--idle S]... [--dry-run] [--json] [--status]";
 
 /// Whether `fleet fleet <rest...>` writes state (drain or wake without `--dry-run`, `--status`, or help).
@@ -152,7 +152,8 @@ const SLEEP_FLOOR_S: f64 = 0.0;
 
 fn serve_status(duty: &crate::duty::SeatsDuty, verb: &str, json_mode: bool) -> CliAnswer {
     match fd::read_latest(duty.global()) {
-        Reader::Read(m) => {
+        Reader::Read(mut m) => {
+            count_helpers(duty, &duty.walk_census_cached(), &mut m.members);
             if json_mode {
                 json_answer(&json!(m))
             } else {
@@ -186,6 +187,7 @@ fn build_scope(seats: Vec<String>, families: Vec<String>, label: &str) -> Result
 fn serve_drain(duty: &crate::duty::SeatsDuty, call: Option<&Call<'_>>, rest: &[String]) -> CliAnswer {
     let mut because: Option<String> = None;
     let mut until_word: Option<String> = None;
+    let mut soft_word: Option<String> = None;
     let mut seats: Vec<String> = Vec::new();
     let mut families: Vec<String> = Vec::new();
     let mut dry = false;
@@ -202,6 +204,7 @@ fn serve_drain(duty: &crate::duty::SeatsDuty, call: Option<&Call<'_>>, rest: &[S
         match rest[i].as_str() {
             "--because" => { because = Some(match take(i) { Ok(v) => v, Err(e) => return e }); i += 2; }
             "--until" => { until_word = Some(match take(i) { Ok(v) => v, Err(e) => return e }); i += 2; }
+            "--soft-until" => { soft_word = Some(match take(i) { Ok(v) => v, Err(e) => return e }); i += 2; }
             "--seat" => { seats.push(match take(i) { Ok(v) => v, Err(e) => return e }); i += 2; }
             "--family" => { families.push(match take(i) { Ok(v) => v, Err(e) => return e }); i += 2; }
             "--dry-run" => { dry = true; i += 1; }
@@ -224,13 +227,20 @@ fn serve_drain(duty: &crate::duty::SeatsDuty, call: Option<&Call<'_>>, rest: &[S
         None => "whole-fleet drain".to_owned(),
     };
     let now = crate::record::now_epoch();
-    let until = match until_word {
+    let time = |word: Option<String>, flag: &str| match word {
         Some(word) => match crate::lifecycle::parse_until(&word, now) {
-            (Some(ts), None) => Some(ts),
-            (_, why) => return CliAnswer::refuse(2, format!("fleet fleet drain: {}", why.unwrap_or_else(|| "invalid --until".to_owned()))),
+            (Some(ts), None) => Ok(Some(ts)),
+            (_, why) => Err(CliAnswer::refuse(2, format!("fleet fleet drain: {}", why.unwrap_or_else(|| format!("invalid {flag}"))))),
         },
-        None => None,
+        None => Ok(None),
     };
+    let (until, soft_until) = match (time(until_word, "--until"), time(soft_word, "--soft-until")) {
+        (Ok(until), Ok(soft_until)) => (until, soft_until),
+        (Err(refused), _) | (_, Err(refused)) => return refused,
+    };
+    if soft_until.zip(until).is_some_and(|(soft, rest)| rest <= soft) {
+        return CliAnswer::refuse(2, "fleet fleet drain: --until ends the rests before --soft-until begins them".to_owned());
+    }
     let label = "fleet fleet drain";
     if !dry {
         let Some(call) = call else {
@@ -248,15 +258,37 @@ fn serve_drain(duty: &crate::duty::SeatsDuty, call: Option<&Call<'_>>, rest: &[S
     let by = call.and_then(|c| c.caller_text("name")).unwrap_or("owner").to_owned();
     let ports = DutyDrainPorts { duty, by: by.clone(), one: OneRead::over(duty), dry };
     let req = fd::DrainRequest { by, because, until, scope, dry };
-    match fd::drain(&ports, duty.global(), &req, &cfg) {
-        Ok(manifest) => {
+    // The soft phase is carried on by the seat waker: without it the phase would wait for ever.
+    let waker_off = || crate::duty::read_settings_map(duty.global()).unwrap_or_default().get("seats.seat_wake") == Some(&Value::Bool(false));
+    let run = match soft_until {
+        Some(_) if waker_off() => return CliAnswer::refuse(1, format!("{label}: --soft-until needs the seat waker, and seats.seat_wake is off here")),
+        Some(at) => fd::soft(&ports, duty.global(), &req, &cfg, at),
+        None => fd::drain(&ports, duty.global(), &req, &cfg),
+    };
+    match run {
+        Ok(mut manifest) => {
+            if dry || soft_until.is_some() {
+                count_helpers(duty, &ports.one.census, &mut manifest.members);
+            }
             let rc = if manifest.held.is_empty() { 0 } else { 1 };
             if json_mode {
                 let mut ans = json_answer(&json!(manifest));
                 ans.rc = rc;
                 ans
             } else {
-                CliAnswer::out(rc, vec![manifest.drain_summary()])
+                let mut lines = vec![match soft_until {
+                    Some(at) => format!(
+                        "{label}: {}epoch {} - {} seat(s) start no new helper{}, running ones go on; the drain comes when none runs, at {} at the latest. `fleet fleet wake` calls it off",
+                        if manifest.dry { "DRY SOFT " } else { "SOFT " },
+                        manifest.epoch,
+                        manifest.members.len(),
+                        if manifest.dry { " (would)" } else { " from now" },
+                        crate::helperdoor::clock(at),
+                    ),
+                    None => manifest.drain_summary(),
+                }];
+                lines.extend(manifest.helper_lines());
+                CliAnswer::out(rc, lines)
             }
         }
         Err(why) => CliAnswer::refuse(1, format!("{label}: {why}")),
@@ -315,6 +347,13 @@ fn serve_wake(duty: &crate::duty::SeatsDuty, call: Option<&Call<'_>>, rest: &[St
         Err(why) => return CliAnswer::refuse(1, format!("{label}: {why}")),
     };
     let by = call.and_then(|c| c.caller_text("name")).unwrap_or("owner").to_owned();
+    let scoped = scope.is_some() || !idle.is_empty() || others_down.is_some();
+    match fd::call_off(duty.global(), epoch.as_deref(), scoped, &by, crate::record::now_epoch(), dry) {
+        Ok(None) => {}
+        Ok(Some(said)) if json_mode => return json_answer(&json!({"soft": said})),
+        Ok(Some(said)) => return CliAnswer::out(0, vec![format!("{label}: {said}")]),
+        Err(why) => return CliAnswer::refuse(1, format!("{label}: {why}")),
+    }
     let ports = DutyWakePorts { duty, by: by.clone() };
     let req = fd::WakeRequest { by, epoch, scope, others_down, idle, dry };
     match fd::wake(&ports, duty.global(), &req, &cfg) {
@@ -330,6 +369,45 @@ fn serve_wake(duty: &crate::duty::SeatsDuty, call: Option<&Call<'_>>, rest: &[St
         }
         Err(why) => CliAnswer::refuse(1, format!("{label}: {why}")),
     }
+}
+
+/// Per member how many helpers its seat runs now: a seat with no process runs none, and one that cannot be counted
+/// (a node's, another family's, a list that does not read) is "unknown", never none.
+fn count_helpers(duty: &crate::duty::SeatsDuty, census: &crate::census::Census, members: &mut [fd::Member]) {
+    let records = duty.records().unwrap_or_default();
+    for m in members {
+        let count = records.get(&m.seat).filter(|r| crate::census::remote_node(&Value::Object((*r).clone())).is_none()).and_then(|record| {
+            match crate::wake::relaunch::process_gone(&m.seat, record, census, duty.proc_root()) {
+                crate::wake::relaunch::ProcessGone::Gone => Some(0),
+                crate::wake::relaunch::ProcessGone::Live => duty.helpers_running_with_census(record, census),
+                crate::wake::relaunch::ProcessGone::Unknown => None,
+            }
+        });
+        m.helpers = Some(count.map_or_else(|| json!("unknown"), |n| json!(n)));
+    }
+}
+
+/// The seat waker's look at a soft phase: its epoch once its drain is due, which is when its time has come, or no
+/// helper runs in any of its seats. With no soft phase it reads the one manifest and nothing more.
+pub(crate) fn soft_drain_due(duty: &crate::duty::SeatsDuty) -> Option<String> {
+    fd::soft_due(duty.global(), crate::record::now_epoch(), |members| {
+        let mut members = members.to_vec();
+        count_helpers(duty, &duty.walk_census_cached(), &mut members);
+        members.iter().all(|m| m.helpers == Some(json!(0)))
+    })
+}
+
+/// The drain a due soft phase was asked for, as the line the waker says of it; None when none is due.
+pub fn soft_drain_look(duty: &crate::duty::SeatsDuty) -> Option<String> {
+    let epoch = soft_drain_due(duty)?;
+    let hs = DutyHostSettings { global: duty.global(), state_root: duty.state_root() };
+    let done = fd::DrainConfig::read(&hs).and_then(|cfg| {
+        let by = match fd::read_latest(duty.global()) { Reader::Read(m) => m.by, _ => "owner".to_owned() };
+        let ports = DutyDrainPorts { duty, by, one: OneRead::over(duty), dry: false };
+        fd::go_on(&ports, duty.global(), &epoch, &cfg)
+    });
+    duty.invalidate_census_cache();
+    Some(done.map_or_else(|why| format!("soft drain {epoch} did not go on: {why}"), |m| std::iter::once(m.drain_summary()).chain(m.cut_lines()).collect::<Vec<_>>().join(" |")))
 }
 
 struct DutyDrainPorts<'a> {
@@ -426,6 +504,13 @@ impl fd::DrainPorts for DutyDrainPorts<'_> {
 
     fn confirm_exit_dialog(&self, seat: &str, record: &Map<String, Value>, step_s: f64) -> bool {
         self.duty.confirm_seat_exit_dialog(seat, record, step_s)
+    }
+
+    fn cut_helpers(&self, seat: &str) -> Vec<String> {
+        use crate::helperdoor::Fate;
+        let door = crate::helperdoor::read(&self.duty.state_root().join("seats"), seat);
+        let cut = door.into_iter().flat_map(|d| d.helpers).filter(|h| matches!(h.fate, Fate::Running | Fate::Cut));
+        cut.map(|h| format!("{} ({})", h.what, h.id)).collect()
     }
 
     fn boot_id(&self) -> Option<String> {

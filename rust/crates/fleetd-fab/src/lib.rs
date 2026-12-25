@@ -30,7 +30,7 @@ pub mod queue_waits;
 pub mod resource_meter;
 pub mod retention; pub mod rows; pub mod spec_text;
 mod requirements;
-pub mod node_contact; pub mod node_drain; pub mod node_lifecycle; pub mod node_power; pub mod node_runner; pub mod mirror; pub mod placement_health; pub mod policy; pub mod probe;
+pub mod node_contact; pub mod node_drain; pub mod node_lifecycle; pub mod node_power; pub mod node_reboot; pub mod node_runner; pub mod mirror; pub mod placement_health; pub mod policy; pub mod probe;
 pub mod policy_file; pub mod project_config; pub mod site_settings; pub mod relay; pub mod route_read; pub mod scoreboard; pub mod server; pub mod sources; pub mod sqlite_store;
 mod reds_first; pub mod start_use; pub mod storage; pub mod store; pub mod test_options; pub mod wire;
 
@@ -143,7 +143,7 @@ pub const DEFAULT_FINISH_RUNS_MIN: usize = 2;
 pub const DEFAULT_FINISH_WAIT_MAX_S: u64 = 120;
 /// `placement.gate_min_cores`: the usual gate guarantee; at this default, a lower land ask sets its own guarantee.
 pub const DEFAULT_GATE_MIN_CORES: u32 = 12;
-/// A family's lean is the setting `placement.family.<family>.prefer` (the family as kind_identity::family_of names it).
+/// A family's lean is the setting `placement.family.<family>.prefer` (the family as crate::programs::family names it).
 pub const FAMILY_PREFER_PREFIX: &str = "placement.family.";
 pub const FAMILY_PREFER_SUFFIX: &str = ".prefer";
 
@@ -729,6 +729,9 @@ pub struct FabService {
     /// The node power owner (autosleep and autowake) and its `fabd-power` thread, when an executor has a power binding.
     node_power: Option<Arc<node_power::NodePower>>,
     power: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// The owner of planned box restarts and its `fabd-reboot` thread; None on a worker.
+    node_reboot: Option<Arc<node_reboot::NodeReboot>>,
+    reboot: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// Node GC duty state (`<state_root>/node-gc.json`) and its periodic `fabd-node-gc` thread.
     node_gc: Arc<node_gc::NodeGcBook>, retention: Arc<retention::Retention>,
     node_gc_loop: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -836,6 +839,10 @@ impl FabService {
             let transport = Arc::new(node_power::RunnerTransport::new(Arc::clone(&node_runner), config.node_lifecycle.ssh_timeout_s));
             node_power::NodePower::from_config(&config, Arc::clone(&store_arc), &engine, transport)
         }).flatten().map(Arc::new);
+        let node_reboot = (config.effective_scheduler_role() != SchedulerRole::Worker).then(|| {
+            let transport = Arc::new(node_reboot::RunnerTransport { runner: Arc::clone(&node_runner) });
+            Arc::new(node_reboot::NodeReboot::new(&config, Arc::clone(&store_arc), Arc::clone(&engine), transport, daemon::read_local_boot_id()))
+        });
         let node_gc = Arc::new(node_gc::NodeGcBook::new(&config));
         let retention = Arc::new(retention::Retention::new(&config, Arc::clone(&store_arc), Arc::clone(&sources), fleetd_infra::time::clock_synced));
         let mut svc = Self {
@@ -846,9 +853,10 @@ impl FabService {
             acceptor: Mutex::new(None), bridge_acceptor: Mutex::new(None), gateway: Mutex::new(None),
             conn_accounting: Arc::new(Mutex::new(ConnAccounting { principal_conns: BTreeMap::new(), job_waits: BTreeMap::new() })),
             writes_under_way: Default::default(), dispatch: Mutex::new(None), watchdog: Mutex::new(None),
-            node_power: None, power: Mutex::new(None), node_gc, retention, node_gc_loop: Mutex::new(None),
+            node_power: None, power: Mutex::new(None), node_reboot: None, reboot: Mutex::new(None), node_gc, retention, node_gc_loop: Mutex::new(None),
         };
         if let Some(owner) = node_power { svc = svc.with_node_power(owner); }
+        if let Some(owner) = node_reboot { svc = svc.with_node_reboot(owner); }
         if !svc.config.rounds_wait { svc.start_rounds()?; }
         Ok(svc)
     }
@@ -865,6 +873,7 @@ impl FabService {
         keep(&self.dispatch, "dispatch", std::thread::Builder::new().name("fabd-dispatch".to_owned()).spawn(move || JobEngine::run_dispatch_loop(rounds)))?;
         let rounds = Arc::downgrade(&self.engine);
         keep(&self.watchdog, "watchdog", std::thread::Builder::new().name("fabd-watchdog".to_owned()).spawn(move || JobEngine::run_watchdog_loop(rounds)))?;
+        if let Some(owner) = &self.node_reboot { keep(&self.reboot, "reboot", node_reboot::NodeReboot::spawn(owner))?; }
         match &self.node_power {
             Some(owner) => keep(&self.power, "power", node_power::NodePower::spawn(owner)),
             None => Ok(()),
@@ -960,6 +969,7 @@ impl FabService {
             admission_reason: &self.admission_reason,
             gateway,
             node_power: self.node_power.as_ref(),
+            node_reboot: self.node_reboot.as_ref(),
             node_gc: &self.node_gc,
             node_runner: &self.node_runner,
         }
@@ -969,10 +979,7 @@ impl FabService {
     /// more, so what reads it live reads its default.
     pub(crate) fn put_site_setting(&self, key: &str, value: Option<Value>) -> Result<(), String> {
         let Some(value) = value else {
-            let mut guard = self.store.lock().map_err(|_| "store lock poisoned".to_owned())?;
-            // Null, not absent: a live reader falls back from an absent key to the value this start read (live_setting).
-            guard.snapshot_mut().settings.insert(key.to_owned(), Value::Null);
-            return guard.commit().map_err(|e| e.message);
+            return RpcDispatcher::put_back(&self.rpc_context(None), key, None).map(|_| ()).map_err(|e| e.message);
         };
         RpcDispatcher::put_setting(&self.rpc_context(None), key, value, None).map(|_| ()).map_err(|e| e.message)
     }
@@ -989,6 +996,13 @@ impl FabService {
             let _ = round.join();
         }
         self.node_power = Some(owner);
+        self
+    }
+    /// Install `owner` as this service's planned restarts (`fab maint reboot`), as `with_node_power` does its own: a fixture
+    /// installs one over its fake boxes and drives the rounds itself.
+    pub fn with_node_reboot(mut self, owner: Arc<node_reboot::NodeReboot>) -> Self {
+        if let Some(old) = self.node_reboot.replace(owner) { old.stop(); }
+        if let Some(round) = self.reboot.get_mut().ok().and_then(Option::take) { let _ = round.join(); }
         self
     }
     pub fn sources(&self) -> Arc<SourceStore> { Arc::clone(&self.sources) }
@@ -1077,6 +1091,7 @@ impl FabService {
         if let Some(owner) = &self.node_power {
             owner.stop();
         }
+        if let Some(owner) = &self.node_reboot { owner.stop(); }
         self.node_gc().stop();
         self.probe_runner.stop();
         self.node_runner.stop_placement_probes();
@@ -1615,6 +1630,8 @@ impl Drop for FabService {
         if let Some(power) = self.power.get_mut().ok().and_then(Option::take) {
             let _ = power.join();
         }
+        if let Some(owner) = &self.node_reboot { owner.stop(); }
+        if let Some(reboot) = self.reboot.get_mut().ok().and_then(Option::take) { let _ = reboot.join(); }
         if let Some(round) = self.dispatch.get_mut().ok().and_then(Option::take) {
             let _ = round.join();
         }

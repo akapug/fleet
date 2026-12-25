@@ -5,7 +5,6 @@ use fleetd_seats::identity::{self as seats, Deny};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -92,34 +91,17 @@ pub struct Identity {
     pub native_joined: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Stamp {
-    dev: u64,
-    ino: u64,
-    size: u64,
-    mtime_ns: i128,
-    ctime_ns: i128,
+type Stamp = fleetd_infra::filecache::FileStamp;
+
+fn stamp_of(path: &Path) -> Option<Stamp> {
+    std::fs::metadata(path).ok().map(|m| Stamp::from_meta(&m))
 }
 
-impl Stamp {
-    fn of(path: &Path) -> Option<Stamp> {
-        std::fs::metadata(path).ok().map(|m| Stamp {
-            dev: m.dev(),
-            ino: m.ino(),
-            size: m.size(),
-            mtime_ns: i128::from(m.mtime())
-                .saturating_mul(1_000_000_000)
-                .saturating_add(i128::from(m.mtime_nsec())),
-            ctime_ns: i128::from(m.ctime())
-                .saturating_mul(1_000_000_000)
-                .saturating_add(i128::from(m.ctime_nsec())),
-        })
-    }
-
-    fn settled(self, now_ns: i128) -> bool {
-        let latest = self.mtime_ns.max(self.ctime_ns);
-        latest <= now_ns && now_ns.saturating_sub(latest) >= RACY_WINDOW_NS
-    }
+fn stamp_settled(stamp: Stamp, now_ns: i128) -> bool {
+    let mtime_ns = i128::from(stamp.mtime) * 1_000_000_000 + i128::from(stamp.mtime_nsec);
+    let ctime_ns = i128::from(stamp.ctime) * 1_000_000_000 + i128::from(stamp.ctime_nsec);
+    let latest = mtime_ns.max(ctime_ns);
+    latest <= now_ns && now_ns.saturating_sub(latest) >= RACY_WINDOW_NS
 }
 
 /// What one read of the store holds.
@@ -247,10 +229,10 @@ impl Identities {
     }
 
     fn deny_with_gen(&self) -> (u64, Arc<Deny>) {
-        let stamp = Stamp::of(&self.settings_path);
+        let stamp = stamp_of(&self.settings_path);
         let settled = stamp
             .zip(unix_now_ns())
-            .is_some_and(|(s, now)| s.settled(now));
+            .is_some_and(|(s, now)| stamp_settled(s, now));
         let mut policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
         if settled && policy.0 == stamp {
             return (policy.1, Arc::clone(&policy.2));
@@ -271,7 +253,7 @@ impl Identities {
         if store.is_retired() {
             return;
         }
-        let stamp = Stamp::of(&self.seed);
+        let stamp = stamp_of(&self.seed);
         let mut seeded = self.seeded.lock().unwrap_or_else(|e| e.into_inner());
         if *seeded == stamp {
             return;
@@ -790,7 +772,7 @@ mod tests {
     /// administrator". The real store, unread, with the real duty in front of it: nothing was decided, and it says so.
     #[test]
     fn a_settle_over_an_unread_store_is_unknown_and_a_decided_denial_keeps_its_own_sentence() {
-        use fleetd_gates::land::{duty::LandDuty, lander::Lander};
+        use fleetd_gates::land::duty::LandDuty;
         use fleetd_infra::duty::{Call, Duty};
         use fleetd_seats::identity::store::{Driver, Sql};
         let dir = std::env::temp_dir().join(format!("g5authland{}", std::process::id()));
@@ -809,7 +791,7 @@ mod tests {
         ids.set_domain_id("dom".into());
         // As a caller's proof does on the live front before any op: the seeded rows are in the store.
         assert!(ids.by_name("seat-l").is_some());
-        let duty = LandDuty::with(Lander::new(&dir.join("fleet"), &dir.join("fab")));
+        let duty = LandDuty::with_homes(&dir.join("fleet"), &dir.join("fab"));
         let mut actor = caller.clone();
         for extra in ["team_id", "capabilities"] { actor.as_object_mut().unwrap().remove(extra); }
         actor["domain_id"] = json!("dom");

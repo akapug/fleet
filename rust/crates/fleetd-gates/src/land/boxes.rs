@@ -1,22 +1,17 @@
 //! C's and D's place to run tests for a project whose checks are jobs on other boxes: one job lists a head's tests, and one
 //! job builds a head once and runs every test asked of it, however many asks there are.
 
-use super::next::{proof, ByFab, Hosts, NEVER};
+use super::next::{proof, ByFab, Hosts, Tracked, NEVER};
 use fleetd_land::kinds::{Answer, Check, Fault, Oid, Place, Proof, TestId};
-use fleetd_land::project;
+use fleetd_land::project::{self, listed_rows, splice_lister, whole_listed_split, Row};
 use fleetd_land::seams::{Ask, Listed, Run, Shop, Time, Wall};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-/// A project that lists its tests by this script gets the text this program was built with: a change does not run its own, and
-/// no copy stands in a settings file and goes stale.
-const LISTER: &str = "scripts/land-tests-cargo";
-const LISTER_TEXT: &str = include_str!("../../../../../scripts/land-tests-cargo");
 
 /// Up to so many tests are a few.
 const FEW: usize = 20;
@@ -43,29 +38,13 @@ pub struct Boxes {
     listed_on: Mutex<VecDeque<(Oid, String)>>,
     /// Active primary (`first`) runs per tree so concurrent `again`/confirm jobs yield its warm listing box.
     primary_active: Mutex<HashMap<Oid, usize>>,
+    /// The heads whose parts the process before this one sent and this one took over.
+    left_of: Mutex<HashSet<Oid>>,
     list_wall_ms: u64,
     tests_a_job: usize,
     /// So long a job has for its first answer.
     first_ms: Option<u64>,
     read_ms: u64,
-}
-
-/// One line of the project's `tests` command: a test that is there, or, when it was asked to run some, what one answered.
-#[derive(Debug, Deserialize)]
-struct Row {
-    test: TestId,
-    #[serde(default)]
-    danger: bool,
-    /// A digest of all it can read there.
-    #[serde(default)]
-    reads: Option<String>,
-    #[serde(default)]
-    passed: Option<bool>,
-    /// It ran and said by itself that it can say nothing there, and why.
-    #[serde(default)]
-    skipped: Option<String>,
-    #[serde(default)]
-    core_ms: Option<u64>,
 }
 
 /// How often a job that waits for a box is looked at.
@@ -84,6 +63,8 @@ struct Going {
     off: AtomicBool,
     /// Its box is still to be told to who waits for it.
     unplaced: AtomicBool,
+    /// It lists and runs a whole part: only answers of tests it listed before its whole-line are told.
+    whole_part: bool,
 }
 
 /// The record of a job that has ended, and the rows it printed that nobody has heard yet.
@@ -108,6 +89,9 @@ struct Sent {
     /// A hunt asked it. A pass then says something only to that hunt, and would close the red for everybody else.
     #[serde(default)]
     blame: bool,
+    /// When set, this job lists and runs one whole part (`tests_parts`) with this exact command instead of `project.tests --run`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    part_cmd: Vec<String>,
     /// Somebody waits to hear its box.
     #[serde(skip)]
     tell_box: bool,
@@ -165,7 +149,7 @@ impl Drop for PrimaryHold<'_> {
 
 impl Boxes {
     pub fn new(jobs: ByFab, warm: Warm, list_wall_ms: u64, tests_a_job: usize, first_ms: Option<u64>) -> Self {
-        Self { jobs, warm, red_since: Mutex::default(), heard_of: Mutex::default(), apart_ms: u64::MAX, estate: None, red_on: Mutex::default(), listed_on: Mutex::default(), primary_active: Mutex::default(), list_wall_ms, tests_a_job, first_ms, read_ms: READ_MS }
+        Self { jobs, warm, red_since: Mutex::default(), heard_of: Mutex::default(), apart_ms: u64::MAX, estate: None, red_on: Mutex::default(), listed_on: Mutex::default(), primary_active: Mutex::default(), left_of: Mutex::default(), list_wall_ms, tests_a_job, first_ms, read_ms: READ_MS }
     }
 
     fn primary_holds(&self, tree: &Oid) -> bool {
@@ -200,18 +184,93 @@ impl Boxes {
 
     /// The project's `tests` command there, with `more` after it, as one job sent with these words and to none of the boxes in `hosts.not_on`.
     fn send(&self, ask: &Ask, words: &[String], more: &[String], sent: Option<(&Path, &Going)>, hosts: Hosts<'_>, caller_off: &AtomicBool) -> Result<Proof, Fault> {
-        let mut tests = (self.jobs.project)().tests.clone();
+        let tests = (self.jobs.project)().tests.clone();
         if tests.is_empty() {
             return Err(Fault("the project has no command that lists its tests".into()));
         }
-        if let Some(n) = tests.iter().position(|w| w == LISTER) {
-            tests.splice(n..=n, ["-c".to_owned(), LISTER_TEXT.to_owned()]);
-        }
+        let tests = splice_lister(tests);
         let named = sent.map(|_| ["sh", "-c", &format!("exec \"$@\" \"$FAB_INPUT_DIR/{NAMES}\""), "tests"].map(String::from));
         let argv: Vec<String> = named.iter().flatten().chain(&tests).chain(more).cloned().collect();
         let names = sent.map(|s| s.0.join(NAMES));
         let offs = [sent.map_or(&NEVER, |s| &s.1.off), caller_off];
-        Ok(self.jobs.command(ask, words, names.as_deref().zip(sent.map(|s| &s.1.job)), &argv, hosts, &offs))
+        let tracked = names.as_deref().zip(sent.map(|s| &s.1.job)).map(|(file, job)| Tracked { file, job, on_taken: None });
+        Ok(self.jobs.command(ask, words, tracked, &argv, hosts, &offs))
+    }
+
+    /// Sends one whole-part list+run command (`tests_parts`), bound to `dir`'s folder key so a restart takes it over.
+    fn send_part(&self, ask: &Ask, dir: &Path, sent: &Sent, going: &Going, caller_off: &AtomicBool, on_taken: Option<&(dyn Fn() + Sync)>) -> Result<Proof, Fault> {
+        if sent.part_cmd.is_empty() {
+            return Err(Fault("the part has no command".into()));
+        }
+        let argv = splice_lister(sent.part_cmd.clone());
+        let names = dir.join(NAMES);
+        let offs = [&going.off, caller_off];
+        let hosts = Hosts { not_on: &sent.not_on, avoid: &sent.avoid };
+        Ok(self.jobs.command(ask, &sent.words, Some(Tracked { file: &names, job: &going.job, on_taken }), &argv, hosts, &offs))
+    }
+
+    /// Sends one whole-part job (or takes over one left on disk), streaming answer rows to `hears` while it runs, and returning
+    /// its whole listing once `{"listed": N}` is verified. Deletes `dir` unless this process is shutting down (`over`).
+    fn ask_part(&self, dir: &Path, sent: &Sent, going: &Going, caller_off: &AtomicBool, on_taken: Option<&(dyn Fn() + Sync)>, hears: Hears) -> Heard {
+        let got = self.heard_part(dir, sent, going, caller_off, on_taken, hears);
+        if got.is_ok() || !self.jobs.over.load(Ordering::SeqCst) {
+            let _ = std::fs::remove_dir_all(dir); // fail-open-allow: one that stays is taken over after a restart
+        }
+        got
+    }
+
+    /// Whether a job of this commit's parts was left by the process before this one: [Self::left] hears it to its end.
+    fn is_left(&self, commit: &Oid) -> bool {
+        lock(&self.left_of).contains(commit) || self.left_parts().iter().any(|sent| sent.place.commit == *commit)
+    }
+
+    /// The part jobs that have no answer yet.
+    fn left_parts(&self) -> Vec<Sent> {
+        let dirs = std::fs::read_dir(self.rounds()).into_iter().flatten().flatten(); // fail-open-allow: mostly there is none
+        let read = |dir: PathBuf| serde_json::from_slice::<Sent>(&std::fs::read(dir.join(ROUND)).ok()?).ok(); // fail-open-allow: half written, so its job was never sent
+        dirs.filter_map(|e| read(e.path())).filter(|sent| !sent.part_cmd.is_empty()).collect()
+    }
+
+    fn heard_part(&self, dir: &Path, sent: &Sent, going: &Going, caller_off: &AtomicBool, on_taken: Option<&(dyn Fn() + Sync)>, hears: Hears) -> Heard {
+        let ask = Ask { check: Check::Secrets, place: sent.place.clone(), why: fleetd_land::seams::For::Behind, change: None, wall_ms: sent.wall_ms };
+        let names = dir.join(NAMES);
+        let (said, (_to, told)) = std::thread::scope(|s| {
+            let (runs, ended) = channel::<()>();
+            let (ask, names) = (&ask, &names);
+            going.unplaced.store(false, Ordering::SeqCst);
+            let reader = s.spawn(move || fleetd_infra::dutyio::fold("land-box-follow", || self.follow(ask, names, going, caller_off, hears, &ended)));
+            let said = self.send_part(ask, dir, sent, going, caller_off, on_taken);
+            drop(runs);
+            (said, reader.join().unwrap_or_default())
+        });
+        let mut said = said?;
+        let cut = if let Answer::NotAnswered(why) = &said.answer { Some(why.clone()) } else { None };
+        let of_cut = |Fault(e): Fault| Fault(cut.as_ref().map_or(e.clone(), |why| format!("{why}; {e}")));
+        if let Some(why) = &cut {
+            if said.job.is_empty() || self.jobs.over.load(Ordering::SeqCst) || going.off.load(Ordering::SeqCst) || caller_off.load(Ordering::SeqCst) {
+                return Err(Fault(why.clone()));
+            }
+            self.jobs.sent_with(&ask, &names, &mut said).map_err(of_cut)?;
+        }
+        let full = self.jobs.output(&said.job).map_err(of_cut)?;
+        let listed_rows = listed_rows(&format!("job {}", said.job), &full).map_err(of_cut)?;
+        let mut heard = told;
+        let names: HashSet<&TestId> = listed_rows.iter().map(|r| &r.test).collect();
+        // Answers may stream while later binaries are still compiling (before `{"listed": N}`), so scan the whole log once
+        // `{"listed": N}` has been verified, keeping only answers of tests that were listed and not yet delivered by `follow`.
+        let mut trailing: Vec<Row> = project::rows::<Row>(&format!("job {}", said.job), &full)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| r.is_answer() && names.contains(&r.test))
+            .collect();
+        trailing.retain(|r| heard.get_mut(&r.test).filter(|n| **n > 0).map(|n| *n -= 1).is_none());
+        if cut.is_some() {
+            trailing.retain(|r| r.passed == Some(true));
+        }
+        if !trailing.is_empty() {
+            hears(&said, trailing);
+        }
+        Ok((said, listed_rows))
     }
 
     /// Where the jobs of tests lie that have no answer yet.
@@ -279,6 +338,8 @@ impl Boxes {
     fn follow(&self, ask: &Ask, names: &Path, going: &Going, caller_off: &AtomicBool, hears: Hears, ended: &Receiver<()>) -> (u64, HashMap<TestId, usize>) {
         let (mut to, mut told, mut since) = (0, HashMap::<TestId, usize>::new(), Wall.now_ms());
         let mut meta: Option<(String, Proof, u64, u64)> = None;
+        // Of a whole part: what it has listed, and early answers buffered until its whole-line arrives.
+        let (mut listed, mut listing, mut pending) = (HashSet::<TestId>::new(), going.whole_part, Vec::<Row>::new());
         while let Err(RecvTimeoutError::Timeout) = ended.recv_timeout(Duration::from_millis(self.read_ms)) {
             let job = lock(&going.job).clone();
             if job.is_empty() || self.jobs.over.load(Ordering::SeqCst) || going.off.load(Ordering::SeqCst) || caller_off.load(Ordering::SeqCst) {
@@ -294,7 +355,33 @@ impl Boxes {
             // fail-open-allow: what can not be read now is read in the next look, or at the end
             let Ok(out) = self.jobs.output_from(&job, to) else { continue };
             let Some(whole) = out.iter().rposition(|b| *b == b'\n').map(|n| &out[..=n]) else { continue };
-            let rows = project::rows::<Row>(&format!("job {job}"), &String::from_utf8_lossy(whole)).unwrap_or_default(); // fail-open-allow: it was said, and a test without a row is asked again
+            // fail-open-allow: it was said, and a test without a row is asked again
+            let read = |text: &str| project::rows::<Row>(&format!("job {job}"), text).unwrap_or_default();
+            let text = String::from_utf8_lossy(whole);
+            let mut rows = if listing {
+                let (before, after) = whole_listed_split(&text).map_or((&*text, None), |(before, _, after)| (before, Some(after)));
+                for r in read(before) {
+                    if r.is_answer() {
+                        pending.push(r);
+                    } else {
+                        listed.insert(r.test);
+                    }
+                }
+                if let Some(after) = after {
+                    listing = false;
+                    let mut ready = std::mem::take(&mut pending);
+                    ready.extend(read(after));
+                    ready
+                } else {
+                    Vec::new()
+                }
+            } else {
+                read(&text)
+            };
+            if going.whole_part {
+                // A red test's own output is there too, and can hold a row of a test that nobody listed.
+                rows.retain(|r| r.is_answer() && listed.contains(&r.test));
+            }
             if !rows.is_empty() {
                 let now = Wall.now_ms();
                 let has_red = rows.iter().any(|r| r.passed == Some(false));
@@ -327,6 +414,7 @@ impl Boxes {
     pub fn left(&self, tell: &(dyn Fn(Vec<Proof>) + Sync)) {
         let dirs: Vec<PathBuf> = std::fs::read_dir(self.rounds()).into_iter().flatten().flatten().map(|e| e.path()).collect(); // fail-open-allow: mostly there is none
         let read = |dir: &PathBuf| std::fs::read(dir.join(ROUND)).ok().and_then(|t| serde_json::from_slice::<Sent>(&t).ok());
+        lock(&self.left_of).extend(self.left_parts().into_iter().map(|sent| sent.place.commit));
         std::thread::scope(|s| {
             for dir in dirs {
                 let Some(sent) = read(&dir) else {
@@ -334,6 +422,21 @@ impl Boxes {
                     continue;
                 };
                 s.spawn(move || fleetd_infra::dutyio::fold("land-box-left", || {
+                    if !sent.part_cmd.is_empty() {
+                        let going = Going { whole_part: true, ..Going::default() };
+                        let _ = self.ask_part(&dir, &sent, &going, &NEVER, None, &|said, rows| {
+                            let of = rows.len().max(1);
+                            let proofs: Vec<Proof> = rows
+                                .into_iter()
+                                .filter(Row::is_answer)
+                                .map(|r| told(said, Check::Test(r.test.clone()), &sent.place, Some(r), of))
+                                .collect();
+                            if !proofs.is_empty() {
+                                tell(proofs);
+                            }
+                        });
+                        return;
+                    }
                     let asked: HashSet<&TestId> = sent.names.iter().collect();
                     let proofs = |said: &Proof, rows: Vec<Row>, of: usize| -> Vec<Proof> {
                         // A red test's own output is there too, and can hold a row of a test that nobody asked.
@@ -448,6 +551,7 @@ impl Boxes {
             words: sent_words,
             tell_box: placed.is_some(),
             blame: asks.iter().any(|(_, a)| a.why == fleetd_land::seams::For::Blame),
+            part_cmd: Vec::new(),
         };
         let open = Mutex::new(open);
         // A red test's own output is there too, and can hold a row of a test that nobody asked.
@@ -744,6 +848,139 @@ impl Shop for Boxes {
         self.note_listed(&place.tree, &said.runner);
         Ok(rows.into_iter().map(|r| Listed { test: r.test, reads: r.reads, danger: r.danger }).collect())
     }
+    fn round_parts(&self, place: &Place, wall_ms: u64, said: &(dyn Fn(Vec<Proof>) -> bool + Sync)) -> Option<Result<Vec<Listed>, Fault>> {
+        let parts = (self.jobs.project)().tests_parts.clone();
+        // Its jobs of before a restart still answer. The old way asks only what is missing beside them; the parts would run all of it again.
+        if parts.is_empty() || self.is_left(&place.commit) {
+            return None;
+        }
+        if let Err(why) = project::check_tests_parts(&parts) {
+            return Some(Err(why));
+        }
+        let (warm, any) = ((self.warm)(), self.any());
+        let _primary_hold = PrimaryHold::new(&self.primary_active, vec![place.tree.clone()]);
+        let abort = AtomicBool::new(false);
+        let on = AtomicBool::new(true);
+        let seen_answered: Mutex<HashSet<TestId>> = Mutex::default();
+
+        let deliver = |job_said: &Proof, rows: Vec<Row>, of: usize| {
+            let mut proofs = Vec::new();
+            {
+                let mut seen = lock(&seen_answered);
+                for row in rows {
+                    if !row.is_answer() || !seen.insert(row.test.clone()) {
+                        continue;
+                    }
+                    let p = told(job_said, Check::Test(row.test.clone()), place, Some(row), of);
+                    if let (Check::Test(t), Answer::Passed | Answer::Failed) = (&p.check, &p.answer) {
+                        lock(&self.heard_of).insert(p.runner.clone());
+                        if p.answer == Answer::Failed {
+                            lock(&self.red_since).entry(t.clone()).or_insert(p.started_ms);
+                            lock(&self.red_on).insert(t.clone(), p.runner.clone());
+                        } else {
+                            lock(&self.red_since).remove(t);
+                            lock(&self.red_on).remove(t);
+                        }
+                    }
+                    proofs.push(p);
+                }
+            }
+            if !proofs.is_empty() && on.load(Ordering::SeqCst) && !said(proofs) {
+                on.store(false, Ordering::SeqCst);
+            }
+        };
+
+        // Start part 0 first so its source upload is taken by fabd before sibling parts submit the same new commit;
+        // once part 0's job is accepted (or part 0 exits), the rest launch together in parallel.
+        let first_ready = (Mutex::new(false), Condvar::new());
+        let release = || {
+            *lock(&first_ready.0) = true;
+            first_ready.1.notify_all();
+        };
+        struct ReleaseOnDrop<F: Fn()>(F);
+        impl<F: Fn()> Drop for ReleaseOnDrop<F> {
+            fn drop(&mut self) {
+                (self.0)();
+            }
+        }
+
+        let results: Vec<Result<(Proof, Vec<Row>), Fault>> = std::thread::scope(|s| {
+            let handles: Vec<_> = parts
+                .into_iter()
+                .enumerate()
+                .map(|(i, part_cmd)| {
+                    let base = if warm.is_empty() { &any } else { &warm[i % warm.len()] };
+                    let mut words = Vec::with_capacity(base.len() + 2);
+                    words.extend(["--serves".to_owned(), "pass=land".to_owned()]);
+                    words.extend_from_slice(base);
+                    let sent = Sent {
+                        place: place.clone(),
+                        rounds: 1,
+                        names: Vec::new(),
+                        not_on: BTreeSet::new(),
+                        avoid: BTreeSet::new(),
+                        wall_ms,
+                        words,
+                        blame: false,
+                        part_cmd,
+                        tell_box: false,
+                    };
+                    let (abort, deliver, first_ready, release) = (&abort, &deliver, &first_ready, &release);
+                    s.spawn(move || {
+                        fleetd_infra::dutyio::fold("land-box-part", move || {
+                            let _guard = (i == 0).then(|| ReleaseOnDrop(release));
+                            if i > 0 {
+                                let mut ready = lock(&first_ready.0);
+                                while !*ready {
+                                    ready = first_ready.1.wait(ready).unwrap_or_else(PoisonError::into_inner);
+                                }
+                                if abort.load(Ordering::SeqCst) || self.jobs.over.load(Ordering::SeqCst) {
+                                    return Err(Fault("first part ended before its upload was taken".into()));
+                                }
+                            }
+                            let going = Going { whole_part: true, ..Going::default() };
+                            let on_taken: Option<&(dyn Fn() + Sync)> = (i == 0).then_some(release as &(dyn Fn() + Sync));
+                            let res = sent.write(&self.rounds()).map_err(|e| Fault(format!("the part of the tests: {e}"))).and_then(|dir| {
+                                self.ask_part(&dir, &sent, &going, abort, on_taken, &|job_said, rows| {
+                                    let of = rows.len().max(1);
+                                    deliver(job_said, rows, of);
+                                })
+                            });
+                            if res.is_err() && !self.jobs.over.load(Ordering::SeqCst) {
+                                abort.store(true, Ordering::SeqCst);
+                            }
+                            res
+                        })
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|_| Err(Fault("a part thread panicked".into()))))
+                .collect()
+        });
+
+        let mut combined: Vec<Listed> = Vec::new();
+        let mut seen_listed: HashSet<TestId> = HashSet::new();
+        for (i, res) in results.into_iter().enumerate() {
+            let (job_said, rows) = match res {
+                Ok(ok) => ok,
+                Err(why) => return Some(Err(why)),
+            };
+            if i == 0 {
+                self.note_listed(&place.tree, &job_said.runner);
+            }
+            for r in rows {
+                if seen_listed.insert(r.test.clone()) {
+                    combined.push(Listed { test: r.test, reads: r.reads, danger: r.danger });
+                }
+            }
+        }
+        if combined.is_empty() {
+            return Some(Err(Fault(format!("parts listed 0 tests at {}", place.commit))));
+        }
+        Some(Ok(combined))
+    }
 }
 
 /// The reading the checks print beside their report (checks/deadparts.go printDeadParts): one `DEAD_PARTS {json}` line — the tree's TOTAL dead-parts count, its lines, the head judged, every part.
@@ -776,7 +1013,6 @@ mod tests {
     use super::*;
     use fleetd_land::kinds::Project;
     use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;
 
     /// Notes its key and its command. While `held` is there it does not answer.
@@ -809,13 +1045,19 @@ echo "fab: job $job ACCEPTED" >&2
 printf '{"job_id":"%s","idempotency_key":"%s","terminal":true,"tree":"%s","exit_code":0,"node":"one"}\n' $job "$key" "$tree"
 "#;
 
+    /// A program to run, written by a child: a sibling test's fork would hold a writer of ours, and it would be "Text file busy".
+    fn program(at: &std::path::Path, text: impl AsRef<[u8]>) {
+        let from = at.with_extension("txt");
+        std::fs::write(&from, text).unwrap();
+        assert!(std::process::Command::new("install").args(["-m", "755"]).arg(&from).arg(at).status().unwrap().success());
+    }
+
     /// A shop whose jobs this client answers, in a folder of its own.
     fn by(tag: &str, client: &str) -> (PathBuf, Boxes) {
         let home = std::env::temp_dir().join(format!("land-boxes-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(home.join(".git")).unwrap();
-        std::fs::write(home.join("client"), client).unwrap();
-        std::fs::set_permissions(home.join("client"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        program(&home.join("client"), client);
         let project: Project = serde_json::from_value(serde_json::json!({"name": "toy", "url": "/x", "trunk": "main", "secrets": ["x"], "types": ["x"], "test": ["x"], "tests": ["list"], "parts": [], "dangers": {}, "job": ["--small"], "door_core_ms": 1, "chosen_core_ms": 1})).unwrap();
         let boxes = Boxes::new(ByFab { fab: home.join("client"), repo: home.clone(), project: project::fixed(project), over: Arc::default(), lost: Arc::default() }, Box::new(Vec::new), 9000, 9, None);
         (home, boxes)
@@ -965,8 +1207,7 @@ printf '{"job_id":"%s","idempotency_key":"%s","terminal":true,"tree":"%s","exit_
         let _ = std::fs::remove_dir_all(&home);
         let at = |name: &str| home.join(name);
         std::fs::create_dir_all(at(".git")).unwrap();
-        std::fs::write(at("client"), CLIENT).unwrap();
-        std::fs::set_permissions(at("client"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        program(&at("client"), CLIENT);
         std::fs::write(at("held"), "").unwrap();
         std::fs::write(at("said"), "{\"test\":[\"p\",\"s\",\"t\"],\"passed\":true}\n").unwrap();
         let project: Project = serde_json::from_value(serde_json::json!({"name": "toy", "url": "/x", "trunk": "main", "secrets": ["x"], "types": ["x"], "test": ["x"], "tests": ["list"], "parts": [], "dangers": {}, "job": ["--small"], "door_core_ms": 1, "chosen_core_ms": 1})).unwrap();
@@ -1023,8 +1264,7 @@ printf '{"job_id":"%s","idempotency_key":"%s","terminal":true,"tree":"%s","exit_
         let home = std::env::temp_dir().join(format!("land-keys-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(&home).unwrap();
-        std::fs::write(home.join("client"), CLIENT).unwrap();
-        std::fs::set_permissions(home.join("client"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        program(&home.join("client"), CLIENT);
         let git = |args: &[&str]| {
             let out = std::process::Command::new("git").current_dir(&home).env("GIT_CONFIG_GLOBAL", "/dev/null").args(["-c", "user.name=toy", "-c", "user.email=toy@example.invalid"]).args(args).output().unwrap();
             assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
@@ -1056,8 +1296,7 @@ printf '{"job_id":"%s","idempotency_key":"%s","terminal":true,"tree":"%s","exit_
         let home = std::env::temp_dir().join(format!("land-off-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(&home).unwrap();
-        std::fs::write(home.join("client"), CLIENT).unwrap();
-        std::fs::set_permissions(home.join("client"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        program(&home.join("client"), CLIENT);
         std::fs::write(home.join("held"), "").unwrap();
         let project: Project = serde_json::from_value(serde_json::json!({"name": "toy", "url": "/x", "trunk": "main", "secrets": ["x"], "types": ["x"], "test": ["x"], "parts": [], "door_core_ms": 1, "chosen_core_ms": 1})).unwrap();
         let run = ByFab { fab: home.join("client"), repo: home.clone(), project: project::fixed(project), over: Arc::default(), lost: Arc::default() };
@@ -1375,5 +1614,393 @@ printf '{"job_id":"job_1","idempotency_key":"%s","terminal":true,"tree":"%s","ex
         let read: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(root.join("dead-parts.json")).unwrap()).unwrap();
         assert_eq!(read["count"], 242);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Fake fab client for `tests_parts`: records key/cmd per part, serves per-part stdout logs, supports `held` for restart takeover.
+    const PARTS_CLIENT: &str = r#"#!/bin/sh
+at=$(dirname "$0")
+if [ "$1 $2" = "job log" ]; then
+  if [ "$4" = "--offset" ]; then
+    tail -c +$(($5 + 1)) "$at/log-$3" 2>/dev/null
+  else
+    cat "$at/log-$3" 2>/dev/null
+  fi
+  exit 0
+fi
+if [ "$1 $2" = "job get" ]; then
+  key=$(cat "$at/key-$3" 2>/dev/null)
+  tree=$(cat "$at/tree-$3" 2>/dev/null)
+  printf '{"job_id":"%s","idempotency_key":"%s","tree":"%s","node":"box-p","allocated_cores":4,"attempts":[{"started_ms":1}]}\n' "$3" "$key" "$tree"
+  exit 0
+fi
+trap 'echo off >>"$at/off"; exit 143' TERM
+while [ "$1" != -- ]; do
+  case $1 in --key) key=$2; shift ;; --tree) tree=$2; shift ;; esac
+  shift
+done
+shift
+part="$1"
+job="job_${part}"
+echo "$key" >"$at/key-$job"
+echo "$tree" >"$at/tree-$job"
+echo "$part $key" >>"$at/sent"
+while [ "$part" = p0 ] && [ -e "$at/uploading" ]; do echo x >>"$at/p0_ticks"; sleep 0.02; done
+if [ -e "$at/fail-before-job-$part" ]; then
+  echo "fab: upload failed" >&2
+  exit 1
+fi
+echo "fab: job $job ACCEPTED" >&2
+while [ -e "$at/held" ]; do sleep 0.02; done
+rc=0
+[ -e "$at/fail-$part" ] && rc=1
+printf '{"job_id":"%s","idempotency_key":"%s","terminal":true,"tree":"%s","exit_code":%d,"node":"box-%s"}\n' "$job" "$key" "$tree" "$rc" "$part"
+"#;
+
+    fn parts_shop(tag: &str, parts: &[&str], over: Arc<AtomicBool>) -> (PathBuf, Boxes) {
+        let home = std::env::temp_dir().join(format!("land-parts-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join(".git")).unwrap();
+        program(&home.join("client"), PARTS_CLIENT);
+        let tests_parts: Vec<Vec<String>> = parts.iter().map(|p| vec![(*p).to_owned()]).collect();
+        let project: Project = serde_json::from_value(serde_json::json!({
+            "name": "toy", "url": "/x", "trunk": "main",
+            "secrets": ["x"], "types": ["x"], "test": ["x"], "tests": ["list"],
+            "tests_parts": tests_parts,
+            "parts": [], "dangers": {}, "job": ["--small"],
+            "door_core_ms": 1, "chosen_core_ms": 1
+        }))
+        .unwrap();
+        let boxes = Boxes::new(
+            ByFab { fab: home.join("client"), repo: home.clone(), project: project::fixed(project), over, lost: Arc::default() },
+            Box::new(|| vec![vec!["--cores".into(), "4:8".into()], vec!["--cores".into(), "2:4".into()]]),
+            9000,
+            9,
+            None,
+        );
+        (home, boxes)
+    }
+
+    /// danger: lost-data: a restart in the middle of a multi-part round must take over both running jobs by the same idempotency keys
+    #[test]
+    fn parts_round_restart_in_the_middle_takes_over_both_jobs() {
+        let over = Arc::new(AtomicBool::new(false));
+        let (home, first) = parts_shop("restart", &["p0", "p1"], Arc::clone(&over));
+        std::fs::write(home.join("held"), "").unwrap();
+        std::fs::write(
+            home.join("log-job_p0"),
+            "{\"test\":[\"c0\",\"s\",\"t0\"],\"reads\":\"d0\"}\n{\"listed\":1}\n{\"test\":[\"c0\",\"s\",\"t0\"],\"passed\":true,\"reads\":\"d0\",\"core_ms\":10}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            home.join("log-job_p1"),
+            "{\"test\":[\"go\",\"./pkg\",\"TestOne\"],\"reads\":\"d1\"}\n{\"listed\":1}\n{\"test\":[\"go\",\"./pkg\",\"TestOne\"],\"passed\":true,\"reads\":\"d1\",\"core_ms\":20}\n",
+        )
+        .unwrap();
+        let sent = || std::fs::read_to_string(home.join("sent")).unwrap_or_default();
+
+        let finished = AtomicBool::new(false);
+        let ended = std::thread::scope(|s| {
+            let run = s.spawn(|| {
+                let res = first.round_parts(&there(), 60_000, &|_| true);
+                finished.store(true, Ordering::SeqCst);
+                res
+            });
+            crate::testwait::until("both parts are sent", || finished.load(Ordering::SeqCst) || sent().lines().count() >= 2);
+            over.store(true, Ordering::SeqCst);
+            run.join().unwrap()
+        });
+        assert!(matches!(ended, Some(Err(_))), "restarting process must not report a complete listing: {ended:?}");
+        std::fs::remove_file(home.join("held")).unwrap();
+
+        let next = Boxes::new(
+            ByFab { fab: home.join("client"), repo: home.clone(), project: first.jobs.project.clone(), over: Arc::default(), lost: Arc::default() },
+            Box::new(Vec::new),
+            9000,
+            9,
+            None,
+        );
+        // The jobs of that head still run or wait to be read, so its parts are not sent a second time beside them.
+        assert!(next.round_parts(&there(), 60_000, &|_| true).is_none(), "a head whose parts are left over goes the old way");
+        assert_eq!(sent().lines().count(), 2, "nothing is asked twice: {}", sent());
+        let heard = Mutex::new(Vec::new());
+        next.left(&|some| lock(&heard).extend(some));
+        assert!(next.round_parts(&there(), 60_000, &|_| true).is_none(), "nor when they have been heard");
+        let heard = heard.into_inner().unwrap();
+        assert_eq!(heard.len(), 2, "takeover must deliver answers from both parts (and zero listing-only rows): {heard:#?}");
+        assert!(heard.iter().all(|p| p.answer == Answer::Passed), "{heard:#?}");
+        let lines: Vec<String> = sent().lines().map(String::from).collect();
+        assert_eq!(lines.len(), 4, "both parts sent once before restart and taken over once after: {lines:#?}");
+        let keys_before: BTreeSet<&str> = lines[..2].iter().map(String::as_str).collect();
+        let keys_after: BTreeSet<&str> = lines[2..].iter().map(String::as_str).collect();
+        assert_eq!(keys_before, keys_after, "takeover must reuse exact idempotency keys for both parts");
+
+        let again = Mutex::new(Vec::new());
+        next.left(&|some| lock(&again).extend(some));
+        assert!(again.into_inner().unwrap().is_empty(), "leftover part folders must be cleaned up after takeover");
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    /// danger: false-green: Boxes::round_parts must reject a part dying before its whole-line, deduplicate cross-part tests, and preserve whole listing on post-list cut
+    #[test]
+    fn boxes_round_parts_guards_whole_line_dedups_and_streams_answers() {
+        let (home, mut boxes) = parts_shop("guards", &["p0", "p1"], Arc::default());
+
+        // 1. Part p1 dies before printing {"listed": N} -> round_parts returns Some(Err), no listing stands.
+        std::fs::write(
+            home.join("log-job_p0"),
+            "{\"test\":[\"c0\",\"s\",\"t0\"],\"reads\":\"d0\"}\n{\"listed\":1}\n{\"test\":[\"c0\",\"s\",\"t0\"],\"passed\":true,\"reads\":\"d0\"}\n",
+        )
+        .unwrap();
+        std::fs::write(home.join("log-job_p1"), "{\"test\":[\"go\",\"./pkg\",\"TestHalf\"],\"reads\":\"d1\"}\n").unwrap();
+        std::fs::write(home.join("fail-p1"), "").unwrap();
+        let res = boxes.round_parts(&there(), 60_000, &|_| true);
+        assert!(matches!(res, Some(Err(_))), "part dying before whole-line must fail round_parts: {res:?}");
+
+        // 2. Both parts print whole-line; duplicate test in both parts is listed once and answered once; cut after whole-line keeps listing.
+        std::fs::remove_file(home.join("fail-p1")).unwrap();
+        std::fs::write(
+            home.join("log-job_p0"),
+            "{\"test\":[\"shared\",\"s\",\"dup\"],\"reads\":\"d0\"}\n{\"test\":[\"c0\",\"s\",\"t0\"],\"reads\":\"d0\"}\n{\"listed\":2}\n{\"test\":[\"shared\",\"s\",\"dup\"],\"passed\":true,\"reads\":\"d0\"}\n{\"test\":[\"c0\",\"s\",\"t0\"],\"passed\":true,\"reads\":\"d0\"}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            home.join("log-job_p1"),
+            "{\"test\":[\"shared\",\"s\",\"dup\"],\"reads\":\"d0\"}\n{\"test\":[\"go\",\"./pkg\",\"TestMiss\"],\"reads\":\"d1\"}\n{\"listed\":2}\n{\"test\":[\"shared\",\"s\",\"dup\"],\"passed\":true,\"reads\":\"d0\"}\n",
+        )
+        .unwrap();
+        let streamed = Mutex::new(Vec::new());
+        let listed = boxes
+            .round_parts(&there(), 60_000, &|some| {
+                lock(&streamed).extend(some);
+                true
+            })
+            .expect("tests_parts configured")
+            .expect("both parts reached whole-line");
+        assert_eq!(listed.len(), 3, "duplicate test across parts must be listed once: {listed:#?}");
+        let streamed = streamed.into_inner().unwrap();
+        assert_eq!(streamed.len(), 2, "dup answered once + t0 answered once (TestMiss left unanswered): {streamed:#?}");
+
+        // 3. A red test's own output holds rows of tests that no part lists: they are nobody's answer, read at the end or while it runs.
+        std::fs::write(
+            home.join("log-job_p1"),
+            "{\"test\":[\"go\",\"./pkg\",\"TestRed\"],\"reads\":\"d1\"}\n{\"listed\":1}\n| left: {\"test\":[\"toy\",\"s\",\"a\"],\"passed\":false}\n{\"test\":[\"toy\",\"s\",\"b\"]} {\"test\":[\"toy\",\"s\",\"b\"],\"passed\":true}\n{\"test\":[\"go\",\"./pkg\",\"TestRed\"],\"passed\":false,\"reads\":\"d1\"}\n",
+        )
+        .unwrap();
+        for live in [false, true] {
+            if live {
+                boxes.read_ms = 20;
+                std::fs::write(home.join("held"), "").unwrap();
+            }
+            let (streamed, boxes) = (Mutex::new(Vec::new()), &boxes);
+            let listed = std::thread::scope(|s| {
+                let run = s.spawn(|| {
+                    boxes.round_parts(&there(), 60_000, &|some| {
+                        lock(&streamed).extend(some);
+                        true
+                    })
+                });
+                if live {
+                    crate::testwait::until("the answers of both parts are heard while they run", || lock(&streamed).len() >= 3);
+                    std::fs::remove_file(home.join("held")).unwrap();
+                }
+                run.join().unwrap().unwrap().unwrap()
+            });
+            assert_eq!(listed.len(), 3, "{listed:#?}");
+            let streamed = streamed.into_inner().unwrap();
+            assert_eq!(streamed.len(), 3, "live {live}: dup, t0 and TestRed, and no test out of another's words: {streamed:#?}");
+        }
+
+        // 4. Answers emitted before {"listed": N} (overlap of compile and run) count ONLY once {"listed": N} arrives,
+        //    and NEVER count if the part dies before {"listed": N}.
+        std::fs::write(
+            home.join("log-job_p0"),
+            "{\"test\":[\"c0\",\"s\",\"early\"],\"reads\":\"d0\"}\n{\"test\":[\"c0\",\"s\",\"early\"],\"passed\":true,\"reads\":\"d0\"}\n{\"test\":[\"unlisted\",\"s\",\"bogus\"],\"passed\":true}\n{\"test\":[\"c0\",\"s\",\"late\"],\"reads\":\"d0\"}\n{\"listed\":2}\n{\"test\":[\"c0\",\"s\",\"late\"],\"passed\":true,\"reads\":\"d0\"}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            home.join("log-job_p1"),
+            "{\"test\":[\"go\",\"./pkg\",\"TestOk\"],\"reads\":\"d1\"}\n{\"listed\":1}\n{\"test\":[\"go\",\"./pkg\",\"TestOk\"],\"passed\":true,\"reads\":\"d1\"}\n",
+        )
+        .unwrap();
+        let streamed = Mutex::new(Vec::new());
+        let listed = boxes
+            .round_parts(&there(), 60_000, &|some| {
+                lock(&streamed).extend(some);
+                true
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(listed.len(), 3, "{listed:#?}");
+        assert_eq!(streamed.into_inner().unwrap().len(), 3, "early + late + TestOk counted once, bogus dropped");
+
+        // Same early answer when p0 dies before {"listed": N}: zero answers from p0 count.
+        std::fs::write(
+            home.join("log-job_p0"),
+            "{\"test\":[\"c0\",\"s\",\"early\"],\"reads\":\"d0\"}\n{\"test\":[\"c0\",\"s\",\"early\"],\"passed\":true,\"reads\":\"d0\"}\n",
+        )
+        .unwrap();
+        std::fs::write(home.join("fail-p0"), "").unwrap();
+        let streamed = Mutex::new(Vec::new());
+        let res = boxes.round_parts(&there(), 60_000, &|some| {
+            lock(&streamed).extend(some);
+            true
+        });
+        assert!(matches!(res, Some(Err(_))), "part dying before whole-line must fail even after early answers");
+        assert!(
+            !streamed.into_inner().unwrap().iter().any(|p| matches!(&p.check, Check::Test(t) if t.name() == "early")),
+            "early answer from a part that never printed whole-line must never count"
+        );
+        std::fs::remove_file(home.join("fail-p0")).unwrap();
+
+        // 5. Incomplete land-tests --all tests_parts (omitting release) is refused without sending any job.
+        let _ = std::fs::remove_file(home.join("sent"));
+        let incomplete: Project = serde_json::from_value(serde_json::json!({
+            "name": "toy", "url": "/x", "trunk": "main",
+            "secrets": ["x"], "types": ["x"], "test": ["x"], "tests": ["list"],
+            "tests_parts": [
+                ["python3", "scripts/land-tests", "python3", "scripts/land-tests-cargo", "rust", "--all", "cargo"],
+                ["python3", "scripts/land-tests", "python3", "scripts/land-tests-cargo", "rust", "--all", "go"]
+            ],
+            "parts": [], "dangers": {}, "job": ["--small"],
+            "door_core_ms": 1, "chosen_core_ms": 1
+        }))
+        .unwrap();
+        let bad_boxes = Boxes::new(
+            ByFab { fab: home.join("client"), repo: home.clone(), project: project::fixed(incomplete), over: Arc::default(), lost: Arc::default() },
+            Box::new(Vec::new),
+            9000,
+            9,
+            None,
+        );
+        let res = bad_boxes.round_parts(&there(), 60_000, &|_| true);
+        let Err(Fault(why)) = res.expect("tests_parts is non-empty") else { panic!("incomplete tests_parts must be refused") };
+        assert!(why.contains("release"), "refusal must name missing release part: {why}");
+        assert!(!home.join("sent").exists(), "refused tests_parts must send no job");
+
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    /// danger: stuck: launching all parts concurrently on a new commit raced uploads into empty-bundle failures; siblings must wait until part 0's upload is taken, then run in parallel.
+    #[test]
+    fn boxes_round_parts_starts_siblings_only_after_first_part_upload_is_taken() {
+        let (home, boxes) = parts_shop("staged-upload", &["p0", "p1", "p2"], Arc::default());
+        for (p, log) in [
+            ("p0", "{\"test\":[\"p0\",\"s\",\"t\"],\"reads\":\"d\"}\n{\"listed\":1}\n{\"test\":[\"p0\",\"s\",\"t\"],\"passed\":true,\"reads\":\"d\"}\n"),
+            ("p1", "{\"test\":[\"p1\",\"s\",\"t\"],\"reads\":\"d\"}\n{\"listed\":1}\n{\"test\":[\"p1\",\"s\",\"t\"],\"passed\":true,\"reads\":\"d\"}\n"),
+            ("p2", "{\"test\":[\"p2\",\"s\",\"t\"],\"reads\":\"d\"}\n{\"listed\":1}\n{\"test\":[\"p2\",\"s\",\"t\"],\"passed\":true,\"reads\":\"d\"}\n"),
+        ] {
+            std::fs::write(home.join(format!("log-job_{p}")), log).unwrap();
+        }
+        std::fs::write(home.join("uploading"), "").unwrap();
+        std::fs::write(home.join("held"), "").unwrap();
+        let sent = || std::fs::read_to_string(home.join("sent")).unwrap_or_default();
+        let ticks = || std::fs::read_to_string(home.join("p0_ticks")).unwrap_or_default().lines().count();
+
+        let listed = std::thread::scope(|s| {
+            let run = s.spawn(|| boxes.round_parts(&there(), 10_000, &|_| true));
+            crate::testwait::until("part 0 polls while uploading", || ticks() >= 5);
+            let during_upload = sent();
+            assert_eq!(during_upload.lines().count(), 1, "siblings must wait for part 0's upload:\n{during_upload}");
+            std::fs::remove_file(home.join("uploading")).unwrap();
+            crate::testwait::until("parts 1 and 2 launch while p0 is still held", || sent().lines().count() == 3);
+            std::fs::remove_file(home.join("held")).unwrap();
+            run.join().unwrap().expect("parts configured").expect("all 3 parts listed")
+        });
+        assert_eq!(listed.len(), 3, "all three parts combined: {listed:#?}");
+
+        let _ = std::fs::remove_file(home.join("sent"));
+        std::fs::write(home.join("fail-before-job-p0"), "").unwrap();
+        let failed = boxes.round_parts(&there(), 10_000, &|_| true);
+        assert!(matches!(failed, Some(Err(_))), "part 0 failing pre-upload must fail round_parts: {failed:?}");
+        assert_eq!(sent().lines().count(), 1, "siblings must not launch after part 0 fails pre-upload");
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    /// danger: stuck: part "source" must stream its Class A red immediately while slower parts still run, and deduplicate against Cargo's later answer
+    #[test]
+    fn source_part_streams_early_red_before_slow_parts_and_dedups_against_cargo() {
+        const PER_PART_HOLD: &str = r#"#!/bin/sh
+at=$(dirname "$0")
+if [ "$1 $2" = "job log" ]; then
+  if [ "$4" = "--offset" ]; then
+    tail -c +$(($5 + 1)) "$at/log-$3" 2>/dev/null
+  else
+    cat "$at/log-$3" 2>/dev/null
+  fi
+  exit 0
+fi
+if [ "$1 $2" = "job get" ]; then
+  key=$(cat "$at/key-$3" 2>/dev/null)
+  tree=$(cat "$at/tree-$3" 2>/dev/null)
+  printf '{"job_id":"%s","idempotency_key":"%s","tree":"%s","node":"box-%s","allocated_cores":4,"attempts":[{"started_ms":1}]}\n' "$3" "$key" "$tree" "${3#job_}"
+  exit 0
+fi
+while [ "$1" != -- ]; do
+  case $1 in --key) key=$2; shift ;; --tree) tree=$2; shift ;; esac
+  shift
+done
+shift
+part="$1"
+job="job_${part}"
+echo "$key" >"$at/key-$job"
+echo "$tree" >"$at/tree-$job"
+echo "fab: job $job ACCEPTED" >&2
+while [ -e "$at/hold-$part" ]; do sleep 0.02; done
+printf '{"job_id":"%s","idempotency_key":"%s","terminal":true,"tree":"%s","exit_code":0,"node":"box-%s"}\n' "$job" "$key" "$tree" "$part"
+"#;
+        let home = std::env::temp_dir().join(format!("land-parts-source-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join(".git")).unwrap();
+        program(&home.join("client"), PER_PART_HOLD);
+        let project: Project = serde_json::from_value(serde_json::json!({
+            "name": "toy", "url": "/x", "trunk": "main",
+            "secrets": ["x"], "types": ["x"], "test": ["x"], "tests": ["list"],
+            "tests_parts": [["cargo"], ["source"]],
+            "parts": [], "dangers": {}, "job": ["--small"],
+            "door_core_ms": 1, "chosen_core_ms": 1
+        }))
+        .unwrap();
+        let mut boxes = Boxes::new(
+            ByFab { fab: home.join("client"), repo: home.clone(), project: project::fixed(project), over: Arc::default(), lost: Arc::default() },
+            Box::new(|| vec![vec!["--cores".into(), "8:24".into()], vec!["--cores".into(), "4:8".into()]]),
+            9000,
+            9,
+            None,
+        );
+        boxes.read_ms = 20;
+        std::fs::write(home.join("hold-cargo"), "").unwrap();
+        std::fs::write(
+            home.join("log-job_source"),
+            "{\"test\":[\"fleetd-source-checks\",\"suite\",\"one_copy::x\"],\"reads\":\"ds\"}\n{\"listed\":1}\n{\"test\":[\"fleetd-source-checks\",\"suite\",\"one_copy::x\"],\"passed\":false,\"reads\":\"ds\",\"core_ms\":12}\n",
+        )
+        .unwrap();
+
+        let streamed = Mutex::new(Vec::new());
+        let listed = std::thread::scope(|s| {
+            let run = s.spawn(|| {
+                boxes.round_parts(&there(), 60_000, &|some| {
+                    lock(&streamed).extend(some);
+                    true
+                })
+            });
+            crate::testwait::until("source part red streams before cargo finishes", || {
+                lock(&streamed).iter().any(|p| matches!(&p.check, Check::Test(t) if t.name() == "one_copy::x" && p.answer == Answer::Failed))
+            });
+            // Part 0 starts before its siblings: it says nothing until the source part was heard.
+            std::fs::write(
+                home.join("log-job_cargo"),
+                "{\"test\":[\"fleetd-source-checks\",\"suite\",\"one_copy::x\"],\"reads\":\"ds\"}\n{\"test\":[\"fleetd-console\",\"suite\",\"c\"],\"reads\":\"dc\"}\n{\"listed\":2}\n{\"test\":[\"fleetd-source-checks\",\"suite\",\"one_copy::x\"],\"passed\":false,\"reads\":\"ds\",\"core_ms\":15}\n{\"test\":[\"fleetd-console\",\"suite\",\"c\"],\"passed\":true,\"reads\":\"dc\",\"core_ms\":20}\n",
+            )
+            .unwrap();
+            std::fs::remove_file(home.join("hold-cargo")).unwrap();
+            run.join().unwrap().unwrap().unwrap()
+        });
+        assert_eq!(listed.len(), 2, "overlapping Class A test must be listed once across parts: {listed:#?}");
+        let streamed = streamed.into_inner().unwrap();
+        let source_reds: Vec<_> = streamed.iter().filter(|p| matches!(&p.check, Check::Test(t) if t.name() == "one_copy::x")).collect();
+        assert_eq!(source_reds.len(), 1, "Class A red from source must not be double-delivered by cargo: {streamed:#?}");
+        assert_eq!(source_reds[0].runner, "box-source", "fast source part delivers first");
+        assert_eq!(streamed.len(), 2, "source red + cargo-only pass delivered once each: {streamed:#?}");
+        std::fs::remove_dir_all(&home).unwrap();
     }
 }

@@ -11,7 +11,7 @@ use std::sync::{Mutex, OnceLock};
 /// Where the CLI keeps its store under a data home.
 pub const STORE: &str = "devin/cli/sessions.db";
 pub const LOCKS: &str = "session_locks";
-const STORE_BUSY: std::time::Duration = std::time::Duration::from_secs(2);
+pub(crate) const STORE_BUSY: std::time::Duration = std::time::Duration::from_secs(2);
 /// Maximum distinct Devin SQLite stores kept open read-only in this process.
 const DEVIN_CONN_CAP: usize = 16;
 /// Maximum cached query results held per open store at one `PRAGMA data_version`.
@@ -93,6 +93,10 @@ pub fn store_of(record: &Map<String, Value>) -> Option<PathBuf> {
         None => data_home(config),
     };
     home.map(|h| Path::new(&h).join(STORE))
+}
+
+pub fn native_store(record: &Map<String, Value>) -> Option<PathBuf> {
+    data_home(record.get("config_home").and_then(Value::as_str)).map(|h| Path::new(&h).join(STORE))
 }
 
 struct CachedDevinDb {
@@ -528,6 +532,85 @@ pub fn session_nodes(record: &Map<String, Value>, session: &str) -> Result<i64, 
     })
 }
 
+/// User-typed prompts recorded in `message_nodes` for `session`, oldest first as `(node_id, rfc3339_ts, text)`.
+/// Only nodes whose JSON explicitly carries `role == "user"`, `metadata.is_user_input == true`, and
+/// `metadata.telemetry.source == "user"` are returned; system notes, compaction summarizer prompts, and
+/// subagent tasks are excluded. Read-only through the pooled SQLite handle.
+pub fn session_user_messages(store: &Path, session: &str) -> Result<Vec<(i64, String, String)>, String> {
+    if session.is_empty() {
+        return Ok(Vec::new());
+    }
+    let shown = store.display().to_string();
+    with_cached_db(store, |db| {
+        let mut stmt = db
+            .conn
+            .prepare_cached(
+                "select node_id, created_at, chat_message from message_nodes \
+                 where session_id = ? \
+                   and instr(chat_message, '\"role\":\"user\"') > 0 \
+                   and instr(chat_message, '\"is_user_input\":true') > 0 \
+                   and instr(chat_message, '\"source\":\"user\"') > 0 \
+                 order by node_id asc",
+            )
+            .map_err(|_| format!("{shown} did not read (DatabaseError)"))?;
+        let mut rows = stmt
+            .query([session])
+            .map_err(|_| format!("{shown} did not read (DatabaseError)"))?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().map_err(|_| format!("{shown} did not read (DatabaseError)"))? {
+            let node_id: i64 = row.get(0).map_err(|_| format!("{shown} did not read (DatabaseError)"))?;
+            let created_at: i64 = row.get(1).map_err(|_| format!("{shown} did not read (DatabaseError)"))?;
+            let raw: String = row.get(2).map_err(|_| format!("{shown} did not read (DatabaseError)"))?;
+            let Ok(Value::Object(msg)) = serde_json::from_str::<Value>(&raw) else { continue };
+            if msg.get("role").and_then(Value::as_str) != Some("user") {
+                continue;
+            }
+            let Some(meta) = msg.get("metadata").and_then(Value::as_object) else { continue };
+            if meta.get("is_user_input") != Some(&Value::Bool(true)) {
+                continue;
+            }
+            let tel_source = meta
+                .get("telemetry")
+                .and_then(Value::as_object)
+                .and_then(|t| t.get("source"))
+                .and_then(Value::as_str);
+            if tel_source != Some("user") {
+                continue;
+            }
+            let text = match msg.get("content") {
+                Some(Value::String(s)) if !s.trim().is_empty() => s.clone(),
+                Some(Value::Array(items)) => {
+                    let mut parts = Vec::new();
+                    for item in items {
+                        let Some(obj) = item.as_object() else { continue };
+                        if obj.get("type").and_then(Value::as_str) == Some("text") {
+                            if let Some(t) = obj.get("text").and_then(Value::as_str) {
+                                parts.push(t);
+                            }
+                        }
+                    }
+                    let joined = parts.join("\n");
+                    if joined.trim().is_empty() { continue; }
+                    joined
+                }
+                _ => continue,
+            };
+            let ts = meta
+                .get("created_at")
+                .and_then(Value::as_str)
+                .map(|s| s.strip_suffix("+00:00").map_or_else(|| s.to_owned(), |p| format!("{p}Z")))
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    fleetd_infra::time::UtcTimestamp::from_unix_parts(created_at, 0)
+                        .map(|t| t.to_string())
+                })
+                .unwrap_or_default();
+            out.push((node_id, ts, text));
+        }
+        Ok(out)
+    })
+}
+
 /// How old a closing reply must be before it ends the turn: a Stop hook that holds the turn writes its words seconds later.
 const CLOSED_AFTER_S: f64 = 30.0;
 
@@ -669,9 +752,14 @@ pub fn subagent_of_call(record: &Map<String, Value>, session: &str, call: &str) 
 
 /// Every session a live process of `pids`, or one below it, holds by its lock in `store`'s folder, whatever its folder of
 /// work: what ends with them. Err when the folder or one lock does not read or names no pid (its holder is unknown), and
-/// when no lock names one: neither is "it holds none".
+/// when no lock names one: neither is "it holds none". A CLI that made neither its store nor its lock folder has begun no
+/// conversation, and only that is none held: when either one stands without the other, what it holds is unknown.
 pub fn held_sessions(store: &Path, proc_root: &Path, pids: &[i32]) -> Result<BTreeSet<String>, String> {
     let locks = store.parent().ok_or("its store has no folder")?.join(LOCKS);
+    let absent = |path: &Path| matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    if absent(&locks) && absent(store) {
+        return Ok(BTreeSet::new());
+    }
     let unread = |e: std::io::Error| format!("{} did not list ({e})", locks.display());
     let table = crate::census::RealProc { root: proc_root.to_path_buf() };
     let mut held = BTreeSet::new();

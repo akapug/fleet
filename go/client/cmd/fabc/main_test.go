@@ -528,8 +528,10 @@ func TestRunRefusedExit2(t *testing.T) {
 }
 
 func TestRunUnreachableExit94(t *testing.T) {
-	// The same six attempts call_retrying makes, a millisecond apart instead of the real 0.5-8 s backoff.
+	// The same attempts call_retrying and throughDrain make, milliseconds apart instead of the real 0.5-8 s backoff
+	// and 60 s client.door_restart_wait_s closed-door wait.
 	t.Cleanup(fabd.SetRetryDelays([]time.Duration{time.Millisecond, time.Millisecond, time.Millisecond, time.Millisecond, time.Millisecond}))
+	t.Cleanup(fabd.SetRestartWait(5*time.Millisecond, time.Millisecond))
 	tokenFile := filepath.Join(t.TempDir(), "token")
 	os.WriteFile(tokenFile, []byte("t\n"), 0o600)
 	t.Setenv("FABD_SOCKET", filepath.Join(t.TempDir(), "gone.sock"))

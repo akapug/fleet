@@ -1,6 +1,6 @@
 //! A reserve is a priority claim of some of a node's cores for its owner's use:
 //!
-//! Land priority: land and p0 work take the land reserve, the yield round reclaims it for them first, and one speed floor
+//! Land priority: landing work takes the land reserve, the yield round reclaims it for it first, and one speed floor
 //! holds land work: the job's own `--min-core-speed`, else `placement.land.min_core_speed`. A land gate (land work that
 //! declared its wall, `--wall-min`, as scripts/land's gates, pre-gates and preflights do) holds it estimate or none, hard
 //! at p0 (it waits for a node at or above it rather than starting below), soft at any other priority. A soft floor relaxes

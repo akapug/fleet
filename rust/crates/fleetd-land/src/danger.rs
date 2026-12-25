@@ -65,6 +65,28 @@ pub fn any(patterns: &[Pattern], paths: &BTreeSet<String>) -> bool {
     !paths.is_empty() && patterns.iter().any(|p| matches_any(&p.0, paths))
 }
 
+/// The paths that ALWAYS stay read-first even when `dangers_mode` is `flag`:
+/// the self-guard list itself (`danger.rs`), the end-to-end guard test that protects the door,
+/// veto list, and KEEP/TAKE OUT buttons (`owner_veto_door_e2e.rs`), and any path on the door/button
+/// surface whose 1-line fault plant is not caught by that test (`project.rs`, `console_press.js`).
+///
+/// Every other file on the door/veto/button surface (`enter.rs`, `kinds.rs`, `desk.rs`, `lands.rs`,
+/// `right.rs`, `stand.rs`, `next.rs`, `duty.rs`, `engine_lands.rs`, `work_page.rs`, `veto.rs`,
+/// `owner_writes_b2.rs`, `registry.rs`, `door.rs`, `http.rs`, `press.rs`) is guarded by
+/// `owner_veto_door_e2e.rs` (mutation-RED proven) and lands flagged under `dangers.guard` instead
+/// of blocking read-first.
+const SELF_GUARD_PATHS: &[&str] = &[
+    "rust/crates/fleetd-land/src/danger.rs",
+    "rust/crates/fleetd-land/src/project.rs",
+    "rust/crates/fleetd-console/assets/console_press.js",
+    "rust/crates/fleetd-front/tests/owner_veto_door_e2e.rs",
+];
+
+/// Whether `path` is part of the door, its veto list, or its two buttons.
+pub(crate) fn is_self_guard_path(path: &str) -> bool {
+    SELF_GUARD_PATHS.contains(&path)
+}
+
 /// The dangers of a change that touches these paths. A moved file counts with its old and its new path.
 pub fn of(dangers: &BTreeMap<Danger, Vec<Pattern>>, paths: &BTreeSet<String>) -> BTreeSet<Danger> {
     if paths.is_empty() {
@@ -359,4 +381,44 @@ fn seg_matches_unicode(mut s: &str, mut p: &str) -> bool {
         }
     }
     p.bytes().all(|b| b == b'*')
+}
+
+#[cfg(test)]
+mod self_guard_tests {
+    use super::*;
+
+    #[test]
+    fn self_guard_keeps_list_e2e_test_and_uncovered_paths_and_excludes_test_guarded_files() {
+        for kept in [
+            "rust/crates/fleetd-land/src/danger.rs",
+            "rust/crates/fleetd-land/src/project.rs",
+            "rust/crates/fleetd-console/assets/console_press.js",
+            "rust/crates/fleetd-front/tests/owner_veto_door_e2e.rs",
+        ] {
+            assert!(is_self_guard_path(kept), "expected kept self-guard path: {kept}");
+        }
+        for removed in [
+            "rust/crates/fleetd-land/src/enter.rs",
+            "rust/crates/fleetd-land/src/kinds.rs",
+            "rust/crates/fleetd-land/src/desk.rs",
+            "rust/crates/fleetd-land/src/unread.rs",
+            "rust/crates/fleetd-land/src/unread_book.rs",
+            "rust/crates/fleetd-land/src/lands.rs",
+            "rust/crates/fleetd-land/src/right.rs",
+            "rust/crates/fleetd-gates/src/land/stand.rs",
+            "rust/crates/fleetd-gates/src/land/next.rs",
+            "rust/crates/fleetd-gates/src/land/duty.rs",
+            "rust/crates/fleetd-console/src/engine_lands.rs",
+            "rust/crates/fleetd-console/src/work_page.rs",
+            "rust/crates/fleetd-console/src/veto.rs",
+            "rust/crates/fleetd-console/src/owner_writes_b2.rs",
+            "rust/crates/fleetd-console/src/registry.rs",
+            "rust/crates/fleetd-console/src/door.rs",
+            "rust/crates/fleetd-console/src/http.rs",
+            "rust/crates/fleetd-console/src/press.rs",
+        ] {
+            assert!(!is_self_guard_path(removed), "removed path must not stay in SELF_GUARD_PATHS: {removed}");
+        }
+        assert_eq!(SELF_GUARD_PATHS.len(), 4);
+    }
 }

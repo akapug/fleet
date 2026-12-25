@@ -470,6 +470,8 @@ fn load_base(
 // ---------------------------------------------------------------- memo
 
 /// File stat stamp for memoized config inputs: `(exists, mtime_ns, ctime_ns, size, ino)`.
+/// Left as its own shape on purpose: it carries an `exists` flag and Option fields so a missing
+/// file memoizes as absent, which the canonical `FileStamp` (a present-file stat) cannot express.
 type FileStamp = (bool, Option<u64>, Option<u64>, Option<u64>, Option<u64>);
 
 /// Per global dir: the registry stamp, the scope table and the published generation.

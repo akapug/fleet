@@ -222,8 +222,18 @@ pub fn read_latest(global: &Path, node: &str) -> Reader<Manifest> {
     }
 }
 
+/// Byte bound of one node-drain manifest read through the stat cache.
+const MANIFEST_READ_MAX: u64 = 8 << 20;
+
 fn read_one(path: &Path) -> Result<Option<Manifest>, String> {
-    let Some(bytes) = crate::wake::read::read_regular(path)? else { return Ok(None) };
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(format!("{} is a symlink", path.display()));
+    }
+    let bytes = match fleetd_infra::filecache::read_bounded(path, MANIFEST_READ_MAX) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{} unreadable ({e})", path.display())),
+    };
     let value = fleetd_infra::json::decode_strict(&bytes).map_err(|_| format!("{} does not read as one JSON object", path.display()))?;
     let m: Manifest = serde_json::from_value(value).map_err(|e| format!("{} is not a drain record ({e})", path.display()))?;
     if m.v != MANIFEST_V { return Err(format!("{} is drain record v{}, want v{MANIFEST_V}", path.display(), m.v)); }
@@ -792,4 +802,53 @@ fn fail(ports: &mut dyn Ports, x: &mut Member, node: &str, gen: &str, epoch: &st
     };
     said.push(format!("{} (return {node} {gen}): STAYS IN MAINTENANCE - {why}", x.seat));
     x.why = Some(why);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// danger: false-green: uncached node-drain reads re-read latest + epoch manifests on every /health draw
+    #[test]
+    fn read_latest_serves_settled_manifests_from_cache_and_refuses_symlinks() {
+        let root = std::env::temp_dir().join(format!(
+            "g5-nodedrain-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let m = Manifest {
+            v: MANIFEST_V,
+            node: "node-a".into(),
+            gen: "g1".into(),
+            epoch: epoch_of("node-a", "g1"),
+            because: "p".repeat(32 * 1024),
+            by: "owner".into(),
+            at: 1_800_000_000.0,
+            phase: DRAINED.into(),
+            ..Default::default()
+        };
+        write(&root, &m).unwrap();
+        let dir = node_dir(&root, "node-a");
+        let settled = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
+        assert!(matches!(read_latest(&root, "node-a"), Reader::Read(_)));
+
+        #[cfg(target_os = "linux")]
+        {
+            let b = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+            let second = read_latest(&root, "node-a");
+            let d = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(b);
+            assert!(matches!(second, Reader::Read(_)));
+            assert!(d < 4096, "warm nodedrain::read_latest must serve settled files from cache (rchar={d})");
+        }
+
+        drop(settled);
+        // Symlinked latest.json must fail closed (Reader::Unknown).
+        let latest = dir.join("latest.json");
+        let outside = root.join("outside.json");
+        std::fs::rename(&latest, &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, &latest).unwrap();
+        assert!(matches!(read_latest(&root, "node-a"), Reader::Unknown(_)));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

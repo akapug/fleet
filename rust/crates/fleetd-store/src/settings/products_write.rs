@@ -186,6 +186,10 @@ fn edit_words(canon: &str, standing: &Value, keyed: Option<(&Value, &Value)>, ed
 /// The catalog key whose phrases mark a write's reason as temporary: such a write without `--until` is refused.
 pub const TEMPORARY_WORDS: &str = "settings.temporary_words";
 
+/// The catalog key whose phrases mark a write's reason as ending on a condition rather than a time: such a write
+/// is asked for its end the same way (stale.rs reads the same words to list the overrides already written).
+pub const CONDITION_WORDS: &str = "settings.condition_words";
+
 /// The first of `phrases` that `because` holds, matched without case at word boundaries (a letter, digit or `_`
 /// on neither side), a space in a phrase matching any run of whitespace and a `#` any run of digits: `for # h`
 /// holds in "for 24 h", `meld-# item` in "meld-1795885591 item 4"; `until` does not hold in "valid_until" (stale.rs
@@ -482,15 +486,8 @@ impl Product {
                 }
             }
         }
-        if !opts.ends_elsewhere && opts.until.is_none_or(|u| u.trim().is_empty()) {
-            let words = self.lookup(TEMPORARY_WORDS, None).map(|(v, _)| v);
-            if let Some(phrase) = words.as_ref().and_then(val::as_list).and_then(|w| temporary_phrase(opts.because, w)) {
-                return Err(WriteErr::Refused(format!(
-                    "the reason reads as temporary ({phrase:?}, one of {TEMPORARY_WORDS}), so the write names its end: \
-                     add --until TIME (30m, 2h, 1d or an ISO UTC instant) and the clock reverts it then; if the change is \
-                     meant to stand, say so in --because without those words"
-                )));
-            }
+        if let Some(why) = self.unnamed_end_refusal(opts, canon) {
+            return Err(WriteErr::Refused(why));
         }
         if let Some(proj) = opts.project {
             if let Some(why) = products::check_project_name(proj) {
@@ -573,6 +570,41 @@ impl Product {
         Ok(WordApply { changed: true, old_words, new_words })
     }
 
+    /// Why a write whose reason names an end the clock cannot keep is refused until it names one, or None: a
+    /// temporary span (`settings.temporary_words`) wants `--until` itself; a condition
+    /// (`settings.condition_words`) wants the re-judge day `--until` gives it, or a reason that says the change
+    /// stands or ends by hand. Neither check runs for a writer whose end lives elsewhere (`ends_elsewhere`)
+    /// or that already names `--until`; either words setting emptied on the host asks nothing.
+    fn unnamed_end_refusal(&self, opts: &SetOpts<'_>, canon: &str) -> Option<String> {
+        if opts.ends_elsewhere || opts.until.is_some_and(|u| !u.trim().is_empty()) {
+            return None;
+        }
+        let phrase_of = |key: &str| {
+            self.lookup(key, None)
+                .map(|(v, _)| v)
+                .as_ref()
+                .and_then(val::as_list)
+                .and_then(|w| temporary_phrase(opts.because, w).map(str::to_string))
+        };
+        if let Some(phrase) = phrase_of(TEMPORARY_WORDS) {
+            return Some(format!(
+                "the reason reads as temporary ({phrase:?}, one of {TEMPORARY_WORDS}), so the write names its end: \
+                 add --until TIME (30m, 2h, 1d or an ISO UTC instant) and the clock reverts it then; if the change is \
+                 meant to stand, say so in --because without those words"
+            ));
+        }
+        if let Some(phrase) = phrase_of(CONDITION_WORDS) {
+            return Some(format!(
+                "the reason ends on a condition ({phrase:?}, one of {CONDITION_WORDS}), which names no time the clock can keep: \
+                 the write names its end with --until TIME (30m, 2h, 1d or an ISO UTC instant), the day it is re-judged and the \
+                 clock reverts it then; if the change is meant to stand, or ends by hand (`{} settings revert {canon} --because TEXT`), \
+                 say so in --because without those words",
+                self.name
+            ));
+        }
+        None
+    }
+
     fn set_key_inner(
         &self,
         key: &str,
@@ -594,17 +626,11 @@ impl Product {
         if self.cat.fabd_reads(canon).is_some() {
             return Err(WriteErr::Refused(super::cli::fabd_only(self.name, canon)));
         }
-        // A reason that reads temporary for a span ("trial", "24 h", "for a day", a meld item) names its end with --until,
-        // so the clock ends it. Its words are a setting; an emptied list asks nothing.
-        if !opts.ends_elsewhere && opts.until.is_none_or(|u| u.trim().is_empty()) {
-            let words = self.lookup(TEMPORARY_WORDS, None).map(|(v, _)| v);
-            if let Some(phrase) = words.as_ref().and_then(val::as_list).and_then(|w| temporary_phrase(opts.because, w)) {
-                return Err(WriteErr::Refused(format!(
-                    "the reason reads as temporary ({phrase:?}, one of {TEMPORARY_WORDS}), so the write names its end: \
-                     add --until TIME (30m, 2h, 1d or an ISO UTC instant) and the clock reverts it then; if the change is \
-                     meant to stand, say so in --because without those words"
-                )));
-            }
+        // A reason that names an end the clock cannot keep is asked for that end. A temporary span wants --until itself; a
+        // condition wants the re-judge day --until gives it, or a reason that says the change stands or ends by hand. The
+        // words are settings; an emptied list asks nothing.
+        if let Some(why) = self.unnamed_end_refusal(opts, canon) {
+            return Err(WriteErr::Refused(why));
         }
         if let Some(proj) = opts.project {
             if let Some(why) = products::check_project_name(proj) {
@@ -1116,9 +1142,18 @@ impl Product {
             keys.unwrap_or(&[])
                 .iter()
                 .map(|raw_k| {
+                    let holds = |name: &str| pairs.iter().any(|(k, _)| k == name);
                     if let Some(canon) = self.cat.resolve_key(raw_k) {
+                        // An old name beside the key that replaced it decides nothing: it leaves alone.
+                        if canon != raw_k.as_str() && holds(raw_k) && holds(canon) {
+                            return Ok(raw_k.clone());
+                        }
                         Ok(canon.to_string())
                     } else if self.cat.retired_why(raw_k).is_some() {
+                        Ok(raw_k.clone())
+                    } else if raw_k.as_str() != timed::RECORDS && holds(raw_k) {
+                        // A dead key: the file holds it and no catalog of this release knows it. Nothing reads it, so revert ends it by
+                        // removal — there is no shipped default to restore.
                         Ok(raw_k.clone())
                     } else {
                         Err(WriteErr::UnknownKey(raw_k.clone()))
@@ -1128,7 +1163,7 @@ impl Product {
         };
 
         for k in &to_revert {
-            admit(k).map_err(WriteErr::AdmitDenied)?;
+            admit(self.cat.resolve_key(k).unwrap_or(k)).map_err(WriteErr::AdmitDenied)?;
         }
 
         let now = Self::now_secs();
@@ -1144,17 +1179,22 @@ impl Product {
                 }
             }
             let restore = if all || opts.drop_dose { None } else { timed::live_restore(&Value::Object(pairs.clone()), k, now) };
+            // A dead key — the file holds it and no catalog of this release knows it, or it is an old name beside the
+            // key that replaced it — ends absent: no shipped default stands under it, and a live dose's prior is just
+            // as unread, so neither is written back.
+            let old_name = self.cat.resolve_key(k).is_some_and(|canon| canon != k.as_str());
+            let dead = old_name || self.cat.resolve_key(k).is_none() && self.cat.retired_why(k).is_none();
             let removed_val = val::map_remove(&mut pairs, k);
-            let old_val = self
-                .lookup_at(k, opts.project, now)
-                .map(|(v, _)| v)
+            let old_val = (!old_name)
+                .then(|| self.lookup_at(k, opts.project, now).map(|(v, _)| v))
+                .flatten()
                 .or_else(|| removed_val.clone())
                 .unwrap_or(Value::Null);
             // An override still under a key's old name is this key's override: lifting it out is the revert.
             let removed_val = removed_val.or(self.cat.entry(k).and_then(|entry| strip_legacy_aliases(&mut pairs, entry)));
             timed::record(&mut pairs, k, &Value::Null, None, None);
             let (restored, ended_until) = match restore {
-                Some((prior, until)) => (prior, Some(until)),
+                Some((prior, until)) => (if dead { None } else { prior }, Some(until)),
                 None => (None, None),
             };
             if let Some(prior) = &restored {
@@ -1192,23 +1232,50 @@ impl Product {
                 )
             } else if self.cat.has(&removed[0]) {
                 format!("{} settings revert: {} back to its default in {where_s}", self.name, removed[0])
-            } else {
+            } else if let Some(canon) = self.cat.resolve_key(&removed[0]) {
+                format!("{} settings revert: removed {}, the old name of {canon}, from {where_s}: {canon} is set by its own name and stays", self.name, removed[0])
+            } else if self.cat.retired_why(&removed[0]).is_some() {
                 format!("{} settings revert: removed retired {} from {where_s}", self.name, removed[0])
+            } else {
+                format!(
+                    "{} settings revert: removed {} from {where_s}: the file held it and no catalog of this release knows it, so it read nothing",
+                    self.name, removed[0]
+                )
             };
             vec![headline, format!("  ledger: one intent row in {} beside {where_s}", products::CHANGES)]
         } else {
-            vec![
-                if ended.is_empty() {
+            // Keys no catalog of this release knows (dead) or that retired had no default to go back to: they left
+            // the file, and the headline says so rather than claiming every key went back to a default.
+            let homeless = removed.iter().filter(|k| !self.cat.has(k)).count();
+            let mut headline = if ended.is_empty() {
+                if homeless == 0 {
                     format!("{} settings revert: {} keys back to default in {where_s}", self.name, removed.len())
+                } else if homeless == removed.len() {
+                    format!("{} settings revert: {} keys removed in {where_s}: dead or retired, with no shipped default to restore", self.name, removed.len())
                 } else {
                     format!(
-                        "{} settings revert: {} keys reverted in {where_s}; {} ended a live --until dose, back to the value it replaced: {}",
+                        "{} settings revert: {} keys in {where_s}: {} back to default, {} removed with no shipped default (dead or retired)",
                         self.name,
                         removed.len(),
-                        ended.len(),
-                        ended.join(", ")
+                        removed.len() - homeless,
+                        homeless
                     )
-                },
+                }
+            } else {
+                format!("{} settings revert: {} keys reverted in {where_s}", self.name, removed.len())
+            };
+            if !ended.is_empty() {
+                headline.push_str(&format!(
+                    "; {} ended a live --until dose, back to the value it replaced: {}",
+                    ended.len(),
+                    ended.join(", ")
+                ));
+            }
+            if homeless > 0 && !ended.is_empty() {
+                headline.push_str(&format!("; {homeless} removed with no shipped default (dead or retired)"));
+            }
+            vec![
+                headline,
                 format!("  ledger: {} intent rows in {} beside {where_s}", removed.len(), products::CHANGES),
             ]
         };

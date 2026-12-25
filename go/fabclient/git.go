@@ -357,11 +357,8 @@ func ShipSource(b *Binding, repo, project, repoID, tip string, say func(string))
 	if err != nil {
 		return "", err
 	}
-	if held := Str(check["tree"]); held != "" {
-		if say != nil {
-			say(fmt.Sprintf("source: %s held (%s)", shortSHA(tip), PyStr(check["origin"])))
-		}
-		return held, nil
+	if tree, ok := heldTreeFrom(check, tip, say); ok {
+		return tree, nil
 	}
 	if strings.HasPrefix(PyStr(check["origin"]), "forge-miss") && say != nil {
 		say(fmt.Sprintf("source: forge does not have %s (%s); uploading", shortSHA(tip), PyStr(check["origin"])))
@@ -385,6 +382,9 @@ func ShipSource(b *Binding, repo, project, repoID, tip string, say func(string))
 	}
 	haves, _ := check["haves"].([]any)
 	known := HeldCommits(repo, haves)
+	if slices.Contains(known, tip) {
+		return recheckHeld(b, project, repoID, tip, say, nil)
+	}
 	var held []string
 	if limit, ok := NumIntOK(check["object_haves_max"]); ok && limit > 0 && len(known) == 0 {
 		// No have in this checkout: its own ancestors are asked, and with none held (a fresh one-commit copy of a known
@@ -409,7 +409,13 @@ func ShipSource(b *Binding, repo, project, repoID, tip string, say func(string))
 		if err != nil {
 			return "", err
 		}
+		if tree, ok := heldTreeFrom(reply, tip, say); ok {
+			return tree, nil
+		}
 		heldList, _ := reply["objects_held"].([]any)
+		if replyClaimsHeld(reply, tip, heldList) {
+			return recheckHeld(b, project, repoID, tip, say, nil)
+		}
 		for _, base := range bases {
 			if slices.Contains(heldList, any(base)) {
 				known = []string{base}
@@ -420,9 +426,15 @@ func ShipSource(b *Binding, repo, project, repoID, tip string, say func(string))
 			held = Outermost(listed, heldList)
 		}
 	} else if most, ok := NumIntOK(check["ancestor_haves_max"]); ok && most > 0 && !holdsAncestor(repo, tip, known) {
-		base, err := heldAncestor(b, project, repoID, repo, tip, most)
+		base, heldReply, err := heldAncestor(b, project, repoID, repo, tip, most)
 		if err != nil {
 			return "", err
+		}
+		if heldReply != nil {
+			if tree, ok := heldTreeFrom(heldReply, tip, say); ok {
+				return tree, nil
+			}
+			return recheckHeld(b, project, repoID, tip, say, nil)
 		}
 		if base != "" {
 			known = append(known, base)
@@ -448,6 +460,9 @@ func ShipSource(b *Binding, repo, project, repoID, tip string, say func(string))
 	// update-ref -d runs even when the bundle failed, as client.py's finally.
 	git(repo, false, nil, "update-ref", "-d", "--", ref)
 	if bundleErr != nil {
+		if isEmptyBundleErr(bundleErr) {
+			return recheckHeld(b, project, repoID, tip, say, bundleErr)
+		}
 		return "", bundleErr
 	}
 	info, err := os.Stat(path)
@@ -505,27 +520,66 @@ func holdsAncestor(repo, tip string, known []string) bool {
 	return false
 }
 
+func heldTreeFrom(reply map[string]any, tip string, say func(string)) (string, bool) {
+	if tree := Str(reply["tree"]); tree != "" {
+		if say != nil {
+			say(fmt.Sprintf("source: %s held (%s)", shortSHA(tip), PyStr(reply["origin"])))
+		}
+		return tree, true
+	}
+	return "", false
+}
+
+func replyClaimsHeld(reply map[string]any, tip string, heldList []any) bool {
+	if b, ok := reply["held"].(bool); ok && b {
+		return true
+	}
+	return slices.Contains(heldList, any(tip))
+}
+
+func isEmptyBundleErr(err error) bool {
+	return err != nil && strings.Contains(strings.ToLower(err.Error()), "empty bundle")
+}
+
+func recheckHeld(b *Binding, project, repoID, tip string, say func(string), why error) (string, error) {
+	recheck, err := sourceCheck(b, project, repoID, tip, nil)
+	if err != nil {
+		return "", err
+	}
+	if tree, ok := heldTreeFrom(recheck, tip, say); ok {
+		return tree, nil
+	}
+	if why != nil {
+		return "", fmt.Errorf("%w (fabd source.check still does not hold %s)", why, shortSHA(tip))
+	}
+	return "", fmt.Errorf("fab: source.check reported %s held, but recheck still returned no tree", shortSHA(tip))
+}
+
 // heldAncestor asks fabd which of tip's sampled first-parent ancestors it holds (source.check's objects), at most most of
 // them, and returns the nearest held, or "" when it holds none or reads no objects (a fabd that answers no objects_held).
-func heldAncestor(b *Binding, project, repoID, repo, tip string, most int64) (string, error) {
+// When fabd already holds tip by the time this check arrives, heldReply carries that reply so the caller skips bundling.
+func heldAncestor(b *Binding, project, repoID, repo, tip string, most int64) (string, map[string]any, error) {
 	bases, err := AncestorsOf(repo, tip, ancestorProbeSteps)
 	if err != nil || len(bases) == 0 {
-		return "", err
+		return "", nil, err
 	}
 	if int64(len(bases)) > most {
 		bases = bases[:most]
 	}
 	reply, err := sourceCheck(b, project, repoID, tip, bases)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	heldList, _ := reply["objects_held"].([]any)
+	if Str(reply["tree"]) != "" || replyClaimsHeld(reply, tip, heldList) {
+		return "", reply, nil
+	}
 	for _, base := range bases {
 		if slices.Contains(heldList, any(base)) {
-			return base, nil
+			return base, nil, nil
 		}
 	}
-	return "", nil
+	return "", nil, nil
 }
 
 var haveShape = regexp.MustCompile(`\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z`)

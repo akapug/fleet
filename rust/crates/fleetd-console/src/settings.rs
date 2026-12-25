@@ -132,6 +132,9 @@ settings_struct! {
         /// The explicit unprivileged port the tailnet TLS door serves (settled design: 7443). Host and
         /// Origin on that door must carry exactly this port. `0` admits nothing.
         tls_port: u16 = 7443,
+        /// The port this machine redirects to `tls_port` (443, by a firewall rule), so a browser's address differs from the
+        /// listener's: that door then answers the tailnet name in both spellings, and every page names this one. `0`: none.
+        tls_outside_port: u16 = 0,
         window_ttl_s: u64 = 43_200,
         window_request_s: u64 = 120,
         write_routes: BTreeSet<String> = crate::registry::default_write_routes().clone(),
@@ -205,7 +208,7 @@ settings_struct! {
         events_tail_bytes: usize = 262_144,
         plan_ttl_s: f64 = 60.0,
         settings_rows_shown: usize = 100,
-        whispers_turns_shown: usize = 40,
+        whispers_turns_shown: usize = 20,
         whispers_window_h: u64 = 24,
         map_ttl_s: f64 = 60.0,
         map_search_s: f64 = 5.0,
@@ -475,6 +478,7 @@ impl ConsoleSettings {
         if let Some(v) = map.get("console.tls_cert").and_then(Value::as_str) { self.tls_cert = v.trim().to_owned(); }
         if let Some(v) = map.get("console.tls_key").and_then(Value::as_str) { self.tls_key = v.trim().to_owned(); }
         ov_u16(map, "console.tls_port", &mut self.tls_port);
+        ov_u16(map, "console.tls_outside_port", &mut self.tls_outside_port);
         if let Some(arr) = map.get("console.write_routes").and_then(Value::as_array) {
             self.write_routes = arr.iter().filter_map(Value::as_str).map(str::to_owned).collect();
         }

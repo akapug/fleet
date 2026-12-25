@@ -234,6 +234,13 @@ fn part(role: &str, pid: u32, version: Option<String>, exe: Option<String>, why:
     json!({"role": role, "pid": pid, "version": version, "exe": exe, "why": why, "started": start})
 }
 
+/// Whether no Orca was ever set up here: the folder Orca keeps its runtime file in was never made, and no agent has been
+/// added. A folder that is there without its file, or an agent's record beside a folder that is gone, is something lost.
+#[must_use]
+pub fn never_set_up(runtime: Option<&Path>, agents: bool) -> bool {
+    !agents && runtime.and_then(Path::parent).is_some_and(|folder| matches!(folder.try_exists(), Ok(false)))
+}
+
 /// The GUI the runtime file names, when that pid is alive and this user's.
 fn gui(look: &OrcaLook, btime: Option<f64>) -> Result<Value, String> {
     let file = look.runtime_file.ok_or("no Orca runtime file is set (bones.desktop_wake.orca_runtime_file)")?;
@@ -737,6 +744,10 @@ pub fn old_daemon_report(
             .map(|s| fleetd_infra::fs::configwrite::expand_path(s.trim(), None))
     };
     let (runtime, tag) = (path(RUNTIME_KEY), path(RELEASE_TAG_KEY));
+    // Nothing to judge and nothing to say: no sensor, as on a pane host that is not Orca.
+    if never_set_up(runtime.as_deref(), !records.is_empty()) {
+        return None;
+    }
     let seat_pids = seat_pids(proc_root, records, harness_sessions_dir);
     let look = OrcaLook {
         proc_root,

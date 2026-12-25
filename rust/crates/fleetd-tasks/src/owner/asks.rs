@@ -3,7 +3,7 @@ use fleetd_chat::ackop::AskStateChange;
 use fleetd_chat::askedbefore::{self, Asker, Found};
 use fleetd_chat::owner_cards::{asker_of, canonical, first_chars, parse_body};
 use fleetd_chat::pasted::{Reader, PUNCT, RIGHT_WAY};
-use fleetd_infra::owner_wait::card_line_note;
+use fleetd_infra::owner_wait::{card_note, card_refusal, judge_card};
 use super::{
     new_id, now_ts, pop_valued, py, s, say_line, sorted_rows, tail, truthy, Chat, Halt, Queues,
     OwnerNotifier, ASKS_USAGE, INBOX_POINTER, NO_CHAT,
@@ -15,7 +15,7 @@ use crate::verbs::Say;
 use serde_json::{json, Value};
 
 const HOLD_KINDS: [&str; 2] = ["owner-input", "usage-reset"];
-const PLAIN: [(&str, &str); 3] = [("--do", "do"), ("--where", "where"), ("--takes", "takes")];
+const PLAIN: [(&str, &str); 4] = [("--do", "do"), ("--where", "where"), ("--takes", "takes"), ("--if-not", "if_not")];
 const PROSE_LEAD: [&str; 50] = [
     "a", "an", "the", "this", "that", "these", "those", "your", "our", "its", "his", "her",
     "their", "of", "in", "on", "for", "to", "with", "about", "which", "what", "whose", "some",
@@ -67,7 +67,7 @@ pub(crate) fn command(
             };
             let plain = PLAIN.map(|(flag, field)| (field, pop_valued(&mut rest, flag).map(|v| v.trim().to_owned()).unwrap_or_default()));
             if plain.iter().any(|(_, v)| !v.is_empty()) && plain.iter().any(|(_, v)| v.is_empty()) {
-                return say.fail(2, "fleet asks: --do, --where and --takes go together: the one thing to do, where, and how long it takes.");
+                return say.fail(2, "fleet asks: --do, --where, --takes and --if-not go together: what he does, where, how long it takes, and what happens if he does nothing.");
             }
             let mut hold = Some("owner-input".to_owned());
             if rest.iter().any(|w| w == "--kind") {
@@ -92,9 +92,15 @@ pub(crate) fn command(
             if let Err(why) = held(hold.as_deref()) {
                 return say.fail(2, &format!("fleet asks: REFUSED — {why}"));
             }
-            // The card is headed by --do; an ask without one is drawn as its own words.
-            if let Some(note) = card_line_note(if plain[0].1.is_empty() { &text } else { &plain[0].1 }) {
-                say.err(&format!("fleet asks: {note}"));
+            let card = json!({"do": plain[0].1, "where": plain[1].1, "takes": plain[2].1, "if_not": plain[3].1});
+            if plain.iter().any(|(_, v)| !v.is_empty()) {
+                let judged = judge_card(&card);
+                if !judged.enters() {
+                    return say.fail(2, &card_refusal("fleet asks", &card, &judged));
+                }
+                if let Some(note) = card_note("fleet asks", &judged) {
+                    say.err(&note);
+                }
             }
             // What he already said is read here, by the fleet, so no seat has to think of it. A match never holds the ask.
             let mut before = None;
@@ -130,7 +136,7 @@ pub(crate) fn command(
                 Ok(row) => {
                     say.out(&format!("ask {} open: {}", s(&row, "id"), s(&row, "ask")));
                     if plain[0].1.is_empty() {
-                        say.err("the owner's page folds this ask away: file it with --do \"<the one thing to do>\" --where \"<place>\" --takes \"<how long>\" and it is drawn as a card");
+                        say.err("the owner's page folds this ask away: file it with --do \"<the one thing to do>\" --where \"<place>\" --takes \"<how long>\" --if-not \"<what happens if he does nothing>\" and it is drawn as a card");
                     }
                 }
                 Err(Add::Unwritable(why)) => {
@@ -243,7 +249,7 @@ fn file_yes_or_no(
     q: &mut Queues,
     text: &str,
     needs: &str,
-    plain: &[(&str, String); 3],
+    plain: &[(&str, String)],
     due: Option<&Value>,
     to: &str,
     source: Option<String>,

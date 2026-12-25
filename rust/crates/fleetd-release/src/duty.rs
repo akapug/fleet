@@ -71,11 +71,16 @@ pub fn estate_root_for_global(global: &Path) -> PathBuf {
 /// The resident front can run a cold check outside its heap. The ordinary CLI stays in-process.
 type ExportCheck = fn(&Path, &[String], std::time::Duration) -> Value;
 
+/// The follower's own words (`--break-glass`, its status), answered with its settings, which the front reads: the parsed
+/// command and the proved caller's name.
+pub type FollowerWords = fn(&Path, &ParsedReleaseCommand, Option<&str>, u64) -> CliAnswer;
+
 /// Duty 7 on the front's shared `Duty` seam, serving one global estate root.
 #[derive(Debug, Clone)]
 pub struct ReleaseDuty {
     settings: ReleaseSettings,
     export_check: Option<ExportCheck>,
+    follower: Option<FollowerWords>,
 }
 
 impl ReleaseDuty {
@@ -96,12 +101,18 @@ impl ReleaseDuty {
 
     /// Construct Duty 7 with explicit settings.
     pub fn with_settings(settings: ReleaseSettings) -> Self {
-        Self { settings, export_check: None }
+        Self { settings, export_check: None, follower: None }
     }
 
     /// Run admitted export checks in the front's short-lived worker, never retrying them here.
     pub fn with_export_check(mut self, run: ExportCheck) -> Self {
         self.export_check = Some(run);
+        self
+    }
+
+    /// Hand the follower's words to the front, which holds its settings.
+    pub fn with_follower(mut self, run: FollowerWords) -> Self {
+        self.follower = Some(run);
         self
     }
 }
@@ -182,6 +193,10 @@ impl Duty for ReleaseDuty {
             let global = self.settings.global_root.as_deref().unwrap_or(&self.settings.estate_root);
             return Ok(run(global, &release[1..], call.left()));
         }
+        if let (Some(run), Ok(cmd @ (ParsedReleaseCommand::FollowBreakGlass(_) | ParsedReleaseCommand::FollowStatus | ParsedReleaseCommand::FollowerStatus))) = (self.follower, parse_release_argv(&release[1..])) {
+            let global = self.settings.global_root.as_deref().unwrap_or(&self.settings.estate_root);
+            return Ok(run(global, &cmd, caller_name(call.caller), now_secs).to_value());
+        }
         Ok(serve_release_argv_as(&self.settings, release, now_secs, caller_name(call.caller)).to_value())
     }
 }
@@ -237,30 +252,7 @@ pub fn serve_release_argv_as(settings: &ReleaseSettings, words: &[String], now_s
         *actor = Some(who.to_owned());
     }
     let global = settings.global_root.as_deref().unwrap_or(&settings.estate_root);
-    if let ParsedReleaseCommand::FollowBreakGlass(req) = &parsed {
-        if let Some(why) = crate::follow::typed_owner(global, &req.actor) { return error_to_cli_answer(&ReleaseError::Blocked(why)); }
-    }
     match parsed {
-        ParsedReleaseCommand::ExportFollowStatus => {
-            crate::export::follow::export_follow_status(global, &settings.estate_root, &settings.door, settings.fab_home.as_deref(), as_json, now_secs)
-        }
-        ParsedReleaseCommand::ExportFollowRun { timer, dry_run, force, public_cut, public_repo } => {
-            if settings.global_root.is_none() && timer && !dry_run && !force && !as_json {
-                export_follow_run(global, settings.fab_home.as_deref(), now_secs)
-            } else {
-                let opts = crate::export::follow::ExportFollowRunOpts {
-                    timer,
-                    dry_run,
-                    force,
-                    public_cut,
-                    public_repo,
-                    as_json,
-                    fab_home: settings.fab_home.clone(),
-                    harm1_launch: settings.harm1_launch.clone(),
-                };
-                crate::export::follow::run_export_follow_pass(global, &settings.estate_root, &settings.door, &opts, now_secs)
-            }
-        }
         ParsedReleaseCommand::ExportNameCounts { sha, repo, names_file } => {
             let repo = Path::new(repo.as_deref().unwrap_or("."));
             let verdict_cap = crate::export::blobcache::verdict_cache_entries_from_global(global);
@@ -282,8 +274,13 @@ pub fn serve_release_argv_as(settings: &ReleaseSettings, words: &[String], now_s
             }
         }
         // The export it makes outlives the front's handler: only the unit's own process runs it.
-        ParsedReleaseCommand::Daily if settings.harm1_launch.is_none() => CliAnswer::refuse(1, "fab release daily runs in its unit: fleetd tick release daily".to_owned()),
+        ParsedReleaseCommand::Daily if settings.launch.is_none() => CliAnswer::refuse(1, "fab release daily runs in its unit: systemctl --user start fleet-release-daily".to_owned()),
         ParsedReleaseCommand::Daily => crate::daily::serve(settings, now_secs),
+        ParsedReleaseCommand::Proofs => crate::proofs::serve(settings, as_json, now_secs),
+        ParsedReleaseCommand::ProofsAsk { sha } => match &settings.launch {
+            None => CliAnswer::refuse(1, "fab release proofs --ask runs in its unit, which a pass of fleet-release-proofs starts".to_owned()),
+            Some(launch) => crate::answers::serve(settings, launch, &sha, now_secs),
+        },
         other => match execute_parsed_release(settings, other, now_secs) {
             Ok(out) => output_to_cli_answer(out, as_json),
             Err(err) => error_to_cli_answer(&err),
@@ -309,7 +306,7 @@ fn serve_export_tree(
     let (sha, harm1) = if check_only {
         (sha, None)
     } else {
-        match crate::export::follow::harm1_gate_rev(global, &repo_path, &sha, now_secs) {
+        match crate::proofs::harm1_gate_rev(global, &repo_path, &sha, now_secs) {
             Ok((full, pass)) => (full, Some(pass)),
             Err(why) => return CliAnswer::refuse(1, why),
         }
@@ -341,7 +338,7 @@ fn serve_export_tree(
                 }
                 vec![doc.to_string()]
             } else {
-                let mut l: Vec<String> = harm1.iter().map(crate::export::follow::Harm1Pass::line).collect();
+                let mut l: Vec<String> = harm1.iter().map(crate::proofs::Harm1Pass::line).collect();
                 for w in &outcome.warnings {
                     l.push(format!("WARN {w}"));
                 }
@@ -490,20 +487,6 @@ fn export_onto_inner(repo: &Path, tip: &str, onto: &str, names: &Path, needles: 
     }))
 }
 
-pub fn export_follow_run(global: &Path, fab_home: Option<&Path>, now_secs: u64) -> CliAnswer {
-    let estate = estate_root_for_global(global);
-    let door = crate::door::DoorSettings {
-        fleet_settings_path: fleet_global_for(global).join("settings.json").display().to_string(),
-        ..Default::default()
-    };
-    let opts = crate::export::follow::ExportFollowRunOpts {
-        timer: true,
-        fab_home: fab_home.map(Path::to_path_buf),
-        ..Default::default()
-    };
-    crate::export::follow::run_export_follow_pass(global, &estate, &door, &opts, now_secs)
-}
-
 fn execute_parsed_release(
     settings: &ReleaseSettings,
     parsed: ParsedReleaseCommand,
@@ -512,14 +495,13 @@ fn execute_parsed_release(
     let estate = &settings.estate_root;
     let inspector = LinuxUnitInspector::default();
     let route = match parsed {
-        ParsedReleaseCommand::FollowStatus => RouteCommand::FabReleaseFollow(FollowAction::Status),
-        ParsedReleaseCommand::FollowBreakGlass(req) => {
-            RouteCommand::FabReleaseFollow(FollowAction::BreakGlass(req))
+        ParsedReleaseCommand::FollowBreakGlass(_) | ParsedReleaseCommand::FollowStatus | ParsedReleaseCommand::FollowerStatus => {
+            return Err(ReleaseError::Blocked("nothing recorded: the running front answers for the release follower, and this process is not it".to_owned()));
         }
         ParsedReleaseCommand::FollowHandRollback { target_sha, actor, reason } => {
             RouteCommand::FabReleaseFollow(FollowAction::HandRollback { target_sha, actor, reason })
         }
-        ParsedReleaseCommand::ExportFollowStatus | ParsedReleaseCommand::ExportFollowRun { .. } | ParsedReleaseCommand::ExportTree { .. }
+        ParsedReleaseCommand::Proofs | ParsedReleaseCommand::ProofsAsk { .. } | ParsedReleaseCommand::ExportTree { .. }
         | ParsedReleaseCommand::ExportNameCounts { .. } | ParsedReleaseCommand::Daily => {
             return Err(ReleaseError::Usage("handled directly by serve_release_argv".to_owned()));
         }
@@ -902,6 +884,24 @@ mod tests {
         assert_eq!(ok["rc"], 0);
         let lines = ok["lines"].as_array().unwrap();
         assert!(lines.iter().any(|l| l.as_str().is_some_and(|s| s.contains("tuning"))));
+
+        // An ask by name is the follower's, with `--channel` and without it: the door's estate, which would flip with no
+        // trial, never sees it.
+        let told: FollowerWords = |_, cmd, who, _| match cmd {
+            ParsedReleaseCommand::FollowBreakGlass(r) => CliAnswer::out(0, vec![format!("{} for {}", r.sha, who.unwrap_or("nobody"))]),
+            _ => CliAnswer::out(0, vec!["status".to_owned()]),
+        };
+        let ask = |duty: &ReleaseDuty, words: &[&str]| {
+            let request = words_request(words);
+            duty.call(&Call { op: WORDS_OP, request: &request, caller: Some(&caller), roster: &Nobody, deadline: Instant::now() }).unwrap()
+        };
+        let asks = [&["release", "follow", "--break-glass", "abc", "--reason", "r"][..], &["release", "follow", "--break-glass", "abc", "--reason", "r", "--channel", crate::argv::FOLLOWER_CHANNEL]];
+        for words in asks {
+            assert_ne!(ask(&duty, words)["rc"], 0, "nobody holds the follower's settings here");
+            let said = ask(&ReleaseDuty::new(&dir).with_follower(told), words);
+            assert_eq!((&said["rc"], &said["lines"][0]), (&json!(0), &json!("abc for tester")), "{said}");
+        }
+        assert!(!dir.join("artifacts").exists(), "no door ledger was written");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

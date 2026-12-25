@@ -111,9 +111,11 @@ fn paced_rests(p: &Pass, seat: &str, head: &str, mp: &MainPace) -> BTreeMap<Stri
         return rows;
     }
     let register = p.pass_records().ok();
-    let down = |name: &str| register.as_ref().is_some_and(|recs| recs.iter().find(|(x, _)| x == name).is_none_or(|(_, rec)| {
-        rec[fleetd_seats::lifecycle::PARK_FIELD]["phase"].as_str().is_some_and(|x| !fleetd_seats::lifecycle::PARK_TERMINAL.contains(&x))
-    }));
+    let door = fleetd_seats::walldoor::Door::new(&p.root);
+    let down = |name: &str| {
+        register.as_ref().is_some_and(|recs| !recs.iter().any(|(x, _)| x == name))
+            || door.walled_until(name, p.now) == Ok(true)
+    };
     rows.retain(|name, row| {
         if name == seat {
             return true;
@@ -256,7 +258,7 @@ fn paced(p: &mut Pass, word: &str, seat: &str, mp: &MainPace) -> Vec<String> {
     // The seat's lanes as authorized with no pace cut applied (its own word or share): the burn is judged against that width,
     // never against the cut this pass wrote last, so one burn judged twice cuts to the same count. A seat with no cap is
     // judged at the lanes it runs.
-    let authorized = match crate::capacity::Inputs::load(&p.root, p.now).cap_before_ceilings(seat) {
+    let authorized = match p.pass_inputs().cap_before_ceilings(seat) {
         Ok(crate::capacity::Limit::Lanes(n)) => i64::try_from(n).ok(),
         Ok(crate::capacity::Limit::Uncapped) => mp.running.get(seat).copied(),
         _ => None,

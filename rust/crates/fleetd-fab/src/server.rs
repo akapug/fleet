@@ -71,6 +71,8 @@ pub struct RpcContext<'a> {
     pub gateway: Option<&'a Arc<crate::door_bridge::GatewayDaemon>>,
     /// The node power owner (`fab sleep`, `fab down`, `fab up`, `fab wake`); None when no executor names a power binding.
     pub node_power: Option<&'a Arc<crate::node_power::NodePower>>,
+    /// The owner of planned box restarts (`fab maint reboot`); None on a worker.
+    pub node_reboot: Option<&'a Arc<crate::node_reboot::NodeReboot>>,
     /// Durable `<state_root>/node-gc.json` book and periodic GC duty.
     pub node_gc: &'a Arc<crate::node_gc::NodeGcBook>,
     /// Remote node runner (used by live `node.gc` when remote SSH is configured).
@@ -126,6 +128,22 @@ impl Drop for WriteUnderWay<'_> {
 }
 
 pub struct RpcDispatcher;
+
+/// The settings a placement reader takes live, but for those a policy group answers for (RpcDispatcher::reads_live).
+const READ_LIVE: &[&str] = &[
+    "placement.pack_first", "placement.preferred_pin_respects_calm", crate::engine::VERB_PIN_IS_PREFERENCE, "placement.admit_io_pressure_max_pct", crate::node_runner::CACHE_CREDIT_PRESSURE,
+    crate::engine::IDLE_FLOOR_PCTS, crate::engine::IDLE_FLOOR_PCT, crate::engine::OVERCOMMIT_MAX, crate::engine::PIN_HOLD_OVERCOMMIT, "placement.gate_preempt_max", "placement.io_settle_s", "placement.leased_slot_net_of_existing", "placement.preempt_max_age_s", crate::engine::PREGATE_BUMP_MAX_AGE,
+    "placement.memory_claims_used", "placement.memory_claims", "placement.scratch_family_prior", "placement.memory_family_prior",
+    crate::engine::MEMORY_ASK_STANDS, crate::engine::SCRATCH_ASK_STANDS, crate::engine::SCRATCH_UNSEEN_FLOOR, crate::engine::SLOT_IDLE_PROBE,
+    crate::compiler_use::NET_PERCENTILE, crate::compiler_use::NET_MARGIN, crate::compiler_use::NET_FAMILY_RUNS, crate::compiler_use::NET_REPO_RUNS,
+    crate::compiler_use::MEMORY_OWN_RUNS, crate::compiler_use::MEMORY_OWN_HEADROOM, "placement.learned_memory", "placement.disk_claims", "placement.learned_scratch", "placement.disk_claims_written",
+    "placement.job_tmp_min_mb", "job.disk_full_requeue", crate::engine::LEARNED_CLAIMS, crate::engine::LEARNED_CLAIMS_LAND, crate::run_history::RUN_HISTORY_MAX_BYTES, crate::engine::MEASURED_CLAIM,
+    crate::engine::CLAIM_SETTLE, crate::engine::CLAIM_GROWTH, crate::engine::CLAIM_GROWTH_MAX_GB, crate::engine::CREDITS_WRITTEN, crate::engine::CREDITS_LEASES, crate::engine::REFUSE_UNPLACEABLE, crate::engine::REQUIRE_REPO_TOOLCHAIN, crate::engine::FLOOR_READS_MEASURED,
+    crate::engine::REQUIRE_TEST_NEEDS, crate::job_tmp::MAX_GB, crate::job_tmp::NODE_PCT, crate::job_tmp::FULL_HOLD_S, crate::node_runner::DOCKER_LEAST_CPUS,
+    crate::start_use::LEARNED, crate::start_use::PCT, crate::start_use::RUNS, crate::start_use::KEPT, crate::start_use::QUIET_PCT,
+    crate::engine::DISK_OVERFLOW, crate::engine::DISK_OVERFLOW_KEEP_GB, crate::engine::DISK_OVERFLOW_KEEPS, crate::node_gc::GC_CACHE_HOLD, crate::engine::SPILL_WARM_WAIT_S, crate::engine::SPILL_IDLE_WARM, crate::engine::SPILL_FREES_SLOT, crate::engine::SLOT_PICK_WARM,
+    crate::engine::OVERFLOW_MAX_FSYNC_MS, crate::engine::OVERFLOW_MAX_IO_FULL_PCT, crate::engine::OVERFLOW_HEALTH_FILE, crate::engine::OVERFLOW_HEALTH_MAX_AGE_S,
+];
 
 impl RpcDispatcher {
     pub(crate) fn is_gc_preview(op: &str, params: &Value) -> bool {
@@ -212,10 +230,14 @@ impl RpcDispatcher {
         }
     }
 
-    fn canonical_scope(ctx: &RpcContext<'_>, mut params: Value) -> Result<Value, FabError> {
-        let Some(name) = params.get("project").and_then(Value::as_str) else { return Ok(params) };
-        let guard = ctx.lock_store()?;
-        let snap = guard.snapshot();
+    fn canonical_scope(ctx: &RpcContext<'_>, params: Value) -> Result<Value, FabError> {
+        if params.get("project").and_then(Value::as_str).is_none() { return Ok(params); }
+        Ok(Self::canonical_scope_in(ctx.lock_store()?.snapshot(), params))
+    }
+
+    /// `params` with its project and repo named by id.
+    pub(crate) fn canonical_scope_in(snap: &crate::store::StoreSnapshot, mut params: Value) -> Value {
+        let Some(name) = params.get("project").and_then(Value::as_str) else { return params };
         let display = |extra: &BTreeMap<String, Value>| extra.get("display_name").and_then(Value::as_str).map(str::to_owned);
         let project = Self::canonical_project(snap, name).to_owned();
         if let Some(repo) = params.get("repo").and_then(Value::as_str).map(str::to_owned) {
@@ -227,7 +249,7 @@ impl RpcDispatcher {
             }
         }
         params["project"] = json!(project);
-        Ok(params)
+        params
     }
 
     fn dispatch_once(
@@ -635,7 +657,9 @@ impl RpcDispatcher {
             let live = guard.snapshot().settings.get(key).filter(|v| !v.is_null()).cloned();
             let site = crate::site_settings::takes(key) && crate::site_settings::read(ctx.config).is_ok_and(|held| held.get(key).is_some_and(|v| v.as_ref().ok() == live.as_ref()));
             let source = if site { "fab settings" } else if live.is_some() { "live" } else { "policy file" };
-            let value = live.or_else(|| crate::policy_file::value(ctx.config, key));
+            let file = crate::policy_file::value(ctx.config, key);
+            // At fabd's default with nothing setting it: a key put back to its default (put_back), so fabd holds none.
+            let value = live.filter(|v| site || file.is_some() || crate::daemon::built_in(key).as_ref() != Some(v)).or(file);
             let mut got = json!({ "key": key, "value": value, "source": value.as_ref().map(|_| source) });
             // The value names only the rows an admin changed: what jobs are read by is the whole table.
             if key == crate::job_kinds::TABLE_KEY { got["effective"] = crate::job_kinds::Table::read(value.as_ref()).map_err(FabError::bad_request)?.doc_rows(); }
@@ -742,7 +766,48 @@ impl RpcDispatcher {
             .cloned()
             .ok_or_else(|| FabError::bad_request("missing 'value'"))?;
         let why = params.get("because").or_else(|| params.get("why")).and_then(Value::as_str).unwrap_or("");
+        // Null puts a key back to its default, but for the one key it is a value of: the calm bar's "off".
+        if value.is_null() && key != crate::gate_calm::RUNQ_KEY { return Self::put_back(ctx, key, Some((actor, why))); }
         Self::put_setting(ctx, key, value, Some((actor, why)))
+    }
+
+    /// Take one service-wide setting back to fabd's default, out of fabd.json (an admin's config.set of null: `by`) or once
+    /// the fab settings file no longer holds it (None). The live readers take the default at once, whatever this fabd started
+    /// with; a key only a start reads follows at the next one, as a set of it does.
+    pub(crate) fn put_back(ctx: &RpcContext<'_>, key: &str, by: Option<(&str, &str)>) -> Result<Value, FabError> {
+        Self::refuse_the_doors(key)?;
+        let written = match by {
+            None => None,
+            Some((actor, why)) => {
+                let guard = ctx.lock_store()?;
+                Self::may_set(ctx, guard.as_ref(), actor)?;
+                Some(crate::policy_file::write(ctx.config, key, None, actor, why, guard.snapshot().settings.get(key).filter(|v| !v.is_null()))?)
+            }
+        };
+        let default = crate::daemon::built_in(key);
+        if let Some(v) = default.clone() {
+            Self::put_setting(ctx, key, v, None)?;
+        } else {
+            let mut guard = ctx.lock_store()?;
+            // Null, not absent: a live reader falls back from an absent key to the value this start read (live_setting).
+            guard.snapshot_mut().settings.insert(key.to_owned(), Value::Null);
+            guard.commit()?;
+        }
+        Ok(json!({ "key": key, "value": default, "was": written.as_ref().and_then(|w| w.old.clone()),
+            "file": written.as_ref().map(|w| w.file.display().to_string()), "ledger": written.and_then(|w| w.ledger).map(|p| p.display().to_string()) }))
+    }
+
+    /// The door writes its keys into fabd.json from their fleet settings at each pass (crate::fabd_node::door_setting), so a
+    /// config.set of one would revert there: the durable tweak is the fleet setting.
+    fn refuse_the_doors(key: &str) -> Result<(), FabError> {
+        let Some(s) = crate::fabd_node::door_setting(key) else { return Ok(()) };
+        Err(FabError::bad_request(format!(
+            "{key} is written into fabd.json by the fab node door from the fleet setting {s}: `fleet settings set {s} VALUE --because WHY` (the door's next pass restarts fabd with it); a config.set of it would revert at that pass")))
+    }
+
+    fn may_set(ctx: &RpcContext<'_>, store: &dyn FabStore, actor: &str) -> Result<(), FabError> {
+        if ctx.policy.ensure_domain_admin(store, actor).is_ok() { return Ok(()); }
+        ctx.policy.authorize(store, actor, "config.write", None, None).map(|_| ())
     }
 
     /// Judge one service-wide setting and put it in force: an admin's config.set (`by`: who and why), which fabd.json keeps, or
@@ -752,14 +817,8 @@ impl RpcDispatcher {
         let mut disk_flag_update: Option<(&str, bool)> = None;
         let (mut job_tmp_min_mb_update, mut disk_full_requeue_update, mut bash_cold_kinds) = (None, None, None);
         let mut memory_own: Option<(&str, u64)> = None;
+        Self::refuse_the_doors(key)?;
         match key {
-            // The door writes these into fabd.json from their fleet settings at each pass (crate::fabd_node::door_setting),
-            // so a config.set of one would revert there: the durable tweak is the fleet setting.
-            k if crate::fabd_node::door_setting(k).is_some() => {
-                let s = crate::fabd_node::door_setting(k).unwrap_or_default();
-                return Err(FabError::bad_request(format!(
-                    "{k} is written into fabd.json by the fab node door from the fleet setting {s}: `fleet settings set {s} VALUE --because WHY` (the door's next pass restarts fabd with it); a config.set of it would revert at that pass")));
-            }
             "placement.memory_claims_used" => {
                 toggle_update = Some((key, crate::node_runner::validate_memory_claims_used(&value)?));
             }
@@ -773,7 +832,7 @@ impl RpcDispatcher {
                     .ok_or_else(|| FabError::bad_request(format!("policy.{key} must be true or false")))?;
                 toggle_update = Some((key, b));
             }
-            crate::engine::MEASURED_CLAIM | crate::engine::CLAIM_SETTLE | crate::engine::CLAIM_GROWTH | crate::engine::CREDITS_WRITTEN | crate::engine::CREDITS_LEASES => {
+            crate::engine::MEASURED_CLAIM | crate::engine::CLAIM_SETTLE | crate::engine::CLAIM_GROWTH | crate::engine::CLAIM_GROWTH_MAX_GB | crate::engine::CREDITS_WRITTEN | crate::engine::CREDITS_LEASES => {
                 crate::engine::validate_claim_setting(key, &value).map_err(FabError::bad_request)?;
             }
             crate::engine::OVERCOMMIT_MAX | crate::engine::IDLE_FLOOR_PCT | crate::engine::PIN_HOLD_OVERCOMMIT => {
@@ -793,7 +852,7 @@ impl RpcDispatcher {
             crate::engine::SCRATCH_UNSEEN_FLOOR | crate::engine::SCRATCH_ASK_STANDS | crate::engine::MEMORY_ASK_STANDS if !value.is_boolean() => {
                 return Err(FabError::bad_request(format!("policy.{key} must be true or false")));
             }
-            crate::engine::SLOT_IDLE_PROBE | crate::engine::DISK_OVERFLOW if !value.is_boolean() => {
+            crate::engine::SLOT_IDLE_PROBE | crate::engine::DISK_OVERFLOW | crate::engine::SPILL_IDLE_WARM | crate::engine::SPILL_FREES_SLOT | crate::engine::SLOT_PICK_WARM if !value.is_boolean() => {
                 return Err(FabError::bad_request(format!("policy.{key} must be true or false")));
             }
             crate::engine::DISK_OVERFLOW_KEEP_GB if !value.is_u64() => {
@@ -918,9 +977,7 @@ impl RpcDispatcher {
             _ => {}
         }
         let mut guard = ctx.lock_store()?;
-        if let Some((actor, _)) = by.filter(|(actor, _)| ctx.policy.ensure_domain_admin(guard.as_ref(), actor).is_err()) {
-            ctx.policy.authorize(guard.as_ref(), actor, "config.write", None, None)?;
-        }
+        if let Some((actor, _)) = by { Self::may_set(ctx, guard.as_ref(), actor)?; }
         if key == crate::engine::DISK_OVERFLOW_KEEPS {
             if let Some(stray) = crate::engine::overflow_keeps_strays(&value, &guard.snapshot().nodes) { return Err(FabError::bad_request(stray)); }
         }
@@ -932,7 +989,7 @@ impl RpcDispatcher {
         }
         // Durable first (crate::policy_file): the store keeps these settings for the process only, so a value fabd's
         // policy file does not hold came back as the file's at the next restart. Refused here, nothing changes.
-        let written = by.map(|(actor, why)| crate::policy_file::write(ctx.config, key, &value, actor, why, guard.snapshot().settings.get(key))).transpose()?;
+        let written = by.map(|(actor, why)| crate::policy_file::write(ctx.config, key, Some(&value), actor, why, guard.snapshot().settings.get(key))).transpose()?;
         guard.snapshot_mut().settings.insert(key.to_owned(), value.clone());
         guard.commit()?;
         if key == "placement.gate_keeps_width" { ctx.engine.refresh_grant_classes(guard.snapshot())?; }
@@ -3334,6 +3391,11 @@ impl RpcDispatcher {
                     "whole": b.is_whole() && !b.is_yielded(), "yielded": b.is_yielded(),
                 }));
             }
+            // Every hold says its keeper's name beside the id, which stays as it is for programs.
+            for hold in &mut holds_list {
+                let name = hold["holder"].as_str().and_then(|who| crate::sqlite_store::account_name(who, &snap.principals)).map(str::to_owned);
+                if let Some(name) = name { hold["holder_name"] = json!(name); }
+            }
             let stalled = node_stalled_text(node, stall_bar);
             let sampled_at = node.extra.get("sampled_at").and_then(Value::as_f64)
                 .or_else(|| node.measured_at_ms.map(|ms| ms as f64 / 1000.0))
@@ -3815,20 +3877,6 @@ impl RpcDispatcher {
     /// policy's live keys (JobEngine::grant_policy), the calm gate's live keys, the reserves table, and the toggles
     /// config.set hands the engine at once. No reader is known to take only the startup config, so none answers false.
     fn reads_live(key: &str) -> Option<bool> {
-        const READ_LIVE: &[&str] = &[
-            "placement.pack_first", "placement.preferred_pin_respects_calm", crate::engine::VERB_PIN_IS_PREFERENCE, "placement.admit_io_pressure_max_pct", crate::node_runner::CACHE_CREDIT_PRESSURE,
-            crate::engine::IDLE_FLOOR_PCTS, crate::engine::IDLE_FLOOR_PCT, crate::engine::OVERCOMMIT_MAX, crate::engine::PIN_HOLD_OVERCOMMIT, "placement.gate_preempt_max", "placement.io_settle_s", "placement.leased_slot_net_of_existing", "placement.preempt_max_age_s", crate::engine::PREGATE_BUMP_MAX_AGE,
-            "placement.memory_claims_used", "placement.memory_claims", "placement.scratch_family_prior", "placement.memory_family_prior",
-            crate::engine::MEMORY_ASK_STANDS, crate::engine::SCRATCH_ASK_STANDS, crate::engine::SCRATCH_UNSEEN_FLOOR, crate::engine::SLOT_IDLE_PROBE,
-            crate::compiler_use::NET_PERCENTILE, crate::compiler_use::NET_MARGIN, crate::compiler_use::NET_FAMILY_RUNS, crate::compiler_use::NET_REPO_RUNS,
-            crate::compiler_use::MEMORY_OWN_RUNS, crate::compiler_use::MEMORY_OWN_HEADROOM, "placement.learned_memory", "placement.disk_claims", "placement.learned_scratch", "placement.disk_claims_written",
-            "placement.job_tmp_min_mb", "job.disk_full_requeue", crate::engine::LEARNED_CLAIMS, crate::engine::LEARNED_CLAIMS_LAND, crate::run_history::RUN_HISTORY_MAX_BYTES, crate::engine::MEASURED_CLAIM,
-            crate::engine::CLAIM_SETTLE, crate::engine::CLAIM_GROWTH, crate::engine::CREDITS_WRITTEN, crate::engine::CREDITS_LEASES, crate::engine::REFUSE_UNPLACEABLE, crate::engine::REQUIRE_REPO_TOOLCHAIN, crate::engine::FLOOR_READS_MEASURED,
-            crate::engine::REQUIRE_TEST_NEEDS, crate::job_tmp::MAX_GB, crate::job_tmp::NODE_PCT, crate::job_tmp::FULL_HOLD_S, crate::node_runner::DOCKER_LEAST_CPUS,
-            crate::start_use::LEARNED, crate::start_use::PCT, crate::start_use::RUNS, crate::start_use::KEPT, crate::start_use::QUIET_PCT,
-            crate::engine::DISK_OVERFLOW, crate::engine::DISK_OVERFLOW_KEEP_GB, crate::engine::DISK_OVERFLOW_KEEPS, crate::node_gc::GC_CACHE_HOLD, crate::engine::SPILL_WARM_WAIT_S,
-            crate::engine::OVERFLOW_MAX_FSYNC_MS, crate::engine::OVERFLOW_MAX_IO_FULL_PCT, crate::engine::OVERFLOW_HEALTH_FILE, crate::engine::OVERFLOW_HEALTH_MAX_AGE_S,
-        ];
         (READ_LIVE.contains(&key) || crate::grant_release::live_key(key) || crate::gate_calm::live_key(key) || crate::placement_health::live_key(key) || crate::reserves::validate(key, &Value::Null).is_some()
             || key == crate::job_kinds::TABLE_KEY || crate::retention::KEYS.contains(&key) || crate::light_node::validate(key, &Value::Null).is_some()).then_some(true)
     }
@@ -3837,16 +3885,32 @@ impl RpcDispatcher {
     // Nodes / Power / Book / Maint / Disk
     // -----------------------------------------------------------------------
 
+    /// Whom a job serves, as one word: the seat and lane its submit carried ("seat/lane", the seat alone when it named no lane), or "unnamed" when it named neither — never its submitted_by, which is the submitter's credential (a principal id like prn_…, or laptop/laptop-box) and reads as an owner it is not.
+    fn served_word(job: &JobRecord) -> String {
+        let serves = job.extra.get("serves");
+        let named: Vec<&str> = ["seat", "lane"]
+            .iter()
+            .filter_map(|key| serves.and_then(|s| s.get(*key)).and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .collect();
+        if named.is_empty() { "unnamed".to_owned() } else { named.join("/") }
+    }
+
     fn op_node_list(ctx: &RpcContext<'_>) -> Result<Value, FabError> {
         let guard = ctx.lock_store()?;
         let snap = guard.snapshot();
-        let mut active = BTreeMap::<&str, (usize, u64)>::new();
+        let mut active = BTreeMap::<&str, (usize, u64, Vec<String>)>::new();
         for job in snap.jobs.values() {
             if job.state.is_live() && job.state != JobState::Accepted {
                 if let Some(host) = job.assigned_host.as_deref() {
-                    let (count, cores) = active.entry(host).or_default();
+                    let (count, cores, serves) = active.entry(host).or_insert((0, 0, Vec::new()));
                     *count += 1;
                     *cores += u64::from(job.allocated_cores);
+                    let word = Self::served_word(job);
+                    if !serves.contains(&word) {
+                        serves.push(word);
+                    }
                 }
             }
         }
@@ -3866,7 +3930,9 @@ impl RpcDispatcher {
                     json!({ "declared": declared, "speed": declared.unwrap_or(1.0) * m.factor, "factor": m.factor,
                         "comparisons": m.comparisons, "weight": m.weight })
                 }));
-                let (jobs, cores) = active.get(node.host.as_str()).copied().unwrap_or_default();
+                let load = active.get(node.host.as_str());
+                let (jobs, cores) = load.map_or((0, 0), |(count, cores, _)| (*count, *cores));
+                row["serves"] = json!(load.map_or_else(Vec::new, |(_, _, serves)| serves.clone()));
                 let hold = snap
                     .node_holds
                     .get(&node.host)
@@ -4149,7 +4215,6 @@ impl RpcDispatcher {
         snap.red_holds.remove(host);
         snap.bookings.remove_host(host);
         snap.displaced_bookings.remove_host(host);
-        if let Some(rows) = snap.extra.get_mut("reboot_rows").and_then(Value::as_object_mut) { rows.remove(host); }
         guard.commit()?;
         eprintln!("fabd: node {host}: record removed by {actor}");
         Ok(json!({ "ok": true, "node": host, "host": host, "removed": true, "hold": hold.as_ref().map(crate::node_drain::hold_doc) }))
@@ -5015,110 +5080,16 @@ impl RpcDispatcher {
         Ok((result, None))
     }
 
+    /// `fab maint reboot` (crate::node_reboot): each box's restart state, a restart asked for by hand, or its cancel.
     fn op_node_reboot(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
-        let host_opt = params.get("host").or_else(|| params.get("node")).and_then(Value::as_str).filter(|s| !s.is_empty());
-        let action = params.get("action").and_then(Value::as_str).unwrap_or(if host_opt.is_some() { "request" } else { "status" });
-        let mut guard = ctx.store.lock().map_err(|_| FabError::internal("store lock poisoned"))?;
-        ctx.policy.authorize(guard.as_ref(), actor, if action == "status" { "status.read" } else { "node.power" }, None, None)?;
-        if action == "status" {
-            let nodes: Vec<Value> = guard.snapshot().extra.get("reboot_rows").and_then(Value::as_object)
-                .map(|m| m.iter().map(|(h, d)| json!({ "node": h, "row": d, "line": reboot_line(d) })).collect()).unwrap_or_default();
-            return Ok(json!({ "ok": true, "nodes": nodes }));
+        let host = params.get("host").or_else(|| params.get("node")).and_then(Value::as_str).filter(|s| !s.is_empty());
+        let action = params.get("action").and_then(Value::as_str).unwrap_or(if host.is_some() { "request" } else { "status" });
+        {
+            let guard = ctx.lock_store()?;
+            ctx.policy.authorize(guard.as_ref(), actor, if action == "status" { "status.read" } else { "node.power" }, None, None)?;
         }
-        if !matches!(action, "request" | "ack" | "cancel" | "after_check") {
-            return Err(FabError::bad_request("reboot action is status, request, ack, cancel or after_check"));
-        }
-        let host = host_opt.ok_or_else(|| FabError::bad_request("missing required string field 'host'"))?.to_owned();
-        let acks = parse_ack_words(params)?;
-        if action == "ack" && acks.is_empty() { return Err(FabError::bad_request("ack needs one or more ack_drop units")); }
-        let now_s = params.get("now_s").and_then(Value::as_u64).unwrap_or_else(|| now_ms() / 1000);
-        let mut doc = guard.snapshot().extra.get("reboot_rows").and_then(|r| r.get(&host)).cloned().unwrap_or_else(|| json!({ "phase": "idle" }));
-        if !acks.is_empty() {
-            let mut merged: BTreeSet<String> = doc.get("ack_drop").and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default();
-            merged.extend(acks);
-            doc["ack_drop"] = json!(merged.into_iter().collect::<Vec<_>>());
-            if let Some(r) = doc.get_mut("refused").and_then(Value::as_object_mut) { r.insert("at".to_owned(), json!(0)); }
-        }
-        let lift_cordon = |s: &mut crate::store::StoreSnapshot| -> bool {
-            if s.node_holds.get(&host).is_some_and(|h| h.reason.starts_with("node-reboot:")) { crate::node_drain::end(s, &host, |_| true, now_ms()).is_some() } else { false }
-        };
-        if action == "ack" {
-            save_reboot_row(guard.snapshot_mut(), &host, &doc); guard.commit()?;
-            return Ok(json!({ "ok": true, "host": host, "node": host, "action": "ack", "row": doc, "line": reboot_line(&doc) }));
-        }
-        if action == "cancel" {
-            lift_cordon(guard.snapshot_mut());
-            if let Some(o) = doc.as_object_mut() { o.insert("phase".to_owned(), json!("idle")); o.remove("manual"); o.remove("ack_drop"); }
-            save_reboot_row(guard.snapshot_mut(), &host, &doc); guard.commit()?;
-            return Ok(json!({ "ok": true, "host": host, "node": host, "action": "cancel", "row": doc, "line": reboot_line(&doc) }));
-        }
-        let inv_text = params.get("listener_inventory").and_then(Value::as_str)
-            .or_else(|| guard.snapshot().nodes.get(&host).and_then(|n| n.extra.get("listener_inventory")).and_then(Value::as_str)).map(str::to_owned);
-        let inv_rc = params.get("inventory_rc").and_then(Value::as_i64).unwrap_or(0);
-        if action == "after_check" {
-            if params.get("boot_changed").and_then(Value::as_bool) == Some(true) {
-                lift_cordon(guard.snapshot_mut());
-                if let Some(o) = doc.as_object_mut() {
-                    o.remove("ack_drop"); o.insert("phase".to_owned(), json!("idle"));
-                    if o.contains_key("inventory") { o.insert("after_due".to_owned(), json!(now_s.saturating_add(ctx.config.reboot_listeners_back_s))); }
-                }
-                save_reboot_row(guard.snapshot_mut(), &host, &doc); guard.commit()?;
-                return Ok(json!({ "ok": true, "host": host, "back": true, "after_due": doc.get("after_due").cloned().unwrap_or(Value::Null), "paged": false, "row": doc, "line": reboot_line(&doc) }));
-            }
-            let due = doc.get("after_due").and_then(Value::as_u64);
-            if doc["phase"] == "idle" && due.is_some_and(|d| now_s >= d) {
-                let Some(after_inv) = (inv_rc == 0).then(|| inv_text.as_deref().and_then(parse_listener_inventory)).flatten() else {
-                    return Ok(json!({ "ok": true, "host": host, "checked": false, "paged": false, "row": doc, "line": reboot_line(&doc) }));
-                };
-                let before = doc.get("inventory").cloned().unwrap_or_else(|| json!({ "listeners": [] }));
-                let before_len = before["listeners"].as_array().map_or(0, Vec::len);
-                let missing = missing_listeners_after(&before, &after_inv);
-                let words: Vec<String> = missing.iter().map(listener_word).collect();
-                if let Some(o) = doc.as_object_mut() { o.remove("after_due"); o.insert("after".to_owned(), json!({ "at": now_s, "missing": words })); }
-                save_reboot_row(guard.snapshot_mut(), &host, &doc); guard.commit()?;
-                let paged = !words.is_empty();
-                let page = paged.then(|| format!("{host}: {} of {before_len} listener(s) did not come back after its reboot: {}. Each listened before the ask; restart it, or install it persistently so the next reboot keeps it", words.len(), words.join(" | ")));
-                return Ok(json!({ "ok": true, "host": host, "checked": true, "paged": paged, "page": page, "missing": missing, "row": doc, "line": reboot_line(&doc) }));
-            }
-            return Ok(json!({ "ok": true, "host": host, "checked": false, "paged": false, "row": doc, "line": reboot_line(&doc) }));
-        }
-        guard.snapshot_mut().node_holds.entry(host.clone()).or_insert_with(|| NodeHold {
-            host: host.clone(), holder: actor.to_owned(), reason: format!("node-reboot:{host}:{now_s}"), created_ms: now_ms(), expires_ms: None, extra: BTreeMap::new(),
-        });
-        let parsed = if inv_rc == 0 { inv_text.as_deref().and_then(parse_listener_inventory) } else { None };
-        let refuse_on = ctx.config.reboot_refuse_transient_listeners;
-        let Some(inv) = parsed else {
-            if !refuse_on {
-                if let Some(o) = doc.as_object_mut() { o.remove("inventory"); o.insert("phase".to_owned(), json!("rebooting")); o.insert("asked_at".to_owned(), json!(now_s)); }
-                save_reboot_row(guard.snapshot_mut(), &host, &doc); guard.commit()?;
-                return Ok(json!({ "ok": true, "host": host, "reboot_requested": true, "refused": false, "row": doc, "line": reboot_line(&doc) }));
-            }
-            let lifted = lift_cordon(guard.snapshot_mut());
-            let why = format!("its listener inventory was not read (rc {inv_rc})");
-            doc["phase"] = json!("idle"); doc["last"] = json!({ "result": "deferred", "at": now_s, "why": why });
-            save_reboot_row(guard.snapshot_mut(), &host, &doc); guard.commit()?;
-            return Ok(json!({ "ok": false, "host": host, "reboot_requested": false, "refused": true, "cordon_lifted": lifted, "paged": false, "reason": why, "row": doc, "line": reboot_line(&doc) }));
-        };
-        let mut all_acks: Vec<String> = doc.get("ack_drop").and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default();
-        all_acks.extend(ctx.config.reboot_drop_ok.iter().cloned());
-        let refused = if refuse_on { reboot_refusals(&inv, &all_acks) } else { Vec::new() };
-        if !refused.is_empty() {
-            let lifted = lift_cordon(guard.snapshot_mut());
-            let mut units: Vec<String> = refused.iter().map(|e| e["unit"].as_str().map(str::to_owned).unwrap_or_else(|| format!("pid {}", e["pid"]))).collect();
-            units.sort();
-            let paged = doc.get("refused").and_then(|r| r.get("paged")) != Some(&json!(units));
-            let text = reboot_refusal_text(&host, &refused);
-            doc["refused"] = json!({ "at": now_s, "units": units, "entries": refused, "paged": units });
-            doc["phase"] = json!("idle"); doc["last"] = json!({ "result": "deferred", "at": now_s, "why": text });
-            save_reboot_row(guard.snapshot_mut(), &host, &doc); guard.commit()?;
-            return Ok(json!({ "ok": false, "host": host, "reboot_requested": false, "refused": true, "cordon_lifted": lifted, "paged": paged, "page": if paged { json!(text) } else { Value::Null }, "reason": text, "row": doc, "line": reboot_line(&doc) }));
-        }
-        let record = reboot_inventory_record(&inv, now_s, &all_acks);
-        if let Some(o) = doc.as_object_mut() { o.remove("refused"); o.insert("inventory".to_owned(), record.clone()); o.insert("phase".to_owned(), json!("rebooting")); o.insert("asked_at".to_owned(), json!(now_s)); }
-        save_reboot_row(guard.snapshot_mut(), &host, &doc); guard.commit()?;
-        Ok(json!({ "ok": true, "host": host, "reboot_requested": true, "refused": false, "inventory": record, "row": doc, "line": reboot_line(&doc) }))
+        let owner = ctx.node_reboot.ok_or_else(|| FabError::new(crate::ErrorCode::Unavailable, "this fabd places no work, so it restarts no box"))?;
+        owner.op(actor, action, host, params)
     }
 
     // -----------------------------------------------------------------------
@@ -6879,77 +6850,6 @@ fn fmt_age_s(secs: u64) -> String {
     if secs >= 3600 { format!("{}h", secs / 3600) } else if secs >= 60 { format!("{}m", secs / 60) } else { format!("{secs}s") }
 }
 
-fn save_reboot_row(snap: &mut crate::store::StoreSnapshot, host: &str, doc: &Value) {
-    let entry = snap.extra.entry("reboot_rows".to_owned()).or_insert_with(|| json!({}));
-    if !entry.is_object() { *entry = json!({}); }
-    if let Some(m) = entry.as_object_mut() { m.insert(host.to_owned(), doc.clone()); }
-}
-
-fn valid_ack_word(w: &str) -> bool {
-    !w.is_empty() && w.len() <= 255 && w.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'@' | b'.' | b'_' | b':' | b'-' | b'*' | b'?'))
-}
-
-fn parse_ack_words(params: &Value) -> Result<Vec<String>, FabError> {
-    let Some(v) = params.get("ack_drop").filter(|v| !v.is_null()) else { return Ok(Vec::new()); };
-    let arr = v.as_array().ok_or_else(|| FabError::bad_request("ack_drop must be a list of unit names or globs"))?;
-    arr.iter().map(|x| x.as_str().filter(|s| valid_ack_word(s)).map(str::to_owned).ok_or_else(|| FabError::bad_request("ack_drop is a list of unit names or globs (letters, digits, @._:-, * and ?)"))).collect()
-}
-
-fn glob_match(pat: &str, text: &str) -> bool {
-    let (p, t) = (pat.as_bytes(), text.as_bytes());
-    let (mut pi, mut ti, mut star, mut m) = (0usize, 0usize, None, 0usize);
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) { pi += 1; ti += 1; }
-        else if pi < p.len() && p[pi] == b'*' { star = Some(pi); m = ti; pi += 1; }
-        else if let Some(s) = star { pi = s + 1; m += 1; ti = m; } else { return false; }
-    }
-    while pi < p.len() && p[pi] == b'*' { pi += 1; }
-    pi == p.len()
-}
-
-fn is_acked_unit(unit: Option<&str>, acks: &[String]) -> bool {
-    unit.is_some_and(|u| acks.iter().any(|a| u == a || u.strip_suffix(".service") == Some(a.as_str()) || glob_match(a, u)))
-}
-
-fn is_exempt_unit(unit: &str) -> bool {
-    if unit.starts_with("fabd-") { return true; }
-    for pfx in ["docker-", "libpod-", "crio-", "cri-containerd-"] {
-        if let Some(mid) = unit.strip_prefix(pfx).and_then(|s| s.strip_suffix(".scope")) {
-            if !mid.is_empty() && mid.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) { return true; }
-        }
-    }
-    false
-}
-
-fn unit_of_cgroup(cg: &str) -> (Option<String>, String) {
-    let (mut unit, mut scope) = (None, "system".to_owned());
-    for part in cg.trim_matches('/').split('/').filter(|p| !p.is_empty()) {
-        if let Some(uid) = part.strip_prefix("user@").and_then(|s| s.strip_suffix(".service")).filter(|u| !u.is_empty() && u.bytes().all(|b| b.is_ascii_digit())) {
-            unit = Some(part.to_owned()); scope = format!("user:{uid}");
-        } else if [".service", ".scope", ".socket", ".mount", ".swap"].iter().any(|s| part.ends_with(s)) {
-            unit = Some(part.to_owned());
-        }
-    }
-    (unit, scope)
-}
-
-struct ListenerOwner { pid: u32, process: String, unit: Option<String>, scope: String, transient: Option<String>, paths: Vec<String> }
-struct ListenerRow { proto: String, addr: String, port: String, owners: Vec<ListenerOwner> }
-struct ListenerInv { sudo: bool, listeners: Vec<ListenerRow>, transient: Vec<String>, volatile: Vec<String> }
-
-fn parse_ss_owners(rest: &str) -> Vec<(u32, String)> {
-    let (mut out, mut s) = (Vec::new(), rest);
-    while let Some(i) = s.find("(\"") {
-        let after = &s[i + 2..];
-        let Some(q) = after.find("\",pid=") else { break; };
-        let name = &after[..q];
-        let digits: String = after[q + 6..].chars().take_while(char::is_ascii_digit).collect();
-        if let Ok(pid) = digits.parse::<u32>() { out.push((pid, name.to_owned())); }
-        s = &after[q + 6..];
-    }
-    out
-}
-
 pub(crate) fn enrol_refusal(cfg: &FabConfig, host: &str, executor: Option<&str>) -> Option<String> {
     use fleetd_infra::device_map;
     let path = cfg.fleet_settings.as_deref()?;
@@ -6969,147 +6869,6 @@ pub(crate) fn enrol_refusal(cfg: &FabConfig, host: &str, executor: Option<&str>)
     };
     if device_map::states(&pairs, host) { return None; }
     refused(format!("{} does not state its device. State it: {}", device_map::KEY, device_map::supply(&pairs, host)))
-}
-
-fn parse_listener_inventory(text: &str) -> Option<ListenerInv> {
-    let (mut cgroups, mut paths, mut transient) = (BTreeMap::<u32, String>::new(), BTreeMap::<u32, Vec<String>>::new(), BTreeMap::<(String, String), String>::new());
-    let (mut volatile, mut rows, mut sudo, mut ended) = (BTreeSet::<String>::new(), Vec::new(), false, false);
-    for line in text.lines() {
-        let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
-        match word {
-            "SUDO" => sudo = rest.trim() == "1",
-            "SS" => {
-                let f: Vec<&str> = rest.split_whitespace().collect();
-                if f.len() >= 5 {
-                    let (addr, port) = f[4].rsplit_once(':').unwrap_or(("", f[4]));
-                    rows.push((f[0].to_owned(), addr.to_owned(), port.to_owned(), parse_ss_owners(rest)));
-                }
-            }
-            "CG" => if let Some((p, cg)) = rest.split_once(' ') { if let Ok(pid) = p.parse() { cgroups.insert(pid, cg.trim().to_owned()); } }
-            "EXE" | "ARG" => if let Some((p, raw)) = rest.split_once(' ') {
-                if let Ok(pid) = p.parse() {
-                    let path = raw.trim().strip_suffix(" (deleted)").unwrap_or(raw.trim()).to_owned();
-                    let list = paths.entry(pid).or_default();
-                    if !path.is_empty() && !list.contains(&path) { list.push(path); }
-                }
-            }
-            "TRANSIENT" | "RUNTIME" => {
-                let kind = word.to_ascii_lowercase();
-                let r = rest.trim();
-                if let Some(u) = r.strip_prefix("system ") { transient.insert(("system".to_owned(), u.trim().to_owned()), kind); }
-                else if let Some(tail) = r.strip_prefix("/run/user/") {
-                    let parts: Vec<&str> = tail.splitn(4, '/').collect();
-                    if parts.len() == 4 && parts[1] == "systemd" && matches!(parts[2], "transient" | "user") && !parts[0].is_empty() && parts[0].bytes().all(|b| b.is_ascii_digit()) {
-                        transient.insert((format!("user:{}", parts[0]), parts[3].to_owned()), kind);
-                    }
-                }
-            }
-            "VOLATILE" => { volatile.insert(rest.trim().replace("\\040", " ")); }
-            "END" => ended = true,
-            _ => {}
-        }
-    }
-    if !ended { return None; }
-    let listeners = rows.into_iter().map(|(proto, addr, port, owners)| {
-        let mut found = Vec::new();
-        for (pid, process) in owners {
-            if found.iter().any(|o: &ListenerOwner| o.pid == pid) { continue; }
-            let (unit, scope) = unit_of_cgroup(cgroups.get(&pid).map_or("", String::as_str));
-            let tr = unit.as_ref().and_then(|u| transient.get(&(scope.clone(), u.clone())).cloned());
-            found.push(ListenerOwner { pid, process, unit, scope, transient: tr, paths: paths.get(&pid).cloned().unwrap_or_default() });
-        }
-        ListenerRow { proto, addr, port, owners: found }
-    }).collect();
-    let tr_list = transient.iter().map(|((sc, u), k)| format!("{k} {sc} {u}")).collect();
-    Some(ListenerInv { sudo, listeners, transient: tr_list, volatile: volatile.into_iter().collect() })
-}
-
-fn volatile_path_match(paths: &[String], volatile: &[String]) -> Option<(String, String)> {
-    let mut mounts: Vec<&str> = volatile.iter().map(String::as_str).chain(std::iter::once("/tmp")).filter(|m| !m.is_empty() && *m != "/").collect();
-    mounts.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-    mounts.dedup();
-    for p in paths {
-        for m in &mounts {
-            let prefix = format!("{}/", m.trim_end_matches('/'));
-            if p == m || p.starts_with(&prefix) { return Some((p.clone(), (*m).to_owned())); }
-        }
-    }
-    None
-}
-
-struct RefusalEntry { unit: Option<String>, scope: String, process: String, pid: u32, listens: Vec<String>, why: Vec<String> }
-
-fn reboot_refusals(inv: &ListenerInv, acks: &[String]) -> Vec<Value> {
-    let mut out: BTreeMap<(String, String), RefusalEntry> = BTreeMap::new();
-    for row in &inv.listeners {
-        let where_s = format!("{} {}:{}", row.proto, row.addr, row.port);
-        for o in &row.owners {
-            if o.unit.as_deref().is_some_and(is_exempt_unit) || is_acked_unit(o.unit.as_deref(), acks) { continue; }
-            let mut why = Vec::new();
-            if let Some(ref tr) = o.transient { why.push(format!("{tr} unit ({}), gone after a reboot", o.scope)); }
-            if let Some((p, m)) = volatile_path_match(&o.paths, &inv.volatile) { why.push(format!("{p} is on {m}, emptied by a reboot")); }
-            if why.is_empty() { continue; }
-            let key = match &o.unit { Some(u) => (o.scope.clone(), u.clone()), None => ("pid".to_owned(), o.pid.to_string()) };
-            let e = out.entry(key).or_insert_with(|| RefusalEntry { unit: o.unit.clone(), scope: o.scope.clone(), process: o.process.clone(), pid: o.pid, listens: Vec::new(), why });
-            if !e.listens.contains(&where_s) { e.listens.push(where_s.clone()); }
-        }
-    }
-    out.into_values().map(|e| json!({ "unit": e.unit, "scope": e.scope, "process": e.process, "pid": e.pid, "listens": e.listens, "why": e.why })).collect()
-}
-
-fn reboot_refusal_text(host: &str, refused: &[Value]) -> String {
-    let named: Vec<String> = refused.iter().map(|e| {
-        let u = e["unit"].as_str().unwrap_or("a process in no unit");
-        let ls = e["listens"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default();
-        let why = e["why"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; ")).unwrap_or_default();
-        format!("{u} ({} pid {}) listens {ls}: {why}", e["process"].as_str().unwrap_or(""), e["pid"])
-    }).collect();
-    let acks: Vec<String> = refused.iter().filter_map(|e| e["unit"].as_str().map(|u| format!("--ack-drop {u}"))).collect();
-    let ack_s = if acks.is_empty() { "--ack-drop UNIT".to_owned() } else { acks.join(" ") };
-    let (it, each) = if refused.len() == 1 { ("it", "it") } else { ("them", "each") };
-    format!("{host}: reboot refused (node.reboot_refuse_transient_listeners): {}. A reboot would drop {it} for good: install {each} as a persistent unit (a unit file under /etc/systemd/system or ~/.config/systemd/user, enabled, its binary off tmpfs), or accept the loss: fab maint reboot {host} {ack_s}", named.join(" | "))
-}
-
-fn reboot_inventory_record(inv: &ListenerInv, epoch: u64, acks: &[String]) -> Value {
-    let listeners: Vec<Value> = inv.listeners.iter().map(|r| json!({
-        "proto": r.proto, "addr": r.addr, "port": r.port,
-        "owners": r.owners.iter().map(|o| json!({ "process": o.process, "unit": o.unit, "scope": o.scope, "transient": o.transient })).collect::<Vec<_>>(),
-    })).collect();
-    let dropped: BTreeSet<String> = inv.listeners.iter().flat_map(|r| &r.owners)
-        .filter_map(|o| o.unit.as_deref().filter(|u| is_acked_unit(Some(u), acks)).map(str::to_owned)).collect();
-    json!({ "at": epoch, "sudo": inv.sudo, "transient": inv.transient, "listeners": listeners, "dropped": dropped.into_iter().collect::<Vec<_>>() })
-}
-
-fn missing_listeners_after(before: &Value, after: &ListenerInv) -> Vec<Value> {
-    let ports: BTreeSet<(&str, &str)> = after.listeners.iter().map(|r| (r.proto.as_str(), r.port.as_str())).collect();
-    let units: BTreeSet<(&str, &str)> = after.listeners.iter().flat_map(|r| &r.owners).filter_map(|o| o.unit.as_deref().map(|u| (o.scope.as_str(), u))).collect();
-    before.get("listeners").and_then(Value::as_array).into_iter().flatten().filter(|row| {
-        let (proto, port) = (row["proto"].as_str().unwrap_or(""), row["port"].as_str().unwrap_or(""));
-        if ports.contains(&(proto, port)) { return false; }
-        let owners = row["owners"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-        if owners.iter().any(|o| o["unit"].as_str().is_some_and(|u| units.contains(&(o["scope"].as_str().unwrap_or("system"), u)))) { return false; }
-        !(owners.is_empty() && port.parse::<u32>().is_ok_and(|p| p >= 32768))
-    }).cloned().collect()
-}
-
-fn listener_word(row: &Value) -> String {
-    let owners: Vec<String> = row["owners"].as_array().into_iter().flatten()
-        .map(|o| format!("{} ({})", o["unit"].as_str().unwrap_or("no unit"), o["process"].as_str().unwrap_or(""))).collect();
-    let who = if owners.is_empty() { "owner unread".to_owned() } else { owners.join(", ") };
-    format!("{} {}:{} {who}", row["proto"].as_str().unwrap_or(""), row["addr"].as_str().unwrap_or(""), row["port"].as_str().unwrap_or(""))
-}
-
-fn reboot_line(doc: &Value) -> String {
-    let mut s = format!("reboot phase={}", doc["phase"].as_str().unwrap_or("idle"));
-    if let Some(u) = doc.get("refused").and_then(|r| r.get("units")).and_then(Value::as_array) {
-        let names: Vec<&str> = u.iter().filter_map(Value::as_str).collect();
-        if !names.is_empty() { s.push_str(&format!("; would drop {}", names.join(", "))); }
-    }
-    if let Some(m) = doc.get("after").and_then(|a| a.get("missing")).and_then(Value::as_array).filter(|a| !a.is_empty()) {
-        let words: Vec<&str> = m.iter().filter_map(Value::as_str).collect();
-        s.push_str(&format!("; after its last reboot {} listener(s) did not come back: {}", words.len(), words.join(" | ")));
-    }
-    s
 }
 
 #[cfg(test)]
@@ -7453,6 +7212,38 @@ mod effective_policy_tests {
         let key = crate::node_runner::CACHE_CREDIT_PRESSURE;
         let id = RpcDispatcher::service_identity(&FabConfig::default(), &BTreeMap::from([(key.to_owned(), json!(0))]));
         assert_eq!(id["live_read"], json!({ key: true }));
+    }
+
+    /// A live reader that falls back to the config this fabd started with needs its key in daemon::built_in, or a key put
+    /// back to its default goes on with the old value; and the default named there is what a fresh config runs.
+    /// danger: revert: a rollback of a fab setting answers that it is done and changes nothing until fabd restarts.
+    #[test]
+    fn every_live_setting_can_be_put_back_to_the_default() {
+        let mut keys = BTreeSet::new();
+        for src in [include_str!("server.rs"), include_str!("engine.rs")] {
+            for part in src.split("settings.get(\"").skip(1) {
+                let (key, rest) = part.split_once('"').unwrap();
+                let reader = rest.split(';').next().unwrap().split("\n    }").next().unwrap().replace("config.extra", "").replace("config.data_dir", "");
+                if reader.contains("config.") { keys.insert(key.to_owned()); }
+            }
+        }
+        assert!(keys.len() > 15 && keys.contains("placement.gate_min_cores"), "the readers were not found: {keys:?}");
+        let groups = [include_str!("grant_release.rs"), include_str!("gate_calm.rs"), include_str!("placement_health.rs")];
+        let named = groups.iter().flat_map(|src| src.split('"')).chain(READ_LIVE.iter().copied());
+        let fresh = format!("{:?}", FabConfig::default());
+        let runs = |key: &str, v: &Value| {
+            let mut cfg = FabConfig::default();
+            crate::daemon::apply_site_setting(&mut cfg, key, v.clone()).ok()?;
+            let kept = cfg.extra.remove(key).is_some();
+            cfg.policy_read.clear();
+            Some((kept, format!("{cfg:?}") == fresh))
+        };
+        // A key the parser puts in a field of the config, read live: what this fabd started with is what the field holds.
+        keys.extend(named.filter(|k| RpcDispatcher::reads_live(k) == Some(true) && *k != crate::engine::PIN_HOLD_OVERCOMMIT).filter(|k| {
+            [json!(false), json!(true), json!(1), json!(2), json!(0.5)].iter().any(|v| runs(k, v) == Some((false, false)))
+        }).map(str::to_owned));
+        let missing: Vec<&String> = keys.iter().filter(|k| crate::daemon::built_in(k).is_none_or(|v| !runs(k, &v).is_some_and(|(_, same)| same))).collect();
+        assert!(missing.is_empty(), "put back, these keep what fabd started with (daemon::built_in): {missing:?}");
     }
 
     #[test]

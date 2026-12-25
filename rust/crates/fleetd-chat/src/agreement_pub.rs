@@ -1201,4 +1201,61 @@ mod tests {
         assert!(!out_explicit.sent);
         assert_eq!(out_explicit.why.as_deref(), Some("FileNotFoundError"));
     }
+
+    #[test]
+    fn publish_via_fabc_does_not_deadlock_on_large_stderr() {
+        let scratch = unique_scratch("pub-big-stderr");
+        let stub = scratch.0.join("fabc-big-stderr.sh");
+        write_script(
+            &stub,
+            "#!/bin/sh\npython3 -c 'import sys; sys.stderr.write(\"x\" * 131072 + \"\\nSENTINEL_ERR\\n\")'\nexit 1\n",
+            0o755,
+        );
+        let conf = json!({"client_root": scratch.0.to_string_lossy(), "fabc": stub.to_string_lossy(), "publish_timeout_s": 0.4});
+        let out = publish_via_fabc(&conf, &SignedPayload { record: "{}".into(), signature: "sig".into() }, None);
+        assert!(!out.sent, "failing stub must not report sent: {out:?}");
+        let why = out.why.unwrap_or_default();
+        assert_ne!(why, "TimeoutExpired", "stderr >64 KiB must drain concurrently instead of pipe-deadlocking into TimeoutExpired");
+        assert!(why.contains("SENTINEL_ERR"), "expected stderr tail sentinel, got: {why:?}");
+    }
+
+    #[test]
+    fn publish_via_fabc_kills_grandchild_holding_stderr_at_timeout() {
+        let scratch = unique_scratch("pub-grandchild");
+        let (pid_file, stub) = (scratch.0.join("sleeper.pid"), scratch.0.join("fabc-grandchild.sh"));
+        write_script(
+            &stub,
+            &format!("#!/bin/sh\nsleep 60 &\necho $! > {}\necho early-fail >&2\nexit 1\n", pid_file.display()),
+            0o755,
+        );
+        let conf = json!({"client_root": scratch.0.to_string_lossy(), "fabc": stub.to_string_lossy(), "publish_timeout_s": 0.25});
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let _ = tx.send(publish_via_fabc(&conf, &SignedPayload { record: "{}".into(), signature: "sig".into() }, None));
+        });
+        let outcome = rx.recv_timeout(crate::testwait::patience()).unwrap_or_else(|_| {
+            if let Ok(t) = fs::read_to_string(&pid_file) {
+                if let Ok(pid) = t.trim().parse::<i32>() {
+                    let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+                }
+            }
+            panic!("publish_via_fabc hung waiting for grandchild holding stderr open");
+        });
+        let pid = crate::testwait::until("grandchild pid recorded", || {
+            fs::read_to_string(&pid_file).ok().and_then(|t| t.trim().parse::<i32>().ok())
+        });
+        let dead = crate::testwait::seen(|| {
+            let state = fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|s| s.rsplit_once(") ").and_then(|(_, rest)| rest.chars().next()));
+            matches!(state, None | Some('Z') | Some('X'))
+        })
+        .is_some();
+        if !dead {
+            let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+        }
+        assert!(!outcome.sent, "timed-out publish must not report sent: {outcome:?}");
+        assert_eq!(outcome.why.as_deref(), Some("TimeoutExpired"), "grandchild holding stderr past deadline must report TimeoutExpired: {outcome:?}");
+        assert!(dead, "grandchild {pid} must be killed at publish_timeout_s");
+    }
 }

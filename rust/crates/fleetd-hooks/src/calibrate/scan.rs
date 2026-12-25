@@ -316,18 +316,25 @@ fn walk_jsonl(dir: &Path, out: &mut Vec<PathBuf>) {
 fn walk_jsonl_depth(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
     if depth >= MAX_WALK_DEPTH { return; }
     let Ok(rd) = std::fs::read_dir(dir) else { return; };
+    let mut files: std::collections::BTreeMap<String, PathBuf> = std::collections::BTreeMap::new();
     for entry in rd.flatten() {
         let p = entry.path();
         let Ok(meta) = std::fs::symlink_metadata(&p) else { continue; };
         if meta.file_type().is_symlink() { continue; }
-        if meta.is_dir() { walk_jsonl_depth(&p, out, depth + 1); }
-        else if p.extension().and_then(|e| e.to_str()) == Some("jsonl") { out.push(p); }
+        if meta.is_dir() {
+            walk_jsonl_depth(&p, out, depth + 1);
+        } else if let Some(stem) = p.file_name().and_then(|n| n.to_str()).and_then(fleetd_infra::transcript::stem) {
+            if !fleetd_infra::transcript::is_packed(&p) || !files.contains_key(stem) {
+                files.insert(stem.to_owned(), p);
+            }
+        }
     }
+    out.extend(files.into_values());
 }
 
 fn transcript_files(cfg: &Cfg) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    for raw in cfg.words("calibrate.roots", &["{fleet}/fleet-demopb-claude-home/projects"]) {
+    for raw in cfg.words("calibrate.roots", &["{fleet}/fleet-claude-home/projects"]) {
         walk_jsonl(&cfg.expand(&raw), &mut out);
     }
     out.sort();
@@ -359,7 +366,7 @@ struct Session {
 impl Session {
     fn new(path: &Path, held: Option<&Value>, lookback: usize, pat: &Patterns) -> Self {
         let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        let session = fname.strip_suffix(".jsonl").unwrap_or(fname).to_string();
+        let session = fleetd_infra::transcript::stem(fname).unwrap_or(fname).to_string();
         let parent = path.parent();
         let mut project = parent.and_then(|p| p.file_name()).and_then(|n| n.to_str()).unwrap_or("").to_string();
         if project == "subagents" {
@@ -857,11 +864,21 @@ pub(crate) fn scan(cfg: &Cfg, files: Option<&[PathBuf]>, days: Option<f64>, now:
         let pkey = path.to_string_lossy().into_owned();
         let held = cursor_map.and_then(|m| m.get(&pkey));
         if (st.mtime() as f64) < since && held.is_none() { continue; }
-        let resumes = held.is_some_and(|h| h.get("ino").and_then(Value::as_u64) == Some(st.ino()) && h.get("offset").and_then(Value::as_u64).unwrap_or(u64::MAX) <= st.size());
+        let is_zst = fleetd_infra::transcript::is_packed(path);
+        let packed = is_zst || fleetd_infra::transcript::partly_packed(path);
+        if is_zst && !fleetd_infra::transcript::plain_name(path).exists()
+            && held.is_some_and(|h| h.get("ino").and_then(Value::as_u64) == Some(st.ino()) && h.get("packed_size").and_then(Value::as_u64) == Some(st.size()))
+        {
+            if let Some(h) = held {
+                out_cursor.insert(pkey, h.clone());
+            }
+            continue;
+        }
+        let resumes = !packed && held.is_some_and(|h| h.get("ino").and_then(Value::as_u64) == Some(st.ino()) && h.get("offset").and_then(Value::as_u64).unwrap_or(u64::MAX) <= st.size());
         let mut s = Session::new(path, resumes.then_some(held).flatten(), lookback, &sc.pat);
         let mut opts = OpenOptions::new();
         opts.read(true);
-        let mut fh = match open_no_follow(path, &mut opts, false) { Ok(f) => f, Err(_) => continue };
+        let mut fh = match if packed { fleetd_infra::transcript::open_own(path) } else { open_no_follow(path, &mut opts, false) } { Ok(f) => f, Err(_) => continue };
         let start = if resumes { held.and_then(|h| h.get("offset")).and_then(Value::as_u64).unwrap_or(0) } else { first_offset(&mut fh, since as i64) };
         if fh.seek(SeekFrom::Start(start)).is_err() { continue; }
         let (mut offset, mut reader, mut raw) = (start, BufReader::new(fh), Vec::new());
@@ -884,10 +901,14 @@ pub(crate) fn scan(cfg: &Cfg, files: Option<&[PathBuf]>, days: Option<f64>, now:
             v.sort();
             json!([t, v])
         }).collect();
-        out_cursor.insert(pkey, json!({
+        let mut cdoc = json!({
             "ino": st.ino(), "offset": offset, "turn": s.turn, "kind": s.kind, "saw_assistant": s.saw_assistant,
             "pending": s.pending, "calls": saved_calls, "fired_turns": saved_ft
-        }));
+        });
+        if is_zst {
+            cdoc["packed_size"] = json!(st.size());
+        }
+        out_cursor.insert(pkey, cdoc);
     }
     if let Some(cm) = cursor_map { for (k, v) in cm { out_cursor.entry(k.clone()).or_insert_with(|| v.clone()); } }
     let rows: Vec<Value> = sc.rows.into_iter().filter(|r| jf64(r, "t").is_none_or(|t| t >= since)).collect();
@@ -914,7 +935,7 @@ pub(crate) fn relabel(cfg: &Cfg, days: Option<f64>, now: Option<f64>, files: Opt
     let list = match files { Some(f) => f, None => { owned_files = transcript_files(cfg); &owned_files } };
     let mut by_session: HashMap<String, &PathBuf> = HashMap::new();
     for f in list {
-        if let Some(stem) = f.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".jsonl")) {
+        if let Some(stem) = f.file_name().and_then(|n| n.to_str()).and_then(fleetd_infra::transcript::stem) {
             by_session.entry(stem.to_string()).or_insert(f);
         }
     }
@@ -927,7 +948,8 @@ pub(crate) fn relabel(cfg: &Cfg, days: Option<f64>, now: Option<f64>, files: Opt
         let mut sess = Session::new(f, None, lookback, &sc.pat);
         let mut opts = OpenOptions::new();
         opts.read(true);
-        let mut fh = match open_no_follow(f, &mut opts, false) { Ok(file) => file, Err(_) => continue };
+        let packed = fleetd_infra::transcript::is_packed(f) || fleetd_infra::transcript::partly_packed(f);
+        let mut fh = match if packed { fleetd_infra::transcript::open_own(f) } else { open_no_follow(f, &mut opts, false) } { Ok(file) => file, Err(_) => continue };
         let off = first_offset(&mut fh, (rt - lead) as i64);
         if fh.seek(SeekFrom::Start(off)).is_err() { continue; }
         let (mut reader, mut lbuf) = (BufReader::new(fh), Vec::new());
@@ -1089,6 +1111,38 @@ mod hardening_tests {
         let mut found = Vec::new();
         walk_jsonl(&root, &mut found);
         assert!(found.is_empty(), "file past MAX_WALK_DEPTH must be skipped");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_packed_transcript_is_scanned_by_calibrate() {
+        use fleetd_infra::transcript::stored_frame;
+
+        let root = std::env::temp_dir().join(format!("fleet-scan-packed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj = root.join("projects/-w");
+        std::fs::create_dir_all(&proj).unwrap();
+        let cfg = Cfg::new(root.clone());
+        let plain = concat!(
+            r#"{"type":"assistant","timestamp":"2026-12-20T10:00:00Z","message":{"role":"assistant","content":[{"type":"text","text":"tried one way"}]}}"#, "\n",
+            r#"{"type":"user","timestamp":"2026-12-20T10:00:05Z","message":{"role":"user","content":"No, that was wrong"}}"#, "\n",
+        );
+        let packed = proj.join("sess-packed.jsonl.zst");
+        std::fs::write(&packed, stored_frame(plain.as_bytes())).unwrap();
+
+        let mut found = Vec::new();
+        walk_jsonl(&root.join("projects"), &mut found);
+        assert_eq!(found, vec![packed.clone()], "walk_jsonl must list packed .jsonl.zst: {found:?}");
+
+        let pat = Patterns::new(&cfg);
+        let sess = Session::new(&packed, None, 3, &pat);
+        assert_eq!(sess.session, "sess-packed", "Session::new must strip .jsonl.zst");
+
+        let now = fleetd_infra::time::UtcTimestamp::parse_iso_utc("2026-12-20T11:00:00Z").unwrap().as_unix_f64();
+        let _ = scan(&cfg, Some(std::slice::from_ref(&packed)), Some(7.0), Some(now), None);
+        let corrections = read_corrections(&cfg);
+        assert_eq!(corrections.len(), 1, "scan must read user correction from packed transcript: {corrections:?}");
+        assert_eq!(corrections[0]["session"].as_str(), Some("sess-packed"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

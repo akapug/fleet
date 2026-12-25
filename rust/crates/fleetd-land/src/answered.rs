@@ -6,7 +6,8 @@ use crate::fold::YOUNG_MS;
 use crate::joined::Builds;
 use crate::kinds::{Answer, Check, Fault, Oid, Place, Project, Proof, TestId};
 use crate::log::{Entry, Event, Tail};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
 
 /// The tests a commit was listed with, and those of them that keep it in.
@@ -17,6 +18,8 @@ pub struct Stand {
     pub red: Vec<String>,
     /// Without an answer.
     pub open: Vec<String>,
+    /// When the newest failure of those in `red` was told, by the log's own clock; 0 without one.
+    pub red_at_ms: u64,
 }
 
 /// Which project-wide checks must have passed on each commit before it may go out.
@@ -37,6 +40,24 @@ impl RequiredChecks {
     }
 }
 
+/// A commit's whole list and what each test of it said, asked of that commit alone and not by a round of main.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OwnRun {
+    /// When it was asked, by the log's own clock.
+    pub at_ms: u64,
+    pub place: Place,
+    /// Each test with what it reads there, and whether it passed; None said nothing.
+    pub tests: Vec<(TestId, Option<String>, Option<bool>)>,
+}
+
+/// What the log says of some commits.
+#[derive(Debug, Default)]
+pub struct Said {
+    pub stands: BTreeMap<String, Stand>,
+    /// Those that landed on main. One that is here and has no stand never had its whole list asked.
+    pub landed: BTreeSet<String>,
+}
+
 type Reads = HashMap<TestId, Option<String>>;
 
 /// Answer sequence for one check on a commit or on one non-empty inputs digest.
@@ -47,6 +68,7 @@ type Reads = HashMap<TestId, Option<String>>;
 struct History {
     saw_red: bool,
     greens_since_red: u32,
+    red_at_ms: u64,
     latest: Option<bool>,
 }
 
@@ -58,13 +80,21 @@ enum Verdict {
 }
 
 impl History {
-    fn record(&mut self, passed: bool) {
+    fn record(&mut self, passed: bool, at_ms: u64) {
         self.latest = Some(passed);
         if passed {
             self.greens_since_red = self.greens_since_red.saturating_add(1);
         } else {
             self.saw_red = true;
+            self.red_at_ms = at_ms;
             self.greens_since_red = 0;
+        }
+    }
+
+    /// An answer the log does not hold, told after all of its rows. A pass from before the last red clears nothing.
+    fn record_after(&mut self, passed: bool, at_ms: u64) {
+        if !passed || at_ms > self.red_at_ms {
+            self.record(passed, at_ms);
         }
     }
 
@@ -82,16 +112,31 @@ const CHECK_TYPES: &str = "its type check";
 const CHECK_LINTS: &str = "its lints";
 const CHECK_SECRETS: &str = "its secret scan";
 
+/// The check that a name in a [`Stand`] says; None for a type check, whose parts the name does not hold.
+pub fn check_named(name: &str) -> Option<Check> {
+    match name {
+        CHECK_TYPES => None,
+        CHECK_LINTS => Some(Check::Lints),
+        CHECK_SECRETS => Some(Check::Secrets),
+        test => {
+            let words: Vec<String> = test.splitn(3, ' ').map(str::to_owned).collect();
+            <[String; 3]>::try_from(words).ok()?.try_into().ok().map(Check::Test)
+        }
+    }
+}
+
 /// What `log` says of these commits. One that is not in the answer was never listed with its tests, or so long ago that the
 /// log has left out a part of them since: nobody can say then what was not answered.
 /// A test counts where it ran on that commit, or on the same non-empty recorded inputs: the latest answer stands, and after any
 /// red it is green only once at least two greens follow that red.
 pub fn on(log: &Path, commits: &[String], now_ms: u64) -> Result<BTreeMap<String, Stand>, Fault> {
-    on_with_checks(log, commits, now_ms, RequiredChecks::default())
+    on_with_checks(log, commits, now_ms, RequiredChecks::default(), &[]).map(|said| said.stands)
 }
 
-/// Like [`on`], and also enforces every project check enabled in `required`.
-pub fn on_with_checks(log: &Path, commits: &[String], _now_ms: u64, required: RequiredChecks) -> Result<BTreeMap<String, Stand>, Fault> {
+/// Like [`on`], and also enforces every project check enabled in `required`. A commit of main that no round listed is judged by
+/// its [`OwnRun`], by the same rule: each answer of it follows what the log says of that commit, and a red there still wants two
+/// greens after it.
+pub fn on_with_checks(log: &Path, commits: &[String], _now_ms: u64, required: RequiredChecks, own: &[OwnRun]) -> Result<Said, Fault> {
     let (mut listing, mut listed) = (Reads::new(), BTreeMap::<&String, (u64, Place, Reads)>::new());
     // By commit and check, and by test and non-empty inputs: chronological answer history.
     let mut here: HashMap<(&String, String), History> = HashMap::new();
@@ -100,27 +145,28 @@ pub fn on_with_checks(log: &Path, commits: &[String], _now_ms: u64, required: Re
     let mut secrets_by_place: HashMap<(Oid, Oid), History> = HashMap::new();
     let mut builds = Builds::default();
     let mut landed_not_built: HashSet<&String> = HashSet::new();
-    fn wanted<'a>(commits: &'a [String], commit: &str) -> Option<&'a String> {
-        commits.iter().find(|c| *c == commit)
-    }
+    let mut landed = BTreeSet::new();
+    let asked: HashMap<&str, &String> = commits.iter().map(|c| (c.as_str(), c)).collect();
+    let wanted = |commit: &str| asked.get(commit).copied();
     let mut tail = Tail::default();
     tail.fold(log, |row| {
         if matches!(&row.event, Event::Landed(_) | Event::Answered(Proof { check: Check::Types(_), .. })) {
             builds.read(std::slice::from_ref(&row));
         }
         let mut answered = |check: String, commit: &str, test: Option<(&TestId, &Option<String>)>, passed: bool| {
-            if let Some(c) = wanted(commits, commit) {
-                here.entry((c, check)).or_default().record(passed);
+            if let Some(c) = wanted(commit) {
+                here.entry((c, check)).or_default().record(passed, row.at_ms);
             }
             if let Some((test, Some(inputs))) = test {
                 if !inputs.is_empty() {
-                    same.entry((test.clone(), inputs.clone())).or_default().record(passed);
+                    same.entry((test.clone(), inputs.clone())).or_default().record(passed, row.at_ms);
                 }
             }
         };
         match &row.event {
             Event::Landed(l) => {
-                if let Some(c) = wanted(commits, l.place.commit.as_str()) {
+                if let Some(c) = wanted(l.place.commit.as_str()) {
+                    landed.insert(c.clone());
                     if !parts::built(&l.touched.parts) {
                         landed_not_built.insert(c);
                     }
@@ -129,12 +175,12 @@ pub fn on_with_checks(log: &Path, commits: &[String], _now_ms: u64, required: Re
             Event::Listed { place, reads, gone, .. } => {
                 listing.extend(reads.iter().cloned());
                 gone.iter().for_each(|t| drop(listing.remove(t)));
-                if let Some(c) = wanted(commits, place.commit.as_str()) {
+                if let Some(c) = wanted(place.commit.as_str()) {
                     listed.insert(c, (row.at_ms, place.clone(), listing.clone()));
                 }
             }
             Event::Answered(Proof { check, place, answer: Answer::NotAnswered(_), .. }) => {
-                if let Some(c) = wanted(commits, place.commit.as_str()) {
+                if let Some(c) = wanted(place.commit.as_str()) {
                     match check {
                         Check::Types(_) => drop(not_answered.insert((c, CHECK_TYPES))),
                         Check::Lints => drop(not_answered.insert((c, CHECK_LINTS))),
@@ -150,7 +196,7 @@ pub fn on_with_checks(log: &Path, commits: &[String], _now_ms: u64, required: Re
                     Check::Types(_) => (CHECK_TYPES.to_owned(), None),
                     Check::Lints => (CHECK_LINTS.to_owned(), None),
                     Check::Secrets => {
-                        secrets_by_place.entry((p.place.tree.clone(), p.place.parent.clone())).or_default().record(passed);
+                        secrets_by_place.entry((p.place.tree.clone(), p.place.parent.clone())).or_default().record(passed, row.at_ms);
                         (CHECK_SECRETS.to_owned(), None)
                     }
                 };
@@ -163,6 +209,19 @@ pub fn on_with_checks(log: &Path, commits: &[String], _now_ms: u64, required: Re
     if let Some(said) = tail.strange() {
         return Err(Fault(format!("{}: {said}", log.display())));
     }
+    for w in own {
+        let Some(c) = wanted(w.place.commit.as_str()).filter(|c| landed.contains(*c) && !listed.contains_key(c)) else { continue };
+        // One that said nothing has no answer, also where it passed elsewhere on the same files.
+        let reads = w.tests.iter().map(|(t, inputs, passed)| (t.clone(), inputs.clone().filter(|_| passed.is_some()))).collect();
+        listed.insert(c, (u64::MAX, w.place.clone(), reads));
+        for (t, inputs, passed) in &w.tests {
+            let Some(passed) = *passed else { continue };
+            here.entry((c, t.to_string())).or_default().record_after(passed, w.at_ms);
+            if let Some(inputs) = inputs.clone().filter(|i| !i.is_empty()) {
+                same.entry((t.clone(), inputs)).or_default().record_after(passed, w.at_ms);
+            }
+        }
+    }
     // Asked after the log was read: one closed meanwhile only leaves more out. None: never folded, so all rows are intact.
     let whole_from = closed_ms(log)?.map_or(0, |at| at.saturating_sub(YOUNG_MS));
     let mut stands = BTreeMap::new();
@@ -170,18 +229,25 @@ pub fn on_with_checks(log: &Path, commits: &[String], _now_ms: u64, required: Re
         let mut stand = Stand { tests: reads.len(), ..Stand::default() };
         for (test, inputs) in reads {
             let name = test.to_string();
-            let there = here.remove(&(c, name.clone())).unwrap_or_default().verdict();
-            let on_same = inputs.filter(|i| !i.is_empty()).and_then(|i| same.get(&(test, i)).copied()).unwrap_or_default().verdict();
-            match (there, on_same) {
-                (Verdict::Red, _) | (_, Verdict::Red) => stand.red.push(name),
+            let there = here.remove(&(c, name.clone())).unwrap_or_default();
+            let on_same = inputs.filter(|i| !i.is_empty()).and_then(|i| same.get(&(test, i)).copied()).unwrap_or_default();
+            match (there.verdict(), on_same.verdict()) {
+                (Verdict::Red, _) | (_, Verdict::Red) => {
+                    stand.red_at_ms = stand.red_at_ms.max(there.red_at_ms).max(on_same.red_at_ms);
+                    stand.red.push(name);
+                }
                 (Verdict::Green, _) | (_, Verdict::Green) => {}
                 (Verdict::Open, Verdict::Open) => stand.open.push(name),
             }
         }
         let not_built = landed_not_built.contains(c);
         for (check, is_required) in [(CHECK_TYPES, required.types), (CHECK_LINTS, required.lints), (CHECK_SECRETS, required.secrets)] {
-            match here.get(&(c, check.to_owned())).copied().unwrap_or_default().verdict() {
-                Verdict::Red => stand.red.push(check.to_owned()),
+            let told = here.get(&(c, check.to_owned())).copied().unwrap_or_default();
+            match told.verdict() {
+                Verdict::Red => {
+                    stand.red_at_ms = stand.red_at_ms.max(told.red_at_ms);
+                    stand.red.push(check.to_owned());
+                }
                 Verdict::Green => {}
                 Verdict::Open if is_required => {
                     let satisfied = !not_answered.contains(&(c, check))
@@ -204,7 +270,83 @@ pub fn on_with_checks(log: &Path, commits: &[String], _now_ms: u64, required: Re
         stand.open.sort();
         stands.insert(c.clone(), stand);
     }
-    Ok(stands)
+    Ok(Said { stands, landed })
+}
+
+/// The answers of every test over a range of main's commits, the oldest first: what follows one release up to the next.
+pub struct Reds(HashMap<TestId, Told>);
+
+/// One test's answers: the last one before the range, with its commit's place there, and the last one on each commit in it;
+/// the commit in the range whose landing brought the test, and the first in it that the test passed on.
+#[derive(Default)]
+struct Told {
+    old: Option<(usize, bool)>,
+    new: BTreeMap<usize, bool>,
+    came: Option<usize>,
+    green: Option<usize>,
+}
+
+impl Reds {
+    /// The tests that are red in what the first `n` commits bring. Of such a test the last answer on them is a failure, and its
+    /// last one before them is none, so the release before them does not have that red. A test nothing asked yet is not in it.
+    pub fn first(&self, n: usize) -> Vec<String> {
+        let red = |t: &Told| t.new.range(..n).next_back().is_some_and(|(_, ok)| !ok) && !matches!(t.old, Some((_, false)));
+        let mut red: Vec<String> = self.0.iter().filter(|(_, told)| red(told)).map(|(t, _)| t.to_string()).collect();
+        red.sort();
+        red
+    }
+
+    /// Of [`Self::first`], the tests that one of these `n` landings brought itself and that never passed since: what the
+    /// landing says it does, and nobody saw it do.
+    pub fn never_green(&self, n: usize) -> Vec<String> {
+        let mut red = self.first(n);
+        let own: HashSet<String> = self.0.iter().filter(|(_, t)| t.came.is_some_and(|c| c < n) && t.green.is_none_or(|g| g >= n)).map(|(t, _)| t.to_string()).collect();
+        red.retain(|t| own.contains(t));
+        red
+    }
+}
+
+/// One reading of the log for every head in `range` ([`Reds`]).
+pub fn reds_in(log: &Path, range: &[String]) -> Result<Reds, Fault> {
+    let at: HashMap<&str, usize> = range.iter().enumerate().map(|(n, c)| (c.as_str(), n)).collect();
+    // Main's commits before the range, by their order.
+    let (mut before, mut begun) = (HashMap::<Oid, usize>::new(), false);
+    let mut reds = Reds(HashMap::new());
+    // Every test a listing named so far. The log's first listing names those there were: none of them is new by it.
+    let mut there = HashSet::<TestId>::new();
+    let mut tail = Tail::default();
+    tail.fold(log, |row| {
+        let mut answered = |test: &TestId, commit: &Oid, passed: bool| {
+            if let Some(n) = at.get(commit.as_str()) {
+                let told = reds.0.entry(test.clone()).or_default();
+                told.new.insert(*n, passed);
+                if passed { told.green = Some(told.green.map_or(*n, |g| g.min(*n))); }
+            } else if let Some(n) = before.get(commit) {
+                let old = &mut reds.0.entry(test.clone()).or_default().old;
+                if old.is_none_or(|(m, _)| *n >= m) { *old = Some((*n, passed)); }
+            }
+        };
+        match &row.event {
+            Event::Landed(l) => {
+                begun |= at.contains_key(l.place.commit.as_str());
+                if !begun { let n = before.len(); before.insert(l.place.commit.clone(), n); }
+            }
+            Event::Listed { place, reads, gone, .. } => {
+                reds.0.retain(|t, _| !gone.contains(t));
+                let (first, n) = (there.is_empty(), at.get(place.commit.as_str()));
+                for (test, _) in reads {
+                    if there.contains(test) { continue; }
+                    there.insert(test.clone());
+                    if let Some(n) = n.filter(|_| !first) { reds.0.entry(test.clone()).or_default().came = Some(*n); }
+                }
+            }
+            Event::Answered(Proof { check: Check::Test(t), place, answer: a @ (Answer::Passed | Answer::Failed), .. }) => answered(t, &place.commit, *a == Answer::Passed),
+            Event::PassedBatch(b) => b.tests.iter().for_each(|t| answered(&t.test, &b.place.commit, true)),
+            _ => {}
+        }
+    })?;
+    if let Some(said) = tail.strange() { return Err(Fault(format!("{}: {said}", log.display()))); }
+    Ok(reds)
 }
 
 /// Answers written before the row of their commit are kept this many commits deep, as in
@@ -253,15 +395,17 @@ impl Now {
         }
         let mut stand = Stand { tests: self.reads.len(), ..Stand::default() };
         for (test, inputs) in &self.reads {
-            let there = self.here.get(test).copied().unwrap_or_default().verdict();
+            let there = self.here.get(test).copied().unwrap_or_default();
             let on_same = inputs
                 .as_ref()
                 .filter(|i| !i.is_empty())
                 .and_then(|i| self.same.get(&(test.clone(), i.clone())).copied())
-                .unwrap_or_default()
-                .verdict();
-            match (there, on_same) {
-                (Verdict::Red, _) | (_, Verdict::Red) => stand.red.push(test.to_string()),
+                .unwrap_or_default();
+            match (there.verdict(), on_same.verdict()) {
+                (Verdict::Red, _) | (_, Verdict::Red) => {
+                    stand.red_at_ms = stand.red_at_ms.max(there.red_at_ms).max(on_same.red_at_ms);
+                    stand.red.push(test.to_string());
+                }
                 (Verdict::Green, _) | (_, Verdict::Green) => {}
                 (Verdict::Open, Verdict::Open) => stand.open.push(test.to_string()),
             }
@@ -289,7 +433,7 @@ impl Now {
                         self.early_order.remove(pos);
                     }
                     for (test, passed) in answers {
-                        self.here.entry(test).or_default().record(passed);
+                        self.here.entry(test).or_default().record(passed, row.at_ms);
                     }
                 }
             }
@@ -309,10 +453,10 @@ impl Now {
                 self.reads.extend(reads.iter().cloned());
                 self.listed = Some(place.commit.clone());
             }
-            Event::Answered(p) if matches!(p.check, Check::Test(_)) => self.answer(p),
+            Event::Answered(p) if matches!(p.check, Check::Test(_)) => self.answer(p, row.at_ms),
             Event::PassedBatch(b) => {
                 for item in &b.tests {
-                    self.test_answer(&item.test, &b.place.commit, item.inputs.as_deref(), true);
+                    self.test_answer(&item.test, &b.place.commit, item.inputs.as_deref(), true, row.at_ms);
                 }
             }
             _ => {}
@@ -321,20 +465,20 @@ impl Now {
 
     /// One test's answer, wherever it ran: `same` always and in log order, `here` when it is the
     /// head's own, `early` when its commit has not landed yet.
-    fn answer(&mut self, p: &Proof) {
+    fn answer(&mut self, p: &Proof, at_ms: u64) {
         let Check::Test(t) = &p.check else { return };
         if matches!(p.answer, Answer::NotAnswered(_)) {
             return;
         }
-        self.test_answer(t, &p.place.commit, p.inputs.as_deref(), p.answer == Answer::Passed);
+        self.test_answer(t, &p.place.commit, p.inputs.as_deref(), p.answer == Answer::Passed, at_ms);
     }
 
-    fn test_answer(&mut self, t: &TestId, commit: &Oid, inputs: Option<&str>, passed: bool) {
+    fn test_answer(&mut self, t: &TestId, commit: &Oid, inputs: Option<&str>, passed: bool, at_ms: u64) {
         if let Some(inputs) = inputs.filter(|i| !i.is_empty()) {
-            self.same.entry((t.clone(), inputs.to_owned())).or_default().record(passed);
+            self.same.entry((t.clone(), inputs.to_owned())).or_default().record(passed, at_ms);
         }
         if self.head.as_ref() == Some(commit) {
-            self.here.entry(t.clone()).or_default().record(passed);
+            self.here.entry(t.clone()).or_default().record(passed, at_ms);
         } else if !self.landed.contains(commit) {
             self.push_early(commit, t.clone(), passed);
         }
@@ -414,7 +558,7 @@ mod tests {
         let said = on(&log, &[old, new.clone()], fold + 2);
         let _ = std::fs::remove_dir_all(&dir);
         // "one" passed on the same inputs at the commit before.
-        assert_eq!(said.unwrap(), BTreeMap::from([(new, Stand { tests: 3, red: vec![], open: vec!["p s three".into()] })]));
+        assert_eq!(said.unwrap(), BTreeMap::from([(new, Stand { tests: 3, red: vec![], open: vec!["p s three".into()], red_at_ms: 0 })]));
     }
 
     /// danger: false-green: red+green on the same commit or borrowed inputs is green only after at least two greens follow the
@@ -449,9 +593,9 @@ mod tests {
         let (dir, log) = write_log("same", &rows, None);
         let said = on(&log, &[a.clone(), b.clone(), c.clone(), d.clone()], 100).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(said.get(&a), Some(&Stand { tests: 4, red: vec!["p s one_green_after_red".into(), "p s red_after_green".into()], open: vec![] }));
-        assert_eq!(said.get(&c), Some(&Stand { tests: 5, red: vec!["p s one_green_after_red".into(), "p s pre_green_does_not_count".into(), "p s red_after_green".into()], open: vec!["p s empty_in".into()] }));
-        assert_eq!(said.get(&d), Some(&Stand { tests: 1, red: vec![], open: vec![] }));
+        assert_eq!(said.get(&a), Some(&Stand { tests: 4, red: vec!["p s one_green_after_red".into(), "p s red_after_green".into()], open: vec![], red_at_ms: 7 }));
+        assert_eq!(said.get(&c), Some(&Stand { tests: 5, red: vec!["p s one_green_after_red".into(), "p s pre_green_does_not_count".into(), "p s red_after_green".into()], open: vec!["p s empty_in".into()], red_at_ms: 12 }));
+        assert_eq!(said.get(&d), Some(&Stand { tests: 1, red: vec![], open: vec![], red_at_ms: 0 }));
     }
 
     /// danger: release: an unfolded log has never dropped any rows, so a commit listed more than `YOUNG_MS` ago must still
@@ -466,7 +610,7 @@ mod tests {
         let (dir, log) = write_log("unfolded", &rows, None);
         let said = on(&log, std::slice::from_ref(&commit), 1_000 + 10 * YOUNG_MS).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(said, BTreeMap::from([(commit, Stand { tests: 1, red: vec![], open: vec![] })]));
+        assert_eq!(said, BTreeMap::from([(commit, Stand { tests: 1, ..Stand::default() })]));
     }
 
     /// danger: false-green: required project checks refuse missing, NotAnswered, and swap-without-scan commits while honoring
@@ -513,7 +657,7 @@ mod tests {
         let req = RequiredChecks { types: true, lints: true, secrets: true };
         let wanted = vec![base.clone(), doc_ok.clone(), swapped.clone(), direct_push.clone(), na_doc.clone(), doc_unbuilt.clone(),
             same_place.clone(), same_tree_diff_parent.clone(), diff_tree_same_parent.clone()];
-        let said = on_with_checks(&log, &wanted, 100_000, req).unwrap();
+        let said = on_with_checks(&log, &wanted, 100_000, req, &[]).unwrap().stands;
         let _ = std::fs::remove_dir_all(&dir);
         for (commit, open) in [
             (&base, vec![]),
@@ -526,7 +670,7 @@ mod tests {
             (&same_tree_diff_parent, vec![CHECK_SECRETS.into()]),
             (&diff_tree_same_parent, vec![CHECK_SECRETS.into()]),
         ] {
-            assert_eq!(said.get(commit), Some(&Stand { tests: 1, red: vec![], open }), "commit {commit}");
+            assert_eq!(said.get(commit), Some(&Stand { tests: 1, open, ..Stand::default() }), "commit {commit}");
         }
     }
 

@@ -65,7 +65,7 @@ impl Census {
 }
 
 fn selected(global: &Path) -> String {
-    let raw = crate::settings_ops::raw_setting_value(global, "fleet.culture");
+    let raw = crate::settings::products::host_setting(global, "fleet.culture");
     let raw = raw.as_ref().map(PyJson::from);
     catalog::selected_culture(raw.as_ref())
 }

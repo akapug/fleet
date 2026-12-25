@@ -28,6 +28,7 @@ pub(crate) use practices::{first_turn_delivered, in_turns, pending_first_turn, s
 mod render;
 mod replies;
 mod score;
+pub(crate) mod skills;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -39,11 +40,11 @@ use fleetd_infra::heap::Reading;
 use serde_json::Value;
 
 pub use attach::{fold_carry, hook_compact, inline_carry, precompact, precompact_in, release, render_manifest, settle_consume, settle_precompact, standing_head, FoldCarry, AGY_CARRY_TAG, CONSUME, PLUGIN_ROW_FRESH_S, PRECOMPACT, RESERVE_S, RULES_FILE};
-pub(crate) use attach::{agy_checkpoint_carry, best_ever, delegated_within};
+pub(crate) use attach::{agy_checkpoint_carry, best_ever, delegated_within, devin_compact_carry, mark_devin_compact};
 pub use condense::{active_withdrawals, extract_tool_outcome_hint_with_meta, record_restore, record_withdrawal, Withdrawal, WITHDRAWN_TOMBSTONE_PREFIX};
 pub use incident::{settle_incident, INCIDENT};
 pub use owners::{capture, distinct, OwnerReader, OwnerWord};
-pub use replies::Reply;
+pub use replies::{answers, step, Reply, Step};
 pub use score::{settle_score, FOLD_WAIT, SCORE};
 pub use render::{incomplete_banner, not_inline_line, not_inline_variants, older_owner_note, stale_banner, steering_hint, Carry, InlineCarry, CARRY_TAG, KEEP_IN_REPLY};
 
@@ -121,6 +122,23 @@ impl<'a> Knobs<'a> {
             .filter(|s| !s.is_empty())
             .and_then(|s| fleetd_seats::carryoptin::record_harness(self.state_root, self.global_dir, s));
         self.enabled_for_harness(environ, seat, harness.as_deref())
+    }
+
+    pub fn enabled_for_devin(&self, environ: &BTreeMap<String, String>, seat: Option<&str>) -> bool {
+        let off = live_settings_doc(self.global_dir)
+            .and_then(|v| v.get(ENABLED_SETTING).and_then(Value::as_bool))
+            .or_else(|| self.settings.get(ENABLED_SETTING).and_then(Value::as_bool));
+        if off == Some(false) {
+            return false;
+        }
+        if environ.get(ENV_ENABLE).map(String::as_str) == Some("1") {
+            return true;
+        }
+        let entry = seat
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| fleetd_seats::carryoptin::entry_for(&self.optin, s));
+        fleetd_seats::carryoptin::entry_override(entry).unwrap_or(true)
     }
 
     /// A per-seat integer option (never a bool) from the entry's object, when the entry is one.
@@ -296,7 +314,7 @@ fn overflow_path(global_dir: &Path, session: &str, epoch: &str, attempt: &str) -
     store_dir(global_dir).join(format!("{}.{}.carry.full.txt", safe_name(session), &gen[..12]))
 }
 
-const TEXT_FILE_CACHE_CAP: usize = 64;
+const TEXT_FILE_CACHE_CAP: usize = 256;
 
 pub(super) use fleetd_infra::filecache::FileStamp;
 
@@ -403,7 +421,7 @@ pub(crate) fn census() -> Vec<Reading> {
     let text_base = Reading::new(
         "hooks.powercompact.text_meta",
         "powercompact/mod.rs:TEXT_FILE_CACHE",
-        "TEXT_FILE_CACHE_CAP (64) stat-keyed text file digests and newest owner-word times",
+        "TEXT_FILE_CACHE_CAP (256) stat-keyed text file digests and newest owner-word times",
     )
     .bound(TEXT_FILE_CACHE_CAP);
     let text = match TEXT_FILE_CACHE.get() {

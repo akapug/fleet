@@ -68,16 +68,12 @@ pub(crate) struct Job {
     pub end: f64,
     /// What admission held for it (the grant where the meter never read it).
     pub claimed: f64,
-    pub granted: f64,
     pub mem_gb: f64,
     /// Indexes into `History::kinds` and `History::projects`.
     pub kind: u16,
     pub project: u16,
-    pub exit: Option<i64>,
-    pub running: bool,
     pub used_cores: Option<f64>,
     pub used_mem_gb: Option<f64>,
-    pub land_check: bool,
     pub capacity: Option<f64>,
     pub limit: Option<f64>,
 }
@@ -131,15 +127,14 @@ impl<'de: 'a, 'a> Deserialize<'de> for JobRow<'a> {
                 let mem_gb: f64 = cell(&mut r)?.unwrap_or(0.0);
                 let kind: Text = cell(&mut r)?.unwrap_or_default();
                 let project: Text = cell(&mut r)?.unwrap_or_default();
-                let exit: Option<i64> = cell(&mut r)?;
-                let running = cell::<f64, A>(&mut r)?.is_some_and(|v| v != 0.0);
+                for _ in 0..2 { r.next_element::<IgnoredAny>()?; } // exit and running, which no page reads
                 let (used_cores, used_mem_gb, held): (Option<f64>, Option<f64>, Option<f64>) = (cell(&mut r)?, cell(&mut r)?, cell(&mut r)?);
-                let class: Text = cell(&mut r)?.unwrap_or_default();
+                r.next_element::<IgnoredAny>()?; // the claim class, which no page reads
                 let (capacity, limit) = (cell(&mut r)?, cell(&mut r)?);
                 while r.next_element::<IgnoredAny>()?.is_some() {}
                 let job = Job {
-                    start, end, granted, mem_gb, exit, running, capacity, limit, kind: 0, project: 0,
-                    claimed: held.unwrap_or(granted), land_check: class.0 == "push-proof",
+                    start, end, mem_gb, capacity, limit, kind: 0, project: 0,
+                    claimed: held.unwrap_or(granted),
                     used_cores: used_cores.filter(|v| *v > 0.0), used_mem_gb: used_mem_gb.filter(|v| *v > 0.0),
                 };
                 Ok(JobRow { node, kind, project, job })

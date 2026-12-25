@@ -141,13 +141,20 @@ impl Folders {
 
     /// The simple command just read is a cd; `sure` when a cd that succeeds moved this shell (not `env cd A`).
     /// Returns its target as far as every cd before it succeeded; where it runs only after one that failed, every target.
-    pub(super) fn cd(&mut self, target: Option<&str>, sure: bool) -> Vec<Dir> {
+    /// `on_disk`: from where its target is a folder that is there, it does not fail.
+    pub(super) fn cd(&mut self, target: Option<&str>, sure: bool, on_disk: bool) -> Vec<Dir> {
         let at = moved(&self.here.may, target);
         let reached = moved(&self.here.reached, target);
         let needed = if reached.is_empty() { at.to_vec() } else { reached.to_vec() };
         let yes = Dirs { may: at, reached };
         self.cd = Some(if sure {
-            (yes, Dirs { may: self.here.may.clone(), reached: Set::default() })
+            let mut may = Rc::clone(&self.here.may);
+            if on_disk {
+                Rc::make_mut(&mut may).retain(|from| {
+                    moved(std::slice::from_ref(from), target)[0].as_ref().is_none_or(|to| !std::path::Path::new(to).is_dir())
+                });
+            }
+            (yes, Dirs { may, reached: Set::default() })
         } else {
             (yes.or(&self.here), self.here.clone())
         });

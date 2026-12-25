@@ -124,6 +124,46 @@ impl Catalog {
         })
     }
 
+    pub fn merge_from(&mut self, extra: &Catalog) {
+        for (k, v) in &extra.keys {
+            if let Some(why) = entry_error(k, v) {
+                eprintln!("fleetd-store: catalog entry warning: {why}");
+                self.entry_warnings.push(why);
+            }
+            for old in extra.aliases.iter().filter(|(_, canon)| *canon == k).map(|(old, _)| old.clone()) {
+                self.aliases.insert(old, k.clone());
+            }
+            self.keys.insert(k.clone(), v.clone());
+        }
+        for (k, v) in &extra.retired {
+            self.retired.insert(k.clone(), v.clone());
+        }
+        for (k, v) in &extra.read_elsewhere {
+            self.read_elsewhere.insert(k.clone(), v.clone());
+        }
+        self.cross_read.extend(extra.cross_read.iter().cloned());
+    }
+
+    /// The keys a `defaults.d` directory declares: every `*.json` file in sorted filename order, each read as a
+    /// regular file (a symlink is refused, never followed) and folded in under its own file name.
+    pub fn from_dir(dir: &Path) -> Result<Self, String> {
+        let rd = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let mut files: Vec<std::path::PathBuf> = rd
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+            .collect();
+        files.sort();
+        let mut out = Self::from_json_str("{}").expect("an empty catalog loads");
+        for path in files {
+            let bytes = fleetd_infra::fs::read_regular(&path)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            let raw = String::from_utf8(bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+            out.merge_from(&Self::from_json_str(&raw).map_err(|e| format!("{}: {e}", path.display()))?);
+        }
+        Ok(out)
+    }
+
     /// Non-fatal `entry_error` warnings observed while loading this catalog.
     pub fn entry_warnings(&self) -> &[String] {
         &self.entry_warnings

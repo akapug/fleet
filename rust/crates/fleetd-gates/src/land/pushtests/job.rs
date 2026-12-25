@@ -7,7 +7,7 @@ use super::judge::{Answers, Receipt};
 use super::piecefork::{self, PieceKind, PlannedPiece};
 use super::select::{target_of, Unit, AUDIT};
 use super::super::git;
-use super::super::lander::{rung_queued, rung_running};
+use super::super::shared::{rung_queued, rung_running};
 use super::super::rung::{declare_rung_env, rung_expect, PlannedRungPart, RungMemoRow, RungPart, SplitStats};
 use super::{RungSettings, REPLACED_PREFIX};
 use fleetd_infra::child::capped;
@@ -322,17 +322,6 @@ pub fn command_of(unit: &Unit, base: &str, s: &RungSettings) -> Vec<String> {
     }
 }
 
-pub fn speed_words(floor: f64) -> String {
-    let mut text = format!("{floor:.3}");
-    while text.contains('.') && text.ends_with('0') {
-        text.pop();
-    }
-    if text.ends_with('.') {
-        text.pop();
-    }
-    text
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     root: &Path,
@@ -343,12 +332,11 @@ pub fn run(
     units: &[&Unit],
     cores: u32,
     s: &RungSettings,
-    floor: Option<f64>,
     wall: Duration,
     relay: &mut dyn FnMut(&str),
 ) -> Ran {
     let quiet_node = units.iter().any(|u| u.quiet);
-    run_with_env(root, head, tree, base, mode, units, cores, s, floor, wall, None, quiet_node, relay)
+    run_with_env(root, head, tree, base, mode, units, cores, s, wall, None, quiet_node, relay)
 }
 
 /// `run`'s first half in THIS process: the same argv, the same settings, but the job started detached
@@ -363,7 +351,6 @@ pub fn warm_detached(
     units: &[&Unit],
     cores: u32,
     s: &RungSettings,
-    floor: Option<f64>,
 ) -> Result<String, String> {
     let words = runner(s);
     let span = format!("{}:{cores}", s.cores_min.min(cores));
@@ -372,9 +359,6 @@ pub fn warm_detached(
     let repo = root.to_string_lossy();
     let cores_max = cores.to_string();
     let mut argv: Vec<String> = ["test", "--repo", repo.as_ref(), "--ref", head, "--tree", tree, "--cores", &span, "--cores-max", &cores_max, "--detach", "--isolated-home", "--key", &key].into_iter().map(str::to_owned).collect();
-    if let Some(floor) = floor.filter(|f| f.is_finite() && *f >= 0.001) {
-        argv.extend(["--min-core-speed".to_owned(), speed_words(floor)]);
-    }
     argv.extend(["--", "bash", "-c", SCRIPT, "_", "each", base, "0", &s.rust_test_threads.to_string(), &cores.to_string(), &words.len().to_string()].map(str::to_owned));
     argv.extend(words);
     argv.extend(units.iter().map(|u| unit_word(u)));
@@ -403,7 +387,6 @@ pub(super) fn run_with_env(
     units: &[&Unit],
     cores: u32,
     s: &RungSettings,
-    floor: Option<f64>,
     wall: Duration,
     extra_env: Option<&BTreeMap<String, String>>,
     quiet_node: bool,
@@ -421,17 +404,11 @@ pub(super) fn run_with_env(
     if let Some(prio) = s.run_priority.as_deref().filter(|p| !p.is_empty()) {
         argv.extend(["--priority".to_owned(), prio.to_owned()]);
     }
-    if let Some(blocks) = s.run_serves_blocks.as_deref().filter(|b| !b.is_empty()) {
-        argv.extend(["--serves".to_owned(), format!("blocks={blocks}")]);
-    }
     if let Some(input) = &s.input {
         argv.extend(["--input".to_owned(), input.clone()]);
     }
     if quiet_node {
         argv.push(QUIET_NODE_FLAG.to_owned());
-    }
-    if let Some(floor) = floor.filter(|f| f.is_finite() && *f >= 0.001) {
-        argv.extend(["--min-core-speed".to_owned(), speed_words(floor)]);
     }
     argv.push("--".to_owned());
     argv.extend(job_words(mode, base, units, cores, s));
@@ -618,7 +595,6 @@ pub(super) fn run_parts(
     memo: &BTreeMap<String, RungMemoRow>,
     default_cores: u32,
     s: &RungSettings,
-    floor: Option<f64>,
     wall: Duration,
     now: f64,
     relay: &mut dyn FnMut(&str),
@@ -649,7 +625,6 @@ pub(super) fn run_parts(
             &units,
             cores,
             s,
-            floor,
             wall,
             env.as_ref(),
             quiet_node,
@@ -693,7 +668,6 @@ pub(super) fn run_parts(
                         units,
                         part_cores,
                         s,
-                        floor,
                         wall,
                         Some(env),
                         quiet_node,

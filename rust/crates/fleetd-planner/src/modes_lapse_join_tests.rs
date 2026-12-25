@@ -46,7 +46,7 @@ fn mode_of(p: Value, now: f64) -> Mode {
     let pools = crate::pools::read_pools(&path, now, 1 << 24, 600.0, None).expect("the record reads");
     let _ = std::fs::remove_dir_all(&dir);
     let seats = [Spender { name: "seat-claude", family: Some("claude"), project: Some("proj"), running: Some(1), refused: None }];
-    modes(&pools, &seats, Ok(&BTreeMap::new()), &BTreeMap::new(), &Settings::empty(), now).remove("claude").expect("a claude mode")
+    modes(std::path::Path::new(""), &pools, &seats, Ok(&BTreeMap::new()), &BTreeMap::new(), &Settings::empty(), now).remove("claude").expect("a claude mode")
 }
 
 /// qwen's defect: acct-3 reads weekly_all 100% (so kernel limit_resets keeps its reset) AND the switch proves it

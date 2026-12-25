@@ -75,10 +75,6 @@ impl FreshStartDrain {
         matches!(self, Self::Draining { .. })
     }
 
-    pub fn is_expired(&self) -> bool {
-        matches!(self, Self::Expired { .. })
-    }
-
     pub fn why(&self) -> &str {
         match self {
             Self::Draining { why, .. } | Self::Expired { why, .. } => why,
@@ -468,7 +464,7 @@ mod fresh_start_drain_tests {
 
         // Past the hours bound if the start never came: pause ends and says so.
         let expired = fresh_start_drain(&dir, "seat-a", t0 + 4.0 * 3600.0 + 1.0, 4.0).expect("expired");
-        assert!(expired.is_expired() && expired.why().contains("4h") && expired.why().contains(FRESH_START_DRAIN_H), "{expired:?}");
+        assert!(matches!(expired, FreshStartDrain::Expired { .. }) && expired.why().contains("4h") && expired.why().contains(FRESH_START_DRAIN_H), "{expired:?}");
 
         // Bound 0 turns pause off.
         assert_eq!(fresh_start_drain(&dir, "seat-a", t0 + 60.0, 0.0), None);

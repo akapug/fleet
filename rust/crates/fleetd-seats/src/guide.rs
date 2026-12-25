@@ -16,8 +16,8 @@
 //! `opencode.json` lists it (crate::vendor_trust `ensure_opencode_config`): an `AGENTS.md` there would stand in for
 //! the owner's own rules, which OpenCode reads only when that file is absent.
 //!
-//! Beside the seats' files, a release's pass keeps the fleet's tool guide between its own two marks in [`TOOL_GUIDE_FILE`]
-//! ([`keep_tool_guide`]); a file without the marks is never written.
+//! Beside the seats' files, a release's pass keeps the fleet's tool guide between its own two marks in each file
+//! [`TOOL_GUIDE_FILES_KEY`] names ([`keep_tool_guide`]); a file without the marks is never written.
 //!
 //! A CLI with no word, a family the record does not bind and a Devin seat with no config home get nothing written, and no
 //! guide ever goes in the owner's own rules file, whichever seat's home it is in.
@@ -50,6 +50,10 @@ pub const PAGE_ONE_SLOT: &str = "constitution_page_one";
 /// The programs whose shipped guides name [`PAGE_ONE_SLOT`]: their guide file outlives a compaction, so no start gives them
 /// the page a second time.
 pub const PAGE_ONE_IN_GUIDE: [&str; 2] = ["grok", "opencode"];
+/// The guide slot that holds the global always-on store rules, for programs whose prompt hooks discard context.
+pub const PINNED_RULES_SLOT: &str = "pinned_rules";
+/// Default pinned rule byte budget matching `inject.pinned_budget` when unset.
+const DEFAULT_PINNED_BUDGET: usize = 1860;
 /// The guide of a family with no file of its own.
 const DEFAULT_GUIDE: &str = "default";
 /// Maximum byte size of a culture manifest or seat config file read by guide checks.
@@ -242,11 +246,26 @@ fn seat_guide(guides: Option<&Path>, family: &str) -> Result<Option<(String, Str
     Ok(None)
 }
 
-pub const TOOL_GUIDE_FILE: &str = ".codex/AGENTS.md";
+pub const TOOL_GUIDE_FILES_KEY: &str = "culture.tool_guide_files";
 /// The setting that holds that guide's words.
 pub const TOOL_GUIDE_KEY: &str = "culture.tool_guide";
-/// The setting that holds what stands around them in this one file (its heading and report line), `{guide}` for the words.
+/// The setting that holds what stands around them in these files (its heading and report line), `{guide}` for the words.
 pub const TOOL_GUIDE_FRAME_KEY: &str = "culture.tool_guide_frame";
+
+/// The files [`TOOL_GUIDE_FILES_KEY`]'s words name, `~` the user's home, each once in the words' order; a word that
+/// names no absolute file is skipped.
+pub(crate) fn tool_guide_files(words: &[String], user_home: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for word in words {
+        let named = word.split_once('=').map_or(word.as_str(), |(_, file)| file).trim();
+        let path = match named.strip_prefix("~/") {
+            Some(rest) => user_home.join(rest),
+            None => PathBuf::from(named),
+        };
+        if path.is_absolute() && !files.contains(&path) { files.push(path); }
+    }
+    files
+}
 
 /// One mark line, `<!-- <tool> tool guide: begin ...` or `<!-- <tool> tool guide: end -->`: the tool it names and whether it ends.
 fn tool_mark(line: &str) -> Option<(&str, bool)> {
@@ -263,7 +282,7 @@ pub(crate) enum ToolBlock { Unmarked, Unframed, Current, Changed }
 
 /// Put `guide`, inside `frame`, between the two marks of the file at `path`. Every byte outside the marks stays. Marks that
 /// are not one begin line then one end line, an empty guide, a file that does not read and mixed newlines are refused.
-// writes: ~/.codex/AGENTS.md, only between the tool guide's two marks, in a file that has them; named culture.tool_guide_frame
+// writes: each file culture.tool_guide_files names under the user's home, only between the tool guide's two marks, in a file that has them; shipped culture.tool_guide_files
 pub(crate) fn keep_tool_guide(path: &Path, guide: &str, frame: &str, backups: Option<&Path>) -> Result<ToolBlock, String> {
     let refuse = |why: String| format!("tool guide: {why}");
     if matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound) { return Ok(ToolBlock::Unmarked); }
@@ -345,6 +364,191 @@ fn page_one_slot(settings: &Map<String, Value>, global: &Path) -> String {
     constitution_page_one(&path, max).unwrap_or_default()
 }
 
+fn pinned_rule_tag(entry_type: &str, confidence: f64) -> String {
+    match entry_type {
+        "prior" if confidence >= 1.0 => "PREMISE".to_owned(),
+        "prior" => format!("PRIOR {confidence:.2}"),
+        "lexicon" => "TERM".to_owned(),
+        "heuristic" => "MOVE".to_owned(),
+        "reference" => "REF".to_owned(),
+        _ => String::new(),
+    }
+}
+
+fn unquote_fm_value(raw: &str) -> String {
+    let s = raw.trim();
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        serde_json::from_str::<String>(s).unwrap_or_else(|_| s[1..s.len() - 1].to_owned())
+    } else if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
+        s[1..s.len() - 1].replace("''", "'")
+    } else {
+        s.to_owned()
+    }
+}
+
+struct PinnedRow {
+    id: String,
+    entry_type: String,
+    statement: String,
+    gloss: String,
+    confidence: f64,
+    status: String,
+    stamp: String,
+}
+
+fn parse_always_row(text: &str, default_type: &str, now_iso: &str) -> Option<(PinnedRow, Vec<String>)> {
+    if !text.contains("load_class:") || !text.contains("always") {
+        return None;
+    }
+    let rest = text.strip_prefix("---\n").or_else(|| text.strip_prefix("---\r\n"))?;
+    let end = rest.find("\n---")?;
+    let fm = &rest[..end];
+    let mut fields: BTreeMap<&str, String> = BTreeMap::new();
+    for line in fm.lines() {
+        let trimmed = line.trim();
+        let Some((k, v)) = trimmed.split_once(':') else { continue };
+        let key = k.trim();
+        if matches!(
+            key,
+            "id" | "type" | "statement" | "gloss" | "confidence" | "status" | "load_class" | "project" | "keywords" | "last_updated" | "stated_ts" | "valid_until" | "supersedes"
+        ) {
+            fields.insert(key, unquote_fm_value(v));
+        }
+    }
+    if fields.get("load_class").map(String::as_str) != Some("always") {
+        return None;
+    }
+    let status = fields.remove("status").unwrap_or_default();
+    if !matches!(status.as_str(), "live" | "provisional") {
+        return None;
+    }
+    if let Some(until) = fields.get("valid_until").filter(|s| !s.is_empty()) {
+        if !now_iso.is_empty() && until.as_str() <= now_iso {
+            return None;
+        }
+    }
+    let explicit_project = fields.get("project").map(String::as_str).unwrap_or("").trim();
+    if !explicit_project.is_empty() && explicit_project != "*" {
+        return None;
+    }
+    if fields.get("keywords").is_some_and(|kw| kw.split(',').any(|c| c.trim().starts_with("project:") && c.trim() != "project:*")) {
+        return None;
+    }
+    let id = fields.remove("id").filter(|s| !s.is_empty())?;
+    let entry_type = fields.remove("type").filter(|s| !s.is_empty()).unwrap_or_else(|| default_type.to_owned());
+    let statement = fields.remove("statement").unwrap_or_default();
+    let gloss = fields.remove("gloss").unwrap_or_default();
+    let confidence = fields.get("confidence").and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+    let stamp = fields
+        .remove("last_updated")
+        .filter(|s| !s.is_empty())
+        .or_else(|| fields.remove("stated_ts"))
+        .unwrap_or_default();
+    let supersedes = fields
+        .remove("supersedes")
+        .map(|s| s.split(',').map(|x| x.trim().trim_start_matches(['[', '"']).trim_end_matches([']', '"']).to_owned()).filter(|x| !x.is_empty()).collect())
+        .unwrap_or_default();
+    Some((PinnedRow { id, entry_type, statement, gloss, confidence, status, stamp }, supersedes))
+}
+
+/// Global always-on store rules for [`PINNED_RULES_SLOT`], formatted whole-or-nothing under `inject.pinned_budget`
+/// identically to the prompt pinned lane. Reads the store's markdown files directly so `fleetd-seats` stays light
+/// without depending on `fleetd-store`. Empty when the estate holds no global always-on rules.
+fn pinned_rules_slot(settings: &Map<String, Value>, global: &Path) -> String {
+    if !global.is_dir() {
+        return String::new();
+    }
+    let budget = settings
+        .get("inject.pinned_budget")
+        .and_then(|v| v.as_u64().or_else(|| v.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f as u64)))
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(DEFAULT_PINNED_BUDGET);
+    let now_iso = fleetd_infra::time::UtcTimestamp::now().map(|t| t.to_string()).unwrap_or_default();
+    let mut roots = vec![global.to_path_buf()];
+    if let Ok(adopted) = std::env::var("FLEET_ADOPTED_DIR") {
+        let p = PathBuf::from(adopted.trim());
+        if p.is_dir() && !roots.contains(&p) {
+            roots.push(p);
+        }
+    }
+    let mut parsed = Vec::new();
+    let mut superseded_ids = std::collections::BTreeSet::new();
+    for root in &roots {
+        for (dir, default_type) in [("premises", "prior"), ("heuristics", "heuristic"), ("lexicon", "lexicon"), ("references", "reference")] {
+            let Ok(entries) = std::fs::read_dir(root.join(dir)) else { continue };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("md") {
+                    continue;
+                }
+                let Ok(raw) = fleetd_infra::filecache::read_bounded(&path, GUIDE_FILE_MAX_BYTES) else { continue };
+                let Ok(text) = std::str::from_utf8(&raw) else { continue };
+                if let Some((row, sups)) = parse_always_row(text, default_type, &now_iso) {
+                    for sup in sups {
+                        let bare = sup.split_once(':').map_or(sup.as_str(), |(_, id)| id);
+                        superseded_ids.insert(bare.to_owned());
+                    }
+                    parsed.push(row);
+                }
+            }
+        }
+    }
+    let mut seen_keys = std::collections::BTreeSet::new();
+    let mut always: Vec<PinnedRow> = parsed
+        .into_iter()
+        .filter(|r| !superseded_ids.contains(&r.id) && seen_keys.insert((r.entry_type.clone(), r.id.clone())))
+        .collect();
+    if always.is_empty() {
+        return String::new();
+    }
+    always.sort_by(|a, b| {
+        b.confidence
+            .total_cmp(&a.confidence)
+            .then_with(|| b.stamp.cmp(&a.stamp))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let mut lines = Vec::new();
+    let mut dropped = Vec::new();
+    let mut used = 0usize;
+    let mut footer_owed = false;
+    for e in always {
+        let g = e.gloss.trim();
+        let body = if !g.is_empty() { g } else { e.statement.trim() };
+        let tag = pinned_rule_tag(&e.entry_type, e.confidence);
+        let sep = if tag.is_empty() { "" } else { " " };
+        let prov = if e.status == "provisional" { "[provisional] " } else { "" };
+        let line = format!("{prov}{tag}{sep}{}: {body}", e.id);
+        let len = line.chars().count();
+        if used.saturating_add(len) <= budget {
+            used += len;
+            if !g.is_empty() && g != e.statement.trim() {
+                footer_owed = true;
+            }
+            lines.push(line);
+        } else {
+            dropped.push(format!("{}:{}", e.entry_type, e.id));
+        }
+    }
+    if lines.is_empty() && dropped.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("\n# Always-on standing rules\n\n");
+    out.push_str(&lines.join("\n"));
+    if footer_owed {
+        out.push_str("\n[fleet] full text: fleet store get <type>:<id>");
+    }
+    if !dropped.is_empty() {
+        let shown: Vec<&str> = dropped.iter().take(6).map(String::as_str).collect();
+        let tail = if dropped.len() > shown.len() { format!(" (+{} more)", dropped.len() - shown.len()) } else { String::new() };
+        out.push_str(&format!(
+            "\n[fleet pinned] {} always-on rule(s) did NOT fit the {}B rule budget ({}B charged by {} delivered) and were NOT delivered: {}{} — gloss them shorter (fleet store gloss <id> --set TEXT) or they stay dark",
+            dropped.len(), budget, used, lines.len(), shown.join(", "), tail
+        ));
+    }
+    out.push('\n');
+    out
+}
+
 fn text<'a>(record: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
     record.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
 }
@@ -389,6 +593,7 @@ impl Reads {
         };
         let mut slots = crate::roles::slot_values(settings);
         slots.insert(PAGE_ONE_SLOT.to_owned(), page_one_slot(settings, global));
+        slots.insert(PINNED_RULES_SLOT.to_owned(), pinned_rules_slot(settings, global));
         Reads {
             culture: crate::identity::culture_dir(global, settings, release_root),
             seed: Seed::from_settings(settings),

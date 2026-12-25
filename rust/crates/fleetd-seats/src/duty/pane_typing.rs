@@ -40,7 +40,7 @@ pub fn seat_prompt_answer(duty: &SeatsDuty, seat: &str, prompt: &crate::clipromp
     let host = resolve_host(duty, host_name.as_deref(), "prompt answer")?;
     let hs = DutyHostSettings { global: &duty.global_dir, state_root: &duty.state_root };
     let register = duty.register();
-    let holds = DutyHolds { duty, register: &register, waking: None, asking: None };
+    let holds = DutyHolds { duty, register: &register, now: None, asking: None };
     let gated = seat_gate(&hs, host.as_ref(), &holds, &record);
     let mut sleep = |s: f64| { if s > 0.0 { std::thread::sleep(fleetd_infra::time::safe_duration_secs(s)); } };
     let step_s = { use crate::host::Settings as _; hs.number("seats.pane_busy_s").unwrap_or_else(|_| super::settings::shipped_num("seats.pane_busy_s")) };
@@ -84,23 +84,15 @@ pub(super) fn pane_freeze_hold(global: &Path, settings: &Map<String, Value>, sea
     (frozen != crate::Fact::Bool(false)).then(|| why.unwrap_or_else(|| "its freeze state is unknown".into()))
 }
 
-/// Only the resident's due watch tick binds this to a waker. Caller names and continue keys
-/// are never authority to type through a park.
-pub(super) struct WatchWake<'a> {
-    pub(super) seat: &'a str,
-    pub(super) id: &'a str,
-    pub(super) now: f64,
-    pub(super) fleet_held: Option<&'a dyn Fn() -> Option<bool>>,
-}
-
 /// The pane lines the typed-line wall gate reads: the wall region's window and the wrap under it fit well inside.
 const PANE_WALL_HOLD_LINES: usize = 60;
 
 pub(super) struct DutyHolds<'a> {
     pub(super) duty: &'a SeatsDuty,
     pub(super) register: &'a Register,
-    pub(super) waking: Option<&'a WatchWake<'a>>,
-    /// The start of the one derived rest this line goes through: the wall door's own ([`crate::wallturn::Waker::ask`]) or the
+    /// Explicit clock for callers running on a tick clock (`DutyWaker`); None reads `UtcTimestamp::now()`.
+    pub(super) now: Option<f64>,
+    /// The start of the one derived rest this line goes through: the wall door's own ([`crate::walldoor::Waker::ask`]) or the
     /// pace's ([`seat_type_past_rest`]). Every other rest and hold still refuses it.
     pub(super) asking: Option<f64>,
 }
@@ -153,54 +145,33 @@ impl crate::host::Holds for DutyHolds<'_> {
 impl DutyHolds<'_> {
     fn hold_episode_with(&self, seat: &str, drain_rest: Option<&DrainRest<'_>>) -> Result<(Option<String>, Option<String>), crate::host::HostError> {
         use crate::host::HostError;
-        use crate::lifecycle::{episode, park_binding, PARK_FIELD};
         let held = |why: String, token: String| Ok((Some(why), Some(token)));
         let record = self.register.get_map(seat).map_err(|e| HostError::unreadable(e.to_string()))?
             .ok_or_else(|| HostError::unreadable("the seat record disappeared"))?;
-        let now = UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0);
-        if let Some(wake) = self.waking {
-            if let Err(why) = self.duty.wall_wake_policy(seat, &record, now, wake.fleet_held) {
-                return held(why, format!("wallpark:{}", wake.id));
-            }
-        } else {
-            // The one freeze read wall_wake_policy takes too: an empty or non-string seats.freeze_dir is UNKNOWN (held),
-            // never the default directory, so a freeze recorded elsewhere cannot read as no freeze.
-            let settings = read_settings_map(&self.duty.global_dir).map_err(HostError::unreadable)?;
-            if let Some(why) = pane_freeze_hold(&self.duty.global_dir, &settings, seat, &record, now) {
-                return held(why, "frozen".into());
-            }
-            if record.get("desired_down").is_some_and(|v| !v.is_null()) {
-                return held("desired-down holds this seat".into(), "desired-down".into());
-            }
-            // The rest and the wall park are the one wall reader's (crate::wallstate), the reads seat_hold shares; the freeze
-            // stays pane_freeze_hold's above, the stricter read the wake path takes too.
-            use crate::wallstate::{wall_state, Hold, Records, WallState};
-            let own_drain = |r: &crate::wake::rest::RestRecord| drain_rest.is_some_and(|d| {
-                Some(r.at) == d.rest_at && crate::nodedrain::maintenance_of(r).is_some_and(|(n, g)| n == d.node && g == d.gen)
-            });
-            let own_ask = |r: &crate::wake::rest::RestRecord| self.asking == Some(r.at) && r.role.as_deref() == Some(crate::walldoor::ROLE);
-            let passed = |r: &crate::wake::rest::RestRecord| own_drain(r) || own_ask(r);
-            let records = Records { record: Some(&record), freeze_dir: None, passes: Some(&passed), ..Records::global(&self.duty.global_dir) };
-            match wall_state(&records, seat, now).map_err(HostError::unreadable)? {
-                WallState::Open { hold: Hold::Rest(r), .. } => return held(crate::wake::rest::phrase_named(&r, &crate::wake::rest::owner_names(&self.duty.global_dir)), "rest".into()),
-                WallState::Open { hold: Hold::Park(e), .. } => {
-                    return held(format!("it is walled: seat wall park {} is {}", e.id, e.phase), format!("wallpark:{}", e.id));
-                }
-                WallState::Open { hold: Hold::Freeze(_), .. } | WallState::Due { .. } | WallState::Closed => {}
-            }
+        let now = self.now.unwrap_or_else(|| UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0));
+        // The one freeze read: an empty or non-string seats.freeze_dir is UNKNOWN (held),
+        // never the default directory, so a freeze recorded elsewhere cannot read as no freeze.
+        let settings = read_settings_map(&self.duty.global_dir).map_err(HostError::unreadable)?;
+        if let Some(why) = pane_freeze_hold(&self.duty.global_dir, &settings, seat, &record, now) {
+            return held(why, "frozen".into());
         }
-        let whole = Value::Object(record);
-        if let Some(wake) = self.waking {
-            let episode = episode(&whole).map_err(HostError::unreadable)?;
-            let raw = &whole[PARK_FIELD];
-            // A due wake types over a watch, or over the freeze its own wake just thawed (wallpark::Lifecycle::wake).
-            if wake.seat != seat || !episode.as_ref().is_some_and(|e| e.id == wake.id && e.phase == "wake_due" && matches!(e.hold.as_str(), "watch" | "freeze"))
-                || raw.get("binding") != Some(&Value::Object(park_binding(&whole)))
-                || !raw["reset_at"].as_f64().is_some_and(|at| wake.now >= at)
-            {
-                return held("its due wall park custody no longer matches this wake".into(), format!("wallpark:{}", wake.id));
-            }
-        } else if let Some((why, token)) = whole.as_object().and_then(|record| self.pane_wall_hold(seat, record, now)) {
+        if record.get("desired_down").is_some_and(|v| !v.is_null()) {
+            return held("desired-down holds this seat".into(), "desired-down".into());
+        }
+        // The rest is read through the one wall reader (`crate::walldoor::wall_state`); freeze stays
+        // `pane_freeze_hold` above, the stricter read the wake path takes too.
+        use crate::walldoor::{wall_state, Hold, Records, WallState};
+        let own_drain = |r: &crate::wake::rest::RestRecord| drain_rest.is_some_and(|d| {
+            Some(r.at) == d.rest_at && crate::nodedrain::maintenance_of(r).is_some_and(|(n, g)| n == d.node && g == d.gen)
+        });
+        let own_ask = |r: &crate::wake::rest::RestRecord| self.asking == Some(r.at) && r.role.as_deref() == Some(crate::walldoor::ROLE);
+        let passed = |r: &crate::wake::rest::RestRecord| own_drain(r) || own_ask(r);
+        let records = Records { freeze_dir: None, passes: Some(&passed), ..Records::global(&self.duty.global_dir) };
+        match wall_state(&records, seat, now).map_err(HostError::unreadable)? {
+            WallState::Open { hold: Hold::Rest(r), .. } => return held(crate::wake::rest::phrase_named(&r, &crate::wake::rest::owner_names(&self.duty.global_dir)), "rest".into()),
+            WallState::Open { hold: Hold::Freeze(_), .. } | WallState::Due { .. } | WallState::Closed => {}
+        }
+        if let Some((why, token)) = self.pane_wall_hold(seat, &record, now) {
             return held(why, token);
         }
         Ok((None, None))
@@ -300,7 +271,7 @@ fn type_gated(duty: &SeatsDuty, host: &dyn crate::host::PaneHost, seat: &str, au
     };
     let hs = DutyHostSettings { global: &duty.global_dir, state_root: &duty.state_root };
     if let Some(why) = automatic.then(|| restart_first(duty, &hs, seat, &record)).flatten() { return TypeAs::Held(why); }
-    let holds = DutyHolds { duty, register: &register, waking: None, asking };
+    let holds = DutyHolds { duty, register: &register, now: None, asking };
     let gated = seat_gate(&hs, host, &holds, &record).automatic(automatic);
     match send(&gated, handle) {
         crate::host::Typed::Sent => TypeAs::Sent(handle.to_owned()),
@@ -598,7 +569,7 @@ impl SeatsDuty {
     /// read is a hold.
     pub fn seat_held(&self, seat: &str) -> Option<String> {
         let register = self.register();
-        let holds = DutyHolds { duty: self, register: &register, waking: None, asking: None };
+        let holds = DutyHolds { duty: self, register: &register, now: None, asking: None };
         match crate::host::hold_gate(Some(&holds), seat) {
             crate::host::Hold::Clear => None,
             crate::host::Hold::Held { why, .. } => Some(why),
@@ -740,7 +711,7 @@ impl SeatsDuty {
             }
         }
         let register = self.register();
-        let holds = DutyHolds { duty: self, register: &register, waking: None, asking: None };
+        let holds = DutyHolds { duty: self, register: &register, now: None, asking: None };
         if let crate::host::Hold::Held { why, .. } = crate::host::hold_gate(Some(&holds), seat) {
             return refused(format!("it is held ({why})"));
         }

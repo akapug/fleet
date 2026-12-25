@@ -178,9 +178,13 @@ impl Engine<'_> {
         let only_named = if boxes.len() < 2 {
             Some(format!("only one known box says so {boxes:?}"))
         } else {
-            guilty.iter().find_map(|l| Some(format!("{} {}, and that needs somebody's word", l.change.0, l.touched.needs_a_word()?)))
+            let word = || guilty.iter().find_map(|l| Some(format!("{} {}, and that needs somebody's word", l.change.0, l.touched.needs_a_word()?)));
+            word().or_else(|| guilty.iter().find_map(|l| Some(format!("{} {}", l.change.0, self.conf.out.by_row(l)?))))
         };
         if let Some(not) = only_named {
+            if let Some((l, kept)) = guilty.iter().find_map(|l| Some((l, self.conf.out.by_row(l)?))).filter(|_| boxes.len() >= 2) {
+                self.kept_by_row(&l.change, &format!("{why}. It {kept}. Next: enter its cure, or fleet land undo {} WHY", l.change.0))?;
+            }
             (self.say)(&format!("!!!! {} BROKE MAIN AND STAYS, ONLY NAMED: {not}. {why}", names.join(" and ")));
             return Ok(false);
         }

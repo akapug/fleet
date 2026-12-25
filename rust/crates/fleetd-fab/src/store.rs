@@ -896,6 +896,9 @@ pub(crate) fn receipt_key(principal: &str, op: &str, key: &str) -> String { form
 // Store trait (clean SQLite v15 plug-in seam)
 // ---------------------------------------------------------------------------
 
+/// Which of these jobs (project, job) nothing names now, or why that cannot be known (retention.rs).
+pub type Free<'a> = &'a mut dyn for<'j> FnMut(&'j [(String, String)]) -> Result<Vec<&'j (String, String)>, FabError>;
+
 pub trait FabStore: Send {
     fn writer_epoch(&self) -> u64;
     fn writer_instance(&self) -> &str;
@@ -928,8 +931,8 @@ pub trait FabStore: Send {
     fn rewrite_specs(&mut self, _rows: &[crate::spec_text::Rewrite]) -> Result<u64, FabError> { Err(FabError::internal("this store rewrites no specs")) }
 
     /// Remove the result rows of `jobs` (project, job) that finished before the second `before`, in one transaction; how
-    /// many went (retention.rs).
-    fn retire_results(&mut self, _jobs: &[(String, String)], _before: i64) -> Result<u64, FabError> { Err(FabError::internal("this store removes no result rows")) }
+    /// many went (retention.rs). `free` is asked inside it, with the writers shut out, which of them nothing names now.
+    fn retire_results(&mut self, _jobs: &[(String, String)], _before: i64, _free: Free<'_>) -> Result<u64, FabError> { Err(FabError::internal("this store removes no result rows")) }
 
     /// Remove audit outbox rows up to seq `through` of operations made before the second `before`, from the oldest, at most
     /// `limit` in one transaction; how many went. The newest row always stays: the next one links to its hash.

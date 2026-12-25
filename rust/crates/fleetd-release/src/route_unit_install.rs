@@ -14,14 +14,15 @@ use crate::route_units::{render_route_units, RenderTarget};
 use crate::ReleaseError;
 
 /// Run only on the follower's selected green release, under its existing follow lock. With `apply` false nothing is
-/// written: the line names the fragments a refresh would rewrite and the ones it would leave.
+/// written: the line names the fragments a refresh would rewrite and the ones it would leave. With it come the timers this
+/// release ships and nobody installed.
 pub(crate) fn refresh(
     s: &ReleaseFollowerSettings,
     release: &Path,
     global: &Path,
     now: u64,
     apply: bool,
-) -> Result<String, String> {
+) -> Result<(String, Vec<String>), String> {
     let link = s.estate_root.join(LIVE_LINK);
     let expected = release
         .strip_prefix(&s.estate_root)
@@ -60,8 +61,13 @@ pub(crate) fn refresh(
         .into_iter()
         .map(|unit| (unit.name, unit.body))
         .collect();
-    let plan = Refresh::plan(&s.unit_dir, &[&s.estate_root], &rendered)?;
-    Ok(if apply { plan.publish() } else { plan.preview() })
+    let mut plan = Refresh::plan(&s.unit_dir, &[&s.estate_root], &rendered)?;
+    let missing = std::mem::take(&mut plan.missing);
+    let mut line = if apply { plan.publish() } else { plan.preview() };
+    if !missing.is_empty() {
+        line.push_str(&format!("; shipped but NOT installed: {}", missing.join(" ")));
+    }
+    Ok((line, missing))
 }
 
 struct Inputs {
@@ -151,6 +157,8 @@ struct Fragment {
 pub(crate) struct Refresh {
     fragments: Vec<Fragment>,
     kept: Vec<String>,
+    /// Timers the release ships that have no unit here: nothing installs one by itself.
+    missing: Vec<String>,
 }
 
 fn read_fragment(path: &Path) -> Result<Option<Vec<u8>>, String> {
@@ -287,6 +295,7 @@ impl Refresh {
         let mut out = Self {
             fragments: Vec::new(),
             kept: Vec::new(),
+            missing: Vec::new(),
         };
         let mut units = BTreeSet::new();
         for name in rendered.keys() {
@@ -317,6 +326,9 @@ impl Refresh {
                     .push(format!("{unit}: unreadable or non-regular fragment"));
                 continue;
             };
+            if timer_body.is_none() {
+                out.missing.push(timer.clone());
+            }
             let (Some(service_body), Some(timer_body)) = (service_body, timer_body) else {
                 // No admission/enablement; an incomplete bundle is not ours to reconstruct here.
                 if paths.iter().any(|p| fs::symlink_metadata(p).is_ok()) {

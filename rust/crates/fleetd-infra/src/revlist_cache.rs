@@ -856,10 +856,250 @@ fn with_packed_refs<R>(
     Ok(answer)
 }
 
+/// Minimum `packed-refs` file size before single-ref lookups use O(log N) binary search over `sorted`
+/// files instead of loading the entire file into memory. Small files stay on full parse+validate.
+const SORTED_PACKED_REFS_MIN_BYTES: u64 = 64 * 1024;
+/// Final linear-scan window size once binary search narrows `[lo..hi]` down to <= 8 KiB.
+const SORTED_PACKED_REFS_LINEAR_WINDOW: u64 = 8 * 1024;
+/// Probe read size around `mid` during binary search (must hold at least one complete ref line + peeled line).
+const SORTED_PACKED_REFS_PROBE_BYTES: usize = 4096;
+
+#[cfg(unix)]
+fn read_at_upto(file: &std::fs::File, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+    use std::os::unix::fs::FileExt as _;
+    let mut done = 0usize;
+    while done < buf.len() {
+        match file.read_at(&mut buf[done..], offset.saturating_add(done as u64)) {
+            Ok(0) => break,
+            Ok(n) => done += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(done)
+}
+
+#[cfg(unix)]
+fn maybe_peel_at(file: &std::fs::File, next_offset: u64, sha: String) -> String {
+    let mut peek = [0u8; 64];
+    let Ok(n) = read_at_upto(file, next_offset, &mut peek) else {
+        return sha;
+    };
+    let slice = &peek[..n];
+    let end = slice.iter().position(|&b| b == b'\n').unwrap_or(slice.len());
+    let Ok(line) = std::str::from_utf8(&slice[..end]) else {
+        return sha;
+    };
+    let line = line.trim_end_matches('\r');
+    if let Some(peeled) = line.strip_prefix('^') {
+        if let Some(p_sha) = normalize_sha(peeled) {
+            return p_sha;
+        }
+    }
+    sha
+}
+
+/// O(log N) lookup of `full_ref` inside a `sorted` `packed-refs` file larger than 64 KiB using `pread`,
+/// avoiding reading the whole multi-MB file on cold misses or unsettled writes.
+///
+/// Returns `Some(status)` when answered conclusively (resolved, invalid OID, absent, missing, or unreadable),
+/// or `None` when the file is small (`< 64 KiB`), lacks the `# pack-refs with: ... sorted` header, or hits an
+/// unusual/malformed line so the caller falls back to full-file parsing.
+/// When `peel` is true, an immediately following `^<oid>` peeled-tag line overrides the ref's SHA (matching
+/// `revlist_cache::parse_packed_refs`); when `peel` is false, `^<oid>` lines are skipped (matching `git rev-parse`).
+#[cfg(unix)]
+pub fn binary_search_sorted_packed_ref(
+    path: &Path,
+    full_ref: &str,
+    max_bytes: u64,
+    peel: bool,
+) -> Option<PackedRefStatus> {
+    let file = match crate::fs::open_no_follow(path, OpenOptions::new().read(true), true) {
+        Ok(f) => f,
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
+            return Some(PackedRefStatus::Missing);
+        }
+        Err(_) => return Some(PackedRefStatus::Unreadable),
+    };
+    let Ok(meta) = file.metadata() else {
+        return Some(PackedRefStatus::Unreadable);
+    };
+    if !meta.is_file() || meta.len() > max_bytes {
+        return Some(PackedRefStatus::Unreadable);
+    }
+    let file_len = meta.len();
+    if file_len < SORTED_PACKED_REFS_MIN_BYTES {
+        return None;
+    }
+
+    let mut head = [0u8; 256];
+    let head_n = read_at_upto(&file, 0, &mut head).ok()?;
+    let nl = head[..head_n].iter().position(|&b| b == b'\n')?;
+    let header = std::str::from_utf8(&head[..nl]).ok()?.trim_end_matches('\r');
+    let traits = header.strip_prefix("# pack-refs with:")?;
+    if !traits.split_whitespace().any(|t| t == "sorted") {
+        return None;
+    }
+
+    let mut lo = (nl + 1) as u64;
+    let mut hi = file_len;
+    let mut probe = vec![0u8; SORTED_PACKED_REFS_PROBE_BYTES];
+
+    while hi.saturating_sub(lo) > SORTED_PACKED_REFS_LINEAR_WINDOW {
+        let mid = lo + (hi - lo) / 2;
+        let max_probe = probe.len().min((hi - mid) as usize);
+        let n = read_at_upto(&file, mid, &mut probe[..max_probe]).ok()?;
+        let slice = &probe[..n];
+        let first_nl = slice.iter().position(|&b| b == b'\n')?;
+        let mut rel = first_nl + 1;
+        let parsed = loop {
+            if rel >= slice.len() {
+                break None;
+            }
+            let Some(next_nl_off) = slice[rel..].iter().position(|&b| b == b'\n') else {
+                break None;
+            };
+            let line_start = mid.saturating_add(rel as u64);
+            let line_end = line_start.saturating_add((next_nl_off + 1) as u64);
+            let raw_line = &slice[rel..rel + next_nl_off];
+            rel += next_nl_off + 1;
+            if raw_line.is_empty() || raw_line[0] == b'^' || raw_line[0] == b'#' {
+                continue;
+            }
+            let line = std::str::from_utf8(raw_line).ok()?.trim_end_matches('\r');
+            let (oid, refname) = line.split_once(' ')?;
+            break Some((line_start, line_end, oid, refname.trim()));
+        };
+        let Some((line_start, line_end, oid, refname)) = parsed else {
+            // Only peeled/comment lines remained before `hi`; shrink `hi` to the first newline after `mid` if it makes progress.
+            let next_hi = mid.saturating_add((first_nl + 1) as u64);
+            if next_hi < hi {
+                hi = next_hi;
+                continue;
+            }
+            return None;
+        };
+        match refname.as_bytes().cmp(full_ref.as_bytes()) {
+            std::cmp::Ordering::Equal => {
+                return Some(match normalize_sha(oid) {
+                    Some(sha) => PackedRefStatus::Resolved(if peel { maybe_peel_at(&file, line_end, sha) } else { sha }),
+                    None => PackedRefStatus::PresentInvalid,
+                });
+            }
+            std::cmp::Ordering::Less => {
+                if line_end <= lo {
+                    return None;
+                }
+                lo = line_end;
+            }
+            std::cmp::Ordering::Greater => {
+                if line_start >= hi {
+                    return None;
+                }
+                hi = line_start;
+            }
+        }
+    }
+
+    // Exact line-aligned linear scan over `[lo..hi]` plus up to 128 bytes past `hi` so an immediate `^<oid>`
+    // peeled line on the final row of `[lo..hi]` is observed when `peel == true`.
+    let scan_end = if peel { hi.saturating_add(128).min(file_len) } else { hi };
+    let scan_len = usize::try_from(scan_end.saturating_sub(lo)).ok()?;
+    let mut tail = vec![0u8; scan_len];
+    let n = read_at_upto(&file, lo, &mut tail).ok()?;
+    let body = std::str::from_utf8(&tail[..n]).ok()?;
+    let hi_rel = (hi - lo) as usize;
+    let mut pos = 0usize;
+    let mut matched: Option<Option<String>> = None;
+    for raw_line in body.split_inclusive('\n') {
+        let line_start_rel = pos;
+        pos += raw_line.len();
+        let line = raw_line.trim_end_matches(['\n', '\r']);
+        if let Some(ref mut found) = matched {
+            if peel {
+                if let Some(peeled) = line.strip_prefix('^') {
+                    if found.is_some() {
+                        if let Some(p_sha) = normalize_sha(peeled) {
+                            *found = Some(p_sha);
+                        }
+                    }
+                }
+            }
+            return Some(match found.take() {
+                Some(sha) => PackedRefStatus::Resolved(sha),
+                None => PackedRefStatus::PresentInvalid,
+            });
+        }
+        if line_start_rel >= hi_rel {
+            break;
+        }
+        if line.is_empty() || line.starts_with('#') || line.starts_with('^') {
+            continue;
+        }
+        let (oid, refname) = line.split_once(' ')?;
+        let refname = refname.trim();
+        match refname.as_bytes().cmp(full_ref.as_bytes()) {
+            std::cmp::Ordering::Equal => {
+                let sha = normalize_sha(oid);
+                if !peel {
+                    return Some(match sha {
+                        Some(s) => PackedRefStatus::Resolved(s),
+                        None => PackedRefStatus::PresentInvalid,
+                    });
+                }
+                matched = Some(sha);
+            }
+            std::cmp::Ordering::Greater => return Some(PackedRefStatus::Absent),
+            std::cmp::Ordering::Less => {}
+        }
+    }
+    if let Some(found) = matched {
+        return Some(match found {
+            Some(sha) => PackedRefStatus::Resolved(sha),
+            None => PackedRefStatus::PresentInvalid,
+        });
+    }
+    Some(PackedRefStatus::Absent)
+}
+
+#[cfg(not(unix))]
+pub fn binary_search_sorted_packed_ref(
+    _path: &Path,
+    _full_ref: &str,
+    _max_bytes: u64,
+    _peel: bool,
+) -> Option<PackedRefStatus> {
+    None
+}
+
 /// Look up `full_ref` in `<common>/packed-refs`, memoizing the parsed map per repository keyed by
 /// `(dev, ino, len, mtime, ctime)` so N packed worktrees read `packed-refs` at most once per repo.
+/// On cache miss for large (`>= 64 KiB`) `sorted` `packed-refs` files, binary-searches directly in O(log N)
+/// bytes instead of reading the whole file.
 /// Fails closed on symlinks, non-regular files, oversized files (> 16 MiB), or read/UTF-8 errors.
 pub fn lookup_packed_ref_status(common: &Path, full_ref: &str) -> PackedRefStatus {
+    let key = cache_repo_key(common);
+    let packed_path = key.join("packed-refs");
+    if let Ok(md) = std::fs::symlink_metadata(&packed_path) {
+        if md.is_file() && md.len() <= REF_FILE_MAX {
+            let stamp = FileStamp::from_meta(&md);
+            let mut cache = PACKED_REFS_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+            if cache.repos.get(&key).is_some_and(|e| e.stamp == stamp) {
+                let seq = cache.seq.wrapping_add(1);
+                cache.seq = seq;
+                if let Some(entry) = cache.repos.get_mut(&key) {
+                    entry.seq = seq;
+                    return answer_from_map(&entry.refs, full_ref);
+                }
+            }
+            drop(cache);
+            if md.len() >= SORTED_PACKED_REFS_MIN_BYTES {
+                if let Some(status) = binary_search_sorted_packed_ref(&packed_path, full_ref, REF_FILE_MAX, true) {
+                    return status;
+                }
+            }
+        }
+    }
     match with_packed_refs(common, |refs| answer_from_map(refs, full_ref)) {
         Ok(status) => status,
         Err(PackedRefsReadErr::Missing) => PackedRefStatus::Missing,
@@ -991,6 +1231,69 @@ mod tests {
             assert_eq!(gitdirs_no_spawn(&broken), None);
         }
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// danger: stuck: cold or unsettled lookups against multi-MB sorted packed-refs read the entire file every call
+    #[test]
+    fn sorted_packed_refs_lookup_uses_binary_search_instead_of_full_read() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let base = std::env::temp_dir().join(format!("fleet-packed-bsearch-{}-{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let git = base.join(".git");
+        std::fs::create_dir_all(&git).unwrap();
+        let mut body = String::from("# pack-refs with: peeled fully-peeled sorted \n");
+        let target_sha = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f60000";
+        let peeled_sha = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+        let first_sha = "1111111111111111111111111111111111111111";
+        let last_sha = "ffffffffffffffffffffffffffffffffffffffff";
+        for i in 0..16_000u32 {
+            let sha = if i == 0 {
+                first_sha
+            } else if i == 8_000 {
+                target_sha
+            } else if i == 15_999 {
+                last_sha
+            } else {
+                "0123456789abcdef0123456789abcdef01234567"
+            };
+            body.push_str(&format!("{sha} refs/heads/lane/item-{i:05}-padding-for-realistic-ref-length\n"));
+            if i % 10 == 1 {
+                body.push_str(&format!("^{peeled_sha}\n"));
+            }
+        }
+        assert!(body.len() > 1_200_000);
+        std::fs::write(git.join("packed-refs"), body.as_bytes()).unwrap();
+
+        #[cfg(target_os = "linux")]
+        {
+            let b = crate::proc::thread_read_bytes().expect("rchar");
+            assert_eq!(
+                lookup_packed_ref_status(&git, "refs/heads/lane/item-08000-padding-for-realistic-ref-length"),
+                PackedRefStatus::Resolved(target_sha.to_owned())
+            );
+            assert_eq!(
+                lookup_packed_ref_status(&git, "refs/heads/lane/item-08001-padding-for-realistic-ref-length"),
+                PackedRefStatus::Resolved(peeled_sha.to_owned())
+            );
+            assert_eq!(
+                lookup_packed_ref_status(&git, "refs/heads/lane/item-00000-padding-for-realistic-ref-length"),
+                PackedRefStatus::Resolved(first_sha.to_owned())
+            );
+            assert_eq!(
+                lookup_packed_ref_status(&git, "refs/heads/lane/item-15999-padding-for-realistic-ref-length"),
+                PackedRefStatus::Resolved(last_sha.to_owned())
+            );
+            assert_eq!(
+                lookup_packed_ref_status(&git, "refs/heads/lane/item-08000-missing"),
+                PackedRefStatus::Absent
+            );
+            let d = crate::proc::thread_read_bytes().expect("rchar").saturating_sub(b);
+            assert!(
+                d < 256 * 1024,
+                "5 cold lookups on >1.2 MiB sorted packed-refs must binary-search (< 256 KiB, got {d} B)"
+            );
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 }

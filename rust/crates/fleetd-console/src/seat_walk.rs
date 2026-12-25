@@ -156,7 +156,7 @@ impl SeatWalk for LiveWalk {
     }
 }
 
-type OrcaFileStamp = Option<(u64, u64, u64, i64, i64, i64, i64)>;
+type OrcaFileStamp = Option<fleetd_infra::filecache::FileStamp>;
 
 struct CachedOrca {
     key: (Option<PathBuf>, Option<PathBuf>),
@@ -189,9 +189,8 @@ fn orca_versions_cache() -> &'static Mutex<Vec<CachedOrca>> {
 }
 
 fn orca_file_stamp(path: Option<&Path>) -> OrcaFileStamp {
-    use std::os::unix::fs::MetadataExt as _;
     let m = std::fs::symlink_metadata(path?).ok()?;
-    Some((m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()))
+    Some(fleetd_infra::filecache::FileStamp::from_meta(&m))
 }
 
 fn read_orca_cached(look: &fleetd_seats::versionlag::OrcaLook<'_>, now: f64) -> Value {
@@ -279,6 +278,12 @@ pub fn versions(settings: &dyn SeatSettings, global_dir: &Path, proc_root: &Path
             runtime_file: runtime.as_deref(),
             release_tag_file: tag.as_deref(),
         };
+        let agents = std::fs::read_dir(fleetd_bones::panehost::register_dir(global_dir, "fleetd-front/seats", "seats"))
+            .map_or_else(|e| e.kind() != std::io::ErrorKind::NotFound, |dir| dir.flatten().any(|e| e.path().extension().is_some_and(|x| x == "json")));
+        if fleetd_seats::versionlag::never_set_up(runtime.as_deref(), agents) {
+            out["orca"] = serde_json::json!({"absent": true});
+            return out;
+        }
         out["orca"] = judge_orca(&read_orca_cached(&look, now), now, bound);
         // Each remote Orca client against the hub's window. The rule is two settings; one that does not resolve leaves
         // every client UNKNOWN, never a guessed rule.

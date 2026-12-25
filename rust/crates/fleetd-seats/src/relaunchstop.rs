@@ -298,10 +298,77 @@ fn past_a_held_box(seat: &str) -> String {
 /// What a stop refused by its `still` says: the seat may be stopped only between turns, and it no longer reads so.
 pub const TURN_STARTED: &str = "a turn started, or its turn did not read, at its stop";
 
+/// Heads the line of a stop's answer that names what still runs.
+pub(crate) const LEFT_RUNNING: &str = "still running, started under it";
+
+/// What runs below a seat's processes, each with its birth, noted while they live: one that outlives its parent is under
+/// process 1, and nothing then says whose it was. What the census names another seat's or a stranger's is never signalled,
+/// and nothing below it is read.
+pub(crate) struct Below<'a> {
+    seat: &'a str,
+    census: &'a Census,
+    proc_root: &'a Path,
+    own: BTreeMap<i32, Option<u64>>,
+    theirs: BTreeMap<i32, Option<u64>>,
+}
+
+impl<'a> Below<'a> {
+    pub(crate) fn new(seat: &'a str, census: &'a Census, proc_root: &'a Path) -> Self {
+        Below { seat, census, proc_root, own: BTreeMap::new(), theirs: BTreeMap::new() }
+    }
+
+    fn another_s(&self, pid: i32) -> bool {
+        let named = |r: &crate::census::Row| r.pid == pid && r.seat.as_deref().is_some_and(|s| s != self.seat);
+        self.census.stranger(pid) || self.census.rows.iter().any(named) || self.census.waiters.iter().any(|(s, pids)| s != self.seat && pids.contains(&pid))
+    }
+
+    /// Adds what runs now below `roots`, and below what was noted before, while each still is the process seen.
+    pub(crate) fn note(&mut self, roots: &BTreeMap<i32, Option<u64>>) {
+        let at: Vec<i32> = roots.iter().chain(&self.own).filter(|&(&p, &b)| runs(self.proc_root, p, b) == Ok(true)).map(|(p, _)| *p).collect();
+        for root in at {
+            let found = crate::working::below(self.proc_root, i64::from(root), &|p| self.another_s(p));
+            for (pid, born, _) in found.into_iter().filter(|(pid, ..)| !roots.contains_key(pid)) {
+                let theirs = self.another_s(pid);
+                if theirs { &mut self.theirs } else { &mut self.own }.insert(pid, Some(born));
+            }
+        }
+    }
+
+    /// Once the seat's processes have ended: what they left gets a moment to end itself, then SIGTERM, then SIGKILL. -> the
+    /// line that names by pid what still runs, when anything does.
+    fn end(mut self, typed: &mut Vec<String>) -> Option<String> {
+        use fleetd_infra::proc::{SIGKILL, SIGTERM};
+        let proc_root = self.proc_root;
+        let prune = |m: &mut BTreeMap<i32, Option<u64>>| m.retain(|p, b| !ended(proc_root, *p, *b));
+        for (sig, wait_s) in [(None, POST_CLOSE_GRACE_S), (Some((SIGTERM, "SIGTERM")), SIGTERM_GRACE_S), (Some((SIGKILL, "SIGKILL")), SIGKILL_REAP_S)] {
+            prune(&mut self.own);
+            if self.own.is_empty() || proc_root != Path::new("/proc") { break; }
+            if let Some((sig, name)) = sig {
+                self.note(&BTreeMap::new());
+                let sent = self.own.iter().filter(|&(&p, &b)| signals(p, b, sig)).count();
+                if sent > 0 { typed.push(format!("{name} to {sent} process(es) it had started")); }
+            }
+            let until = std::time::Instant::now() + fleetd_infra::time::safe_duration_secs(wait_s);
+            for &pid in self.own.keys() {
+                // A wait that does not answer is no proof: the look below decides.
+                if let Ok(pid) = u32::try_from(pid) { let _ = fleetd_infra::wait::wait_gone(pid, Some(until.saturating_duration_since(std::time::Instant::now()))); }
+            }
+        }
+        prune(&mut self.own);
+        prune(&mut self.theirs);
+        let named = |m: &BTreeMap<i32, Option<u64>>, why: &str| m.keys().map(|p| format!("pid {p} {why}")).collect::<Vec<_>>();
+        let left = [named(&self.own, "(did not end)"), named(&self.theirs, "(not its own, left alone)")].concat();
+        (!left.is_empty()).then(|| format!("{LEFT_RUNNING}: {}; look with `ps` and end each by its number", left.join(", ")))
+    }
+}
+
 /// Bounded escalation windows inside `seats.relaunch_now_exit_s` after a pane closes:
 /// give pane closure (`SIGHUP`/EOF) a brief window to finish cleanly, then `SIGTERM`, then `SIGKILL` + reap wait.
 const POST_CLOSE_GRACE_S: f64 = 2.0;
 const SIGTERM_GRACE_S: f64 = 5.0;
+/// The share of a short exit bound each window may take, so that a kill and its reap always have time left.
+const POST_CLOSE_SHARE: f64 = 0.25;
+const SIGTERM_SHARE: f64 = 0.7;
 const SIGKILL_REAP_S: f64 = 2.0;
 
 /// Deliver `sig` to each surviving proved seat PID (or its own process group when it is a group leader, sparing
@@ -350,15 +417,16 @@ pub(crate) fn wait_pane_leader_ended(
     bounds: &Bounds,
     verb: &str,
     clock: &mut BoxClock<'_>,
-) -> Result<(), String> {
+    mut below: Below<'_>,
+) -> Result<Option<String>, String> {
     let exit_s = if bounds.exit_s.is_finite() { bounds.exit_s.max(0.0) } else { 0.0 };
     let look_s = if bounds.look_s.is_finite() { bounds.look_s.max(0.01) } else { 0.01 };
     let wait_start = (clock.now)();
     let deadline = wait_start + exit_s;
     let remaining = (deadline - wait_start).max(0.0);
-    let post_close_grace = POST_CLOSE_GRACE_S.min(remaining * 0.25);
+    let post_close_grace = POST_CLOSE_GRACE_S.min(remaining * POST_CLOSE_SHARE);
     let after_term = (remaining - post_close_grace).max(0.0);
-    let term_grace = SIGTERM_GRACE_S.min(after_term * 0.7);
+    let term_grace = SIGTERM_GRACE_S.min(after_term * SIGTERM_SHARE);
     let term_at = wait_start + post_close_grace;
     let kill_at = term_at + term_grace;
     let can_escalate = proc_root == Path::new("/proc") && exit_s > 0.0;
@@ -370,8 +438,9 @@ pub(crate) fn wait_pane_leader_ended(
     loop {
         live.retain(|pid, b| !ended(proc_root, *pid, *b));
         if live.is_empty() {
-            return Ok(());
+            break;
         }
+        below.note(&live);
         let now = (clock.now)();
         let left = deadline - now;
         if can_escalate && !sent_term && now >= term_at {
@@ -381,7 +450,7 @@ pub(crate) fn wait_pane_leader_ended(
             }
             live.retain(|pid, b| !ended(proc_root, *pid, *b));
             if live.is_empty() {
-                return Ok(());
+                break;
             }
         }
         if can_escalate && sent_term && !sent_kill && now >= kill_at {
@@ -401,7 +470,7 @@ pub(crate) fn wait_pane_leader_ended(
             }
             live.retain(|pid, b| !ended(proc_root, *pid, *b));
             if live.is_empty() {
-                return Ok(());
+                break;
             }
         }
         let eff_deadline = kill_deadline.unwrap_or(deadline);
@@ -424,6 +493,17 @@ pub(crate) fn wait_pane_leader_ended(
         };
         (clock.sleep)(next_step);
     }
+    Ok(below.end(&mut typed))
+}
+
+/// [`stop_first`] on the settings' bounds and the box's own clock.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stop_first_now(host: &dyn PaneHost, seat: &str, record: &Map<String, Value>, census: &Census, proc_root: &Path, how: &Stop<'_>, still: &dyn Fn() -> Result<(), String>, settings: &dyn Settings, verb: &str) -> Result<Vec<String>, String> {
+    let bounds = Bounds::read(settings).map_err(|e| format!("{verb}: {seat}: {e}; nothing was typed, stopped or started"))?;
+    let t0 = std::time::Instant::now();
+    let (mut sleep, mut now) = (|s: f64| std::thread::sleep(fleetd_infra::time::safe_duration_secs(s.max(0.0))), move || t0.elapsed().as_secs_f64());
+    let mut clock = BoxClock { sleep: &mut sleep, now: &mut now };
+    stop_first(host, seat, record, census, proc_root, how, still, &bounds, verb, &mut clock)
 }
 
 /// End `seat`'s live process `how` and wait for it: `Ok(typed)` (what went into its pane) once every one of its processes
@@ -433,6 +513,9 @@ pub(crate) fn wait_pane_leader_ended(
 pub fn stop_first(host: &dyn PaneHost, seat: &str, record: &Map<String, Value>, census: &Census, proc_root: &Path, how: &Stop<'_>, still: &dyn Fn() -> Result<(), String>, bounds: &Bounds, verb: &str, clock: &mut BoxClock<'_>) -> Result<Vec<String>, String> {
     let (target, pids) = custody_target(host, seat, record, census, proc_root, verb)?;
     let handle = target.handle.clone();
+    // Noted before a key or a close, and again at every look while the seat's processes live.
+    let mut below = Below::new(seat, census, proc_root);
+    below.note(&pids);
     let still = || still().map_err(|why| format!("{verb}: {seat}: {TURN_STARTED} ({why}); nothing was typed, stopped or started"));
     let mut typed: Vec<String> = Vec::new();
     let refused_key = |e: HostError, typed: &[String]| format!("{verb}: the pane host refused what was typed into {seat} ({e}), after {}; nothing was started",
@@ -509,9 +592,9 @@ pub fn stop_first(host: &dyn PaneHost, seat: &str, record: &Map<String, Value>, 
     let can_escalate = escalate && proc_root == Path::new("/proc") && exit_s > 0.0;
     let wait_start = (clock.now)();
     let remaining = (deadline - wait_start).max(0.0);
-    let post_close_grace = POST_CLOSE_GRACE_S.min(remaining * 0.25);
+    let post_close_grace = POST_CLOSE_GRACE_S.min(remaining * POST_CLOSE_SHARE);
     let after_term = (remaining - post_close_grace).max(0.0);
-    let term_grace = SIGTERM_GRACE_S.min(after_term * 0.7);
+    let term_grace = SIGTERM_GRACE_S.min(after_term * SIGTERM_SHARE);
     let term_at = wait_start + post_close_grace;
     let kill_at = term_at + term_grace;
     let mut sent_term = false;
@@ -522,8 +605,9 @@ pub fn stop_first(host: &dyn PaneHost, seat: &str, record: &Map<String, Value>, 
         let now = (clock.now)();
         let left = deadline - now;
         if live.is_empty() {
-            return Ok(typed);
+            break;
         }
+        below.note(&live);
         if can_escalate && !sent_term && now >= term_at {
             sent_term = true;
             if escalate_live(&live, fleetd_infra::proc::SIGTERM) {
@@ -531,7 +615,7 @@ pub fn stop_first(host: &dyn PaneHost, seat: &str, record: &Map<String, Value>, 
             }
             live.retain(|pid, born| !ended(proc_root, *pid, *born));
             if live.is_empty() {
-                return Ok(typed);
+                break;
             }
         }
         if can_escalate && sent_term && !sent_kill && now >= kill_at {
@@ -541,7 +625,7 @@ pub fn stop_first(host: &dyn PaneHost, seat: &str, record: &Map<String, Value>, 
             // A process a stop may not signal (our own, our group's leader) runs on, so its commands do too.
             let shells: BTreeMap<i32, Option<u64>> = live.iter()
                 .filter(|&(&pid, &born)| signals(pid, born, 0))
-                .flat_map(|(pid, _)| crate::working::tool_trees(proc_root, i64::from(*pid))).map(|(pid, born)| (pid, Some(born))).collect();
+                .flat_map(|(pid, _)| crate::working::tool_trees(proc_root, i64::from(*pid))).filter(|(pid, _)| !below.another_s(*pid)).map(|(pid, born)| (pid, Some(born))).collect();
             if escalate_live(&shells, fleetd_infra::proc::SIGKILL) {
                 typed.push(format!("SIGKILL to {} process(es) of its running commands", shells.len()));
             }
@@ -551,7 +635,7 @@ pub fn stop_first(host: &dyn PaneHost, seat: &str, record: &Map<String, Value>, 
             }
             live.retain(|pid, born| !ended(proc_root, *pid, *born));
             if live.is_empty() {
-                return Ok(typed);
+                break;
             }
         }
         let eff_deadline = kill_deadline.unwrap_or(deadline);
@@ -578,6 +662,8 @@ pub fn stop_first(host: &dyn PaneHost, seat: &str, record: &Map<String, Value>, 
             confirmed = true;
         }
     }
+    if let Some(left) = below.end(&mut typed) { typed.push(left); }
+    Ok(typed)
 }
 
 #[cfg(test)]
@@ -943,6 +1029,37 @@ mod stop_escalation_tests {
         };
         let mut clock = BoxClock { sleep: &mut clock_sleep, now: &mut clock_now };
         stop_first(host, "demo", &Map::new(), census, Path::new("/proc"), how, &|| Ok(()), &bounds, "fleet seat stop", &mut clock)
+    }
+
+    // danger: stuck: "stopped" is said and what the agent started works on.
+    #[test]
+    fn a_stop_leaves_nothing_the_agent_started_running_unnamed() {
+        let child = |trap: &str| format!("setsid sh -c '{trap} echo $$; exec sleep 60' &");
+        let script = format!("{} {} {} wait", child(""), child("trap \"\" TERM HUP;"), child(""));
+        let (mut group, mut out) = GroupGuard::spawn(&script);
+        let mut started: Vec<i32> = (0..3).map(|_| group.handshake(&mut out).parse().expect("a child's pid")).collect();
+        let theirs = started.pop().expect("three children");
+        let (mut stranger, mut said) = GroupGuard::spawn("echo ready; exec sleep 60");
+        assert_eq!(stranger.handshake(&mut said), "ready");
+        let born = |pid: i32| crate::wake::relaunch::stat_info(Path::new("/proc"), pid).expect("a live process").1;
+        let leader = group.pid();
+        let mut census = census_for(leader, born(leader));
+        let mut other = census.rows[0].clone();
+        (other.pid, other.starttime, other.seat) = (theirs, born(theirs), Some("another".into()));
+        census.rows.push(other);
+        let (theirs_born, strangers_born) = (born(theirs), born(stranger.pid()));
+
+        let wait = Duration::from_secs(5);
+        let typed = run_stop_with_clock(&FakeCloseHost::new(leader), &census, &Stop::End, Some(leader as u32), wait, wait);
+        let left: Vec<i32> = started.iter().copied().filter(|&p| !fleetd_infra::wait::wait_gone(p as u32, Some(Duration::from_secs(5))).expect("wait_gone")).collect();
+        let (theirs_runs, stranger_runs) = (!ended(Path::new("/proc"), theirs, Some(theirs_born)), !ended(Path::new("/proc"), stranger.pid(), Some(strangers_born)));
+        for pid in started.iter().chain([&theirs]) {
+            let _ = fleetd_infra::proc::signal_group(*pid, fleetd_infra::proc::SIGKILL);
+        }
+        let typed = typed.expect("the agent ends");
+        assert_eq!(left, Vec::<i32>::new(), "what it started runs on: {typed:?}");
+        assert!(theirs_runs && stranger_runs, "another seat's ({theirs_runs}) and a stranger ({stranger_runs}) live: {typed:?}");
+        assert!(typed.iter().any(|s| s.contains(&format!("pid {theirs} "))), "the one left running is named: {typed:?}");
     }
 
     #[test]

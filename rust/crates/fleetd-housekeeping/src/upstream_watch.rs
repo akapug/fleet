@@ -29,6 +29,8 @@ pub const DO_NOT_TRACK_WHY: &str = "seats.do_not_track is true; no source read o
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpstreamWatchSettings {
     pub enabled: bool,
+    /// `release.watch` above this pass's own switch.
+    pub watch_releases: bool,
     pub do_not_track: bool,
     pub versions_dir: String,
     pub max_installed_versions: i64,
@@ -52,6 +54,7 @@ impl UpstreamWatchSettings {
         let room = s.text("chat.alerts_room");
         Self {
             enabled: s.bool("upstream_watch.enabled"),
+            watch_releases: fleetd_infra::parts::watch_releases(Some(&s.text(fleetd_infra::parts::RELEASE))),
             do_not_track: s.value(DO_NOT_TRACK_KEY) == Value::Bool(true),
             versions_dir: s.text("upstream_watch.versions_dir"),
             max_installed_versions: s.int("upstream_watch.max_installed_versions"),
@@ -661,6 +664,20 @@ fn replay_dedup(
     report
 }
 
+/// Whether a kept agent record is a Claude agent's. A record that names no harness, or that does not read, counts as one,
+/// and so does a register that does not list for another reason than absence.
+fn has_claude_agent(fleet_global: &Path) -> bool {
+    let dir = match fs::read_dir(fleet_global.join("fleetd-front").join("seats")) {
+        Ok(dir) => dir,
+        Err(e) => return e.kind() != io::ErrorKind::NotFound,
+    };
+    dir.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")).any(|path| {
+        // fail-open-allow: a record that does not read counts as a Claude agent, so the watch runs on as it does today.
+        let record = fs::read(&path).ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+        record.is_none_or(|r| r.get("harness").and_then(Value::as_str).is_none_or(|h| h.starts_with("claude")))
+    })
+}
+
 /// Run one Claude Code upstream-watch pass with injectable HTTP fetcher and row poster.
 // writes: fleet's own
 pub fn run_claude_pass<F, P>(
@@ -678,6 +695,11 @@ where
     let day = day_at(now_s);
     let mut report = ReportRow::base(day.clone());
 
+    if !settings.watch_releases {
+        report.outcome = "disabled".into();
+        report.why = Some("release.watch is none".into());
+        return report;
+    }
     if !settings.enabled {
         report.outcome = "disabled".into();
         report.why = Some("upstream_watch.enabled is false".into());
@@ -713,6 +735,14 @@ where
     };
 
     let bound = settings.row_bound();
+
+    // With no Claude agent added and no version ever watched there is nobody to tell and nothing to compare: no call and
+    // no row. A watch that has a version keeps on, so a lost register does not stop it in silence.
+    if !state.contains_key("last_seen") && !has_claude_agent(fleet_global) {
+        report.outcome = "none_yet".into();
+        report.why = Some("no Claude agent has been added: its release notes are not asked for".into());
+        return report;
+    }
 
     if dry_run {
         return match gather(settings, fleet_global, &state, &day, &http_get) {

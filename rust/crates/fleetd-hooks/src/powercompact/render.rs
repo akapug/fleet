@@ -590,21 +590,42 @@ pub fn steering_hint(c: &Carry<'_>, instructions: &str, max_bytes: usize) -> Str
             py_str(w.get("label"), "")
         ));
     }
-    let mut lines = vec!["[fleet power-compact steering]".to_string(), instructions.to_string()];
+    let header = "[fleet power-compact steering]";
+    let witness = format!("WITNESS: epoch={} sha={}", c.compact_epoch, first_chars(c.witness_sha, 12));
+    let mut tail_lines = Vec::new();
     if !keep.is_empty() {
-        lines.push("KEEP:".into());
-        lines.extend(keep);
+        tail_lines.push("KEEP:".into());
+        tail_lines.extend(keep);
     }
-    lines.push(format!("WITNESS: epoch={} sha={}", c.compact_epoch, first_chars(c.witness_sha, 12)));
-    let text = lines.join("\n");
+    tail_lines.push(witness);
+    let tail = tail_lines.join("\n");
+    let text = format!("{header}\n{instructions}\n{tail}");
     if text.len() <= max_bytes {
         return text;
+    }
+    // Reserve budget for KEEP and WITNESS before trimming `instructions`, so a long profile or shared
+    // `compaction.summary_instructions_text` never clips open obligations, live workers, aftlog cuts, or the
+    // witness line. Fall back to prefix-slicing only when `max_bytes` cannot hold header + marker + tail.
+    let marker = "[steering capped]";
+    let reserved = header.len() + 1 + marker.len() + 1 + tail.len();
+    if reserved <= max_bytes {
+        let room = max_bytes - reserved;
+        if room > 1 {
+            let mut cut = (room - 1).min(instructions.len());
+            while !instructions.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            if cut > 0 {
+                return format!("{header}\n{}\n{marker}\n{tail}", &instructions[..cut]);
+            }
+        }
+        return format!("{header}\n{marker}\n{tail}");
     }
     let mut cut = max_bytes.saturating_sub(32);
     while !text.is_char_boundary(cut) {
         cut -= 1;
     }
-    format!("{}\n[steering capped]", &text[..cut])
+    format!("{}\n{marker}", &text[..cut])
 }
 
 /// `stale_banner`: the line ahead of an out-of-date manifest's carry, why it is out of date and how old it is.

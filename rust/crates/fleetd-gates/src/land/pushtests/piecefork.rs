@@ -72,10 +72,9 @@ pub(crate) fn effective_answer_stop(
     refusal_widen: bool,
     widen_proof: bool,
     is_land: bool,
-    is_train: bool,
     is_fix_door: bool,
 ) -> (usize, bool) {
-    if refusal_widen && widen_proof && is_land && !is_train && !is_fix_door {
+    if refusal_widen && widen_proof && is_land && !is_fix_door {
         (0, true)
     } else {
         (answer_caused_stop, false)

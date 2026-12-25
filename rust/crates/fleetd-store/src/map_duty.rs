@@ -78,6 +78,10 @@ impl Duty for MapDuty {
         Ok(answer.to_value())
     }
 
+    fn census(&self) -> Vec<fleetd_infra::heap::Reading> {
+        self.index.census()
+    }
+
     /// The concrete duty, so the composition can lend its index to the console (`MapDuty::index`).
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)

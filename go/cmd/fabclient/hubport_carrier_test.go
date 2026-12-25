@@ -28,13 +28,66 @@ const fakeSSH = "#!/bin/sh\n" +
 	"echo \"$rc\" > \"$d/closed\"\n" +
 	"exit $rc\n"
 
-// closedPort is a loopback port nothing listens on.
-func closedPort(t *testing.T) int {
+// loopbackListener listens on a loopback port that nothing else on this machine listens on, at any address. Asking for
+// 127.0.0.1:0 is not enough: the kernel may hand out a port that another program holds on another address, and the proof
+// then rightly refuses it. first holds ports to try before the kernel's own choice.
+func loopbackListener(t *testing.T, first ...int) net.Listener {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	var last error
+	for try := range 20 {
+		want := 0
+		if try < len(first) {
+			want = first[try]
+		}
+		every, err := net.Listen("tcp", ":"+strconv.Itoa(want)) // every address: refused when anybody holds the port
+		if err != nil {
+			last = err
+			continue
+		}
+		port := every.Addr().(*net.TCPAddr).Port
+		_ = every.Close()
+		ln, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(port))
+		if err == nil {
+			return ln
+		}
+		last = err
+	}
+	t.Fatalf("no port free on every address in 20 tries: %v", last)
+	return nil
+}
+
+// danger: false-green: a port that another program holds on another address fails a test of a good build, and the
+// checks after it never run
+func TestTheRigTakesNoPortThatAnotherAddressHolds(t *testing.T) {
+	addrs, err := net.InterfaceAddrs()
 	if err != nil {
 		t.Fatal(err)
 	}
+	for _, a := range addrs {
+		ip, ok := a.(*net.IPNet)
+		if !ok || ip.IP.To4() == nil || ip.IP.IsLoopback() {
+			continue
+		}
+		other, err := net.Listen("tcp", net.JoinHostPort(ip.IP.String(), "0"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer other.Close()
+		held := other.Addr().(*net.TCPAddr).Port
+		ln := loopbackListener(t, held)
+		defer ln.Close()
+		if got := ln.Addr().(*net.TCPAddr).Port; got == held {
+			t.Fatalf("the rig took port %d, which %s holds", got, other.Addr())
+		}
+		return
+	}
+	t.Skip("this machine has no address but loopback, so no other address can hold a port")
+}
+
+// closedPort is a port nothing listens on.
+func closedPort(t *testing.T) int {
+	t.Helper()
+	ln := loopbackListener(t)
 	port := ln.Addr().(*net.TCPAddr).Port
 	_ = ln.Close()
 	return port
@@ -57,10 +110,7 @@ func newHubPortRig(t *testing.T, n int) *hubPortRig {
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("FAKE_SSH_DIR", rig.sshDir)
 	for i := 0; i < n; i++ {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
+		ln := loopbackListener(t)
 		t.Cleanup(func() { _ = ln.Close() })
 		go func() {
 			for {

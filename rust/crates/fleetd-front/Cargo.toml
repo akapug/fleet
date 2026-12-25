@@ -19,6 +19,7 @@ fleetd-gates = { path = "../fleetd-gates" }
 fleetd-bones = { path = "../fleetd-bones" }
 fleetd-hooks = { path = "../fleetd-hooks" }
 fleetd-release = { path = "../fleetd-release" }
+fleetd-source-checks = { path = "../fleetd-source-checks" }
 fleetd-tasks = { path = "../fleetd-tasks" }
 fleetd-chat = { path = "../fleetd-chat" }
 fleetd-planner = { path = "../fleetd-planner" }

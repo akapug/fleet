@@ -60,10 +60,8 @@ func TestLandFormsWithNoCurrentPathRefuseByName(t *testing.T) {
 		verb    string
 		args    []string
 	}{
-		{serveFabLand, "fab land", []string{"report", "--bogus"}},
 		{serveLandService, "fleet land", []string{"--fix"}},
 		{serveLandService, "fleet land", []string{"--via-fabd", "--apply"}},
-		{serveLandService, "fleet land", []string{"trains", "--last", "x"}},
 	} {
 		got, _, errw := nativeRouteCapture(t, func() routeOutcome { return c.handler(c.args, routeCall{verb: c.verb}) })
 		if !got.served || got.exit != 2 || !strings.Contains(errw, "REFUSED, nothing ran: this land form is not served here") {

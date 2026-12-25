@@ -131,6 +131,46 @@ fn remap_cursors_items(
     Ok((cursor::commit_with_finish(store, updates, install), moved))
 }
 
+/// Remap every cursor of `room` whose `[dev, ino]` is `old` onto `new` using a per-line
+/// [`Offsets`] map, and run `install` inside one cursor transaction (`cursor::commit_with_finish`).
+/// Caller must already hold `cursor::lock_room(store, room)`.
+pub(crate) fn remap_cursors_with_offsets(
+    store: &ChatStore,
+    room: &str,
+    old: (u64, u64),
+    new: (u64, u64),
+    map: &Offsets,
+    install: &dyn Fn() -> std::io::Result<()>,
+) -> Result<(bool, usize)> {
+    let key = slug(room);
+    let items = cursor::entries(store, &key)?;
+    let mut updates: BTreeMap<PathBuf, Value> = BTreeMap::new();
+    for name in &items {
+        let bytes = match fleetd_infra::fs::read_regular(&name.path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let row = serde_json::from_slice::<Value>(&bytes)?;
+        let Some(row) = row.as_object() else {
+            return Err(crate::error::ChatError::UnknownStorage(format!(
+                "cursor {} is not a JSON object",
+                name.path.display()
+            )));
+        };
+        let same = row.get("dev").and_then(Value::as_u64) == Some(old.0)
+            && row.get("ino").and_then(Value::as_u64) == Some(old.1);
+        if same {
+            updates.insert(
+                name.path.clone(),
+                Value::Object(remap_cursor(row, old, new, map)),
+            );
+        }
+    }
+    let moved = updates.len();
+    Ok((cursor::commit_with_finish(store, updates, install), moved))
+}
+
 struct RoomEstateGuard {
     _txn: cursor::Closure,
     _guards: Vec<LockGuard>,
@@ -743,7 +783,7 @@ impl Receipts<'_> {
 
 
 const STATE_GUARD_REL: &str = ".proxywatch-state.lock";
-const RECEIPTS_DIR: &str = ".delivery-receipts";
+pub(crate) const RECEIPTS_DIR: &str = ".delivery-receipts";
 const NEVER_DARK: [&str; 3] = ["HEALTHY", "DOWN", "TURN-STARVED"];
 const TRIED_MAX: usize = 4096;
 const QUEUE_MAX: usize = 4096;
@@ -1269,20 +1309,6 @@ fn hold_offset(
     Ok(earliest)
 }
 
-fn split_records(data: &[u8]) -> Vec<(&[u8], u64)> {
-    let mut out = Vec::new();
-    let mut start = 0usize;
-    while start < data.len() {
-        let end = data[start..]
-            .iter()
-            .position(|&b| b == b'\n')
-            .map_or(data.len(), |i| start + i + 1);
-        out.push((&data[start..end], start as u64));
-        start = end;
-    }
-    out
-}
-
 fn cut_point(offsets: &[u64], size: u64, hold: Option<u64>) -> (usize, u64) {
     let mut cut = offsets.len() / 2;
     if let Some(h) = hold {
@@ -1299,30 +1325,13 @@ fn cut_point(offsets: &[u64], size: u64, hold: Option<u64>) -> (usize, u64) {
     (cut, off)
 }
 
-fn parse_record_obj(raw: &[u8]) -> Option<Map<String, Value>> {
-    let trimmed = raw.strip_suffix(b"\n").unwrap_or(raw);
-    let text = std::str::from_utf8(trimmed).ok()?;
-    match serde_json::from_str::<Value>(text).ok()? {
-        Value::Object(m) => Some(m),
-        _ => None,
-    }
-}
-
-fn standing_row_of(obj: &Map<String, Value>) -> StandingRow {
+fn standing_row_from_chat(row: &crate::types::ChatRow) -> StandingRow {
     StandingRow {
-        id: obj.get("id").and_then(Value::as_str).map(str::to_string),
-        ts: obj.get("ts").and_then(Value::as_str).map(str::to_string),
-        from: obj
-            .get("from")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
-        text: obj
-            .get("text")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
-        react: crate::render::truthy(obj.get("react")),
+        id: row.id.clone(),
+        ts: Some(row.ts.clone()),
+        from: row.from.clone(),
+        text: row.text.clone().unwrap_or_default(),
+        react: row.react.is_some(),
     }
 }
 
@@ -1394,11 +1403,11 @@ fn standing_carry(dropped: &[StandingRow], head: &str, carries: &[Value]) -> Vec
     out
 }
 
-fn carry_standing(store: &ChatStore, room: &str, records: &[(&[u8], u64)], cut: usize) -> bool {
-    let Some(head_obj) = records[cut..].iter().find_map(|(raw, _)| parse_record_obj(raw)) else {
+fn carry_standing_rows(store: &ChatStore, room: &str, rows: &[crate::types::ChatRow], cut: usize) -> bool {
+    let Some(first_kept) = rows.get(cut) else {
         return false;
     };
-    let head_row = standing_row_of(&head_obj);
+    let head_row = standing_row_from_chat(first_kept);
     let head = standing::tkey(
         head_row.id.as_deref(),
         head_row.ts.as_deref(),
@@ -1414,10 +1423,7 @@ fn carry_standing(store: &ChatStore, room: &str, records: &[(&[u8], u64)], cut: 
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(_) => return false,
     };
-    let dropped: Vec<StandingRow> = records[..cut]
-        .iter()
-        .filter_map(|(raw, _)| parse_record_obj(raw).map(|m| standing_row_of(&m)))
-        .collect();
+    let dropped: Vec<StandingRow> = rows[..cut].iter().map(standing_row_from_chat).collect();
     let next = standing_carry(&dropped, &head, &carries);
     let Ok(bytes) = serde_json::to_vec(&next) else {
         return false;
@@ -1425,35 +1431,20 @@ fn carry_standing(store: &ChatStore, room: &str, records: &[(&[u8], u64)], cut: 
     atomic_write(&path, &bytes).is_ok()
 }
 
-fn dropped_meta(records: &[(&[u8], u64)]) -> (Vec<String>, Vec<RowRef>) {
+fn dropped_meta_rows(rows: &[crate::types::ChatRow]) -> (Vec<String>, Vec<RowRef>) {
     let mut ids = Vec::new();
     let mut refs = Vec::new();
-    for &(raw, _) in records {
-        let Some(obj) = parse_record_obj(raw) else {
-            continue;
-        };
-        let id = obj
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+    for row in rows {
+        let id = row.id.as_deref().filter(|s| !s.is_empty()).map(str::to_string);
         if let Some(ref rid) = id {
             ids.push(rid.clone());
         }
-        if !crate::render::truthy(obj.get("react")) {
-            let ts = obj
-                .get("ts")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let from = obj
-                .get("from")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            if id.is_some() || !ts.is_empty() {
-                refs.push(RowRef { id, ts, from });
-            }
+        if row.react.is_none() && (id.is_some() || !row.ts.is_empty()) {
+            refs.push(RowRef {
+                id,
+                ts: row.ts.clone(),
+                from: row.from.clone(),
+            });
         }
     }
     (ids, refs)
@@ -1461,8 +1452,9 @@ fn dropped_meta(records: &[(&[u8], u64)]) -> (Vec<String>, Vec<RowRef>) {
 
 type SortedReceipts = (Vec<(String, String, String)>, Vec<(String, String)>, BTreeSet<String>);
 
-fn sorted_out(
-    records: &[(&[u8], u64)],
+fn sorted_out_rows(
+    rows: &[crate::types::ChatRow],
+    spans: &[(u64, u64, bool)],
     old: (u64, u64),
     cut_offset: u64,
     new: (u64, u64),
@@ -1470,18 +1462,13 @@ fn sorted_out(
     let mut retained = Vec::new();
     let mut dropped = Vec::new();
     let mut kept = BTreeSet::new();
-    for &(raw, start) in records {
-        let Some(obj) = parse_record_obj(raw) else {
-            continue;
-        };
+    for (row, &(start, _, _)) in rows.iter().zip(spans.iter()) {
         if start >= cut_offset {
-            kept.insert(crate::delivery::row_key(&obj));
+            if let Ok(Value::Object(obj)) = serde_json::to_value(row) {
+                kept.insert(crate::delivery::row_key(&obj));
+            }
         }
-        if let Some(id) = obj
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(id) = row.id.as_deref().filter(|s| !s.is_empty()) {
             let old_occ = cursor::occurrence(old.0, old.1, start);
             if start < cut_offset {
                 dropped.push((id.to_string(), old_occ));
@@ -1504,6 +1491,12 @@ impl Drop for TempGuard {
     }
 }
 
+/// Perform a size-cap cut while caller holds `flush_state_lock` and `room_lock` (strict global
+/// lock order: `flush_state_lock` < `room_lock` < `cursor::lock_room`).
+/// Never drops rows past the journal-proven flush mark (`mark.n`, verified against `mark.tail`),
+/// never drops corrupt/torn bytes inside the flushed prefix, keeps bytes past the cut verbatim,
+/// and rebases `.chat-flush.json` + `FLUSH_CLEAN` under the held flush lock.
+#[allow(clippy::too_many_arguments)]
 fn cut_held(
     store: &ChatStore,
     room: &str,
@@ -1511,6 +1504,8 @@ fn cut_held(
     expected_old: (u64, u64),
     hold: Option<u64>,
     bound: Duration,
+    marks: &mut BTreeMap<String, crate::types::FlushMark>,
+    mark: &crate::types::FlushMark,
 ) -> bool {
     let Ok(now_st) = fs::symlink_metadata(path) else {
         return false;
@@ -1522,13 +1517,37 @@ fn cut_held(
     let Ok(data) = fleetd_infra::fs::read_regular(path) else {
         return false;
     };
-    let records = split_records(&data);
-    let offsets: Vec<u64> = records.iter().map(|&(_, s)| s).collect();
-    let (cut, cut_offset) = cut_point(&offsets, data.len() as u64, hold);
-    if cut_offset == 0 || cut >= records.len() {
+    let parsed = crate::rotate_flush::parse_room_spans(&data);
+    let rows = &parsed.rows;
+    let row_spans = &parsed.row_spans;
+    if mark.n == 0 || mark.n > rows.len() {
         return false;
     }
-    if standing::is_standing_room(&slug(room)) && !carry_standing(store, room, &records, cut) {
+    let mark_end = row_spans[mark.n - 1].1;
+    // Refuse to drop corrupt/torn bytes inside the flushed prefix from the size-cap backstop;
+    // `window_retention` owns quarantining torn lines whole beside the room.
+    if parsed.corrupt_spans.iter().any(|&(start, _)| start < mark_end) {
+        return false;
+    }
+    let Ok(tail_fp) = crate::rotate_flush::row_fingerprint(&rows[mark.n - 1]) else {
+        return false;
+    };
+    if mark.tail.as_deref() != Some(tail_fp.as_str()) {
+        return false;
+    }
+
+    let row_starts: Vec<u64> = row_spans.iter().map(|&(s, _, _)| s).collect();
+    let (want_cut, _) = cut_point(&row_starts, data.len() as u64, hold);
+    // Never cut past the journal-proven prefix `mark.n`, and always keep at least one row.
+    let cut = want_cut.min(mark.n);
+    if cut == 0 || cut >= rows.len() {
+        return false;
+    }
+    let cut_offset = row_spans[cut - 1].1;
+    if cut_offset == 0 {
+        return false;
+    }
+    if standing::is_standing_room(&slug(room)) && !carry_standing_rows(store, room, rows, cut) {
         return false;
     }
     let tmp_dir = path.parent().unwrap_or(&store.chat_dir);
@@ -1541,10 +1560,8 @@ fn cut_held(
         let Ok(mut fh) = fleetd_infra::fs::open_no_follow(&tmp, &mut opts, false) else {
             return false;
         };
-        for &(raw, _) in &records[cut..] {
-            if fh.write_all(raw).is_err() {
-                return false;
-            }
+        if fh.write_all(&data[cut_offset as usize..]).is_err() {
+            return false;
         }
         if fh.sync_all().is_err() {
             return false;
@@ -1554,7 +1571,7 @@ fn cut_held(
         };
         (st.dev(), st.ino())
     };
-    let (cut_ids, cut_refs) = dropped_meta(&records[..cut]);
+    let (cut_ids, cut_refs) = dropped_meta_rows(&rows[..cut]);
     let _ = remember_rowhome(store, room, &cut_ids);
     let _ = remember_rowhome_refs(store, room, &cut_refs);
     let receipts = Receipts {
@@ -1564,7 +1581,7 @@ fn cut_held(
     let marked = receipts.present();
     let acted = fs::symlink_metadata(store.ack_path(room)).is_ok();
     let (retained, dropped, kept) = if marked || acted {
-        sorted_out(&records, old, cut_offset, new)
+        sorted_out_rows(rows, row_spans, old, cut_offset, new)
     } else {
         (Vec::new(), Vec::new(), BTreeSet::new())
     };
@@ -1585,7 +1602,7 @@ fn cut_held(
         room,
         (old, new),
         cut_offset,
-        &offsets[cut..],
+        &row_starts[cut..],
         Instant::now() + bound,
         &install,
     ) {
@@ -1618,6 +1635,30 @@ fn cut_held(
         // A trim that fails keeps every record; the cut stands.
         let _ = crate::pending::trim_acks(store, room, &gone);
     }
+    let has_corrupt_tail = parsed.corrupt_spans.iter().any(|&(start, _)| start >= cut_offset);
+    let new_mark_n = mark.n.saturating_sub(cut);
+    let (mark_tail_span, mark_end_offset) = if new_mark_n > 0 {
+        let (tail_start, tail_end, tail_terminated) = row_spans[mark.n - 1];
+        let new_start = tail_start - cut_offset;
+        let new_end = tail_end - cut_offset;
+        (tail_terminated.then_some((new_start, new_end - new_start)), new_end)
+    } else {
+        (None, 0)
+    };
+    let _ = crate::rotate_flush::rebase_flush_mark_after_cut(
+        store,
+        marks,
+        crate::rotate_flush::CutMarkRebase {
+            resolved: room,
+            path,
+            new,
+            kept: &rows[cut..],
+            new_mark_n,
+            has_corrupt_tail,
+            mark_tail_span,
+            mark_end_offset,
+        },
+    );
     committed
 }
 
@@ -1634,6 +1675,10 @@ fn cut_room(
         return false;
     };
     if !st.file_type().is_file() || st.len() <= cap {
+        return false;
+    }
+    // Isolated scratch bus over the live journal must never touch live flush marks.
+    if crate::rotate_flush::write_refusal(store).is_some() {
         return false;
     }
     let (rows, failed) = crate::roster::roster_checked_shared(store);
@@ -1655,10 +1700,35 @@ fn cut_room(
     if hold.is_some_and(|h| h < retry_bytes) {
         return false;
     }
+    // Strict global lock order: `flush_state_lock` < `room_lock` < `cursor::lock_room`.
+    // `hold_offset` already dropped its cursor locks before we acquire `flush_state_lock`.
+    let Ok(_flush_lock) =
+        crate::rotate_flush::flush_state_lock_until(store, Instant::now() + bound)
+    else {
+        return false;
+    };
+    if crate::rotate_flush::has_pending_flush(store).unwrap_or(true) {
+        return false;
+    }
+    let Ok(mut marks) = crate::rotate_flush::load_flush_marks(store) else {
+        return false;
+    };
+    let Some(mark) = marks.get(room).cloned().filter(|m| m.n > 0) else {
+        return false;
+    };
     let Ok(_room_lock) = store.room_lock_until(room, Instant::now() + bound) else {
         return false;
     };
-    cut_held(store, room, path, (st.dev(), st.ino()), hold, bound)
+    cut_held(
+        store,
+        room,
+        path,
+        (st.dev(), st.ino()),
+        hold,
+        bound,
+        &mut marks,
+        &mark,
+    )
 }
 
 pub fn after_post(store: &ChatStore, room: &str) -> bool {

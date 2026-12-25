@@ -8,7 +8,7 @@ use fleetd_store::settings::scoped::{BY_FAMILY, SCOPED_CAP};
 use fleetd_store::SettingsDuty;
 use serde_json::{json, Map, Value};
 
-pub const USAGE: &str = "capacity [board [--project P] [--all] [--json] | longtail [--json] | rules [--json] | \
+pub const USAGE: &str = "capacity [board [--project P] [--all] [--json] | rules [--json] | \
 probe [--dry] [--json] | lanes [--json] | standby [--json] [BATCH ROOT]... | set <seat-or-family> (<n>|default) --because TEXT [--until YYYY-MM-DD] \
 [--premise <store-id>] | stated [--json] | stated add ... | stated paste ...]";
 const SET_USAGE: &str =

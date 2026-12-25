@@ -1,6 +1,6 @@
 //! Runtime settings readers for `store.*` write, lifecycle, lint, and duplicate-note controls.
 
-use crate::settings_ops::raw_setting_value;
+use crate::settings::products::host_setting;
 use crate::store_model::StoreEntry;
 use fleetd_infra::regex::{python as py_regex, Regex};
 use serde_json::Value;
@@ -60,7 +60,7 @@ pub(crate) enum RetractPermission {
 }
 
 fn read_words_setting(state_root: &Path, key: &str, default: &[&str]) -> Vec<String> {
-    match raw_setting_value(state_root, key) {
+    match host_setting(state_root, key) {
         Some(Value::Array(items)) => items
             .into_iter()
             .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
@@ -77,7 +77,7 @@ fn read_words_setting(state_root: &Path, key: &str, default: &[&str]) -> Vec<Str
 }
 
 fn read_usize_setting(state_root: &Path, key: &str, default: usize, min: usize, max: usize) -> usize {
-    let raw = match raw_setting_value(state_root, key) {
+    let raw = match host_setting(state_root, key) {
         Some(Value::Number(n)) => n.as_u64().map(|v| v as usize),
         Some(Value::String(s)) => s.trim().parse::<usize>().ok(),
         _ => None,
@@ -147,7 +147,7 @@ pub(crate) fn routing_shape_regexes(state_root: &Path) -> Vec<Regex> {
 
 /// Highest confidence a routing or capacity prior may hold (`store.routing_confidence_cap`).
 pub(crate) fn routing_confidence_cap(state_root: &Path) -> f64 {
-    let raw = match raw_setting_value(state_root, "store.routing_confidence_cap") {
+    let raw = match host_setting(state_root, "store.routing_confidence_cap") {
         Some(Value::Number(n)) => n.as_f64(),
         Some(Value::String(s)) => s.trim().parse::<f64>().ok(),
         _ => None,
@@ -203,7 +203,7 @@ pub(crate) fn warrant_names_owner(state_root: &Path, text: &str) -> bool {
 /// Effective permission mode for `fleet store retract` / `retire` (`store.retract_permission`).
 /// Absent/null defaults to `Permissive`; unknown or non-string values fail closed as `ApproveAll`.
 pub(crate) fn retract_permission(state_root: &Path) -> RetractPermission {
-    match raw_setting_value(state_root, "store.retract_permission") {
+    match host_setting(state_root, "store.retract_permission") {
         None | Some(Value::Null) => RetractPermission::Permissive,
         Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
             "permissive" => RetractPermission::Permissive,
@@ -283,7 +283,7 @@ pub(crate) fn has_premise_warrant(state_root: &Path, source: &str) -> bool {
 /// Effective mode for `fleet store add premise` when a new premise carries no warrant (`store.premise_warrant`).
 /// Defaults to `Refuse`; `"report"` lets it mint with a note; unknown values fail closed as `Refuse`.
 pub(crate) fn premise_warrant_mode(state_root: &Path) -> PremiseWarrantMode {
-    match raw_setting_value(state_root, "store.premise_warrant") {
+    match host_setting(state_root, "store.premise_warrant") {
         Some(Value::String(s)) if s.trim().eq_ignore_ascii_case("report") => {
             PremiseWarrantMode::Report
         }

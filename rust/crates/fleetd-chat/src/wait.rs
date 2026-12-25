@@ -310,7 +310,8 @@ fn is_addressed_to_row(
     let from = row.get("from").and_then(Value::as_str).unwrap_or("");
     if let Some(owner) = room.strip_prefix(DM_PREFIX) {
         if my_names.iter().any(|m| slug(m) == owner || crate::store::seat_key(m) == owner)
-            && !my_names.iter().any(|m| m.eq_ignore_ascii_case(from))
+            && (!my_names.iter().any(|m| m.eq_ignore_ascii_case(from))
+                || crate::deliverable::is_helper_dm(row))
         {
             return true;
         }
@@ -1597,6 +1598,7 @@ struct UnreadScan {
     /// Rooms whose window was truncated or reset and must be revisited on the next `has_more` pass.
     more_rooms: BTreeSet<String>,
     omitted: usize,
+    omitted_rooms: BTreeSet<String>,
     partial: bool,
     digest: Option<String>,
     progress_updates: BTreeMap<String, Option<ScanProgress>>,
@@ -1638,15 +1640,32 @@ fn where_tag(room: &str) -> String {
     if room.starts_with(DM_PREFIX) { " dm".into() } else if room == "main" { String::new() } else { format!(" #{room}") }
 }
 
+fn follow_lead_index(room_rows: &[(String, Map<String, Value>)], settings: &crate::settings::Settings) -> usize {
+    fn rank<'a>(i: usize, room: &str, row: &'a Map<String, Value>, settings: &crate::settings::Settings) -> (bool, bool, &'a str, usize) {
+        let proven = crate::ownerproof::typed_record(settings, row).is_some();
+        let dm = room.starts_with(DM_PREFIX);
+        let ts = row.get("ts").and_then(Value::as_str).unwrap_or("");
+        (proven, dm, ts, i)
+    }
+    room_rows
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, row))| crate::needs_act::owner_message(row, settings))
+        .max_by(|(i1, (r1, row1)), (i2, (r2, row2))| rank(*i1, r1, row1, settings).cmp(&rank(*i2, r2, row2, settings)))
+        .map_or(0, |(i, _)| i)
+}
+
 fn format_ring_line(store: &ChatStore, seat: &str, my_names: &BTreeSet<String>, scan: &UnreadScan, follow: bool)
                     -> (String, BTreeMap<String, Vec<String>>) {
     let settings = store.settings();
     let pull_ids_cap = settings.usize("beacon_doorbell.pull_ids").max(1);
     let room_rows = &scan.room_rows;
-    let (lead_room, _) = &room_rows[0];
+    let lead_idx = if follow { follow_lead_index(room_rows, &settings) } else { 0 };
+    let (lead_room, _) = &room_rows[lead_idx];
     let names_vec: Vec<String> = my_names.iter().cloned().collect();
     let mut whole = BTreeMap::<String, Vec<String>>::new();
-    let body = room_rows.iter().take(if follow { 1 } else { room_rows.len() }).map(|(room, row)| {
+    let shown_rows = if follow { std::slice::from_ref(&room_rows[lead_idx]) } else { room_rows.as_slice() };
+    let body = shown_rows.iter().map(|(room, row)| {
         let (line, complete) = crate::wake::render_delivery(row, &where_tag(room), seat, &names_vec, &settings);
         if complete && !crate::render::truthy(row.get("react")) {
             if let Some(id) = row.get("id").and_then(Value::as_str).filter(|id| !id.is_empty()) {
@@ -1678,6 +1697,7 @@ fn format_ring_line(store: &ChatStore, seat: &str, my_names: &BTreeSet<String>, 
 struct WakeCand {
     /// Addressed to the seat, or an owner row: never folded into the arm digest.
     keep: bool,
+    proven_owner: bool,
     room: String,
     row: Map<String, Value>,
     chat_row: ChatRow,
@@ -1689,15 +1709,20 @@ struct WakeCand {
 
 impl UnreadScan {
     /// Offer one wake candidate on the ring, or count it omitted past `max_rows` without moving its room's offer.
+    /// Proven console owner rows are always offered so the owner's message arrives whole on turn 1; if an earlier row in
+    /// the same room was omitted, keep that room's cursor at its pre-omission position so no earlier row is skipped.
     fn offer(&mut self, cand: WakeCand, max_rows: Option<usize>) {
-        if max_rows.is_some_and(|max| self.rows.len() >= max) {
+        if max_rows.is_some_and(|max| self.rows.len() >= max) && !cand.proven_owner {
             self.omitted += 1;
+            self.omitted_rooms.insert(cand.room);
             return;
         }
-        if !self.positions.contains_key(&cand.room) {
+        if !self.rooms.contains(&cand.room) {
             self.rooms.push(cand.room.clone());
         }
-        self.positions.insert(cand.room.clone(), cand.pos);
+        if !self.omitted_rooms.contains(&cand.room) {
+            self.positions.insert(cand.room.clone(), cand.pos);
+        }
         self.room_rows.push((cand.room, cand.row));
         self.found.push(cand.at);
         self.rows.push(cand.chat_row);
@@ -1802,7 +1827,7 @@ fn scan_unread_for_wait(
                 continue;
             }
             let from = row.get("from").and_then(Value::as_str).unwrap_or("");
-            if my_names.iter().any(|m| m.eq_ignore_ascii_case(from)) { continue; }
+            if my_names.iter().any(|m| m.eq_ignore_ascii_case(from)) && !crate::deliverable::is_helper_dm(&row) { continue; }
             let addressed = is_addressed_to_row(&settings, &r, &row, my_names);
             if !(ambient || addressed) { continue; }
             let rid = row.get("id").and_then(Value::as_str).map(str::to_string);
@@ -1823,7 +1848,9 @@ fn scan_unread_for_wait(
                 let anchor = Some(crate::delivery::row_key(&row));
                 let pos = OfferedPos { dev, ino, off: end, ct: win.ct, rid, anchor, skip: win.skip.clone() };
                 let keep = addressed || (is_arm && classify_wake_kind(&settings, &r, &row, &names_vec) == "owner");
-                wake_cands.push(WakeCand { keep, room: r.clone(), row, chat_row, pos, at: ([dev, ino, end], start), sender });
+                let proven_owner = crate::needs_act::owner_message(&row, &settings)
+                    && crate::ownerproof::typed_record(&settings, &row).is_some();
+                wake_cands.push(WakeCand { keep, proven_owner, room: r.clone(), row, chat_row, pos, at: ([dev, ino, end], start), sender });
             }
         }
         let end_prog = ScanProgress { dev, ino, off: next_off, ct: win.ct, rid: win.ground.clone(), skip: win.skip.clone(), seq: 0 };
@@ -1847,6 +1874,15 @@ fn scan_unread_for_wait(
             *backlog_by_sender.entry(c.sender).or_default() += 1;
         }
         wake_cands = kept;
+    }
+    if max_rows.is_some_and(|max| wake_cands.len() > max) {
+        let owner_rooms: BTreeSet<String> = wake_cands.iter().filter(|c| c.proven_owner).map(|c| c.room.clone()).collect();
+        if !owner_rooms.is_empty() {
+            let (mut prioritized, rest): (Vec<WakeCand>, Vec<WakeCand>) =
+                wake_cands.into_iter().partition(|c| owner_rooms.contains(&c.room));
+            prioritized.extend(rest);
+            wake_cands = prioritized;
+        }
     }
     let mut matched_rooms: BTreeSet<String> = BTreeSet::new();
     for cand in wake_cands {

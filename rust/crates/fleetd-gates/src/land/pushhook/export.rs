@@ -36,8 +36,6 @@ pub const PRIORITY_GATE: &str = "gate";
 pub const GATE_PRIORITY_KEY: &str = "push.gate_priority";
 pub const PRIORITY_KEEP: &str = "default";
 const PRIORITY_CLASSES: [&str; 3] = ["p0", "normal", "background"];
-const EXPORT_REFUSED_PREFIX: &str = "[fleet pre-push] REFUSED: the export check's graph half ";
-const NO_VERDICT_FOR: &str = "gave no verdict on a node for ";
 
 #[derive(Clone, Debug)]
 pub struct GraphJobAsk {
@@ -60,14 +58,6 @@ pub fn job_priority(named: &str, gate: &str) -> Option<String> {
         return Some(gate.to_owned());
     }
     Some("p0".to_owned())
-}
-
-pub fn unplaced_refusal(line: &str) -> bool {
-    let Some(rest) = line.trim().strip_prefix(EXPORT_REFUSED_PREFIX) else { return false };
-    let Some((_, after_nv)) = rest.split_once(NO_VERDICT_FOR) else { return false };
-    let Some((_, after_q)) = after_nv.split_once(": its job queued ") else { return false };
-    let Some((secs, _)) = after_q.split_once(" s and was never placed (") else { return false };
-    !secs.is_empty() && secs.bytes().all(|b| b.is_ascii_digit())
 }
 
 #[derive(Clone, Debug)]

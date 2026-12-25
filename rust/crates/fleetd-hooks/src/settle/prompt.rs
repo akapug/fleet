@@ -17,6 +17,9 @@ use super::{blocks, read, write, Settlement};
 use crate::effects::ValidatedEffect;
 
 pub const WHISPER_AFTER: &str = "whisper_after";
+/// The effect a helper/subagent `SessionStart` carries its delivered pinned-rule digest in so settlement stamps
+/// `<inject.seen_dir>/<slug>.json` after `sessionstart_boundary` (preventing duplicate delivery on later wakes).
+pub const SESSION_PINNED_AFTER: &str = "session_pinned";
 
 pub const HARNESS_WORDS: &[&str] = &[
     "FLEET_AGENT_HARNESS",
@@ -905,6 +908,21 @@ pub(crate) fn pinned_digest(text: &str) -> String {
     fleetd_infra::crypto::sha256_hex(text.as_bytes())[..16].to_string()
 }
 
+/// Whether `<slug>.json.epoch` currently marks a post-compaction boundary (`source == "compact"`).
+pub(crate) fn is_compact_epoch(seen_dir: &Path, session: &str) -> bool {
+    if session.is_empty() {
+        return false;
+    }
+    let slug = fleetd_infra::text::pk_slug(session, 60);
+    load_epoch(seen_dir, &slug).is_some_and(|(source, _)| source == "compact")
+}
+
+/// Per-helper seen-state key for a Devin subagent (isolated from the parent session and keeping
+/// `agent_id` ahead of `pk_slug`'s 60-char truncation bound).
+pub(crate) fn devin_helper_seen_key(session: &str, agent_id: &str) -> String {
+    format!("devin-helper.{agent_id}.{session}")
+}
+
 /// The pinned advice state this session's context last heard, read from `<inject.seen_dir>/<slug>.json`.
 pub(crate) struct HeardPinned {
     digest: String,
@@ -913,6 +931,12 @@ pub(crate) struct HeardPinned {
     pinned_checkpoint: Option<i64>,
     pinned_step: Option<i64>,
     pinned_notices: i64,
+}
+
+impl HeardPinned {
+    pub(crate) fn digest_matches(&self, digest: &str) -> bool {
+        self.digest == digest
+    }
 }
 
 /// When unchanged pinned advice is said again: after `turns` prompts that are no machine notice
@@ -2182,6 +2206,38 @@ pub(crate) struct AgyWakeRecord<'a> {
     pub(crate) began: Instant,
 }
 
+/// Effect carrying the pinned-rule digest delivered during a helper/subagent `SessionStart`.
+pub(crate) fn session_pinned_effect(session: &str, digest: &str) -> Option<ValidatedEffect> {
+    if session.is_empty() || digest.is_empty() {
+        return None;
+    }
+    ValidatedEffect::from_value(&json!({
+        "op": SESSION_PINNED_AFTER,
+        "args": { "session": session, "digest": digest },
+    }))
+    .ok()
+}
+
+/// Persist the pinned-rule digest delivered at a helper/subagent `SessionStart` into `<inject.seen_dir>/<slug>.json`
+/// after `sessionstart_boundary` has already cleared any pre-start state, so subsequent `agy:PreInvocation` wakes or
+/// routed prompts in the same context do not repeat the unchanged rules.
+pub(crate) fn record_session_pinned(env: &Env<'_>, effect: &ValidatedEffect) {
+    let Some(session) = effect.args.get("session").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let Some(digest) = effect.args.get("digest").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let seen_dir = super::inject_seen_dir(env.global_dir, env.settings, env.home);
+    let mut seen = seen_load(&seen_dir, session);
+    seen.turn = seen.turn.max(1);
+    seen.pinned = Some(digest.to_string());
+    seen.pinned_turn = Some(seen.turn);
+    seen.pinned_notices = 0;
+    seen.pinned_step = seen.pinned_step.or(Some(0));
+    seen_save_with_reset(&seen_dir, session, &seen, &now_iso(), false);
+}
+
 pub(crate) fn record_agy_wake(
     rec: &AgyWakeRecord<'_>,
     digest: &str,
@@ -2272,11 +2328,19 @@ pub(crate) fn precompact_reset(env: &Env<'_>, s: &Settlement) {
 }
 
 pub(crate) fn postcompact_reset(env: &Env<'_>, s: &Settlement) {
-    if s.event != crate::Event::PostCompact || blocks(&s.action, s.exit) || s.payload.get("agent_id").is_some_and(super::truthy) {
+    if s.event != crate::Event::PostCompact || blocks(&s.action, s.exit) {
         return;
     }
     let session = s.payload.get("session_id").and_then(Value::as_str).unwrap_or("");
     if session.is_empty() {
+        return;
+    }
+    if let Some(agent) = s.payload.get("agent_id").and_then(Value::as_str).filter(|a| !a.trim().is_empty()) {
+        let harness = s.payload.get("family").or_else(|| s.payload.get("harness")).or_else(|| s.payload.get("_fleet_harness")).and_then(Value::as_str).map(str::trim).unwrap_or("");
+        if harness.eq_ignore_ascii_case("devin") {
+            let key = devin_helper_seen_key(session, agent);
+            let _ = crate::sessionstart::forget_seen_only(env.global_dir, env.settings, env.home, &key);
+        }
         return;
     }
     let _ = crate::sessionstart::forget_seen_only(env.global_dir, env.settings, env.home, session);

@@ -49,9 +49,11 @@ pub const DOOR_POLICY: &[(&str, &str)] = &[
     ("job.busy_window_s", "fabd_node.busy_window_s"), ("node.data_host", "fabd_node.data_host"),
     ("node.gc_docker_bind_roots", "fabd_node.gc_docker_bind_roots"), ("node.reboot_auto", "fabd_node.reboot_auto"),
     ("node.reboot_back_wait_s", "fabd_node.reboot_back_wait_s"), ("node.reboot_back_waits", "fabd_node.reboot_back_waits"),
+    ("node.reboot_boxes", "fabd_node.reboot_boxes"), ("node.reboot_check_repo", "fabd_node.reboot_check_repo"),
     ("node.reboot_defer_paths", "fabd_node.reboot_defer_paths"), ("node.reboot_defer_procs", "fabd_node.reboot_defer_procs"),
     ("node.reboot_drain_max_s", "fabd_node.reboot_drain_max_s"), ("node.reboot_intent_argv", "fabd_node.reboot_intent_argv"),
     ("node.reboot_page_argv", "fabd_node.reboot_page_argv"), ("node.reboot_report", "fabd_node.reboot_report"),
+    ("node.reboot_seats_argv", "fabd_node.reboot_seats_argv"),
     ("node.reboot_window_tz", "fabd_node.reboot_window_tz"), ("node.reboot_windows", "fabd_node.reboot_windows"),
     ("node.scheduler_host", "fabd_node.host"), ("onboard.fleets", "fabd_node.onboard_fleets"),
     ("placement.grant_within_load", "fabd_node.grant_within_load"), (crate::reserves::TABLE_KEY, "fabd_node.reserves"),
@@ -64,7 +66,7 @@ pub fn door_setting(key: &str) -> Option<&'static str> { DOOR_POLICY.iter().find
 
 const INHERIT: &[&str] = &[
     "fabd_node.busy_window_s", "fabd_node.gc_docker_bind_roots", "fabd_node.grant_within_load", "fabd_node.reserves",
-    "fabd_node.reboot_auto", "fabd_node.reboot_report", "fabd_node.reboot_windows",
+    "fabd_node.reboot_auto", "fabd_node.reboot_boxes", "fabd_node.reboot_check_repo", "fabd_node.reboot_report", "fabd_node.reboot_seats_argv", "fabd_node.reboot_windows",
     "fabd_node.reboot_window_tz", "fabd_node.reboot_drain_max_s", "fabd_node.reboot_back_wait_s",
     "fabd_node.reboot_back_waits", "fabd_node.reboot_defer_paths", "fabd_node.reboot_defer_procs",
     "fabd_node.reboot_page_argv", "fabd_node.reboot_intent_argv",
@@ -175,6 +177,8 @@ pub(crate) fn load_settings(fleet_home: &Path) -> Result<Conf, String> {
             .map_err(|e| format!("fabd-node: {}: invalid JSON: {e}", path.display()))?.as_object().cloned().unwrap_or_default(),
         None => Map::new(),
     };
+    // A value past its --until is the one before it, as every other reader of the file has it.
+    let flat = fleetd_infra::settings_until::until_view(&flat, now_epoch_s() as f64);
     let mut conf = Conf::new();
     for &k in NON_INHERIT {
         let raw = flat.get(k).or_else(|| (k == ESTATE_ROOT_KEY).then(|| flat.get(ESTATE_ROOT_LEGACY)).flatten());
@@ -472,12 +476,10 @@ fn door_policy(conf: &Conf, release: &Path) -> DoorPolicyDoc {
         }
         None => {
             for &(key, setting) in DOOR_POLICY {
-                if key == "node.scheduler_host" {
-                    continue;
-                }
-                if let Some(v) = conf.get(setting).filter(|&v| default_value(setting).as_ref() != Some(v)) {
-                    let v = if float_keys.contains(key) { coerce_json_float(v) } else { v.clone() };
-                    set.insert(key.to_string(), v);
+                let host = (key == "node.scheduler_host").then(|| Value::String(place(conf).to_string())).filter(|h| h != "");
+                match host.as_ref().or_else(|| conf.get(setting)).filter(|&v| !v.is_null() && default_value(setting).as_ref() != Some(v)) {
+                    Some(v) => { set.insert(key.to_string(), if float_keys.contains(key) { coerce_json_float(v) } else { v.clone() }); }
+                    None => drop.push(key.to_string()),
                 }
             }
         }
@@ -606,7 +608,8 @@ fn apply_policy_core<R, W, D>(
     read_file: R, write_file: W, remove_file: D, say: &mut dyn FnMut(&str),
 ) -> Result<Option<String>, String>
 where R: FnMut(&str) -> Result<Option<String>, String>, W: FnMut(&str, &str) -> Result<(), String>, D: FnMut(&str) -> Result<(), String> {
-    let Some(raw) = conf_text else { return if doc.set.is_empty() { Ok(None) } else { Err("fabd.json does not exist".into()) }; };
+    // The scheduler's host is written of itself: without a file to follow it is no setting left unwritten.
+    let Some(raw) = conf_text else { return if doc.set.keys().all(|k| k == "node.scheduler_host") { Ok(None) } else { Err("fabd.json does not exist".into()) }; };
     let mut root = parse_json_obj(&raw, |e| format!("invalid fabd.json: {e}"), "fabd.json root must be a JSON object")?;
     let held = root.get("policy").and_then(Value::as_object).cloned().unwrap_or_default();
     let owned: BTreeSet<&str> = DOOR_POLICY.iter().map(|(k, _)| *k).collect();
@@ -2694,121 +2697,61 @@ mod tests {
         fs::remove_dir_all(home).unwrap();
     }
 
+    /// fabd.json's door-owned keys follow the fleet settings on a release that ships no fabd/defaults.json, as every
+    /// native one does. A set key stays, and one reverted, set to null, set back to its default or past its --until
+    /// leaves the file, so the fabd the pass restarts runs its own default. danger: revert: a fab setting is rolled
+    /// back, said to be at its default, and fabd goes on with the old value.
     #[test]
-    fn door_policy_keeps_owned_keys_when_release_has_no_defaults_json() {
+    fn a_door_setting_put_back_to_its_default_is_the_default_in_fabd() {
         struct Cleanup(PathBuf);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-
+        impl Drop for Cleanup { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
         let ts = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!("fabd-node-no-defaults-{}-{ts}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("fabd-node-back-{}-{ts}", std::process::id()));
         let _cleanup = Cleanup(dir.clone());
-        let release = dir.join("release");
-        let state = dir.join("node").join("state");
-        fs::create_dir_all(release.join("bin")).unwrap();
-        fs::create_dir_all(&state).unwrap();
-        fs::write(release.join("bin").join("fabd"), b"\x7fELF\x02\x01\x01\x00stub").unwrap();
-
-        let initial_policy = json!({
-            "job.busy_window_s": 120,
-            "node.data_host": "builder-1",
-            "node.gc_docker_bind_roots": ["/var/lib/docker"],
-            "node.reboot_auto": ["node-a"],
-            "node.reboot_back_wait_s": 300,
-            "node.reboot_back_waits": ["node-a=600"],
-            "node.reboot_defer_paths": ["/run/reboot-hold"],
-            "node.reboot_defer_procs": ["rustc"],
-            "node.reboot_drain_max_s": 1800,
-            "node.reboot_intent_argv": ["/bin/true"],
-            "node.reboot_page_argv": ["/bin/echo"],
-            "node.reboot_report": ["node-b"],
-            "node.reboot_window_tz": "America/Los_Angeles",
-            "node.reboot_windows": ["02:00-04:00"],
-            "node.scheduler_host": "hubbox",
-            "onboard.fleets": ["laptop"],
-            "placement.grant_within_load": false,
-            "placement.reserves": [{"owner":"game","lend_share":0.5}],
-            "witness.core": "/opt/witness"
-        });
+        let (release, state, home) = (dir.join("release"), dir.join("node/state"), dir.join("fleet"));
+        for d in [&release, &state, &home.join("_global")] { fs::create_dir_all(d).unwrap(); }
         let fabd_json = state.join("fabd.json");
-        fs::write(&fabd_json, json!({ "policy": &initial_policy }).to_string()).unwrap();
-
-        let home = dir.join("fleet");
-        fs::create_dir_all(home.join("_global")).unwrap();
-        fs::write(
-            home.join("_global").join("settings.json"),
-            json!({
-                "fabd_node.front_host": "hubbox",
-                "fabd_node.root": dir.join("node").to_string_lossy()
-            }).to_string(),
-        ).unwrap();
-
-        // 1) Pass over a release without `fabd/defaults.json` and no site overrides:
-        //    zero keys dropped, all door-owned policy keys (including INHERIT keys) kept verbatim.
-        let conf = load_settings(&home).unwrap();
-        let doc = door_policy(&conf, &release);
-        assert!(doc.drop.is_empty(), "absent defaults.json must not drop door-owned keys: {:?}", doc.drop);
-        assert!(doc.set.is_empty(), "unset settings must not overwrite existing policy: {:?}", doc.set);
-        let mut said = Vec::new();
-        let changed = apply_policy(&conf, &release, &mut |l| said.push(l.to_string())).unwrap();
-        assert!(!changed, "pass without overrides should not rewrite fabd.json; said={said:?}");
-        let after: Value = serde_json::from_str(&read_text(&fabd_json).unwrap()).unwrap();
-        assert_eq!(after["policy"], initial_policy);
-        for &(key, _) in DOOR_POLICY {
-            assert!(after["policy"].get(key).is_some(), "missing door-owned policy key {key}");
+        fs::write(&fabd_json, r#"{"policy":{"custom.by_hand":7,"node.scheduler_host":"old-hub"}}"#).unwrap();
+        // One pass of the door over these settings, then what the fabd it restarts starts with.
+        let pass = |over: Value| {
+            let mut doc = json!({ "fabd_node.front_host": "hubbox", "fabd_node.node_logins": false, "fabd_node.root": dir.join("node") });
+            doc.as_object_mut().unwrap().extend(over.as_object().unwrap().clone());
+            fs::write(home.join("_global/settings.json"), doc.to_string()).unwrap();
+            let changed = apply_policy(&load_settings(&home).unwrap(), &release, &mut |_| {}).unwrap();
+            let policy = serde_json::from_str::<Value>(&read_text(&fabd_json).unwrap()).unwrap()["policy"].clone();
+            (changed, policy, crate::daemon::load_fab_config(&state, Some(Path::new("fixture.sock")), None).unwrap())
+        };
+        let bare = json!({ "custom.by_hand": 7, "node.scheduler_host": "hubbox" });
+        let set = json!({ "fabd_node.busy_window_s": 60, "fabd_node.reboot_auto": ["node-a"], "fabd_node.grant_within_load": false });
+        let dosed = |until: u64| {
+            let mut doc = set.clone();
+            doc["_settings_until"] = json!({ "fabd_node.busy_window_s": { "value": 60, "until": until, "prior": null, "prior_present": false },
+                "fabd_node.reboot_auto": { "value": ["node-a"], "until": until, "prior": null, "prior_present": false },
+                "fabd_node.grant_within_load": { "value": false, "until": until, "prior": null, "prior_present": false } });
+            doc
+        };
+        for (how, back) in [("reverted", json!({})), ("its end passed", dosed(1)),
+            ("null", json!({ "fabd_node.busy_window_s": null, "fabd_node.reboot_auto": null, "fabd_node.grant_within_load": null }))] {
+            let (changed, policy, cfg) = pass(dosed(32_503_680_000));
+            assert!(changed && cfg.grant_policy.busy_window_s == 60, "{how}: {policy}");
+            assert_eq!(policy, json!({ "custom.by_hand": 7, "job.busy_window_s": 60, "node.reboot_auto": ["node-a"],
+                "node.scheduler_host": "hubbox", "placement.grant_within_load": false }));
+            let (changed, policy, cfg) = pass(back.clone());
+            assert!(changed, "{how}: the pass owes fabd a restart");
+            assert_eq!(policy, bare, "{how}");
+            assert_eq!(cfg.grant_policy.busy_window_s, crate::grant_release::DEFAULT_BUSY_WINDOW_S, "{how}");
+            assert!(!pass(back).0, "{how}: the next pass finds nothing to do");
         }
-
-        // 2) Explicit site overrides in `conf` still propagate without stripping any other key.
-        let mut override_conf = conf.clone();
-        override_conf.insert("fabd_node.busy_window_s".into(), json!(180));
-        override_conf.insert("fabd_node.onboard_fleets".into(), json!(["desktop"]));
-        let override_doc = door_policy(&override_conf, &release);
-        assert!(override_doc.drop.is_empty());
-        assert_eq!(override_doc.set.get("job.busy_window_s"), Some(&json!(180)));
-        assert_eq!(override_doc.set.get("onboard.fleets"), Some(&json!(["desktop"])));
-        let changed = write_policy_local(&fabd_json, &override_doc, &mut |_| {}).unwrap();
-        assert!(changed);
-        let after_override: Value = serde_json::from_str(&read_text(&fabd_json).unwrap()).unwrap();
-        assert_eq!(after_override["policy"]["job.busy_window_s"], json!(180));
-        assert_eq!(after_override["policy"]["onboard.fleets"], json!(["desktop"]));
-        assert_eq!(after_override["policy"]["placement.grant_within_load"], json!(false));
-        assert_eq!(after_override["policy"]["node.reboot_auto"], json!(["node-a"]));
-        assert_eq!(after_override["policy"]["node.scheduler_host"], json!("hubbox"));
-        for &(key, _) in DOOR_POLICY {
-            assert!(after_override["policy"].get(key).is_some(), "override pass stripped {key}");
-        }
-
-        // 3) When a release DOES ship `fabd/defaults.json`, matching/unset keys are still dropped as before.
+        // A release that ships its defaults decides as it did.
         fs::create_dir_all(release.join("fabd")).unwrap();
-        fs::write(
-            release.join("fabd").join("defaults.json"),
-            json!({
-                "service": {
-                    "job.busy_window_s": 180,
-                    "placement.grant_within_load": true,
-                    "onboard.fleets": []
-                }
-            }).to_string(),
-        ).unwrap();
-        let with_defaults = door_policy(&override_conf, &release);
-        assert!(with_defaults.drop.iter().any(|k| k.as_str() == "job.busy_window_s"));
-        assert!(with_defaults.drop.iter().any(|k| k.as_str() == "placement.grant_within_load"));
-        assert_eq!(with_defaults.set.get("onboard.fleets"), Some(&json!(["desktop"])));
-        let changed = write_policy_local(&fabd_json, &with_defaults, &mut |_| {}).unwrap();
-        assert!(changed);
-        let after_defaults: Value = serde_json::from_str(&read_text(&fabd_json).unwrap()).unwrap();
-        assert!(after_defaults["policy"].get("job.busy_window_s").is_none());
-        assert!(after_defaults["policy"].get("placement.grant_within_load").is_none());
-        assert_eq!(after_defaults["policy"]["onboard.fleets"], json!(["desktop"]));
+        fs::write(release.join("fabd/defaults.json"), json!({ "service": { "job.busy_window_s": 60, "placement.grant_within_load": true, "node.scheduler_host": "" } }).to_string()).unwrap();
+        assert_eq!(pass(set.clone()).1, json!({ "custom.by_hand": 7, "node.scheduler_host": "hubbox", "placement.grant_within_load": false }));
     }
 
     #[test]
-    fn door_policy_and_inherit_cover_all_11_reboot_keys() {
+    fn door_policy_and_inherit_cover_every_reboot_key() {
         let reboot: Vec<&(&str, &str)> = DOOR_POLICY.iter().filter(|(k, _)| k.starts_with("node.reboot_")).collect();
-        assert_eq!(reboot.len(), 11);
+        assert_eq!(reboot.len(), 14);
         for &&(k, s) in &reboot {
             assert_eq!(s, format!("fabd_{k}"));
             assert!(INHERIT.contains(&s));

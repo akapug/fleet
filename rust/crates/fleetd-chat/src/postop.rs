@@ -138,6 +138,7 @@ pub struct Poster<'a> {
     pane: Option<PaneWaker<'a>>,
     party: bool,
     read_any_lane: bool,
+    helper: Option<String>,
 }
 
 /// The post door's pane waker: the beacon census whose waker types, and the pane side it types through.
@@ -148,7 +149,12 @@ pub(crate) type Down = Option<(String, Option<bool>, Map<String, Value>)>;
 
 impl<'a> Poster<'a> {
     pub fn new(store: &'a ChatStore, settings: &'a Settings, wake: &'a WakePlane, me: Caller) -> Self {
-        Poster { store, settings, wake, me, seats: None, down_seen: Default::default(), pane: None, party: true, read_any_lane: false }
+        Poster { store, settings, wake, me, seats: None, down_seen: Default::default(), pane: None, party: true, read_any_lane: false, helper: None }
+    }
+
+    pub fn with_helper(mut self, helper: Option<String>) -> Self {
+        self.helper = helper.filter(|h| crate::delivery::valid_helper_id(h));
+        self
     }
 
     /// Whether the caller is a meld party (a proved seat identity, not a `seat_id: null` service/unit identity).
@@ -189,9 +195,9 @@ impl<'a> Poster<'a> {
     }
 }
 
-const ROW_FIELDS: [&str; 22] = [
+const ROW_FIELDS: [&str; 23] = [
     "ts", "from", "text", "id", "addressees", "dm", "dm_display", "slot", "reply_to", "rts", "rfrom", "rtext", "display_from",
-    "meld_marker", "foreign", "tagged", "rapid", "hold_why", "relay_owner", "routed_to",
+    "meld_marker", "foreign", "tagged", "rapid", "hold_why", "relay_owner", "routed_to", "helper",
     crate::ownerproof::FIELD, crate::modelstamp::FIELD,
 ];
 const FOREIGN_FLAGS: [(&str, &str); 4] = [
@@ -207,7 +213,7 @@ const HOLD_REASONS: [&str; 4] = ["design-fork", "owner", "large", "in-progress"]
 /// The four `--hold-why` words as the usage lines print them. The parser (`pop_hold_why`) already reads them from
 /// `HOLD_REASONS`; the usage strings carried their own copy and printed three of the four, so a reader following the
 /// usage found `in-progress` refused by the very line that told him the flag was there.
-fn hold_why_usage() -> String {
+pub fn hold_why_usage() -> String {
     HOLD_REASONS.join("|")
 }
 const BODY_VALUED: [&str; 11] = [
@@ -369,8 +375,21 @@ pub(crate) fn refuse_leading_words(args: &mut Vec<String>, start: usize, known: 
     Ok(())
 }
 
+fn dash_refusal(label: &str) -> Refused {
+    no(format!(
+        "fleet chat {label}: the whole message is only {}, so it asks for standard input, and nothing was on it — nothing was sent.\
+         \n  Give the text as arguments, pipe the body on stdin (`--stdin`), or use <<'EOF' with no text argument.",
+        repr("-")
+    ))
+}
+
 pub(crate) fn one_body(text: String, body: Option<&str>, label: &str) -> R<String> {
-    let Some(body) = body else { return Ok(text) };
+    let Some(body) = body else {
+        if text == "-" {
+            return Err(dash_refusal(label));
+        }
+        return Ok(text);
+    };
     if !text.is_empty() {
         return Err(no(format!("fleet chat {label}: REFUSING — both a positional message and --stdin are present, and choosing either silently discards the other. Send ONE body: drop the positional text to read the pipe, or drop --stdin to use the positional form.")));
     }
@@ -393,6 +412,10 @@ pub struct Parsed {
 }
 
 fn pop_hold_why(args: &mut Words) -> R<Option<String>> {
+    pop_hold_why_as(args, "post")
+}
+
+fn pop_hold_why_as(args: &mut Words, label: &str) -> R<Option<String>> {
     let Some(value) = args.pop_value("--hold-why") else { return Ok(None) };
     let reasons = HOLD_REASONS.join("|");
     match value {
@@ -400,11 +423,18 @@ fn pop_hold_why(args: &mut Words) -> R<Option<String>> {
             if HOLD_REASONS.contains(&v.as_str()) {
                 Ok(Some(v))
             } else {
-                Err(no(format!("fleet chat post: --hold-why is one of {reasons}, and {} is not one — nothing was sent.", repr(&v))))
+                Err(no(format!("fleet chat {label}: --hold-why is one of {reasons}, and {} is not one — nothing was sent.", repr(&v))))
             }
         }
-        _ => Err(no(format!("fleet chat post: --hold-why wants one of {reasons} — a hold verdict names its reason or its cure sha"))),
+        _ => Err(no(format!("fleet chat {label}: --hold-why wants one of {reasons} — a hold verdict names its reason or its cure sha"))),
     }
+}
+
+pub(crate) fn take_hold_why(args: &mut Vec<String>, label: &str) -> R<Option<String>> {
+    let mut words = Words(args.iter().map(|w| (w.clone(), false)).collect());
+    let got = pop_hold_why_as(&mut words, label)?;
+    *args = words.0.into_iter().map(|(w, _)| w).collect();
+    Ok(got)
 }
 
 fn pop_relay_owner(args: &mut Words) -> R<Option<String>> {
@@ -842,7 +872,7 @@ impl Poster<'_> {
         if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) && digits.len() < 8 {
             return Err(no(format!("fleet chat reply: #{} has no row {reference}. A row number counts one room's rows, so nothing was sent.\n  reply by the row's id (\u{60}fleet chat read --room <room>\u{60} prints it), or name its room:  --room <room>", slug(room))));
         }
-        let located = crate::locate::locate_rows(self.store, &[reference.to_string()], "reply");
+        let located = crate::locate::locate_rows_for_seat(self.store, &[reference.to_string()], "reply", seat);
         let (rid, where_) = match located.into_iter().next() {
             Some(Ok((rid, where_))) => (rid, where_),
             Some(Err(err)) if err.contains("no row") || err.contains("no room holds") || err.contains("no message matches id") => {
@@ -983,6 +1013,10 @@ impl Poster<'_> {
     /// meld.py _seal: one row the meld door builds and the client signs, with the fields a post's row has (`meld_marker`
     /// seals a turn the door's own rules marked, `tagged` the form the tag door sealed). -> {row, room, sign_hex[, note]}.
     pub(crate) fn seal(&self, room: &str, text: &str, client: Option<&Value>, marker: Option<&str>) -> R<Map<String, Value>> {
+        self.seal_hold_why(room, text, client, marker, None)
+    }
+
+    pub(crate) fn seal_hold_why(&self, room: &str, text: &str, client: Option<&Value>, marker: Option<&str>, hold_why: Option<String>) -> R<Map<String, Value>> {
         let seat = self.me.name.clone();
         let (text, _warned) = self.door_text(text, client, "fleet chat meld")?;
         let text = text.as_str();
@@ -990,7 +1024,7 @@ impl Poster<'_> {
         // (meld.block) BEFORE the row commits, so a verdict refused only at commit would leave its block heard and the
         // room reading SPLIT with no row. Refused here, nothing is handed out; commit still asks (a client that skipped
         // the door).
-        if let Some(hold_refusal) = crate::holdguard::refusal(text, None) {
+        if let Some(hold_refusal) = crate::holdguard::refusal(text, hold_why.as_deref()) {
             crate::holdguard::counted(self.store, self.settings, &seat);
             return Err(no(hold_refusal));
         }
@@ -1185,7 +1219,10 @@ impl Poster<'_> {
         if let Some(target) = to.clone() {
             let (canon, display) = Self::resolve_against(&target, &rows).map_err(|e| no1(format!("fleet chat: {e}")))?;
             if recipient_matches(&seat, &canon) {
-                return Err(no1("fleet chat: a DM to yourself would never deliver (own posts don't)"));
+                let Some(helper_id) = self.helper.as_deref().filter(|s| crate::delivery::valid_helper_id(s)) else {
+                    return Err(no1("fleet chat: a DM to yourself would never deliver (own posts don't)"));
+                };
+                row.insert("helper".into(), json!(helper_id));
             }
             if let Some(refusal) = self.unknown_addressee_refusal(&canon, &rows, failed) {
                 return Err(no1(refusal));
@@ -1458,12 +1495,27 @@ impl Poster<'_> {
             }
         }
         let dm = row.get("dm").filter(|v| crate::render::truthy(Some(v))).map(crate::render::py_str);
+        let helper_field = row.get("helper").filter(|v| !v.is_null());
+        if let Some(h) = helper_field {
+            let ok = h.as_str().is_some_and(|s| {
+                crate::delivery::valid_helper_id(s) && self.helper.as_deref() == Some(s)
+            });
+            if !ok {
+                return Some("chat.post: helper provenance must match the calling helper".into());
+            }
+            if !dm.as_deref().is_some_and(|d| recipient_matches(&self.me.name, d)) {
+                return Some("chat.post: helper mark applies only to a helper's DM to its own seat".into());
+            }
+        }
         let owner_reply = dm.as_deref().is_some_and(|d| {
             self.owner_names().contains(&d.trim().trim_start_matches('@').to_lowercase())
                 && room == dm_room(&self.me.name)
                 && self.owner_lane_open(&self.me.name)
         });
         if let Some(dm) = &dm {
+            if recipient_matches(&self.me.name, dm) && helper_field.is_none() {
+                return Some("fleet chat: a DM to yourself would never deliver (own posts don't)".into());
+            }
             if room != dm_room(dm) && !owner_reply {
                 return Some("chat.post: a DM goes to its recipient's lane".into());
             }
@@ -1619,7 +1671,8 @@ impl Poster<'_> {
         let id = row.get("id").and_then(Value::as_str).unwrap_or("").to_string();
         let locked = self.store.room_lock(&target).map_err(|e| no(format!("chat.post: the room stayed locked and nothing was written; retry ({e})")))?;
         // The final encoded row, stamped under the lock, is checked against the room line bound before the room changes.
-        let shown = crate::delivery::shown_answers(self.store, &stored);
+        let is_helper_row = stored.get("helper").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty());
+        let shown = if is_helper_row { None } else { crate::delivery::shown_answers(self.store, &stored) };
         if let Some(ksig) = stored.get_mut("ksig").and_then(Value::as_object_mut) {
             ksig.insert("at".into(), json!(commit_stamp()));
             if let Some(ids) = &shown { ksig.insert("shown_answers".into(), ids.clone()); }
@@ -1669,7 +1722,9 @@ impl Poster<'_> {
         drop(locked);
         self.touch_seen(&self.me.name);
         self.wake.notify_room(&target);
-        crate::delivery::retire_whole(self.store, &self.me.name, shown.as_ref());
+        if !is_helper_row {
+            crate::delivery::retire_whole(self.store, &self.me.name, shown.as_ref());
+        }
         Ok((stored, target, true))
     }
 
@@ -1720,7 +1775,7 @@ impl Poster<'_> {
                 out.push(format!("{line} No pane wake typed."));
                 continue;
             }
-            if name.to_lowercase() == sender || address::declared_fyi(text) {
+            if (name.to_lowercase() == sender && !crate::deliverable::is_helper_dm(row)) || address::declared_fyi(text) {
                 continue;
             }
             match self.wake_verdict_in(&name, now, room) {
@@ -2714,6 +2769,23 @@ mod tests {
         assert_eq!((got.reference.as_deref(), got.text.as_str()), (Some("3"), "on it"));
         assert!(p.parse("post", &w(&["--measured", "--inferred", "x"]), None).unwrap_err().text.contains("ONE basis"));
         assert!(p.parse("post", &w(&["--subject", "x"]), None).unwrap_err().text.contains("no subject field"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_whole_text_of_dash_asks_for_stdin_and_is_refused_when_nothing_is_there() {
+        let dir = std::env::temp_dir().join(format!("fleetd-chat-dash-{}", crypto::hex_encode(&crypto::random_bytes::<6>().unwrap())));
+        let (store, settings, wake) = poster(&dir);
+        let p = Poster::new(&store, &settings, &wake, Caller { name: "a".into(), public_key_hex: String::new(), principal_id: None, project_id: None });
+        let w = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for verb in ["post", "dm", "reply"] {
+            let args = if verb == "dm" { w(&["bob", "-"]) } else if verb == "reply" { w(&["1", "-"]) } else { w(&["-"]) };
+            let err = p.parse(verb, &args, None).unwrap_err();
+            assert_eq!(err.rc, 2, "{verb}: the dash with nothing on stdin is refused, exit 2");
+            assert!(err.text.contains("standard input"), "{verb}: the refusal names the form: {}", err.text);
+        }
+        let got = p.parse("post", &w(&["-", "-"]), None).unwrap();
+        assert_eq!(got.text, "- -", "a dash inside a longer text is that text");
         let _ = fs::remove_dir_all(&dir);
     }
 

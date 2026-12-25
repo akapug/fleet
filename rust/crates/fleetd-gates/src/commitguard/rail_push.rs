@@ -14,7 +14,7 @@ use fleetd_infra::pyjson::PyJson;
 use serde_json::Value;
 
 use super::git::Repo;
-use crate::land::lander::{trunk_destination, Lander};
+use crate::land::{push_land::push_land_verdict, shared::trunk_destination};
 
 const LANE_PREFIX: &str = "lane/";
 const SEAT_ENV: [&str; 3] = ["FLEET_CHAT_NAME", "FAB_CHAT_NAME", "MELD_CHAT_NAME"];
@@ -110,13 +110,12 @@ pub fn push_land(args: &[String], repo: &Repo, global: &Path, stdin: &mut dyn Re
     }
     let trunk = trunk_destination(&top);
     let remote = args.first().map(String::as_str).unwrap_or("");
-    let fleet_home = global.parent().unwrap_or(global);
-    let lander = Lander::new(fleet_home, &fleetd_infra::fabhome::for_global(global));
+    let fab_home = fleetd_infra::fabhome::for_global(global);
     for [_, new, rref, old] in &lines {
         if *rref != trunk || is_zero(new) {
             continue;
         }
-        let (refused, notes) = lander.push_land_verdict(&top, new, old, remote);
+        let (refused, notes) = push_land_verdict(&fab_home, &top, new, old, remote);
         for note in notes {
             say(err, &format!("{LAND_RUNG} {note}"));
         }
@@ -650,11 +649,10 @@ pub fn push_tests(_args: &[String], repo: &Repo, global: &Path, stdin: &mut dyn 
         return 2;
     };
     let trunk = trunk_destination(&top);
-    let flag = |k: &str| repo.var(k).is_some_and(|v| v == "1");
     let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
     let mut settings = RungSettings::read(&fleetd_infra::fabhome::for_global(global), at);
     settings.fleet_home = global.parent().map(Path::to_path_buf);
-    let said = pushtests::push_tests(&TestPush { root: &top, trunk_ref: &trunk, land: flag(pushtests::LAND_ENV), train: flag(pushtests::TRAIN_ENV) }, &raw, &settings);
+    let said = pushtests::push_tests(&TestPush { root: &top, trunk_ref: &trunk, land: false }, &raw, &settings);
     for line in &said.lines {
         say(err, line);
     }

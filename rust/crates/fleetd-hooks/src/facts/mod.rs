@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
 use fleetd_infra::time::UtcTimestamp;
-use fleetd_store::settings_ops::ResolvedSetting;
+use fleetd_store::settings::products::Resolved;
 use serde_json::{Map, Value};
 
 use crate::door_store::DoorStoreWarmService;
@@ -179,7 +179,7 @@ impl Default for FactCaps {
             ("path.listdir", 2 << 20), ("path.walk", 4 << 20), ("shell.parse", 4 << 20), ("shell.read", 4 << 20), ("env", 8 << 10),
             ("payload", 1 << 20), ("git.calls", 256 << 10), ("git.head", 4 << 10), ("git.push_words", 256 << 10),
             ("git.worktree", 1 << 10), ("git.stash_top", 8 << 10), ("git.common_dir", 4 << 10), ("git.remote_slugs", 16 << 10), ("git.push_to", 16 << 10),
-            ("git.checked_out_ref", 4 << 10), ("git.clean_ff", 4 << 10), ("public.known", 256 << 10), ("shared.top", 4 << 10), ("shared.opted_in", 1 << 10),
+            ("git.checked_out_ref", 4 << 10), ("git.clean_ff", 4 << 10), ("public.known", 256 << 10), ("shared.top", 4 << 10), ("shared.opted_in", 1 << 10), ("shared.followed", 4 << 10),
             ("git.ignored", 1 << 10), ("claims.state", 1 << 20), ("git.rev_parse", 4 << 10), ("git.published_tips", 256 << 10),
             ("git.other_remote_tips", 256 << 10), ("git.scan_commits", 64 << 10), ("git.path_log", 64 << 10), ("stop.context", 256 << 10), ("chat.inbox", 64 << 10),
             ("chat.beacon", 16 << 10),
@@ -201,6 +201,7 @@ impl Default for FactCaps {
             ("pane.composer", 64 << 10), ("pane.present", 4 << 10), ("pane.custody", 64), ("caller.cwd", 4 << 10), ("caller.lineage", 1 << 10), ("disk.held", 4 << 10), ("git.lock_held", 1 << 10),
             ("skill.automatic", 64), ("beacon.stopped", 16 << 10), ("beacon.wake_state", 16 << 10),
             ("hubcost.unit_main_pids", 16 << 10), ("hubcost.release_daemons", 4 << 10), ("hubcost.script_spawns", 4 << 20), ("hubcost.over_bar", 4 << 10),
+            ("hubcost.unit_glob", 16 << 10),
             ("shell.python", 4 << 20), ("width.room", 1 << 10),
         ];
         Self {
@@ -261,9 +262,6 @@ pub struct LiveFactContext {
     pub(crate) fallback_root: Arc<OnceLock<PathBuf>>,
     /// Duty 8's shared resident task fold (`ChainConfig::tasks`), set by `HooksDuty::with_friction_tasks`.
     pub(crate) tasks: Arc<OnceLock<Arc<fleetd_tasks::Tasks>>>,
-    /// The state root the spawn door's lane reservations live under ([`Self::with_reserve_root`]): the census a launch
-    /// judges counts them. None everywhere else, so every other reader counts the disk alone.
-    pub(crate) reserve_root: Option<PathBuf>,
     /// Per-call memo of `beacon.stopped` so `beacon.wake_state` can verify the `beacon-stopped` latch
     /// without re-reading `.stopped.json`.
     pub(crate) beacon_stopped_cache: std::sync::Mutex<Option<(String, Value)>>,
@@ -276,14 +274,15 @@ pub struct LiveFactContext {
 }
 
 impl LiveFactContext {
-    /// The payload another duty's facts are handed: the call's own, and the seat it speaks for (`_fleet_seat`), whose lanes
-    /// the census counts past the calling session's. Made at the first such fact and shared by the rest.
+    /// The payload another duty's facts are handed: the call's own, and the seat it speaks for (`_fleet_seat`: the proved one,
+    /// else the one its session or environment names, as `seat.of`), whose lanes the census counts past the calling
+    /// session's. Made at the first such fact and shared by the rest.
     pub(crate) fn handed_payload(&self) -> &Value {
         self.handed
             .get_or_init(|| {
                 let mut payload = self.payload.clone();
-                if let Some(seat) = &self.scalars.seat {
-                    payload.insert("_fleet_seat".into(), Value::String(seat.clone()));
+                if let Some(seat) = seat::resolved_seat(self) {
+                    payload.insert("_fleet_seat".into(), Value::String(seat));
                 }
                 payload
             })
@@ -327,7 +326,6 @@ impl LiveFactContext {
             lane: None,
             fallback_root: Arc::new(OnceLock::new()),
             tasks: Arc::new(OnceLock::new()),
-            reserve_root: None,
             beacon_stopped_cache: std::sync::Mutex::new(None),
             waiter_cache: std::sync::Mutex::new(HashMap::new()),
             credit_read: git_attribution::CreditRead::default(),
@@ -378,11 +376,6 @@ impl LiveFactContext {
         self
     }
 
-    pub(crate) fn with_reserve_root(mut self, root: &std::path::Path) -> Self {
-        self.reserve_root = Some(root.to_path_buf());
-        self
-    }
-
     /// Duty 8's shared resident task fold, avoiding cold `Record::open` reads over `follow.jsonl`.
     pub fn with_tasks(mut self, tasks: Arc<OnceLock<Arc<fleetd_tasks::Tasks>>>) -> Self {
         self.tasks = tasks;
@@ -409,26 +402,28 @@ impl LiveFactContext {
     }
 
     pub fn shell_read(&self) -> Result<&ShellRead, String> {
-        let res = self.shell_cache.get_or_init(|| {
-            let text = self.scalars.command.as_deref().unwrap_or("");
-            let known: BTreeMap<String, String> = ["HOME", "XDG_CONFIG_HOME", "GH_CONFIG_DIR", "CDPATH"]
-                .into_iter()
-                .filter_map(|key| {
-                    self.environ
-                        .get(key)
-                        .filter(|v| !v.is_empty())
-                        .map(|v| (key.to_string(), v.clone()))
-                })
-                .collect();
-            shellread::read_with_config(
-                text,
-                self.scalars.cwd.as_deref(),
-                &known,
-                self.caps.shell_read,
-            )
-            .map_err(|over| over.to_string())
-        });
-        res.as_ref().map_err(Clone::clone)
+        self.shell_cache.get_or_init(|| self.read_shell(false)).as_ref().map_err(Clone::clone)
+    }
+
+    /// The call's command read anew; `dirs_on_disk` as in [`ShellReadConfig`].
+    pub(crate) fn read_shell(&self, dirs_on_disk: bool) -> Result<ShellRead, String> {
+        let text = self.scalars.command.as_deref().unwrap_or("");
+        let known: BTreeMap<String, String> = ["HOME", "XDG_CONFIG_HOME", "GH_CONFIG_DIR", "CDPATH"]
+            .into_iter()
+            .filter_map(|key| {
+                self.environ
+                    .get(key)
+                    .filter(|v| !v.is_empty())
+                    .map(|v| (key.to_string(), v.clone()))
+            })
+            .collect();
+        shellread::read_with_config(
+            text,
+            self.scalars.cwd.as_deref(),
+            &known,
+            ShellReadConfig { dirs_on_disk, ..self.caps.shell_read },
+        )
+        .map_err(|over| over.to_string())
     }
 
     pub fn chat_dir(&self) -> PathBuf {
@@ -462,36 +457,31 @@ impl LiveFactContext {
     }
 }
 
-pub fn hooks_catalog() -> &'static fleetd_store::settings_catalog::SettingsCatalog {
-    use fleetd_store::settings::catalog::{shipped_fab_json, shipped_fleet_json};
-    use fleetd_store::settings_catalog::SettingsCatalog;
-    static CATALOG: OnceLock<SettingsCatalog> = OnceLock::new();
-    CATALOG.get_or_init(|| {
-        let mut catalog = SettingsCatalog::new();
-        let fleet = fleetd_infra::json::compiled_in(shipped_fleet_json());
-        let fab = fleetd_infra::json::compiled_in(shipped_fab_json());
-        catalog.load_doc("shipped_fleet.json", fleet).expect("the shipped Fleet catalog loads whole");
-        let crossed: serde_json::Map<String, Value> = fleet
-            .get("cross_read")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .filter(|key| catalog.resolve(key).is_none())
-            .filter_map(|key| Some((key.to_string(), fab.get("keys")?.get(key)?.clone())))
-            .collect();
-        catalog
-            .load_doc("shipped_fab.json cross_read", &serde_json::json!({ "keys": crossed }))
-            .expect("the fab catalog's cross_read keys load");
-        catalog
-    })
+pub fn hooks_catalog() -> &'static fleetd_store::settings::catalog::Catalog {
+    use fleetd_store::settings::catalog::Catalog;
+    static CATALOG: OnceLock<Catalog> = OnceLock::new();
+    CATALOG.get_or_init(|| Catalog::shipped_merged_arcs().0.as_ref().clone())
 }
 
 pub fn catalog_default(key: &str) -> Option<&'static Value> {
-    hooks_catalog().resolve(key).map(|spec| &spec.default)
+    use std::collections::BTreeMap;
+    use std::sync::OnceLock;
+    static DEFAULTS: OnceLock<BTreeMap<String, Value>> = OnceLock::new();
+    let defaults = DEFAULTS.get_or_init(|| {
+        let cat = hooks_catalog();
+        let mut out = BTreeMap::new();
+        for (key, entry) in &cat.keys {
+            if let Some(def) = entry.get("default") {
+                out.insert(key.clone(), fleetd_store::settings::val::to_serde(def));
+            }
+        }
+        out
+    });
+    let canon = hooks_catalog().resolve_key(key)?;
+    defaults.get(canon)
 }
 
-/// Load effective hook settings for `global_dir` through `fleetd-store`'s `SettingsEngine`: [`hooks_catalog`]'s defaults
+/// Load effective hook settings for `global_dir` through `fleetd-store`'s `settings::products::Product`: [`hooks_catalog`]'s defaults
 /// (plus any `<global_dir>/defaults.d` keys), then the culture, `<global_dir>/settings.json` and project overrides, each
 /// read against the key's own type.
 pub fn load_effective_settings(global_dir: &std::path::Path) -> BTreeMap<String, Value> {
@@ -510,7 +500,7 @@ pub fn load_effective_settings_in_release(
 /// override from the catalog's own default: the engine answers the catalog default as a present `Default` layer, so
 /// an unset key looks supplied. Readers that size something from an override (the rulehost pool, chains.rs) use
 /// this and keep the default only when no layer above it supplied a value.
-pub fn load_effective_settings_resolved(global_dir: &std::path::Path) -> BTreeMap<String, ResolvedSetting> {
+pub fn load_effective_settings_resolved(global_dir: &std::path::Path) -> BTreeMap<String, Resolved> {
     load_effective_settings_resolved_in_release(global_dir, None)
 }
 
@@ -518,7 +508,7 @@ pub fn load_effective_settings_resolved(global_dir: &std::path::Path) -> BTreeMa
 pub fn load_effective_settings_resolved_in_release(
     global_dir: &std::path::Path,
     release_root: Option<&std::path::Path>,
-) -> BTreeMap<String, ResolvedSetting> {
+) -> BTreeMap<String, Resolved> {
     load_effective_settings_resolved_at(global_dir, release_root, settings_now())
 }
 
@@ -528,25 +518,19 @@ fn load_effective_settings_resolved_at(
     global_dir: &std::path::Path,
     release_root: Option<&std::path::Path>,
     now: f64,
-) -> BTreeMap<String, ResolvedSetting> {
-    use fleetd_store::settings_catalog::SettingsCatalog;
-    use fleetd_store::settings_ops::SettingsEngine;
+) -> BTreeMap<String, Resolved> {
+    use fleetd_store::settings::catalog::Catalog;
+    use fleetd_store::settings::products::Product;
 
-    let mut catalog = hooks_catalog().clone();
+    let mut cat = hooks_catalog().clone();
     let defaults_dir = global_dir.join("defaults.d");
     if defaults_dir.is_dir() {
-        if let Ok(extra) = SettingsCatalog::load_dir(&defaults_dir) {
-            for spec in extra.keys().values() {
-                if let Ok(raw) = serde_json::to_string(&serde_json::json!({
-                    "keys": { &spec.name: { "type": spec.kind, "default": spec.default } }
-                })) {
-                    let _ = catalog.load_json_str("defaults.d", &raw);
-                }
-            }
+        if let Ok(extra) = Catalog::from_dir(&defaults_dir) {
+            cat.merge_from(&extra);
         }
     }
-    let engine = SettingsEngine::new(global_dir, catalog).with_release_root(release_root);
-    engine.effective(None, now)
+    let product = Product::fleet(global_dir, None, std::sync::Arc::new(cat)).with_release_root(release_root);
+    product.resolved_all(None, now)
 }
 
 /// The value-only view of [`load_effective_settings_resolved_at`]: the map every pre-layer reader used.
@@ -561,6 +545,9 @@ fn load_effective_settings_values_at(
         .collect()
 }
 
+/// Left as its own shape on purpose: the `Absent` variant memoizes a settings file that does not
+/// exist (which the canonical `FileStamp`, a present-file stat, cannot express), and the non-unix
+/// arm falls back to `mtime` alone.
 #[derive(Debug, PartialEq, Eq)]
 enum FileStamp {
     Absent,
@@ -674,7 +661,7 @@ impl LiveSettings {
             Some(FileStamp::Present { .. }) => fleetd_infra::fs::read_regular(&path)
                 .ok()
                 .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-                .map(|doc| fleetd_store::settings_ops::next_timed_change(&doc, now)),
+                .map(|doc| fleetd_store::settings::timed::next_change(&doc, now)),
             None => None,
         };
         // The engine and deadline parser read separately. Never cache a mixed snapshot or one
@@ -791,9 +778,9 @@ mod live_settings_tests {
         }
     }
 
-    /// Every timed shape the cold reader (fleetd-store SettingsEngine) resolves must also schedule the warm cache's
+    /// Every timed shape the cold reader (fleetd-store `settings::products::Product`) resolves must also schedule the warm cache's
     /// refill: a sidecar dose (numeric and ISO deadline, prior restored or removed), and the legacy inline wrapper
-    /// `{"value": V, "until"|"until_epoch": T}` that settings_ops::unwrap_timed_value still honors. Swept across every
+    /// `{"value": V, "until"|"until_epoch": T}` that the settings engine's inline timed wrappers still honor. Swept across every
     /// deadline with no file write, the cache answers what a cold read at the same instant answers.
     #[test]
     fn the_cache_answers_the_cold_reader_at_every_deadline_of_every_timed_shape() {

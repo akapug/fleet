@@ -4,11 +4,11 @@
 // and no list of tools: fleet has them.
 import { spawn } from "node:child_process";
 
-function ask(call, line) {
+function ask(call, line, limitS) {
   return new Promise((done) => {
     const hook = spawn("/bin/sh", ["-c", line || LINE], { stdio: ["pipe", "pipe", "pipe"] });
     let out = "", err = "";
-    const limit = setTimeout(() => hook.kill("SIGKILL"), LIMIT_S * 1000);
+    const limit = setTimeout(() => hook.kill("SIGKILL"), (limitS || LIMIT_S) * 1000);
     const end = (code) => { clearTimeout(limit); done({ code, out, err }); };
     hook.stdout.setEncoding("utf8").on("data", (text) => { out += text; });
     hook.stderr.setEncoding("utf8").on("data", (text) => { err += text; });
@@ -27,6 +27,24 @@ const PATCH_HEAD = /^\*\*\*\s+(?:Add|Update|Delete) File:/;
 // The typed lines handed with the carry ask: the newest 200, each at most 8000 characters; the server bounds the block.
 const TYPED_MAX = 200;
 const TYPED_LINE_MAX = 8000;
+const SKILLS_MAX = 32;
+const SKILL_SESSIONS_MAX = 64;
+const SKILL_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_:-]{0,79}$/;
+
+function skillFromPath(p) {
+  if (typeof p !== "string") return null;
+  const trimmed = p.trim();
+  if (!trimmed.endsWith("/SKILL.md")) return null;
+  const prefix = trimmed.slice(0, -"/SKILL.md".length);
+  const slash = prefix.lastIndexOf("/");
+  if (slash < 0) return null;
+  const name = prefix.slice(slash + 1);
+  const parent = prefix.slice(0, slash);
+  if ((parent.endsWith("/skills-hub") || parent.endsWith("/skills") || parent === "skills-hub" || parent === "skills") && SKILL_NAME_RE.test(name)) {
+    return name;
+  }
+  return null;
+}
 
 function patchTextOf(input) {
   if (!input || typeof input !== "object") return null;
@@ -64,6 +82,30 @@ export default {
     // at compaction.ended, so they are read there (and from the context hook) and handed to fleet with the carry ask,
     // newest first; the server keeps out any line fleet typed and writes the block, never this plugin.
     const typed = new Map();
+    const usedSkills = new Map();
+    const noteSkill = (session, raw) => {
+      if (!session || typeof raw !== "string") return;
+      const name = raw.trim();
+      if (!SKILL_NAME_RE.test(name)) return;
+      let set = usedSkills.get(session);
+      if (!set) {
+        if (usedSkills.size >= SKILL_SESSIONS_MAX) {
+          const oldest = usedSkills.keys().next().value;
+          if (oldest !== undefined) usedSkills.delete(oldest);
+        }
+        set = new Set();
+        usedSkills.set(session, set);
+      }
+      if (set.size < SKILLS_MAX) set.add(name);
+    };
+    const noteToolSkill = (session, tool, input) => {
+      if (!session || !input || typeof input !== "object") return;
+      if (tool === "skill") {
+        noteSkill(session, input.id || input.name || input.skill);
+      } else if (tool === "read" || tool === "read_file") {
+        noteSkill(session, skillFromPath(input.path || input.filePath || input.file_path || input.Path));
+      }
+    };
     const noteTyped = (session, messages) => {
       if (!session || !Array.isArray(messages)) return;
       const lines = [];
@@ -72,6 +114,13 @@ export default {
           // A line that names no time is left to fleet to judge, which keeps it out: nothing can say who typed it.
           const at = m.time && typeof m.time.created === "number" ? new Date(m.time.created) : null;
           lines.push(at === null || Number.isNaN(at.getTime()) ? { text: m.text } : { text: m.text, at: at.toISOString() });
+        }
+        if (m && Array.isArray(m.parts)) {
+          for (const p of m.parts) {
+            if (p && p.type === "tool") {
+              noteToolSkill(session, p.name || p.tool, p.input || (p.state && p.state.input));
+            }
+          }
         }
       }
       if (lines.length > 0) typed.set(session, lines.reverse());
@@ -117,7 +166,12 @@ export default {
           if (lines && lines.length > 0) {
             payload.typed_messages = lines.slice(0, TYPED_MAX).map((l) => l.text.length > TYPED_LINE_MAX ? { ...l, text: l.text.slice(0, TYPED_LINE_MAX), cut: true } : l);
           }
-          const { code, out, err } = await ask(payload, LINE_CARRY);
+          const sks = usedSkills.get(session);
+          if (sks && sks.size > 0) {
+            payload.used_skills = Array.from(sks);
+            usedSkills.delete(session);
+          }
+          const { code, out, err } = await ask(payload, LINE_CARRY, typeof LIMIT_CARRY_S === "number" ? LIMIT_CARRY_S : LIMIT_S);
           let text = "";
           if (code === 0) {
             try { const said = JSON.parse(out).hookSpecificOutput ?? {}; if (typeof said.additionalContext === "string") text = said.additionalContext; } catch { text = ""; }
@@ -127,7 +181,8 @@ export default {
             continue;
           }
           try {
-            await ctx.session.synthetic({ sessionID: session, id: "msg_fleet_carry_" + (ev.id || session), text, description: "fleet carry after compaction" });
+            // resume: false queues the carry for the next turn without starting an unsolicited model call on manual /compact.
+            await ctx.session.synthetic({ sessionID: session, id: "msg_fleet_carry_" + (ev.id || session), text, description: "fleet carry after compaction", resume: false });
           } catch (e) {
             console.error("fleet: carry for session " + session + " after compaction could not be added: " + (e && e.message ? e.message : e));
           }
@@ -165,6 +220,7 @@ export default {
       // A rule's new text is one file's part, so the patch is put together again from every file's part.
       if (changed) call.input = { ...call.input, [patch.key]: joinPatch(parts.map((p) => p.input[patch.key])) };
       if (lines.length > 0) advice.set(call.id, lines.join("\n"));
+      noteToolSkill(call.sessionID, call.tool, call.input);
     });
     await ctx.tool.hook("execute.after", async (call) => {
       const line = advice.get(call.id);

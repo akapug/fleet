@@ -175,8 +175,6 @@ pub struct Plan {
     /// The seat-keyed state files (`seats.rename_keyed_state_files`) that name the old name inside.
     keyed: keyed::Keyed,
     wall: Option<Value>,
-    /// The phase of the record's wall episode, which the record step re-binds to the new name.
-    park: Option<String>,
     moves: Vec<Move>,
     record: Map<String, Value>,
     /// The key binding, when a key dir and a key file exist.
@@ -389,11 +387,6 @@ impl<'a> Rename<'a> {
         if let Some(held) = names.iter().find(|name| name.as_str() != old && name.eq_ignore_ascii_case(new)) {
             return Err(PlanStop::Refused(format!("a seat record already names {held}, which {new} matches whatever the case")));
         }
-        // The record step re-binds the wall episode to the new name (record half); one it cannot move refuses here,
-        // before the chat step or any other write.
-        let park = crate::lifecycle::rebind_episode(&record, "seat", new)
-            .map_err(|why| PlanStop::Refused(format!("{old}'s wall episode cannot follow the rename: {why}")))?
-            .map(|held| held.get("phase").and_then(Value::as_str).unwrap_or("").to_owned());
         if let Some(canon) = self.seams.canon.as_ref() {
             if let Some(why) = canon.refusal(old, new) {
                 return Err(PlanStop::Refused(why));
@@ -495,7 +488,7 @@ impl<'a> Rename<'a> {
         // The rest is the plan's own read of the rest book; the process is the caller's census, never a second reader here.
         let now = fleetd_infra::time::UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0);
         let old_links_go = self.process == crate::wake::relaunch::ProcessGone::Gone && state.rests(now);
-        Ok(Plan { state, keyed, wall, park, moves, record, key, agent_key, face, identity: enrolled, chat_done, authority, title, old_links_go })
+        Ok(Plan { state, keyed, wall, moves, record, key, agent_key, face, identity: enrolled, chat_done, authority, title, old_links_go })
     }
 
     pub fn preview(&self, plan: &Plan) -> Answer {
@@ -532,10 +525,6 @@ impl<'a> Rename<'a> {
                     "  lineage: record {old} as a former name of {new} in {}",
                     record::lineage_path(self.global_dir).display()
                 ),
-                match plan.park.as_deref() {
-                    Some(phase) => format!("  wall park: re-bind its {phase} episode to {new}"),
-                    None => "  wall park: no episode to re-bind".to_owned(),
-                },
                 format!("  key: {key}"),
         ]);
         if let Some(agent) = plan.agent_key.as_ref() {

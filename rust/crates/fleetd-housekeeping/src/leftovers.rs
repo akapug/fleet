@@ -32,7 +32,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Ledger registration id in `ledger/duty5.jsonl` (`bones.leftovers.every_s`, producer duty 13).
@@ -110,7 +110,7 @@ pub struct PaneRow {
 pub trait PaneSource: Send + Sync {
     fn rows(&self, fresh: bool) -> Result<Vec<PaneRow>, String>;
     fn claimed(&self) -> BTreeSet<String>;
-    fn close(&self, handle: &str) -> Result<(), String>;
+    fn close(&self, handle: &str, leader: u32) -> Result<(), String>;
 }
 
 /// Live pane source backed by duty 2's pane host adapter and seat register.
@@ -118,11 +118,12 @@ pub struct SeatsPaneSource {
     global: PathBuf,
     state_root: PathBuf,
     setting: Setting,
+    listed: Mutex<Vec<host::Pane>>,
 }
 
 impl SeatsPaneSource {
     pub fn new(global: PathBuf, state_root: PathBuf, setting: Setting) -> Self {
-        Self { global, state_root, setting }
+        Self { global, state_root, setting, listed: Mutex::new(Vec::new()) }
     }
 
     fn host_settings(&self) -> SettingHostAdapter<'_> {
@@ -145,19 +146,23 @@ impl host::Settings for SettingHostAdapter<'_> {
 
 impl PaneSource for SeatsPaneSource {
     fn rows(&self, _fresh: bool) -> Result<Vec<PaneRow>, String> {
-        let Some((_, pane_host)) =
+        let Some((host_name, pane_host)) =
             host::detect(&self.host_settings()).map_err(|e| e.to_string())?
         else {
             return Err("no pane host is bound here".into());
         };
         let panes = pane_host.list(Some(5.0)).map_err(|e| e.to_string())?;
+        if let Ok(mut guard) = self.listed.lock() {
+            *guard = panes.clone();
+        }
+        let local_tmux = host_name == "tmux";
         Ok(panes
             .into_iter()
             .map(|p| PaneRow {
                 handle: p.handle,
                 title: p.title,
                 leader: p.leader.and_then(|l| u32::try_from(l).ok()),
-                shell: p.shell,
+                shell: p.shell || (local_tmux && p.agent.is_none()),
                 alive: p.alive,
                 orphaned: p.orphaned,
                 last_output_s: p.last_output_s,
@@ -177,13 +182,34 @@ impl PaneSource for SeatsPaneSource {
             .collect()
     }
 
-    fn close(&self, handle: &str) -> Result<(), String> {
+    fn close(&self, handle: &str, leader: u32) -> Result<(), String> {
         let Some((_, pane_host)) =
             host::detect(&self.host_settings()).map_err(|e| e.to_string())?
         else {
             return Err("no pane host is bound here".into());
         };
-        pane_host.stop(handle).map_err(|e| e.to_string())
+        let want_leader = Some(i64::from(leader));
+        let listed = self.listed.lock().ok().and_then(|guard| {
+            guard
+                .iter()
+                .find(|p| p.handle == handle && p.leader == want_leader)
+                .cloned()
+        });
+        let pane = match listed {
+            Some(pane) => pane,
+            None => {
+                let panes = pane_host.list(Some(5.0)).map_err(|e| e.to_string())?;
+                panes
+                    .into_iter()
+                    .find(|p| p.handle == handle && p.leader == want_leader)
+                    .ok_or_else(|| {
+                        format!(
+                            "pane {handle} is no longer listed under leader pid {leader}; nothing was closed"
+                        )
+                    })?
+            }
+        };
+        pane_host.close_proven(&pane).map_err(|e| e.to_string())
     }
 }
 
@@ -1082,7 +1108,7 @@ impl LeftoversTick {
             let Some(panes) = self.panes.as_deref() else {
                 return "failed: no pane host bound".into();
             };
-            if let Err(err) = panes.close(handle) {
+            if let Err(err) = panes.close(handle, item.pid) {
                 return format!("failed: {err}");
             }
             ("closed", "none needed (a bare shell; open a new pane)")

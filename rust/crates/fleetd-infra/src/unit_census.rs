@@ -1,6 +1,6 @@
 //! Shared user-unit file census for release and worktree custody. Read files, never run them; the one exception is
 //! [`user_units`], the user manager's live unit list, which the estate doctor and the seat-exemption review both read.
-use crate::fs::read_no_follow;
+use crate::filecache;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
@@ -28,8 +28,8 @@ pub fn source(path: &Path) -> io::Result<Option<(PathBuf, String)>> {
     if real == Path::new("/dev/null") {
         return Ok(Some((real, String::new())));
     }
-    match read_no_follow(&real, MAX_CENSUS_BYTES, false) {
-        Ok((bytes, _)) => Ok(Some((real, String::from_utf8_lossy(&bytes).into_owned()))),
+    match filecache::read_bounded(&real, MAX_CENSUS_BYTES) {
+        Ok(bytes) => Ok(Some((real, String::from_utf8_lossy(&bytes).into_owned()))),
         Err(e) if absent(&e) => Ok(None),
         Err(e) => Err(e),
     }
@@ -130,4 +130,36 @@ pub fn user_units() -> Units {
         }
     }
     Ok(units)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// danger: stuck: repeat unit_census::blobs calls during work-gc per-room rechecks re-read every systemd unit file off disk
+    #[test]
+    fn unit_census_blobs_reuses_stat_cache_on_repeat_calls() {
+        let dir = std::env::temp_dir().join(format!("unit-census-cache-{}-{}", std::process::id(), crate::time::unix_now_ns().unwrap_or(0)));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let pad = "X".repeat(3800);
+        for i in 0..40 {
+            fs::write(dir.join(format!("u{i:02}.service")), format!("[Service]\nExecStart=/bin/true {pad}\n")).unwrap();
+        }
+        let _clk = crate::time::advance_test_clock(Duration::from_secs(3));
+        let warm = blobs(&dir).unwrap();
+        assert_eq!(warm.len(), 40);
+        let mark = crate::proc::thread_read_mark();
+        for _ in 0..10 {
+            assert_eq!(blobs(&dir).unwrap().len(), 40);
+        }
+        let delta = crate::proc::thread_read_delta(mark).unwrap_or(0);
+        // Edit one unit and ensure the updated content is observed immediately.
+        fs::write(dir.join("u00.service"), "[Service]\nExecStart=/bin/echo updated-marker\n").unwrap();
+        let after = blobs(&dir).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(after.iter().any(|(_, body)| body.contains("updated-marker")), "edited unit must invalidate");
+        assert!(delta < 32 * 1024, "10 warm unit_census::blobs passes should hit filecache (< 32 KiB, got {delta} B)");
+    }
 }

@@ -695,10 +695,16 @@ impl SqliteStore {
 
     /// One fenced writer transaction on rows the snapshot does not hold, or holds as they read before and after; how many.
     fn retire(&self, what: &str, delete: impl FnOnce(&Connection) -> rusqlite::Result<usize>) -> Result<u64, FabError> {
+        self.retire_of(what, || Ok(()), |conn, ()| delete(conn))
+    }
+
+    /// As `retire`, of what `choose` picks once the transaction has shut every other writer out.
+    fn retire_of<T>(&self, what: &str, choose: impl FnOnce() -> Result<T, FabError>, delete: impl FnOnce(&Connection, T) -> rusqlite::Result<usize>) -> Result<u64, FabError> {
         let conn = &self.conn;
         conn.execute_batch("BEGIN IMMEDIATE").map_err(sql_err(what))?;
         let gone = Self::check_fence(conn, self.held_epoch, &self.held_instance)
-            .and_then(|()| delete(conn).map_err(sql_err(what)))
+            .and_then(|()| choose())
+            .and_then(|chosen| delete(conn, chosen).map_err(sql_err(what)))
             .and_then(|gone| conn.execute_batch("COMMIT").map(|()| gone as u64).map_err(sql_err(what)));
         if gone.is_err() { let _ = conn.execute_batch("ROLLBACK"); }
         gone
@@ -1075,6 +1081,14 @@ fn stored_booking(executor: &str, host: &str, until: i64, reason: &str, mut book
 
 pub(crate) fn holder_name(who: &str, principals: &BTreeMap<String, Principal>) -> String {
     principals.get(who).and_then(|p| p.extra.get("fleet_name")).and_then(Value::as_str).unwrap_or(who).to_owned()
+}
+
+/// The name of the account `who` is the id of, for a person to read beside that id. None where fab knows no name, where
+/// `who` is already that name, and where the name holds a mail address: an answer never carries one.
+pub(crate) fn account_name<'a>(who: &str, principals: &'a BTreeMap<String, Principal>) -> Option<&'a str> {
+    let extra = &principals.get(who)?.extra;
+    let name = extra.get("fleet_name").or_else(|| extra.get("display_name")).and_then(Value::as_str)?;
+    (!name.is_empty() && name != who && !name.contains('@')).then_some(name)
 }
 
 fn stored_book(b: &NodeBooking, principals: &BTreeMap<String, Principal>) -> (String, Value) {
@@ -2466,8 +2480,8 @@ impl FabStore for SqliteStore {
         })
     }
 
-    fn retire_results(&mut self, jobs: &[(String, String)], before: i64) -> Result<u64, FabError> {
-        self.retire("remove old results", |conn| {
+    fn retire_results(&mut self, jobs: &[(String, String)], before: i64, free: crate::store::Free<'_>) -> Result<u64, FabError> {
+        self.retire_of("remove old results", || free(jobs), |conn, jobs| {
             let mut st = conn.prepare_cached(&format!("DELETE FROM job_results WHERE project_id=?1 AND job_id=?2 AND finished_at<?3
                 AND EXISTS (SELECT 1 FROM jobs j WHERE j.project_id=?1 AND j.job_id=?2 AND j.state IN {PRIOR_TERMINAL})"))?;
             let mut gone = 0;
@@ -2980,6 +2994,26 @@ mod red_hold_rows_tests {
         ask(&svc, "node.book", json!({"host": "n1", "action": "end", "holder": "seat-a"}));
         drop(svc);
         ask(&service(&r), "node.book", json!({"host": "n2", "action": "end", "holder": "seat-a"}));
+    }
+
+    #[test]
+    fn a_hold_in_the_capacity_answer_names_its_account_beside_the_id() {
+        let r = root("names");
+        let svc = service(&r);
+        for (id, host, name) in [("prn_a", "n1", "seat-a"), ("prn_m", "n2", "dev@example.invalid")] {
+            ask(&svc, "admin.principal.add", json!({"principal": id}));
+            ask(&svc, "node.register", json!({"host": host, "total_cores": 8}));
+            let store = svc.store();
+            let mut guard = store.lock().unwrap();
+            guard.snapshot_mut().principals.get_mut(id).unwrap().extra.insert("fleet_name".to_owned(), json!(name));
+            guard.snapshot_mut().node_holds.insert(host.to_owned(), crate::store::NodeHold {
+                host: host.to_owned(), holder: id.to_owned(), reason: "bios".to_owned(), created_ms: 1, expires_ms: None, extra: Default::default() });
+            guard.commit().unwrap();
+        }
+        let answer = ask(&svc, "capacity.read", json!({}));
+        let held = |host: &str| answer["nodes"].as_array().unwrap().iter().find(|n| n["host"] == host).unwrap()["holds"][0].clone();
+        assert_eq!((&held("n1")["holder"], &held("n1")["holder_name"]), (&json!("prn_a"), &json!("seat-a")), "{answer}");
+        assert_eq!((&held("n2")["holder"], held("n2").get("holder_name")), (&json!("prn_m"), None), "{answer}");
     }
 }
 

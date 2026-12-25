@@ -3,7 +3,7 @@
 //! Two keys hold every project: land.next.projects has one row per project, NAME={"url":..,"trunk":..,"types":[..],..}
 //! with the fields of kinds::Project, and land.next.on names those that enter by this system. A row alone changes nothing.
 
-use crate::kinds::{Answer, Check, Fault, Place, Project};
+use crate::kinds::{Answer, Check, Fault, Place, Project, TestId};
 use crate::right::Entry;
 use fleetd_infra::routeread::normalize_remote;
 use serde::de::DeserializeOwned;
@@ -14,7 +14,12 @@ use std::sync::Arc;
 pub const PROJECTS: &str = "land.next.projects";
 pub const ON: &str = "land.next.on";
 
-const SHAPE: &str = r#"'NAME={"url":"..","trunk":"main","secrets":[..],"types":[..],"test":[..],"proof":"..","tests":[..],"parts":[..],"dangers":{..},"door_core_ms":N,"chosen_core_ms":N,"joined":"behind","readers":"fleet","families":{"AUTHOR":"FAMILY"}}'"#;
+const SHAPE: &str = r#"'NAME={"url":"..","trunk":"main","secrets":[..],"types":[..],"test":[..],"proof":"..","tests":[..],"parts":[..],"dangers":{..},"dangers_mode":"flag","door_core_ms":N,"chosen_core_ms":N,"joined":"behind","readers":"fleet","families":{"AUTHOR":"FAMILY"},"requests":{..}}'"#;
+
+/// A project that lists its tests by this script gets the text this program was built with: a change does not run its own, and
+/// no copy stands in a settings file and goes stale.
+const LISTER: &str = "scripts/land-tests-cargo";
+const LISTER_TEXT: &str = include_str!("../../../../scripts/land-tests-cargo");
 
 /// The project as its settings have it now, for whoever sends its commands.
 pub type Now = Arc<dyn Fn() -> Arc<Project> + Send + Sync>;
@@ -41,7 +46,68 @@ pub fn named(name: &str, rows: &[String]) -> Result<Project, Fault> {
     if let Some((who, family)) = project.families.iter().find(|(who, family)| who.trim().is_empty() || !fleetd_infra::seatfamily::names_a_family(who.trim(), family.trim())) {
         return Err(unread(format!("families names {family:?} for {who:?}, which is no model family. Leave an author out whose family nobody knows: then two readers of two families read his changes")));
     }
+    check_tests_parts(&project.tests_parts)?;
     Ok(project)
+}
+
+/// Required disjoint parts when `tests_parts` partitions `scripts/land-tests` via `--all <part>`.
+const LAND_TESTS_PARTS: [&str; 3] = ["cargo", "go", "release"];
+
+/// Optional fast additive parts allowed alongside the complete disjoint set in `tests_parts`.
+const OPTIONAL_LAND_TESTS_PARTS: [&str; 1] = ["source"];
+
+/// Validates `Project::tests_parts`: refuses empty commands, and when any part invokes `scripts/land-tests` with `--all <part>`,
+/// requires the complete disjoint set (`cargo`, `go`, `release`) with no missing or duplicate part (allowing optional additive
+/// fast parts such as `source` alongside the complete set), so a partial configuration never silently drops `release`
+/// (or `go` / `cargo`) and reports green.
+pub fn check_tests_parts(parts: &[Vec<String>]) -> Result<(), Fault> {
+    if parts.is_empty() {
+        return Ok(());
+    }
+    if parts.iter().any(Vec::is_empty) {
+        return Err(Fault("tests_parts holds an empty command".into()));
+    }
+    let (mut named, mut cargo_alone): (Vec<&str>, Vec<&str>) = (Vec::new(), Vec::new());
+    for cmd in parts {
+        // A row may wrap its command in `sh -c "..."`, as the live `tests` does: the words inside count as well.
+        let words: Vec<&str> = cmd.iter().flat_map(|w| w.split(|c: char| c.is_whitespace() || "\"';&|()".contains(c))).filter(|w| !w.is_empty()).collect();
+        let runs = |script: &str| words.iter().any(|w| w.strip_suffix(script).is_some_and(|before| before.is_empty() || before.ends_with('/')));
+        let Some(pos) = words.iter().position(|w| *w == "--all") else {
+            continue;
+        };
+        if runs("scripts/land-tests") {
+            named.extend(words.get(pos + 1));
+        } else if runs("scripts/land-tests-cargo") {
+            cargo_alone.push("cargo");
+        }
+    }
+    // The Cargo lister alone is a whole project that has only Rust; beside a part of land-tests it is the Cargo part.
+    if named.is_empty() {
+        return Ok(());
+    }
+    named.append(&mut cargo_alone);
+    let mut seen = std::collections::BTreeSet::new();
+    for &p in &named {
+        if !LAND_TESTS_PARTS.contains(&p) && !OPTIONAL_LAND_TESTS_PARTS.contains(&p) {
+            return Err(Fault(format!(
+                "tests_parts names unknown land-tests part {p:?}; expected all of {} (optional: {})",
+                LAND_TESTS_PARTS.join(", "),
+                OPTIONAL_LAND_TESTS_PARTS.join(", ")
+            )));
+        }
+        if !seen.insert(p) {
+            return Err(Fault(format!("tests_parts names land-tests part {p:?} more than once")));
+        }
+    }
+    let missing: Vec<&str> = LAND_TESTS_PARTS.iter().copied().filter(|p| !seen.contains(p)).collect();
+    if !missing.is_empty() {
+        return Err(Fault(format!(
+            "tests_parts is incomplete: missing land-tests part(s) {} (got {}); refusing to run green without them",
+            missing.join(", "),
+            named.join(", ")
+        )));
+    }
+    Ok(())
 }
 
 /// A change is published only where the right to publish was judged: the address and branch of the registered checkout. When
@@ -131,6 +197,79 @@ pub fn rows<T: DeserializeOwned>(by: &str, printed: &str) -> Result<Vec<T>, Faul
     Ok(rows)
 }
 
+/// One line of the project's `tests` command: a test that is there, or, when it was asked to run some, what one answered.
+#[derive(Debug, Deserialize)]
+pub struct Row {
+    pub test: TestId,
+    #[serde(default)]
+    pub danger: bool,
+    /// A digest of all it can read there.
+    #[serde(default)]
+    pub reads: Option<String>,
+    #[serde(default)]
+    pub passed: Option<bool>,
+    /// It ran and said by itself that it can say nothing there, and why.
+    #[serde(default)]
+    pub skipped: Option<String>,
+    #[serde(default)]
+    pub core_ms: Option<u64>,
+}
+
+impl Row {
+    pub fn is_answer(&self) -> bool {
+        self.passed.is_some() || self.skipped.is_some()
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct WholeList {
+    listed: usize,
+}
+
+/// Finds the whole-listing marker `{"listed":N}` in a part job's output, returning `(before, N, after)`.
+pub fn whole_listed_split(printed: &str) -> Option<(&str, usize, &str)> {
+    const MARK: &str = "{\"listed\"";
+    let mut offset = 0;
+    for line in printed.split_inclusive('\n') {
+        let mut rel = 0;
+        while let Some(at) = line[rel..].find(MARK) {
+            let start = rel + at;
+            let mut read = serde_json::Deserializer::from_str(&line[start..]).into_iter::<WholeList>();
+            match read.next() {
+                Some(Ok(w)) => {
+                    let abs_start = offset + start;
+                    let abs_end = abs_start + read.byte_offset();
+                    return Some((&printed[..abs_start], w.listed, &printed[abs_end..]));
+                }
+                Some(Err(_)) => rel = start + MARK.len(),
+                None => break,
+            }
+        }
+        offset += line.len();
+    }
+    None
+}
+
+pub fn splice_lister(mut cmd: Vec<String>) -> Vec<String> {
+    if let Some(n) = cmd.iter().position(|w| w == LISTER) {
+        cmd.splice(n..=n, ["-c".to_owned(), LISTER_TEXT.to_owned()]);
+    }
+    cmd
+}
+
+/// The tests a whole part listed, each with what it reads: every one of them stands before the count its command prints, or
+/// this is no list. `by` names the output.
+pub fn listed_rows(by: &str, printed: &str) -> Result<Vec<Row>, Fault> {
+    let Some((before, expected, _)) = whole_listed_split(printed) else {
+        return Err(Fault(format!("{by} ended before its whole listing")));
+    };
+    let listed: Vec<Row> = if expected == 0 { Vec::new() } else { rows::<Row>(by, before)?.into_iter().filter(|r| !r.is_answer()).collect() };
+    if listed.len() != expected {
+        return Err(Fault(format!("{by} listed {} tests before its whole-line, expected {expected}", listed.len())));
+    }
+    Ok(listed)
+}
+
 /// How the reason begins of a job that ran no such test: it is not there any more, or it skips itself.
 pub(crate) const RAN_NOTHING: &str = "ran nothing: it ended without an error";
 
@@ -203,5 +342,75 @@ impl Kept {
         let said = |e: String| Fault(format!("{}: {e}", settings.display()));
         let text = std::fs::read(settings).map_err(|e| said(e.to_string()))?; // fail-open-allow: the error goes out with its path
         serde_json::from_slice(&text).map_err(|e| said(e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row_with_parts(parts: serde_json::Value) -> Vec<String> {
+        let doc = serde_json::json!({
+            "url": "/tmp/p",
+            "trunk": "main",
+            "secrets": ["s"],
+            "types": ["t"],
+            "test": ["x"],
+            "tests": ["list"],
+            "tests_parts": parts,
+            "parts": [],
+            "door_core_ms": 1,
+            "chosen_core_ms": 1
+        });
+        vec![format!("fleet={doc}")]
+    }
+
+    /// danger: false-green: tests_parts that omits release (or go/cargo) would silently drop tests and report green
+    #[test]
+    fn named_refuses_incomplete_land_tests_parts_and_accepts_complete_set() {
+        let cmd = |part: &str| serde_json::json!(["python3", "scripts/land-tests", "python3", "scripts/land-tests-cargo", "rust", "--all", part]);
+        // Missing release: must refuse!
+        let err = named("fleet", &row_with_parts(serde_json::json!([cmd("cargo"), cmd("go")]))).unwrap_err();
+        assert!(err.0.contains("release"), "must name missing release part: {}", err.0);
+        // Missing go: must refuse!
+        let err = named("fleet", &row_with_parts(serde_json::json!([cmd("cargo"), cmd("release")]))).unwrap_err();
+        assert!(err.0.contains("go"), "must name missing go part: {}", err.0);
+        // Missing cargo: must refuse!
+        let err = named("fleet", &row_with_parts(serde_json::json!([cmd("go"), cmd("release")]))).unwrap_err();
+        assert!(err.0.contains("cargo"), "must name missing cargo part: {}", err.0);
+        // Duplicate part: must refuse!
+        let err = named("fleet", &row_with_parts(serde_json::json!([cmd("cargo"), cmd("go"), cmd("go"), cmd("release")]))).unwrap_err();
+        assert!(err.0.contains("more than once"), "must refuse duplicate part: {}", err.0);
+        // Unknown part: must refuse!
+        let err = named("fleet", &row_with_parts(serde_json::json!([cmd("cargo"), cmd("go"), cmd("bogus")]))).unwrap_err();
+        assert!(err.0.contains("bogus"), "must refuse unknown part: {}", err.0);
+        // Complete set (cargo, go, release): accepted!
+        assert!(named("fleet", &row_with_parts(serde_json::json!([cmd("cargo"), cmd("go"), cmd("release")]))).is_ok());
+        // Complete set + optional fast "source" part: accepted!
+        assert!(named("fleet", &row_with_parts(serde_json::json!([cmd("source"), cmd("cargo"), cmd("go"), cmd("release")]))).is_ok());
+        // "source" alone or without release: still refused (cannot drop full round coverage)!
+        let err = named("fleet", &row_with_parts(serde_json::json!([cmd("source")]))).unwrap_err();
+        assert!(err.0.contains("cargo") && err.0.contains("go") && err.0.contains("release"), "must name missing parts: {}", err.0);
+        let err = named("fleet", &row_with_parts(serde_json::json!([cmd("source"), cmd("cargo"), cmd("go")]))).unwrap_err();
+        assert!(err.0.contains("release"), "must name missing release part: {}", err.0);
+        // Duplicate "source": refused!
+        let err = named("fleet", &row_with_parts(serde_json::json!([cmd("source"), cmd("source"), cmd("cargo"), cmd("go"), cmd("release")]))).unwrap_err();
+        assert!(err.0.contains("more than once"), "must refuse duplicate source part: {}", err.0);
+        // Wrapped in a shell, as the live row's `tests` is: judged all the same.
+        let wrapped = |part: &str| serde_json::json!(["sh", "-c", "[ ! -e scripts/land-tests ] || set -- python3 scripts/land-tests \"$@\"; exec \"$@\"", "tests", "python3", "scripts/land-tests-cargo", "rust", "--all", part]);
+        let err = named("fleet", &row_with_parts(serde_json::json!([wrapped("cargo"), wrapped("go")]))).unwrap_err();
+        assert!(err.0.contains("release"), "a wrapped part is a part: {}", err.0);
+        assert!(named("fleet", &row_with_parts(serde_json::json!([wrapped("cargo"), wrapped("go"), wrapped("release")]))).is_ok());
+        let line = |part: &str| serde_json::json!(["sh", "-c", format!("exec python3 scripts/land-tests python3 scripts/land-tests-cargo rust --all {part}")]);
+        let err = named("fleet", &row_with_parts(serde_json::json!([line("cargo"), line("release")]))).unwrap_err();
+        assert!(err.0.contains("missing land-tests part(s) go"), "one shell line is read too: {}", err.0);
+        // The Cargo lister by itself: the Cargo part beside others, a whole project of Rust alone.
+        let direct = serde_json::json!(["python3", "scripts/land-tests-cargo", "rust", "--all"]);
+        let err = named("fleet", &row_with_parts(serde_json::json!([direct, cmd("go")]))).unwrap_err();
+        assert!(err.0.contains("missing land-tests part(s) release"), "{}", err.0);
+        assert!(named("fleet", &row_with_parts(serde_json::json!([direct, cmd("go"), cmd("release")]))).is_ok());
+        assert!(named("fleet", &row_with_parts(serde_json::json!([direct]))).is_ok());
+        // Empty tests_parts (other projects): accepted!
+        assert!(named("fleet", &row_with_parts(serde_json::json!([]))).is_ok());
     }
 }

@@ -45,6 +45,40 @@ pub struct DependencySpec {
     pub act: String,
     pub check: String,
     pub way_back: String,
+    /// `auto` (the engine installs it), `tell` (a row is filed) or `off`. A row without it, or with another word, is `tell`.
+    pub mode: String,
+    /// The word an agent types. A row that names one is silent on a machine without that program.
+    #[serde(default)]
+    pub command: Option<String>,
+    /// Where the program behind it lives, when a wrapper hides it: a file, or a folder whose newest version is started.
+    #[serde(default)]
+    pub program: Option<String>,
+    /// The words that make it print its version (`--version`); empty: it is never asked.
+    #[serde(default)]
+    pub version_args: Option<String>,
+    /// A word its version answer holds: another program of the same name is not this one.
+    #[serde(default)]
+    pub says: Option<String>,
+    /// The https address of the file to fetch and of its sha256; `#/json/pointer` picks one word of a JSON page.
+    #[serde(default)]
+    pub asset: Option<String>,
+    #[serde(default)]
+    pub checksum: Option<String>,
+    /// The program inside that file; `.` is the whole package.
+    #[serde(default)]
+    pub member: Option<String>,
+    /// How a release is tagged (`v{version}`).
+    #[serde(default)]
+    pub tag: Option<String>,
+    /// The words of the program's own check, run on the copy aside and again after the swap.
+    #[serde(default, rename = "try")]
+    pub try_args: Option<String>,
+    /// Why it stays at its version.
+    #[serde(default)]
+    pub pin: Option<String>,
+    /// Whether a change of the first number may go in by itself.
+    #[serde(default)]
+    pub major: bool,
 }
 
 /// Summary returned by [`notify_overdue_old_daemons`].
@@ -85,6 +119,7 @@ pub fn parse_dependencies(words: &[String]) -> Vec<DependencySpec> {
         {
             continue;
         }
+        let word = |k: &str| Some(field(k)).filter(|v| !v.is_empty());
         out.push(DependencySpec {
             name: name.to_owned(),
             owner: if owner.is_empty() { "lead".to_owned() } else { owner },
@@ -95,9 +130,48 @@ pub fn parse_dependencies(words: &[String]) -> Vec<DependencySpec> {
             act,
             check,
             way_back,
+            mode: word("mode").filter(|m| matches!(m.as_str(), "auto" | "off")).unwrap_or_else(|| "tell".into()),
+            command: word("command"),
+            program: word("program"),
+            version_args: obj.get("version_args").and_then(Value::as_str).map(|v| v.trim().to_owned()),
+            says: word("says"),
+            asset: word("asset"),
+            checksum: word("checksum"),
+            member: word("member"),
+            tag: word("tag"),
+            try_args: word("try"),
+            pin: word("pin"),
+            major: obj.get("major").and_then(Value::as_bool).unwrap_or(false),
         });
     }
     out
+}
+
+/// The rows with the site's own words over them (`upgrades.site`): `cv=auto` sets one row's mode, `cv={...}` sets the fields
+/// it names. Every other field and every other row stands. A word that does not read pins its row, and says so there.
+pub fn dependencies(settings: &Settings) -> Vec<DependencySpec> {
+    let site = settings.words(crate::upgrade_engine::SITE_KEY);
+    let rows: Vec<String> = settings.words_raw(DEPENDENCIES_KEY).iter().map(|raw| {
+        let Some((name, body)) = raw.split_once('=') else { return raw.clone() };
+        let Ok(Value::Object(mut row)) = serde_json::from_str::<Value>(body.trim()) else { return raw.clone() };
+        for (_, over) in site.iter().filter_map(|w| w.split_once('=')).filter(|(n, _)| n.trim() == name.trim()) {
+            match (over.trim(), serde_json::from_str::<Value>(over.trim())) {
+                (mode @ ("auto" | "tell" | "off"), _) => drop(row.insert("mode".into(), json!(mode))),
+                (_, Ok(Value::Object(fields))) => row.extend(fields),
+                _ => drop(row.insert("pin".into(), json!(format!("its word in {} does not read", crate::upgrade_engine::SITE_KEY)))),
+            }
+        }
+        format!("{name}={}", Value::Object(row))
+    }).collect();
+    parse_dependencies(&rows)
+}
+
+/// Whether any agent's record is kept. A folder that does not list for another reason than absence counts as yes.
+fn has_agent(fleet_global: &Path) -> bool {
+    match fs::read_dir(fleet_global.join("fleetd-front").join("seats")) {
+        Ok(dir) => dir.flatten().any(|e| e.path().extension().is_some_and(|x| x == "json")),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
 }
 
 /// Resolve a dependency's owner: `"lead"` resolves to `incidents.lead_seat` when configured.
@@ -129,7 +203,7 @@ fn read_tag_file(path: &Path) -> Option<String> {
     strip_version_prefix(line)
 }
 
-fn newest_semver_in_dir(dir: &Path) -> Option<String> {
+pub(crate) fn newest_semver_in_dir(dir: &Path) -> Option<String> {
     let entries = fs::read_dir(dir).ok()?;
     let mut best: Option<(Vec<u64>, String)> = None;
     for entry in entries.flatten() {
@@ -143,7 +217,7 @@ fn newest_semver_in_dir(dir: &Path) -> Option<String> {
     best.map(|(_, v)| v)
 }
 
-fn valid_github_repo(repo: &str) -> Option<(&str, &str)> {
+pub(crate) fn valid_github_repo(repo: &str) -> Option<(&str, &str)> {
     let (owner, name) = repo.split_once('/')?;
     if name.contains('/') {
         return None;
@@ -157,7 +231,7 @@ fn valid_github_repo(repo: &str) -> Option<(&str, &str)> {
     (ok(owner) && ok(name)).then_some((owner, name))
 }
 
-fn valid_npm_pkg(pkg: &str) -> bool {
+pub(crate) fn valid_npm_pkg(pkg: &str) -> bool {
     if pkg.is_empty() || pkg.contains("..") || pkg.starts_with('/') || pkg.ends_with('/') {
         return false;
     }
@@ -169,115 +243,110 @@ fn valid_npm_pkg(pkg: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'@' | b'/' | b'-' | b'_' | b'.'))
 }
 
-/// Probe a structured `release_source` (`github:<owner>/<repo>`, `npm:<pkg>`, `file:<path>`,
-/// or `versions_dir:<path>`) using the injected bounded credential-free HTTP fetcher.
+/// The text of an https page, or the one word a `#/json/pointer` after its address names.
+pub(crate) fn word_at(at: &str, get: impl Fn(&str) -> Result<String, String>) -> Result<String, String> {
+    let Some((url, pointer)) = at.split_once('#') else { return get(at) };
+    let doc: Value = serde_json::from_str(&get(url)?).map_err(|e| format!("{url} is no JSON ({e})"))?;
+    doc.pointer(pointer).and_then(Value::as_str).map(str::to_owned).ok_or_else(|| format!("{url} holds no {pointer}"))
+}
+
+/// The tag GitHub's own release page is about. The page needs no API call, whose anonymous limit (60 an hour for one
+/// address) a busy machine uses up.
+fn tag_on_page(page: &str) -> Option<String> {
+    page.split("/releases/tag/").skip(1).find_map(|rest| {
+        let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+')))?;
+        strip_version_prefix(&rest[..end])
+    })
+}
+
+/// Probe a structured `release_source` (`github:<owner>/<repo>`, `npm:<pkg>`, `file:<path>`, `versions_dir:<path>`
+/// or an `https:` page) using the injected bounded credential-free HTTP fetcher. An Err says why the answer is UNKNOWN.
 pub fn probe_release_source<F>(
     source: &str,
     timeout_s: i64,
     max_bytes: usize,
     http_get: &F,
-) -> Option<String>
+) -> Result<String, String>
 where
     F: Fn(&str, i64, usize) -> Result<String, String>,
 {
     let source = source.trim();
+    let get = |url: &str| http_get(url, timeout_s, max_bytes);
+    let json = |url: &str| get(url).and_then(|body| serde_json::from_str::<Value>(&body).map_err(|e| format!("{url} is no JSON ({e})")));
+    let none = || format!("{source} gave no version");
     if let Some(repo) = source.strip_prefix("github:") {
-        let (owner, name) = valid_github_repo(repo.trim())?;
-        let release_url = format!("https://api.github.com/repos/{owner}/{name}/releases/latest");
-        if let Some(tag) = http_get(&release_url, timeout_s, max_bytes)
-            .ok()
-            .and_then(|body| serde_json::from_str::<Value>(&body).ok())
-            .and_then(|val| val.get("tag_name").and_then(Value::as_str).and_then(strip_version_prefix))
-        {
-            return Some(tag);
+        let (owner, name) = valid_github_repo(repo.trim()).ok_or_else(|| format!("{repo} is no repository name"))?;
+        let word = |v: Option<&Value>| v.and_then(Value::as_str).and_then(strip_version_prefix);
+        let refused = match json(&format!("https://api.github.com/repos/{owner}/{name}/releases/latest")) {
+            Ok(doc) => match word(doc.get("tag_name")) {
+                Some(tag) => return Ok(tag),
+                None => none(),
+            },
+            Err(why) => why,
+        };
+        if let Ok(doc) = json(&format!("https://api.github.com/repos/{owner}/{name}/tags?per_page=1")) {
+            if let Some(tag) = word(doc.get(0).and_then(|t| t.get("name"))) {
+                return Ok(tag);
+            }
         }
-        let tags_url = format!("https://api.github.com/repos/{owner}/{name}/tags?per_page=1");
-        return http_get(&tags_url, timeout_s, max_bytes)
-            .ok()
-            .and_then(|body| serde_json::from_str::<Value>(&body).ok())
-            .and_then(|val| {
-                val.as_array()?
-                    .first()
-                    .and_then(|entry| entry.get("name"))
-                    .and_then(Value::as_str)
-                    .and_then(strip_version_prefix)
-            });
+        let page = get(&format!("https://github.com/{owner}/{name}/releases/latest"));
+        return page.ok().and_then(|p| tag_on_page(&p)).ok_or(refused);
     }
     if let Some(pkg) = source.strip_prefix("npm:") {
         let pkg = pkg.trim();
         if !valid_npm_pkg(pkg) {
-            return None;
+            return Err(format!("{pkg} is no npm name"));
         }
-        let url = format!("https://registry.npmjs.org/{pkg}/latest");
-        let body = http_get(&url, timeout_s, max_bytes).ok()?;
-        let Value::Object(map) = serde_json::from_str::<Value>(&body).ok()? else {
-            return None;
-        };
-        return map
-            .get("version")
-            .and_then(Value::as_str)
-            .and_then(strip_version_prefix);
+        let doc = json(&format!("https://registry.npmjs.org/{pkg}/latest"))?;
+        return doc.get("version").and_then(Value::as_str).and_then(strip_version_prefix).ok_or_else(none);
     }
-    if let Some(path) = source.strip_prefix("file:") {
-        let path = path.trim();
-        if path.is_empty() {
-            return None;
-        }
-        let expanded = expand_path(path, None);
-        return read_tag_file(&expanded);
+    if source.starts_with("https://") {
+        return word_at(source, get).and_then(|text| text.lines().next().and_then(strip_version_prefix).ok_or_else(none));
     }
-    if let Some(dir) = source.strip_prefix("versions_dir:") {
-        let dir = dir.trim();
-        if dir.is_empty() {
-            return None;
-        }
-        let expanded = expand_path(dir, None);
-        return newest_semver_in_dir(&expanded);
+    let path = |prefix: &str| source.strip_prefix(prefix).map(str::trim).filter(|p| !p.is_empty()).map(|p| expand_path(p, None));
+    if let Some(path) = path("file:") {
+        return read_tag_file(&path).ok_or_else(none);
     }
-    None
+    path("versions_dir:").and_then(|dir| newest_semver_in_dir(&dir)).ok_or_else(none)
 }
 
-fn observed_release<F>(
+/// The newest release of one row: Ok(None) when the row has nothing to ask, Err with the reason when what it asks did
+/// not answer.
+pub(crate) fn observed_release<F>(
     fleet_global: &Path,
     settings: &Settings,
     dep: &DependencySpec,
     http_get: &F,
-) -> Option<String>
+) -> Result<Option<String>, String>
 where
     F: Fn(&str, i64, usize) -> Result<String, String>,
 {
     let local_file = fleet_global.join(".state").join("upgrades").join("releases").join(&dep.name);
     if let Some(tag) = read_tag_file(&local_file) {
-        return Some(tag);
+        return Ok(Some(tag));
     }
+    let mut refused = None;
     if let Some(src) = dep.release_source.as_deref() {
         let timeout_s = settings.int("upstream_watch.fetch_timeout_s").clamp(1, 600);
         let max_bytes = settings
             .int("upstream_watch.fetch_max_bytes")
             .clamp(4096, 16_777_216) as usize;
-        if let Some(tag) = probe_release_source(src, timeout_s, max_bytes, http_get) {
-            return Some(tag);
+        match probe_release_source(&crate::upgrade_engine::filled(src, ""), timeout_s, max_bytes, http_get) {
+            Ok(tag) => return Ok(Some(tag)),
+            Err(why) => refused = Some(why),
         }
     }
-    if dep.name == "orca" {
-        let raw = settings.text(ORCA_TAG_KEY);
-        if !raw.trim().is_empty() {
-            let expanded = expand_path(raw.trim(), None);
-            if let Some(tag) = read_tag_file(&expanded) {
-                return Some(tag);
-            }
-        }
+    let set = |key: &str| Some(settings.text(key)).filter(|raw| !raw.trim().is_empty()).map(|raw| expand_path(raw.trim(), None));
+    let local = match dep.name.as_str() {
+        "orca" => set(ORCA_TAG_KEY).and_then(|path| read_tag_file(&path)),
+        "claude-code" => set("upstream_watch.versions_dir").and_then(|dir| newest_semver_in_dir(&dir)),
+        _ => None,
+    };
+    match (local, refused) {
+        (Some(tag), _) => Ok(Some(tag)),
+        (None, Some(why)) => Err(why),
+        (None, None) => Ok(None),
     }
-    if dep.name == "claude-code" {
-        let raw = settings.text("upstream_watch.versions_dir");
-        if !raw.trim().is_empty() {
-            let expanded = expand_path(raw.trim(), None);
-            if let Some(tag) = newest_semver_in_dir(&expanded) {
-                return Some(tag);
-            }
-        }
-    }
-    None
 }
 
 fn load_state(state_path: &Path) -> Result<Map<String, Value>, String> {
@@ -303,10 +372,123 @@ fn save_state(state_path: &Path, state: &Map<String, Value>) -> Result<(), Strin
         .map_err(|e| format!("write upgrades state ({e})"))
 }
 
+fn row_of(stage: &str, now_s: i64, outcome: &str, said: String) -> ReportRow {
+    ReportRow {
+        watch: Some("upgrades".into()),
+        day: Some(day_at(now_s)),
+        stage: stage.into(),
+        outcome: outcome.into(),
+        posted: false,
+        deduped: false,
+        row: None,
+        key: None,
+        text: Some(said.clone()),
+        why: Some(said),
+    }
+}
+
+/// A release that a person installs.
+type Left<'d> = (&'d DependencySpec, String);
+
+/// Ask for every row's newest release and give each installed program to the engine. -> the releases left to a person,
+/// and a line for each swap, failure and source that did not answer. A program that is not installed is asked nothing about.
+#[allow(clippy::too_many_arguments)]
+fn engine_pass<'d>(
+    global: &Path,
+    settings: &Settings,
+    deps: &'d [DependencySpec],
+    look_only: bool,
+    now_s: i64,
+    ask: crate::upgrade_engine::Get<'_>,
+    download: crate::upgrade_engine::Download<'_>,
+    poster: crate::upgrade_engine::Post<'_>,
+) -> (Vec<Left<'d>>, Vec<ReportRow>) {
+    use crate::upgrade_engine::{find, newer, End, Engine};
+    let (mut left, mut rows) = (Vec::new(), Vec::new());
+    let named = deps.iter().any(|d| d.command.is_some());
+    let mut engine = if named && !look_only {
+        match Engine::open(global, settings, ask, download, now_s) {
+            Ok(engine) => Some(engine),
+            Err(why) => {
+                rows.push(row_of("upgrades", now_s, "unknown", format!("no program was looked at: {why}")));
+                return (left, rows);
+            }
+        }
+    } else {
+        None
+    };
+    let mut order: Vec<&DependencySpec> = deps.iter().collect();
+    if let Some(engine) = &engine {
+        order.sort_by_key(|d| (d.mode == "auto").then(|| engine.last_tried(&d.name)));
+    }
+    // Every program that is due goes in, one after the other, until one fails or the timer's own time would run out in the
+    // middle of the next.
+    let mut hold: Option<&str> = None;
+    let begun = std::time::Instant::now();
+    let room_s = settings.int("upstream_watch.timeout_s") - settings.int(crate::upgrade_engine::DOWNLOAD_S_KEY) - 180;
+    let room_s = room_s.max(1);
+    for dep in order {
+        if let Some(end) = engine.as_mut().and_then(|e| e.mend(dep)) {
+            engine.as_mut().and_then(|e| e.say_failures(dep, Some(&end), poster));
+            if matches!(end, End::Failed { .. }) {
+                hold = Some("recovery of a previous swap reported a failure");
+                rows.push(row_of(&dep.name, now_s, "failed", format!("{}: recovery: {end:?}", dep.name)));
+                continue;
+            }
+            rows.push(row_of(&dep.name, now_s, "updated", format!("{}: recovery: {end:?}", dep.name)));
+        }
+        let found = dep.command.as_ref().and_then(|_| find(dep));
+        if dep.command.is_some() && found.is_none() {
+            continue;
+        }
+        let newest = match observed_release(global, settings, dep, &ask) {
+            Ok(Some(newest)) => newest,
+            Ok(None) => continue,
+            Err(why) => {
+                if let Some(engine) = engine.as_mut() {
+                    engine.unread(dep, Some(&why));
+                    rows.push(row_of(&dep.name, now_s, "unknown", format!("the newest release of {} is UNKNOWN: {why}", dep.name)));
+                }
+                continue;
+            }
+        };
+        let Some(found) = found else {
+            left.push((dep, newest));
+            continue;
+        };
+        let Some(engine) = engine.as_mut() else {
+            if found.have.as_ref().map_or(true, |have| newer(&newest, &have.version)) {
+                left.push((dep, newest));
+            }
+            continue;
+        };
+        engine.unread(dep, None);
+        if begun.elapsed().as_secs() as i64 > room_s {
+            hold.get_or_insert("this pass is out of time");
+        }
+        let end = engine.look(dep, &found, &newest, None, hold);
+        engine.say_failures(dep, Some(&end), poster);
+        match end {
+            End::Tell(_) => left.push((dep, newest)),
+            End::Rest(_) => {}
+            End::Swapped { from, to, how } => {
+                rows.push(row_of(&dep.name, now_s, "updated", format!("{}: {from} to {to}, installed, {how}", dep.name)));
+            }
+            End::Failed { version, why } => {
+                hold = Some("the one before it failed");
+                rows.push(row_of(&dep.name, now_s, "put_back", format!("{} {version}: {why}", dep.name)));
+            }
+        }
+    }
+    (left, rows)
+}
+
 /// Run the dependency-release pass across `upgrades.dependencies` (decoupled from `seats.do_not_track`)
 /// with an injectable bounded HTTP fetcher for `release_source` probes.
 /// Posts one deterministic keyed row per newly observed release and persists the filed cursor atomically.
 /// Performs zero filesystem writes (no state dir or lock file) when no new release or overdue daemon is present.
+///
+/// A row on `auto` goes to the engine first (upgrade_engine.rs); only what the engine leaves to a person is filed.
 pub fn run_dependencies_pass<F, P>(
     fleet_global: &Path,
     dry_run: bool,
@@ -318,11 +500,42 @@ where
     F: Fn(&str, i64, usize) -> Result<String, String>,
     P: Fn(&str, &str) -> Result<Option<String>, String>,
 {
+    run_pass(fleet_global, dry_run, now_s, http_get, &crate::upgrade_engine::curl_download, poster)
+}
+
+/// [`run_dependencies_pass`] with an injectable download.
+pub fn run_pass<F, P>(
+    fleet_global: &Path,
+    dry_run: bool,
+    now_s: i64,
+    http_get: F,
+    download: crate::upgrade_engine::Download<'_>,
+    poster: P,
+) -> Vec<ReportRow>
+where
+    F: Fn(&str, i64, usize) -> Result<String, String>,
+    P: Fn(&str, &str) -> Result<Option<String>, String>,
+{
     let day = day_at(now_s);
     let settings = Settings::load(fleet_global);
-    let deps = parse_dependencies(&settings.words_raw(DEPENDENCIES_KEY));
+    let deps: Vec<DependencySpec> = dependencies(&settings).into_iter().filter(|d| d.mode != "off").collect();
     let lead_seat = settings.text(LEAD_SEAT_KEY);
     let lag_days = settings.int(LAG_DAYS_KEY).max(0) as u64;
+
+    if !fleetd_infra::parts::watch_releases(Some(&settings.text(fleetd_infra::parts::RELEASE))) {
+        return vec![ReportRow {
+            watch: Some("upgrades".into()),
+            day: Some(day),
+            stage: "dependencies".into(),
+            outcome: "verified_idle".into(),
+            posted: false,
+            deduped: false,
+            row: None,
+            key: None,
+            text: None,
+            why: Some("release.watch is none: no release is asked for".into()),
+        }];
+    }
 
     if deps.is_empty() {
         return vec![ReportRow {
@@ -340,10 +553,13 @@ where
     }
 
     let state_path = state_path_under(fleet_global);
-    let observed: Vec<(&DependencySpec, String)> = deps
-        .iter()
-        .filter_map(|dep| observed_release(fleet_global, &settings, dep, &http_get).map(|v| (dep, v)))
-        .collect();
+    // A release page is asked only where there is somebody to tell: a lead is named, or an agent has been added. A new
+    // install has neither, and calls no outside address; local files are still read.
+    let told = !lead_seat.trim().is_empty() || has_agent(fleet_global);
+    let ask = |url: &str, timeout_s: i64, max_bytes: usize| {
+        if told { http_get(url, timeout_s, max_bytes) } else { Err("no agent to tell".into()) }
+    };
+    let (observed, mut rows) = engine_pass(fleet_global, &settings, &deps, dry_run || !told, now_s, &ask, download, &poster);
 
     // Read existing state read-only first so an idle pass (no new releases) creates no state dir or lock file.
     let pre_state = match load_state(&state_path) {
@@ -374,7 +590,6 @@ where
             != Some(version.as_str())
     });
 
-    let mut rows = Vec::new();
     if !observed.is_empty() && (dry_run || !needs_post) {
         let mut filed_releases = pre_filed.cloned().unwrap_or_default();
         for (dep, version) in &observed {

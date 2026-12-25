@@ -30,6 +30,12 @@ const REFUSING_LISTS: [(&str, &str); 4] = [(ORDER_KEY, "the owner's burn order")
 pub const SHARED_KEY: &str = "autoswitch.account_copy_shared";
 /// The seat that fronts the owner: a question fleet leaves standing is told to it beside the seat's lead.
 pub const FRONT_KEY: &str = "console.voice_front_lead";
+/// The push-alarm class and settings shared by the autoswitch pass and the pane sensor when paging the owner's phone.
+pub const ALARM_CLASS: &str = "account_question";
+pub const PUSH_CLASSES_KEY: &str = "autoswitch.push_alarm_classes";
+pub const PUSH_TITLE_KEY: &str = "autoswitch.push_title";
+/// The autoswitch pass's name in [`note_told`].
+pub const AUTOSWITCH_TELLER: &str = "the autoswitch pass";
 /// The owner's burn order: the accounts he spends as his own.
 const ORDER_KEY: &str = "switchrule.fallback_order";
 /// Why an account the owner names nowhere is closed: the one reason he can end himself, by naming it.
@@ -148,14 +154,36 @@ impl Pages {
     /// Whether `text` (a `seats.blocking_prompts` row) is one of this account question's own markers
     /// (`choose.question`, `confirm.question` prefix, or a non-pick option of `confirm` such as `"Go Back"`).
     pub fn is_own_prompt(&self, text: &str) -> bool {
+        self.prompt_page(text).is_some()
+    }
+
+    /// Which page (`Choose` or `Confirm`) a `seats.blocking_prompts` prompt text belongs to, if any.
+    pub fn prompt_page(&self, text: &str) -> Option<Page> {
         let t = squash(text);
         if t.is_empty() || self.choose.question.is_empty() {
-            return false;
+            return None;
+        }
+        if t.eq_ignore_ascii_case(&self.choose.question) {
+            return Some(Page::Choose);
         }
         let confirm_head = self.confirm.question.split_once(EMAIL).map_or("", |(h, _)| h).trim();
-        t.eq_ignore_ascii_case(&self.choose.question)
-            || (!confirm_head.is_empty() && t.eq_ignore_ascii_case(confirm_head))
-            || self.confirm.options.iter().enumerate().any(|(i, o)| i != self.confirm.pick && t.eq_ignore_ascii_case(o))
+        let is_confirm = (!confirm_head.is_empty() && t.eq_ignore_ascii_case(confirm_head))
+            || self.confirm.options.iter().enumerate().any(|(i, o)| i != self.confirm.pick && t.eq_ignore_ascii_case(o));
+        is_confirm.then_some(Page::Confirm)
+    }
+
+    /// Whether a pane sensor `reading` (`blocked at a CLI prompt: "<prompt>"; ...` or `... (its pane was read ...)`)
+    /// names one of this account question's own prompts.
+    pub fn is_own_prompt_reading(&self, reading: &str) -> bool {
+        prompt_in_reading(reading).is_some_and(|p| self.is_own_prompt(p))
+    }
+
+    /// Which page a pane sensor `reading` names when the secondary pane read is unavailable.
+    pub fn reading_page(&self, reading: &str) -> Option<Page> {
+        if let Some(page) = prompt_in_reading(reading).and_then(|p| self.prompt_page(p)) {
+            return Some(page);
+        }
+        (!self.choose.question.is_empty() && reading.contains(&self.choose.question)).then_some(Page::Choose)
     }
 
     /// Whether `screen` still waits on one of the pages: a row opens it and no live Claude input box is drawn under that row.
@@ -195,6 +223,24 @@ impl Pages {
     /// [`Pages::of`] as `settings` resolve it.
     pub fn from_settings(settings: &dyn Settings) -> (Pages, Option<String>) {
         Pages::of(settings.get(KEY).ok().as_ref())
+    }
+
+    /// The `(copy, go_on)` option texts for the two pages, with `email` substituted into `choose`'s pick when given.
+    pub fn pick_texts(&self, email: Option<&str>) -> Option<(String, &str)> {
+        let pick = self.choose.options.get(self.choose.pick)?;
+        let copy = match email {
+            Some(addr) => pick.replace(EMAIL, addr),
+            None => pick.clone(),
+        };
+        let go_on = self.confirm.options.get(self.confirm.pick)?.as_str();
+        Some((copy, go_on))
+    }
+
+    /// Where the cursor starts on each page: the first page's first option, and the second page's non-pick option.
+    pub fn cursor_starts(&self) -> (&str, &str) {
+        let first = self.choose.options.first().map_or("", String::as_str);
+        let then = self.confirm.options.iter().enumerate().find(|(i, _)| *i != self.confirm.pick).map_or("", |(_, o)| o.as_str());
+        (first, then)
     }
 }
 
@@ -456,6 +502,30 @@ pub fn phone_words_unknown(seat: &str) -> String {
     format!("{seat} stands at a page of Claude Code fleet does not know, after an account switch, and fleet pressed nothing: its pane needs a person.")
 }
 
+/// The `console.voice_front_lead` seat to copy on a standing account question, or None when unset, the stopped seat
+/// itself, or already the lead being paged.
+pub fn front_target<'a>(front: &'a str, seat: &str, lead: Option<&str>) -> Option<&'a str> {
+    let front = front.trim();
+    (!front.is_empty() && front != seat && lead != Some(front)).then_some(front)
+}
+
+/// The `(title, body)` for an owner phone page on `seat`'s account question when `autoswitch.push_alarm_classes` names
+/// `account_question`, or Err saying why the phone is not paged.
+pub fn phone_alarm_target(settings: &dyn Settings, seat: &str, is_unknown: bool) -> Result<(String, String), String> {
+    if !settings.get(PUSH_CLASSES_KEY)?.as_array().is_some_and(|a| a.iter().any(|c| c == ALARM_CLASS)) {
+        return Err(format!("{PUSH_CLASSES_KEY} does not name {ALARM_CLASS}"));
+    }
+    let title = settings.text(PUSH_TITLE_KEY).unwrap_or_default();
+    let body = if is_unknown { phone_words_unknown(seat) } else { phone_words(seat) };
+    Ok((title, body))
+}
+
+/// Whether `screen` proves Claude Code came back live after the final Enter on "Continue": no account question stands
+/// and Claude Code's own input box is live (a shell prompt, crash, or unknown page is never proof).
+pub fn post_copy_live(screen: &str, last_rows: usize, pages: &Pages) -> bool {
+    read(screen, last_rows, pages).is_none() && crate::host::claude_box_live(screen)
+}
+
 /// Where the telling of a standing question is kept, a file a seat, under the fleet global dir.
 const TOLD_DIR: &str = ".state/account-question-told";
 
@@ -679,42 +749,140 @@ pub fn enter_may_go(seat: &str, record: &Map<String, Value>, rule: Result<Closed
     copy_joins(seat, record, &rule?, &question.email)
 }
 
-/// ANSWER THE QUESTION `now` SHOWS, one key at a time (the start's watch): the key toward the page's pick, then reads of
-/// the screen (each `look_s`, for at most `settle_s`) until one shows the page that key should have made, and only then the
-/// next key; after the second page's Enter, until the question has left the screen. A key no read proves stops the walk:
-/// no further key goes, and the Err says how many went.
-#[allow(clippy::too_many_arguments)]
-pub fn answer(mut now: Question, pages: &Pages, last_rows: usize, look_s: f64, settle_s: f64,
-              read_screen: &dyn Fn() -> Result<String, String>, send: &dyn Fn(&str) -> Result<(), String>, sleep: &mut dyn FnMut(f64)) -> Result<(), String> {
-    let look_s = look_s.max(0.001);
+/// Extract the prompt text from a pane sensor reading (`blocked at a CLI prompt: "<prompt>"; ...` or `... (its pane was read ...)`).
+fn prompt_in_reading(reading: &str) -> Option<&str> {
+    let rest = reading.strip_prefix("blocked at a CLI prompt: ")?;
+    if let Some(after_quote) = rest.strip_prefix('"') {
+        return after_quote.split_once('"').map(|(p, _)| p);
+    }
+    Some(rest.split(';').next().unwrap_or(rest).split(" (its pane was read ").next().unwrap_or(rest))
+}
+
+/// What is filed when a sent key had no proving read.
+pub fn unproven_key(key: Key, option: &str) -> String {
+    format!("{key:?} on \"{option}\" was sent, but no read proved what it did")
+}
+
+/// Why [`walk`] stopped before the question left the screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WalkHalt {
+    /// No key went (and no fenced slot was spent); a later pass may try again.
+    Untouched,
+    /// At least one key went (or a fenced slot was spent) and a step failed or was unproven; nothing more goes.
+    Stuck,
+    /// The final Enter on the confirm page went, but no read proved the copy went through yet.
+    Unread,
+}
+
+/// Error returned by [`walk`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WalkErr {
+    pub kind: WalkHalt,
+    pub why: String,
+    pub pressed: usize,
+}
+
+/// Error returned by [`StepSeam::send`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SendErr {
+    pub why: String,
+    /// Optional explicit halt classification (`Some(WalkHalt::Stuck)` when a one-shot fence was spent,
+    /// or `Some(WalkHalt::Unread)` when an unconfirmed final Enter was sent). `None` classifies by `pressed`.
+    pub halt: Option<WalkHalt>,
+}
+
+/// Seam for [`walk`]: how a caller sends one key, waits, reads the pane, and validates the resulting state.
+pub trait StepSeam {
+    type Read;
+    fn pages(&self) -> &Pages;
+    fn last_rows(&self) -> usize;
+    fn send(&mut self, now: &Question, key: Key, at: usize) -> Result<(), SendErr>;
+    fn max_reads(&self, last: bool) -> usize;
+    fn sleep(&mut self);
+    fn read(&mut self) -> Option<Self::Read>;
+    fn screen<'a>(&self, item: &'a Self::Read) -> &'a str;
+    fn same_owner(&self, _item: &Self::Read) -> bool { true }
+    fn copy_ready(&self, item: &Self::Read) -> bool {
+        post_copy_live(self.screen(item), self.last_rows(), self.pages())
+    }
+}
+
+/// ONE STEPPER FOR CLAUDE CODE'S ACCOUNT QUESTION (shared by the start watch [`answer`] and the autoswitch pass):
+/// picks the next cursor key from `now`, sends it through `seam`, waits up to `seam.max_reads(last)` reads, and
+/// advances only on a screen that proves `now.moved_to(key, next, &after)` (or, after Confirm+Enter, when
+/// `seam.copy_ready` holds). Any unproven or failed step stops immediately; no further key goes.
+pub fn walk<S: StepSeam>(mut now: Question, seam: &mut S) -> Result<S::Read, WalkErr> {
     let mut pressed = 0usize;
-    let said = |why: String, pressed: usize| match pressed {
-        0 => format!("{why}; no key was pressed"),
-        n => format!("{why}; {n} key(s) were pressed, and no more go"),
-    };
     loop {
-        let (key, next) = now.next_key().map_err(|why| said(why, pressed))?;
-        let option = now.at().to_owned();
-        send(key.bytes()).map_err(|e| said(format!("{key:?} on {option:?} was not sent ({e})"), pressed))?;
-        pressed += 1;
+        let halt_before = if pressed > 0 { WalkHalt::Stuck } else { WalkHalt::Untouched };
+        let at = now.cursor.clone().map_err(|why| WalkErr { kind: halt_before, why, pressed })?;
+        let (key, next) = now.next_key().map_err(|why| WalkErr { kind: halt_before, why, pressed })?;
+        let option = now.options[at].clone();
         let last = key == Key::Enter && now.page == Page::Confirm;
-        let window = settle_s.max(look_s) * if last { COPY_READS as f64 } else { 1.0 };
-        let mut waited = 0.0;
-        now = loop {
-            sleep(look_s);
-            waited += look_s;
-            if let Ok(screen) = read_screen() {
-                match read(&screen, last_rows, pages) {
-                    None if last && !screen.trim().is_empty() => return Ok(()),
-                    Some(after) if !last && now.moved_to(key, next, &after) => break after,
-                    _ => {}
+        seam.send(&now, key, at).map_err(|e| WalkErr {
+            kind: e.halt.unwrap_or(halt_before),
+            why: e.why,
+            pressed,
+        })?;
+        pressed += 1;
+        let reads = seam.max_reads(last).max(1);
+        let mut next_q = None;
+        for _ in 0..reads {
+            seam.sleep();
+            let Some(item) = seam.read() else { continue };
+            if last {
+                if seam.copy_ready(&item) {
+                    return Ok(item);
+                }
+            } else if let Some(after) = read(seam.screen(&item), seam.last_rows(), seam.pages()) {
+                if seam.same_owner(&item) && now.moved_to(key, next, &after) {
+                    next_q = Some(after);
+                    break;
                 }
             }
-            if waited >= window {
-                return Err(said(format!("{key:?} on {option:?} was sent, but no read proved what it did"), pressed));
-            }
-        };
+        }
+        now = next_q.ok_or_else(|| WalkErr {
+            kind: if last { WalkHalt::Unread } else { WalkHalt::Stuck },
+            why: unproven_key(key, &option),
+            pressed,
+        })?;
     }
+}
+
+/// ANSWER THE QUESTION `now` SHOWS, one key at a time (the start's watch): delegates to [`walk`] over plain pane
+/// reads and sends, formatting the error with how many keys went.
+#[allow(clippy::too_many_arguments)]
+pub fn answer(now: Question, pages: &Pages, last_rows: usize, look_s: f64, settle_s: f64,
+              read_screen: &dyn Fn() -> Result<String, String>, send: &dyn Fn(&str) -> Result<(), String>, sleep: &mut dyn FnMut(f64)) -> Result<(), String> {
+    struct WatchSeam<'a> {
+        pages: &'a Pages,
+        last_rows: usize,
+        look_s: f64,
+        settle_s: f64,
+        read_screen: &'a dyn Fn() -> Result<String, String>,
+        send: &'a dyn Fn(&str) -> Result<(), String>,
+        sleep: &'a mut dyn FnMut(f64),
+    }
+    impl StepSeam for WatchSeam<'_> {
+        type Read = String;
+        fn pages(&self) -> &Pages { self.pages }
+        fn last_rows(&self) -> usize { self.last_rows }
+        fn send(&mut self, now: &Question, key: Key, at: usize) -> Result<(), SendErr> {
+            (self.send)(key.bytes()).map_err(|e| SendErr { why: format!("{key:?} on \"{}\" was not sent ({e})", now.options[at]), halt: None })
+        }
+        fn max_reads(&self, last: bool) -> usize {
+            let window = self.settle_s.max(self.look_s) * if last { COPY_READS as f64 } else { 1.0 };
+            (window / self.look_s).ceil().max(1.0) as usize
+        }
+        fn sleep(&mut self) { (self.sleep)(self.look_s); }
+        fn read(&mut self) -> Option<String> { (self.read_screen)().ok() }
+        fn screen<'a>(&self, item: &'a String) -> &'a str { item }
+    }
+    let mut seam = WatchSeam { pages, last_rows, look_s: look_s.max(0.001), settle_s, read_screen, send, sleep };
+    walk(now, &mut seam).map(|_| ()).map_err(|err| match err.pressed {
+        0 => format!("{}; no key was pressed", err.why),
+        n => format!("{}; {n} key(s) were pressed, and no more go", err.why),
+    })
 }
 
 #[cfg(test)]
@@ -812,15 +980,16 @@ pub(crate) mod tests {
         keys: Vec<String>,
     }
 
-    fn walk(stuck_after: Option<usize>) -> (Result<(), String>, Vec<String>) {
+    fn walk(stuck_after: Option<usize>, after: &str) -> (Result<(), String>, Vec<String>) {
         let state = Arc::new(Mutex::new(Dialog { page: 0, at: 0, keys: Vec::new() }));
         let (r, s) = (Arc::clone(&state), Arc::clone(&state));
+        let after = after.to_owned();
         let draw = move || -> Result<String, String> {
             let d = r.lock().unwrap();
             Ok(match d.page {
                 0 => choose_354(EMAIL_X, d.at),
                 1 => confirm_354(EMAIL_X, d.at),
-                _ => " \u{276f} \n".to_owned(),
+                _ => after.clone(),
             })
         };
         let send = move |key: &str| -> Result<(), String> {
@@ -853,12 +1022,21 @@ pub(crate) mod tests {
     /// TOOTH: down, down, Enter on the copy, up, Enter on "Continue".
     #[test]
     fn a_start_walks_both_pages_to_the_copy_and_continue() {
-        let (out, keys) = walk(None);
+        let live_box = "────────────────────\n\u{276f} \n";
+        let (out, keys) = walk(None, live_box);
         assert_eq!(out, Ok(()));
         assert_eq!(keys, ["\x1b[B", "\x1b[B", "\r", "\x1b[A", "\r"]);
-        let (out, keys) = walk(Some(1));
+        let (out, keys) = walk(Some(1), live_box);
         assert!(out.as_ref().is_err_and(|e| e.contains("Down on \"Change login\" was sent, but no read proved") && e.contains("2 key(s)")), "{out:?}");
         assert_eq!(keys.len(), 2, "a key no read proves ends the walk: {keys:?}");
+    }
+
+    #[test]
+    fn answer_refuses_shell_or_crash_after_final_enter() {
+        for (case, after) in [("shell", "user@host:~$ \n"), ("crash", "panicked at 'boom'\n")] {
+            let (out, _) = walk(None, after);
+            assert!(out.is_err(), "{case}: exiting to {after:?} must not report Ok(()): {out:?}");
+        }
     }
 
     fn record(rehomed: bool, home: &Path, project: &str) -> Map<String, Value> {
@@ -894,5 +1072,32 @@ pub(crate) mod tests {
         let other = read(&choose_354("seat-y@example.com", 0), 6, &pages).unwrap();
         assert!(start_may_copy("s", &moved, &closed(&both, &[]), &other).is_err_and(|e| e.contains("its config home")));
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    // danger: stuck: quoted own-prompt readings and walk halt classifications must stay aligned across callers.
+    #[test]
+    fn quoted_prompt_readings_and_walk_halt_kinds_hold() {
+        let pages = Pages::shipped();
+        assert!(pages.is_own_prompt_reading("blocked at a CLI prompt: \"Go Back\"; no row answers it"));
+        assert_eq!(pages.reading_page("blocked at a CLI prompt: \"Go Back\"; no row answers it"), Some(Page::Confirm));
+        assert_eq!(pages.reading_page("blocked at a CLI prompt: \"This session belongs to another account\"; no row answers it"), Some(Page::Choose));
+        assert!(!pages.is_own_prompt_reading("blocked at a CLI prompt: \"Trust this folder?\"; no row answers it"));
+        struct Stub { pages: Pages, reject: bool }
+        impl StepSeam for Stub {
+            type Read = String;
+            fn pages(&self) -> &Pages { &self.pages }
+            fn last_rows(&self) -> usize { 6 }
+            fn send(&mut self, _: &Question, _: Key, _: usize) -> Result<(), SendErr> {
+                if self.reject { Err(SendErr { why: "no".into(), halt: None }) } else { Ok(()) }
+            }
+            fn max_reads(&self, _: bool) -> usize { 1 }
+            fn sleep(&mut self) {}
+            fn read(&mut self) -> Option<String> { Some("   ".into()) }
+            fn screen<'a>(&self, s: &'a String) -> &'a str { s }
+        }
+        let q = read(&choose_354(EMAIL_X, 0), 6, &pages).unwrap();
+        assert_eq!(super::walk(q, &mut Stub { pages: pages.clone(), reject: true }).unwrap_err().kind, WalkHalt::Untouched);
+        let qc = read(&confirm_354(EMAIL_X, 0), 6, &pages).unwrap();
+        assert_eq!(super::walk(qc, &mut Stub { pages, reject: false }).unwrap_err().kind, WalkHalt::Unread);
     }
 }

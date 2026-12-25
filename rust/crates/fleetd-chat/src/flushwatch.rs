@@ -398,20 +398,26 @@ fn room_window_sweep(
     settings: &Settings,
     now: f64,
     quarantined: &BTreeMap<String, String>,
-) -> Result<(usize, usize), String> {
+) -> Result<(usize, usize, Vec<String>), String> {
     let window_s = settings.number("chat.room_window_s");
     if window_s <= 0.0 {
-        return Ok((0, 0));
+        return Ok((0, 0, Vec::new()));
     }
     let cap = settings.usize("chat.room_size_cap_bytes") as u64;
     let min_drop = settings.usize("chat.room_window_min_drop_bytes") as u64;
     let floor = now - window_s;
     let mut looked = 0usize;
     let mut cut = 0usize;
+    let mut torn_notes = Vec::new();
     let rooms = list_room_names(store, true).map_err(|e| e.to_string())?;
     for room in rooms {
-        if quarantined.contains_key(&room) {
-            continue;
+        if let Some(why) = quarantined.get(&room) {
+            // A room quarantined only for torn/undecodable lines can still be trimmed by
+            // `window_retention_before`, which sets torn lines in its cut prefix aside whole in
+            // `<room>.torn` so the pass itself clears the blockage without manual repair.
+            if !why.starts_with("torn rows:") && !why.starts_with("undecodable lines:") {
+                continue;
+            }
         }
         let path = store.room_path(&room);
         let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
@@ -432,9 +438,53 @@ fn room_window_sweep(
             if rep.dropped_rows > 0 {
                 cut += 1;
             }
+            if rep.torn_quarantined > 0 {
+                if let Some(tp) = rep.torn_path {
+                    torn_notes.push(format!(
+                        "fleet chat: quarantined {} torn line{} from {} -> {}",
+                        rep.torn_quarantined,
+                        s_suffix(rep.torn_quarantined as i64),
+                        room,
+                        tp
+                    ));
+                }
+            }
         }
     }
-    Ok((cut, looked))
+    Ok((cut, looked, torn_notes))
+}
+
+/// Set aside torn/undecodable lines in any quarantined room that `room_window_sweep` did not clear
+/// (rooms under `chat.room_size_cap_bytes`, standing rooms, `chat.room_window_s <= 0`, or tears
+/// standing inside the kept/in-window region). Zero work when `quarantined` is empty.
+fn torn_quarantine_sweep(
+    store: &ChatStore,
+    quarantined: &BTreeMap<String, String>,
+) -> Vec<String> {
+    let mut notes = Vec::new();
+    for (room, why) in quarantined {
+        if !why.starts_with("torn rows:") && !why.starts_with("undecodable lines:") {
+            continue;
+        }
+        match rotate_flush::quarantine_room_torn_lines(store, room) {
+            Ok(rep) if rep.torn_quarantined > 0 => {
+                if let Some(tp) = rep.torn_path {
+                    notes.push(format!(
+                        "fleet chat: quarantined {} torn line{} from {} -> {}",
+                        rep.torn_quarantined,
+                        s_suffix(rep.torn_quarantined as i64),
+                        room,
+                        tp
+                    ));
+                }
+            }
+            Ok(_) => {}
+            Err(e) => notes.push(format!(
+                "fleet chat: torn-line quarantine refused on {room} — {e}"
+            )),
+        }
+    }
+    notes
 }
 
 /// What one pass produced, for the body's outcome and for `fleet chat log-flush`'s notes.
@@ -592,11 +642,18 @@ impl<'a> Pass<'a> {
                 }
                 let n = if rep.isolated.is_some() { -1 } else { rep.rows_flushed as i64 };
                 match room_window_sweep(self.store, self.settings, now, &rep.quarantined) {
-                    Ok((cut, _looked)) => {
+                    Ok((cut, _looked, torn_notes)) => {
                         out.rooms_cut = cut;
                         report.insert("window_cut".into(), json!(cut));
+                        out.notes.extend(torn_notes);
                     }
                     Err(e) => out.notes.push(format!("fleet chat: room window raised — {e}")),
+                }
+                // Any torn/undecodable room that room_window_sweep skipped (under 2 MiB, standing
+                // room, window off, or tear in the kept region) still gets its torn lines set aside
+                // whole on disk so the next pass recovers cleanly instead of staying degraded.
+                if rep.isolated.is_none() && !rep.quarantined.is_empty() {
+                    out.notes.extend(torn_quarantine_sweep(self.store, &rep.quarantined));
                 }
                 let health = flush_watchdog(Some(n), &report, &health_path, &deliver, None, now, &chat_dir);
                 out.lines.push(format!(
@@ -983,6 +1040,253 @@ mod tests {
         // Invalid env falls back to catalog.
         fs::write(dir.join("settings.json"), r#"{"chatnode.signing_delivery_lease_ms": 12000}"#).unwrap();
         assert_eq!(signing_delivery_lease_ms(&settings, Some("nope")), 12_000);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// danger: stuck: a room with a torn line in its expired prefix was skipped by room_window_sweep and stayed untrimmed forever until repaired by hand
+    #[test]
+    fn flush_pass_trims_room_with_torn_line_in_expired_prefix_and_recovers() {
+        let dir = std::env::temp_dir().join(format!("flushwatch-torn-heal-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let chat_dir = dir.join("chat");
+        let store = ChatStore::new(&chat_dir, &dir);
+        store.ensure_dirs().unwrap();
+        fs::write(
+            dir.join("settings.json"),
+            r#"{"chat.room_size_cap_bytes": 4096, "chat.room_window_s": 60, "chat.room_window_min_drop_bytes": 0}"#,
+        )
+        .unwrap();
+        let settings = Settings::new(&dir);
+        let wake = WakePlane::new();
+        let pass = Pass::new(&store, &settings, &wake, &dir);
+
+        let now = 1_797_200_000.0;
+        let ts_old = "2020-01-01T00:00:00Z";
+        let ts_fresh = fleetd_infra::time::UtcTimestamp::from_unix_parts((now - 10.0) as i64, 0)
+            .unwrap()
+            .format_utc_seconds();
+        let rp = store.room_path("ops");
+        let pad = "q".repeat(1200);
+        let old0 = json!({"id": "aa0000000000", "ts": ts_old, "from": "alice", "text": format!("old0 {pad}")}).to_string();
+        let old1 = json!({"id": "aa0000000001", "ts": ts_old, "from": "alice", "text": format!("old1 {pad}")}).to_string();
+        let old2 = json!({"id": "aa0000000002", "ts": ts_old, "from": "alice", "text": format!("old2 {pad}")}).to_string();
+        let fresh = json!({"id": "aa0000000003", "ts": ts_fresh, "from": "alice", "text": format!("fresh {pad}")}).to_string();
+        fs::write(&rp, format!("{old0}\n{old1}\n{old2}\n{fresh}\n")).unwrap();
+        assert_eq!(rotate_flush::log_flush(&store, Some("2026-12-25"), None).unwrap().rows_flushed, 4);
+
+        // Inject a torn line inside the expired flushed prefix.
+        let torn = "{broken-line-in-expired-prefix\n";
+        fs::write(&rp, format!("{old0}\n{torn}{old1}\n{old2}\n{fresh}\n")).unwrap();
+
+        // Pass 1: log_flush flags the torn line, and room_window_sweep sets it aside whole in ops.torn and trims.
+        let out1 = pass.run(now);
+        assert_eq!(out1.rooms_cut, 1, "pass must trim room despite torn line in expired prefix: {out1:?}");
+        assert!(
+            out1.notes.iter().any(|n| n.contains("quarantined 1 torn line from ops")),
+            "pass notes must report quarantined torn line: {:?}",
+            out1.notes
+        );
+        let torn_file = rotate_flush::torn_path(&store, "ops");
+        assert!(torn_file.starts_with(store.journal_dir()) && !torn_file.starts_with(&store.chat_dir));
+        assert_eq!(fs::read_to_string(&torn_file).unwrap(), torn);
+        assert_eq!(fs::read_to_string(&rp).unwrap(), format!("{fresh}\n"));
+
+        // Pass 2: room is now clean, so appending a new row flushes cleanly with state ok.
+        let fresh2 = json!({"id": "aa0000000004", "ts": ts_fresh, "from": "alice", "text": "after-heal"}).to_string();
+        {
+            use std::io::Write;
+            let mut f = fs::OpenOptions::new().append(true).open(&rp).unwrap();
+            writeln!(f, "{fresh2}").unwrap();
+        }
+        let out2 = pass.run(now + 10.0);
+        assert_eq!(out2.state, "ok", "next pass must recover to ok: {out2:?}");
+        assert_eq!(out2.rows_flushed, 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// danger: stuck: a room under 2 MiB or a standing room with a torn line is never window-cut, so it stayed degraded forever and re-read whole every 180 s
+    #[test]
+    fn flush_pass_quarantines_torn_lines_in_small_and_standing_rooms_and_recovers() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!(
+            "flushwatch-torn-small-standing-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let chat_dir = dir.join("chat");
+        let store = ChatStore::new(&chat_dir, &dir);
+        store.ensure_dirs().unwrap();
+        // Default 2 MiB cap so small-room is well under cap; standing room is never window-cut regardless.
+        fs::write(
+            dir.join("settings.json"),
+            r#"{"chat.room_size_cap_bytes": 2097152, "chat.room_window_s": 60, "chat.room_window_min_drop_bytes": 0}"#,
+        )
+        .unwrap();
+        let settings = Settings::new(&dir);
+        let wake = WakePlane::new();
+        let pass = Pass::new(&store, &settings, &wake, &dir);
+
+        let now = 1_797_200_000.0;
+        let ts_fresh = fleetd_infra::time::UtcTimestamp::from_unix_parts((now - 10.0) as i64, 0)
+            .unwrap()
+            .format_utc_seconds();
+
+        let small_room = "small-room";
+        let standing_room = "meld-0-standing-ops";
+        assert!(crate::meld::standing::is_standing_room(&slug(standing_room)));
+
+        let mk_row = |id: &str, text: &str| {
+            json!({"id": id, "ts": ts_fresh, "from": "alice", "text": text}).to_string()
+        };
+        let s0 = mk_row("aa1000000000", "small zero");
+        let s1 = mk_row("aa1000000001", "small one");
+        let s2 = mk_row("aa1000000002", "small two");
+        let st0 = mk_row("bb1000000000", "standing zero");
+        let st1 = mk_row("bb1000000001", "standing one");
+        let st2 = mk_row("bb1000000002", "standing two");
+
+        let small_path = store.room_path(small_room);
+        let standing_path = store.room_path(standing_room);
+        fs::write(&small_path, format!("{s0}\n{s1}\n{s2}\n")).unwrap();
+        fs::write(&standing_path, format!("{st0}\n{st1}\n{st2}\n")).unwrap();
+        assert_eq!(rotate_flush::log_flush(&store, Some("2026-12-25"), None).unwrap().rows_flushed, 6);
+
+        // Inject torn + undecodable lines into small-room (< 2 MiB) and a torn line into standing room.
+        let small_torn_json = b"{broken-in-small-room\n";
+        let small_torn_utf8 = b"\xff\xfe-bad-utf8-small\n";
+        let mut small_raw = Vec::new();
+        small_raw.extend_from_slice(s0.as_bytes());
+        small_raw.push(b'\n');
+        small_raw.extend_from_slice(small_torn_json);
+        small_raw.extend_from_slice(small_torn_utf8);
+        let old_s1_start = small_raw.len() as u64;
+        small_raw.extend_from_slice(s1.as_bytes());
+        small_raw.push(b'\n');
+        let old_s2_start = small_raw.len() as u64;
+        small_raw.extend_from_slice(s2.as_bytes());
+        small_raw.push(b'\n');
+        fs::write(&small_path, &small_raw).unwrap();
+        assert!(fs::metadata(&small_path).unwrap().len() < 2_097_152);
+
+        let standing_torn = b"{broken-in-standing-room\n";
+        let mut standing_raw = Vec::new();
+        standing_raw.extend_from_slice(st0.as_bytes());
+        standing_raw.push(b'\n');
+        standing_raw.extend_from_slice(standing_torn);
+        let old_st1_start = standing_raw.len() as u64;
+        standing_raw.extend_from_slice(st1.as_bytes());
+        standing_raw.push(b'\n');
+        let old_st2_start = standing_raw.len() as u64;
+        standing_raw.extend_from_slice(st2.as_bytes());
+        standing_raw.push(b'\n');
+        fs::write(&standing_path, &standing_raw).unwrap();
+
+        // Plant cursors on both rooms pointing past row 1 with a held token on row 1.
+        for (room, path, r1_start, r2_start, anchor) in [
+            (small_room, &small_path, old_s1_start, old_s2_start, "aa1000000001"),
+            (standing_room, &standing_path, old_st1_start, old_st2_start, "bb1000000001"),
+        ] {
+            let meta = fs::metadata(path).unwrap();
+            let mut cur = crate::cursor::state(
+                meta.dev(),
+                meta.ino(),
+                r2_start,
+                Some(anchor),
+                None,
+                true,
+                0,
+                crate::cursor::Anchor::Key(anchor),
+            );
+            crate::cursor::set_tokens(
+                &mut cur,
+                "held",
+                std::collections::BTreeSet::from([crate::cursor::occurrence(meta.dev(), meta.ino(), r1_start)]),
+            );
+            let _held = crate::cursor::moving(&store, room, "bob", None).unwrap();
+            crate::cursor::commit(&store, room, "bob", None, Some(cur), None).unwrap();
+        }
+
+        // Pass 1: log_flush journals good rows & reports torn rooms; sweep must quarantine torn lines in both rooms.
+        let out1 = pass.run(now);
+        assert!(
+            out1.notes.iter().any(|n| n.contains("quarantined 2 torn lines from small-room")),
+            "small-room torn lines must be quarantined: {:?}",
+            out1.notes
+        );
+        assert!(
+            out1.notes.iter().any(|n| n.contains("quarantined 1 torn line from meld-0-standing-ops")),
+            "standing room torn line must be quarantined: {:?}",
+            out1.notes
+        );
+
+        let small_torn_file = rotate_flush::torn_path(&store, small_room);
+        let standing_torn_file = rotate_flush::torn_path(&store, standing_room);
+        assert!(small_torn_file.starts_with(store.journal_dir()) && !small_torn_file.starts_with(&store.chat_dir));
+        assert!(standing_torn_file.starts_with(store.journal_dir()) && !standing_torn_file.starts_with(&store.chat_dir));
+        assert_eq!(fs::symlink_metadata(&small_torn_file).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(fs::symlink_metadata(&standing_torn_file).unwrap().mode() & 0o777, 0o600);
+        let mut expected_small_torn = Vec::new();
+        expected_small_torn.extend_from_slice(small_torn_json);
+        expected_small_torn.extend_from_slice(small_torn_utf8);
+        assert_eq!(fs::read(&small_torn_file).unwrap(), expected_small_torn);
+        assert_eq!(fs::read(&standing_torn_file).unwrap(), standing_torn);
+
+        // Zero good rows lost in either room.
+        let small_clean = fs::read_to_string(&small_path).unwrap();
+        let standing_clean = fs::read_to_string(&standing_path).unwrap();
+        assert_eq!(small_clean, format!("{s0}\n{s1}\n{s2}\n"));
+        assert_eq!(standing_clean, format!("{st0}\n{st1}\n{st2}\n"));
+
+        // Cursors on both rooms remapped to exact new offsets and new inodes.
+        for (room, path, clean, r1, r2) in [
+            (small_room, &small_path, &small_clean, &s1, &s2),
+            (standing_room, &standing_path, &standing_clean, &st1, &st2),
+        ] {
+            let new_meta = fs::metadata(path).unwrap();
+            let new_r1_start = clean.find(r1.as_str()).unwrap() as u64;
+            let new_r2_start = clean.find(r2.as_str()).unwrap() as u64;
+            let (got, fault) = crate::cursor::checked(&store, room, "bob", None, false);
+            assert!(fault.is_none());
+            let got = got.expect("bob cursor present");
+            assert_eq!(got.get("dev").and_then(Value::as_u64), Some(new_meta.dev()));
+            assert_eq!(got.get("ino").and_then(Value::as_u64), Some(new_meta.ino()));
+            assert_eq!(got.get("off").and_then(Value::as_u64), Some(new_r2_start));
+            let held_tokens: Vec<&str> = got
+                .get("held")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            assert_eq!(
+                held_tokens,
+                vec![crate::cursor::occurrence(new_meta.dev(), new_meta.ino(), new_r1_start)]
+            );
+        }
+
+        // Pass 2: appending 1 new row to each room flushes cleanly with state ok (no longer degraded).
+        {
+            use std::io::Write;
+            writeln!(
+                fs::OpenOptions::new().append(true).open(&small_path).unwrap(),
+                "{}",
+                mk_row("aa1000000003", "small three")
+            )
+            .unwrap();
+            writeln!(
+                fs::OpenOptions::new().append(true).open(&standing_path).unwrap(),
+                "{}",
+                mk_row("bb1000000003", "standing three")
+            )
+            .unwrap();
+        }
+        let out2 = pass.run(now + 10.0);
+        assert_eq!(out2.state, "ok", "next pass must be clean ok after torn quarantine: {out2:?}");
+        assert_eq!(out2.rows_flushed, 2);
 
         let _ = fs::remove_dir_all(&dir);
     }

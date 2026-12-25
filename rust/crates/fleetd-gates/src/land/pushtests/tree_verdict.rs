@@ -1,7 +1,7 @@
 //! MAC-signed tree-keyed verdict store (`<verdict_store>/trees/<tree_oid>.json`).
 
 use super::super::git;
-use super::super::lander::repogate;
+use super::super::repogate;
 use super::retry;
 use crate::gate_reuse::PINNED_GIT;
 use fleetd_infra::fs::{

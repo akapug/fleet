@@ -15,7 +15,7 @@ pub(super) const MARKS_SETTING: &str = "compaction.powercompact_reply_marks";
 pub(super) const CHARS_SETTING: &str = "carry.check_reply_chars";
 
 /// Whether a text of `chars` characters answers; `last`: it ends its turn, no tool call follows it.
-pub(super) fn answers(chars: usize, last: bool, reply_chars: usize) -> bool {
+pub fn answers(chars: usize, last: bool, reply_chars: usize) -> bool {
     last && chars >= reply_chars
 }
 
@@ -142,7 +142,7 @@ pub(super) fn observe(reader: &OwnerReader, line: &str, words: &mut Vec<OwnerWor
 }
 
 /// What a transcript line that is no owner word does to a turn.
-pub(super) enum Step {
+pub enum Step {
     /// A prompt: a new turn started.
     Prompt,
     /// The seat said something; `last`: no tool call follows it.
@@ -151,8 +151,8 @@ pub(super) enum Step {
     Headline,
 }
 
-/// The one reading of such a line, for the marks here and the daily check.
-pub(super) fn step(line: &str) -> Option<Step> {
+/// The one reading of such a line, for the marks here, the daily check and the second-time reader (crate::secondtime).
+pub fn step(line: &str) -> Option<Step> {
     let assistant = line.contains("\"assistant\"") && line.contains("\"text\"");
     let prompt = !assistant && line.contains("\"user\"") && !line.contains("\"tool_result\"");
     if !(assistant || prompt) {
@@ -210,13 +210,5 @@ fn said(rec: &Map<String, Value>, message: Option<&Map<String, Value>>) -> Optio
 fn is_reply(text: &str) -> bool {
     let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
     let Some(first) = lines.next() else { return false };
-    lines.next().is_some() || !(first == "." || first.bytes().all(|b| b.is_ascii_digit()) || headline(first))
-}
-
-/// `ACL<n> // ...`, the passive turn's ending.
-fn headline(line: &str) -> bool {
-    let Some(rest) = line.strip_prefix("ACL") else { return false };
-    let rest = rest.trim_start();
-    let after = rest.trim_start_matches(|c: char| c.is_ascii_digit());
-    after.len() < rest.len() && after.trim_start().starts_with("//")
+    lines.next().is_some() || !(first == "." || first.bytes().all(|b| b.is_ascii_digit()) || fleetd_infra::statusline::is(first))
 }

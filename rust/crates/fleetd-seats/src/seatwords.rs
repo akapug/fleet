@@ -408,6 +408,11 @@ pub fn boot_brief(inp: &BriefInputs<'_>, rearm: bool) -> CliAnswer {
         let at = lines.len().min(1);
         lines.splice(at..at, posture);
     }
+    if let Some(mark) = crate::record::test_mark(record) {
+        let until = crate::record::epoch_ts(mark.until).unwrap_or_else(|| mark.until.to_string());
+        let for_what = mark.for_what.as_deref().unwrap_or("a test");
+        lines.push(format!("You are a TEST seat for {for_what}, ending {until}. At {until} run `fleet seat stop {seat}`; a test seat stops itself at its end."));
+    }
     let claude = matches!(record.get("harness").and_then(Value::as_str), Some(crate::recipe::CLAUDE_NATIVE | crate::recipe::CLAUDE_PROXY));
     if claude && traits.on(role_traits::GOAL_LOOP) {
         let period = traits.get(role_traits::GOAL_PERIOD).value;
@@ -527,6 +532,16 @@ mod tests {
     fn boot_brief_keeps_the_waiter_arm_for_a_self_waking_vendor_family() {
         let lines = boot_lines(serde_json::json!({"harness": crate::recipe::VENDOR_CLI, "cli": "agy"}), "self-waking");
         assert!(lines.iter().any(|line| line.contains("arm `fleet chat wait --seat seat-a`") && line.contains("re-arm after it exits")), "self-waking vendor brief lines: {lines:?}");
+    }
+
+    #[test]
+    fn boot_brief_tells_a_test_seat_it_is_one_and_when_it_ends() {
+        let lines = boot_lines(serde_json::json!({"harness": crate::recipe::VENDOR_CLI, "cli": "devin",
+            "test": {"for": "stand-in for task/24738", "until": 1767225600.0}}), "test-mark");
+        assert!(lines.iter().any(|line| line.contains("You are a TEST seat for stand-in for task/24738, ending 2026-01-01T00:00:00Z.")
+            && line.contains("run `fleet seat stop seat-a`")), "test brief lines: {lines:?}");
+        let plain = boot_lines(serde_json::json!({"harness": crate::recipe::VENDOR_CLI, "cli": "devin"}), "no-mark");
+        assert!(!plain.iter().any(|line| line.contains("TEST seat")), "an unmarked seat's brief names no test: {plain:?}");
     }
 
     /// The owner's sentence: what a role does is a setting, not a code change. No source names `front-door`; its row

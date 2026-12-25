@@ -13,6 +13,9 @@
 //! twice the lead is told at half its span, so a one-hour dose is not told as it is written; one shorter than the lead
 //! that names nobody is a machine's own window and is told to nobody.
 //!
+//! A change of a key whose catalog entry says `"tell": "lead"` (`changes`) is told to the lead, once: who, what, until when
+//! and why, from the ledger's row on, however long nobody could be told. It refuses nothing. A key whose change nobody else would see, such as who counts as the owner at sign-in, takes the flag.
+//!
 //! Each (kind, name, valid_until, phase) is told once: `capacity.expiry_notice_state_file` records it once a tell took
 //! it, and each tell carries that same key, so a retry after a lost record writes no second row (the state file keeps
 //! its first words until every recipient took them, since the counts move and a keyed row refuses other words). A record whose word left the settings is dropped.
@@ -144,6 +147,9 @@ struct Told {
     /// The words and the recipients of each notice some recipient has not taken yet.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     words: BTreeMap<String, (String, Vec<String>)>,
+    /// The last settings-ledger row done with, by "<fleet|fab>:<key>", of each key whose changes the lead hears of.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    heard: BTreeMap<String, String>,
 }
 
 fn load(path: &Path, max: u64) -> Result<Told, String> {
@@ -358,6 +364,80 @@ fn timed_notice(home: &Path, inputs: &Inputs, e: &Ends, lead_s: f64, doors: &Doo
     Some(Notice { key: e.key(), text: format!("{}{}", e.text(), said_setter(&who)), to: once_each(to), unread: Vec::new(), quiet })
 }
 
+/// The catalog flag that asks for [`changes`]: `"tell": "lead"` on a key's entry.
+const TELL: &str = "tell";
+const TELL_LEAD: &str = "lead";
+
+/// Each write not told yet to a key of `home` that its catalog entry says the lead hears of: who, what, until when and why, as
+/// the settings ledger has them. No write is held for it. The ledger row stands before the file is replaced, so the words
+/// say what is being written, not that it took. `heard` keeps, for each such key, the last row that is done with: an outage
+/// of any length loses none after it. A key met for the first time starts at its newest row, so no old change is news.
+fn changes(name: &str, home: &Path, heard: &mut BTreeMap<String, String>, told: &BTreeMap<String, f64>, standing: &mut Vec<String>, doors: &Doors) -> Result<Vec<Notice>, String> {
+    use fleetd_store::settings::{catalog::Catalog, val::Value as Held};
+    let catalog = if name == "fab" { Catalog::shipped_merged_arcs().1 } else { Catalog::shipped_fleet_arc() };
+    let mut out = Vec::new();
+    for key in catalog.all_key_names() {
+        if catalog.entry(&key).and_then(|e| e.get(TELL)).and_then(Held::as_str) != Some(TELL_LEAD) {
+            continue;
+        }
+        // A row's place is its instant and how many rows of that instant came before it.
+        let mut seen = BTreeMap::new();
+        let rows: Vec<(String, Value)> = crate::settings::ledger_rows(home, &key)?.into_iter().map(|row| {
+            let ts = row["ts"].as_str().unwrap_or_default().to_owned();
+            let nth = seen.entry(ts.clone()).and_modify(|n| *n += 1).or_insert(0);
+            (format!("{ts}:{nth}"), row)
+        }).collect();
+        let of = format!("{name}:{key}");
+        let Some(last) = heard.get(&of).cloned() else {
+            heard.insert(of, rows.last().map(|(place, _)| place.clone()).unwrap_or_default());
+            continue;
+        };
+        // A ledger that no longer holds that row holds only newer ones, or was cut: then the instant decides.
+        let from = rows.iter().position(|(place, _)| *place == last).map_or_else(|| rows.iter().position(|(place, _)| *place > last).unwrap_or(rows.len()), |at| at + 1);
+        let before = out.len();
+        for (place, row) in &rows[from..] {
+            let once = format!("changed:{of}:{place}");
+            let said = change_said(row);
+            if let Some(said) = said.filter(|_| !told.contains_key(&once)) {
+                out.push(Notice {
+                    key: once,
+                    text: format!("[settings] {key} ({name}) is being changed by {} ({}): {said}. Reason: {}. `fleet settings get {key}` says what it reads now.",
+                                  row["who"].as_str().unwrap_or("nobody the ledger names"), row["ts"].as_str().unwrap_or("no time"),
+                                  crate::settingends::brief(row["why"].as_str().unwrap_or("none given"))),
+                    to: doors.lead.as_ref().and_then(|l| l()).filter(|l| !l.trim().is_empty()).into_iter().collect(),
+                    unread: Vec::new(),
+                    quiet: false,
+                });
+            } else if out.len() == before {
+                heard.insert(of.clone(), place.clone());
+            }
+        }
+        // While one row is owed, the later ones that were told keep their records.
+        if out.len() > before {
+            standing.push(format!("changed:{of}:"));
+        }
+    }
+    Ok(out)
+}
+
+/// What one ledger row changes: the value, its end, or both. None: a reason renewed over the same value and end.
+fn change_said(row: &Value) -> Option<String> {
+    let (before, after) = (&row["change"][0], &row["change"][1]);
+    // The writer has `until` as a stamp and `ended_until` as the override's own record of it, an epoch or a stamp.
+    let end = |field: &str| row[field].as_f64().map(crate::clock::utc_stamp).or_else(|| (!row[field].is_null()).then(|| row[field].as_str().map_or_else(|| row[field].to_string(), str::to_owned)));
+    let (until, ended) = (end("until"), end("ended_until"));
+    if before == after && until.is_none() && ended.is_none() {
+        return None;
+    }
+    let value = if before == after { "the value stays".to_owned() } else { crate::settingends::change(before, after) };
+    Some(match (row["op"].as_str(), until, ended) {
+        (Some("lapse"), Some(end), _) | (Some("revert"), _, Some(end)) => format!("{value}; it was set until {end}"),
+        (_, Some(end), _) => format!("{value}, until {end}"),
+        (_, None, Some(end)) => format!("{value} and is lasting now, its end {end} is gone"),
+        (_, None, None) => value,
+    })
+}
+
 /// The word's own part of the notice.
 fn text(d: &Due) -> String {
     let what = match d.kind {
@@ -432,6 +512,7 @@ pub(crate) fn pass_with_inputs(root: &Path, inputs: &Inputs, doors: &Doors) -> R
     let path = s.path(root, STATE_KEY);
     let mut told = load(&path, max).map_err(|why| format!("cap expiry notice UNKNOWN: its record {why}; nothing told"))?;
     let mut rec = json!({"told": [], "owed": [], "errors": []});
+    let heard = told.heard.clone();
     let (owed, mut standing) = due(inputs, lead_s);
     let mut pending: Vec<Notice> = owed.iter().filter(|d| !told.told.contains_key(&d.key())).map(|d| cap_notice(root, inputs, d, doors)).collect();
     let fab = doors.fab.as_ref().map(|f| f.join("_global"));
@@ -451,6 +532,15 @@ pub(crate) fn pass_with_inputs(root: &Path, inputs: &Inputs, doors: &Doors) -> R
                 rec["errors"] = json!([format!("the {name} settings' timed values UNKNOWN: {why}; none of them told")]);
             }
         }
+        match changes(name, home, &mut told.heard, &told.told, &mut standing, doors) {
+            Ok(owed) => pending.extend(owed),
+            Err(why) => {
+                standing.push(format!("changed:{name}:"));
+                if let Some(errors) = rec["errors"].as_array_mut() {
+                    errors.push(json!(format!("the {name} settings' changes the lead hears of UNKNOWN: {why}; none of them told")));
+                }
+            }
+        }
     }
     pool_waste(root, inputs, s, doors, &told.told, &mut standing, &mut pending);
     let before = (told.told.len(), told.words.len());
@@ -461,7 +551,7 @@ pub(crate) fn pass_with_inputs(root: &Path, inputs: &Inputs, doors: &Doors) -> R
             list.push(v);
         }
     };
-    let mut moved = (told.told.len(), told.words.len()) != before;
+    let mut moved = (told.told.len(), told.words.len()) != before || told.heard != heard;
     if doors.tell.is_some() {
         let had = told.words.len();
         for n in pending.iter_mut() {
@@ -832,6 +922,77 @@ mod tests {
         let all = got(&log);
         assert_eq!(all.len(), 2, "the seat's write once, at its half: {all:?}");
         assert!(all[1].0 == "seat-a" && all[1].1.contains("x.dose (fleet) ends by itself at 2026-12-07T20:00:00Z; then 5 falls back to 3."), "{all:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // danger: login: a sign-in list changed six times and nobody but the writer heard.
+    #[test]
+    fn a_change_of_a_key_that_says_so_is_told_to_the_lead_once_and_of_no_other_key() {
+        use fleetd_store::settings::{catalog::Catalog, val::Value as Held};
+        use fleetd_store::settings::products_write::{SetOpts, WriteResult};
+        use fleetd_store::settings::products::Product;
+        let (fleet, fab) = Catalog::shipped_merged_arcs();
+        for catalog in [fleet, fab] {
+            for key in catalog.all_key_names() {
+                let tell = catalog.entry(&key).and_then(|e| e.get(TELL));
+                assert!(tell.is_none() || tell.and_then(Held::as_str) == Some(TELL_LEAD), "{key}: a tell nobody reads");
+            }
+        }
+        // The lead of an end is 0 here: it is for ends alone.
+        let dir = root(&["seat-a=6"]);
+        let mut doc: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("settings.json")).unwrap()).unwrap();
+        doc[LEAD_KEY] = json!(0);
+        std::fs::write(dir.join("settings.json"), doc.to_string()).unwrap();
+        let key = "console.worker_devices";
+        let product = Product::fleet(&dir, None, Catalog::shipped_fleet());
+        let set = |key: &str, words: &[&str], because: &str, until: Option<&str>| {
+            let value = Held::Array(words.iter().map(|w| Held::Str((*w).into())).collect());
+            let opts = SetOpts { because, until, follow_default: true, replace: true, ..SetOpts::default() };
+            let wrote = product.set_key(key, value, "seat-a", &opts, &|_| Ok(()));
+            assert!(matches!(wrote, WriteResult::Wrote { .. }), "{wrote:?}");
+        };
+        let log: Log = Arc::default();
+        let refuses = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (took, down) = (Arc::clone(&log), Arc::clone(&refuses));
+        let tell: fleetd_bones::bnw::Tell = Arc::new(move |to: &str, text: &str, key: &str| {
+            if down.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("no chat".into());
+            }
+            took.lock().unwrap().push((to.into(), text.into(), key.into()));
+            Ok(())
+        });
+        let d = Doors { tell: Some(tell), lead: Some(Arc::new(|| Some("esc".into()))), ..Doors::default() };
+        let start = fleetd_infra::time::now_epoch();
+        let look = |days: f64| {
+            for _ in 0..2 {
+                let rec = pass(&dir, start + days * 86_400.0, &d).unwrap();
+                assert!(refuses.load(std::sync::atomic::Ordering::SeqCst) || rec["errors"].as_array().unwrap().is_empty(), "{rec}");
+            }
+            let got: Vec<String> = log.lock().unwrap().drain(..).filter(|(_, text, _)| text.contains("is being changed")).map(|(to, text, _)| format!("{to} {text}")).collect();
+            got
+        };
+        let one = |got: Vec<String>, wants: &[&str]| {
+            assert_eq!(got.len(), 1, "one line for {wants:?}: {got:?}; {}", std::fs::read_to_string(dir.join(crate::settings::LEDGER)).unwrap());
+            assert!(got[0].starts_with("esc [settings] console.worker_devices (fleet) is being changed by seat-a (") && wants.iter().all(|w| got[0].contains(w)), "{wants:?}: {got:?}");
+        };
+        set(key, &["box-1/id-1", "box-2/id-2"], "before anybody looked", None);
+        assert_eq!(look(0.0), Vec::<String>::new(), "what stood before the first look is no news");
+        set(key, &["box-1/id-1", "box-2/id-9"], "a new id", None);
+        set("console.owner_devices", &["phone/id-3"], "another key", None);
+        one(look(0.0), &["): added box-2/id-9; took out box-2/id-2. Reason: a new id."]);
+        set(key, &["box-1/id-1", "box-2/id-9"], "the same words, said better", None);
+        assert_eq!(look(0.0), Vec::<String>::new(), "a renewed reason changes nothing");
+
+        // The end alone: given, moved, taken away. Nobody can be told for days, and nothing is lost of it.
+        refuses.store(true, std::sync::atomic::Ordering::SeqCst);
+        set(key, &["box-1/id-1"], "for the walk", Some("5d"));
+        assert_eq!(look(0.0), Vec::<String>::new());
+        refuses.store(false, std::sync::atomic::Ordering::SeqCst);
+        one(look(3.0), &["): took out box-2/id-9, until 2", "Reason: for the walk."]);
+        set(key, &["box-1/id-1"], "a longer walk", Some("9d"));
+        one(look(3.0), &["): the value stays, until 2"]);
+        set(key, &["box-1/id-1"], "it stays", None);
+        one(look(3.0), &["): the value stays and is lasting now, its end 2", " is gone. Reason: it stays."]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,12 +1,14 @@
 //! The record's check: a notary log's hash chain, its signed heads and its witness's countersignatures, judged the way the notary core judges them, kept across appends and rotations.
 //!
 //! A status proves the byte targets captured at open, under one total ledger-read budget. A cached prefix can be
-//! reused for an unchanged file, or after hashing that prefix again on the same descriptor as the suffix. A tail
-//! match is not proof. An audit starts from byte zero, without the status budget, but never reads beyond its targets.
+//! reused for an unchanged file, when the in-process writer (`fleetd_infra::notary_chain`) proves an unbroken
+//! append-only generation on that exact inode with zero intervening external writes, or after hashing that prefix
+//! again on the same descriptor as the suffix. A tail match is not proof. An audit starts from byte zero, without
+//! the status budget or writer proof, and never reads beyond its targets.
 //! Without a writer-backed generation, either check needs stable file metadata and chain membership through its
 //! final check, except append-only growth at the end of the open log, which keeps the checked prefix and verdict
-//! only after proving that same file's checked prefix bytes still hash unchanged under the same budget. Any other
-//! move stays UNKNOWN, and no verdict adopts bytes appended after open.
+//! only after proving that same file's checked prefix bytes still hash unchanged under the same budget (or via the
+//! unbroken in-process writer generation). Any other move stays UNKNOWN, and no verdict adopts bytes appended after open.
 //! The digest's held window uses its own (non-verdict) `Cursor` below.
 
 use fleetd_infra::crypto::{base64_decode, hex_decode_lower, hex_encode, Sha256Run};
@@ -158,6 +160,7 @@ struct Fed {
     done: u64,
     run: Sha256Run,
     closed: bool,
+    writer_gen: Option<u64>,
 }
 
 fn same_file(a: &Metadata, b: &Metadata) -> bool {
@@ -207,10 +210,10 @@ pub(super) struct Snapshot {
     read: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 enum Stability {
     Exact,
-    TailGrew,
+    TailGrew(Metadata),
 }
 
 impl Snapshot {
@@ -238,7 +241,7 @@ impl Snapshot {
         if now.len() != self.files.len() {
             return Err(io::Error::other(Unproved::Moved));
         }
-        let mut tail_grew = false;
+        let mut tail_grew: Option<Metadata> = None;
         for (i, ((path, stamp), target)) in now.iter().zip(&self.files).enumerate() {
             if path != &target.path {
                 return Err(io::Error::other(Unproved::Moved));
@@ -248,19 +251,22 @@ impl Snapshot {
             }
             let is_open_tail = i + 1 == self.files.len() && target.path == self.path;
             if is_open_tail && same_file(stamp, &target.stamp) && stamp.len() > target.stamp.len() {
-                tail_grew = true;
+                tail_grew = Some(stamp.clone());
             } else {
                 return Err(io::Error::other(Unproved::Moved));
             }
         }
-        Ok(if tail_grew { Stability::TailGrew } else { Stability::Exact })
+        Ok(match tail_grew {
+            Some(meta) => Stability::TailGrew(meta),
+            None => Stability::Exact,
+        })
     }
 
     /// A change of any kind is ambiguous without a prefix proof.
     pub(super) fn stable(&self) -> io::Result<()> {
         match self.stability()? {
             Stability::Exact => Ok(()),
-            Stability::TailGrew => Err(io::Error::other(Unproved::Moved)),
+            Stability::TailGrew(_) => Err(io::Error::other(Unproved::Moved)),
         }
     }
 
@@ -665,6 +671,7 @@ pub struct Checker {
     param: Param,
     threads: usize,
     budget: u64,
+    use_writer_proof: bool,
     box_pk: Option<Vec<u8>>,
     witness_pk: Option<Vec<u8>>,
     fed: Vec<Fed>,
@@ -703,6 +710,7 @@ impl Checker {
             param,
             threads,
             budget: 256 << 20,
+            use_writer_proof: true,
             box_pk: None,
             witness_pk: None,
             fed: Vec::new(),
@@ -734,10 +742,18 @@ impl Checker {
         self
     }
 
+    /// Disable in-process writer-backed append proofs (`status --audit` verifies strictly from disk).
+    pub(super) fn without_writer_proof(mut self) -> Checker {
+        self.use_writer_proof = false;
+        self
+    }
+
     fn reset(&mut self) {
         let (cold, verified, read) = (self.cold + u64::from(!self.fed.is_empty()), self.verified, self.read_bytes);
+        let use_writer_proof = self.use_writer_proof;
         let (box_pk, witness_pk, between) = (self.box_pk.take(), self.witness_pk.take(), self.between.take());
         *self = Checker::new(&self.path, self.param, self.threads).with_budget(self.budget);
+        self.use_writer_proof = use_writer_proof;
         (self.cold, self.verified, self.read_bytes, self.box_pk, self.witness_pk, self.between) = (cold, verified, read, box_pk, witness_pk, between);
     }
 
@@ -764,14 +780,14 @@ impl Checker {
         // Check even on a failed feed: a short or unparsable read during a change is not a verdict.
         let outcome = match (target.stability(), result) {
             (Ok(Stability::Exact), Ok(report)) => Ok(report),
-            (Ok(Stability::TailGrew), Ok(report)) => self.prove_tail_growth(target, report),
+            (Ok(Stability::TailGrew(tail_now)), Ok(report)) => self.prove_tail_growth(target, report, tail_now),
             (Err(err), _) => {
                 if mutated {
                     self.reset(); // a failed feed may have applied rows without advancing a cursor
                 }
                 Err(err)
             }
-            (Ok(Stability::TailGrew), Err(err)) => {
+            (Ok(Stability::TailGrew(_)), Err(err)) => {
                 if mutated {
                     self.reset();
                 }
@@ -793,8 +809,9 @@ impl Checker {
 
     /// When only the open tail file grew past its opened length during `refresh_rows`, keep the
     /// checked state and verdict only after proving that `0..fed.done` on the same file is non-empty
-    /// and its bytes still hash to `fed.run` under the remaining byte budget.
-    fn prove_tail_growth(&mut self, target: &mut Snapshot, report: Report) -> io::Result<Report> {
+    /// and either the in-process writer (`notary_chain`) proved an unbroken append-only chain across
+    /// `fed.stamp -> tail_now`, or its bytes still hash to `fed.run` under the remaining byte budget.
+    fn prove_tail_growth(&mut self, target: &mut Snapshot, report: Report, tail_now: Metadata) -> io::Result<Report> {
         let last = target.files.len() - 1;
         let Some(fed) = self.fed.get(last) else {
             self.reset();
@@ -805,6 +822,25 @@ impl Checker {
             return Err(moved_error());
         }
         let done = fed.done;
+        if self.use_writer_proof && done == fed.stamp.len() {
+            if let Some(gen) = fleetd_infra::notary_chain::prove_append_only(&fed.stamp, fed.writer_gen, &tail_now) {
+                // Re-check file identity and closed-segment stamps, and confirm the current tail
+                // stamp is still inside the exact same unbroken in-process append generation.
+                match target.stability()? {
+                    Stability::Exact => {
+                        self.fed[last].writer_gen = Some(gen);
+                        return Ok(report);
+                    }
+                    Stability::TailGrew(after)
+                        if fleetd_infra::notary_chain::prove_append_only(&fed.stamp, Some(gen), &after) == Some(gen) =>
+                    {
+                        self.fed[last].writer_gen = Some(gen);
+                        return Ok(report);
+                    }
+                    Stability::TailGrew(_) => {}
+                }
+            }
+        }
         let expected = fed.run.hex();
         if done > target.left {
             // `self.fed` is complete and consistent up to `done` with its SHA-256 (`fed.run`), so
@@ -827,7 +863,7 @@ impl Checker {
         // Re-check file identity and closed-segment stamps after the prefix hash so a concurrent
         // replacement, truncation, or closed-segment change cannot slip past the proof.
         match target.stability()? {
-            Stability::Exact | Stability::TailGrew => Ok(report),
+            Stability::Exact | Stability::TailGrew(_) => Ok(report),
         }
     }
 
@@ -861,13 +897,27 @@ impl Checker {
             recut |= !same_file(&old.stamp, &file.stamp) || old.done > file.stamp.len()
                 || (i + 1 < n && old.stamp.len() != file.stamp.len()) || (old.closed && !target.closed(i));
         }
+        let mut proven_gens: Vec<Option<u64>> = vec![None; target.files.len()];
+        if !recut && self.use_writer_proof {
+            for (i, old) in self.fed.iter().enumerate() {
+                if !same_stamp(&old.stamp, &target.files[i].stamp) && old.done == old.stamp.len() {
+                    proven_gens[i] = fleetd_infra::notary_chain::prove_append_only(
+                        &old.stamp,
+                        old.writer_gen,
+                        &target.files[i].stamp,
+                    );
+                }
+            }
+        }
         let need = if recut {
             target.files.iter().fold(0u64, |acc, f| acc.saturating_add(f.stamp.len()))
         } else {
             target.files.iter().enumerate().fold(0u64, |acc, (i, file)| {
                 let bytes = match self.fed.get(i) {
                     Some(old) if old.closed == target.closed(i) && same_stamp(&old.stamp, &file.stamp) => 0,
-                    Some(old) if same_stamp(&old.stamp, &file.stamp) => file.stamp.len().saturating_sub(old.done),
+                    Some(old) if same_stamp(&old.stamp, &file.stamp) || proven_gens[i].is_some() => {
+                        file.stamp.len().saturating_sub(old.done)
+                    }
                     _ => file.stamp.len(),
                 };
                 acc.saturating_add(bytes)
@@ -878,7 +928,7 @@ impl Checker {
         }
         if !recut {
             for (i, old) in self.fed.iter().enumerate() {
-                if !same_stamp(&old.stamp, &target.files[i].stamp) {
+                if !same_stamp(&old.stamp, &target.files[i].stamp) && proven_gens[i].is_none() {
                     let run = target.hash_prefix(i, old.done)?;
                     if run.hex() != old.run.hex() {
                         recut = true;
@@ -889,6 +939,7 @@ impl Checker {
         }
         if recut {
             self.reset();
+            proven_gens.fill(None);
             let recut_need = target.files.iter().fold(0u64, |acc, f| acc.saturating_add(f.stamp.len()));
             if recut_need > target.left {
                 return Err(io::Error::other(Unproved::Budget));
@@ -900,6 +951,9 @@ impl Checker {
             let closed = target.closed(i);
             let old = self.fed.get(i);
             if old.is_some_and(|f| f.closed == closed && same_stamp(&f.stamp, &stamp)) {
+                if self.use_writer_proof && self.fed[i].writer_gen.is_none() {
+                    self.fed[i].writer_gen = fleetd_infra::notary_chain::current_append_gen(&stamp);
+                }
                 continue;
             }
             let (from, mut run) = old.map_or_else(|| (0, Sha256Run::default()), |f| (f.done, f.run.clone()));
@@ -911,7 +965,12 @@ impl Checker {
                 self.feed_row(parsed);
                 Ok(())
             })?;
-            let fed = Fed { stamp, done, run, closed };
+            let writer_gen = if self.use_writer_proof {
+                proven_gens[i].or_else(|| fleetd_infra::notary_chain::current_append_gen(&stamp))
+            } else {
+                None
+            };
+            let fed = Fed { stamp, done, run, closed, writer_gen };
             moved |= done > from || i == self.fed.len();
             if let Some(old) = self.fed.get_mut(i) {
                 *old = fed;

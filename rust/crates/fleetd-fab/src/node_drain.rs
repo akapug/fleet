@@ -241,12 +241,20 @@ pub fn drain_hold(snap: &StoreSnapshot, config: &FabConfig, node: &str, actor: &
         Some(now.saturating_add(ttl_s.saturating_mul(1000)))
     };
     let kind = if maintain { "maintain" } else if red { RED_KIND } else { "drain" };
+    let extra = BTreeMap::from([(GEN_KEY.to_owned(), json!(gen))]);
+    let mut hold = NodeHold { host: node.to_owned(), holder: actor.to_owned(), reason: reason.to_owned(), created_ms: now, expires_ms, extra };
+    set_end(&mut hold, kind, expires_ms);
+    Ok(hold)
+}
+
+/// Give a drain's hold its kind and end (None: only its return ends it), in its fields and in the record the store keeps.
+pub fn set_end(hold: &mut NodeHold, kind: &str, expires_ms: Option<u64>) {
     let until_s = expires_ms.map_or(NO_END_S, |e| e / 1000);
-    let mut extra = BTreeMap::new();
-    extra.insert(GEN_KEY.to_owned(), json!(gen));
+    let gen = gen_of(hold).unwrap_or_default().to_owned();
+    let (extra, reason, actor) = (&mut hold.extra, &hold.reason, &hold.holder);
     extra.insert(KIND_KEY.to_owned(), json!(kind));
     extra.insert("prior_reason".to_owned(), json!(crate::node_lifecycle::encode_drain_reason(reason, actor, i64::try_from(until_s).unwrap_or(i64::MAX), &gen, kind)));
-    Ok(NodeHold { host: node.to_owned(), holder: actor.to_owned(), reason: reason.to_owned(), created_ms: now, expires_ms, extra })
+    hold.expires_ms = expires_ms;
 }
 
 /// Why a return of `node` under `gen`, proven by `canary_job`, may not clear its hold now; None: it may.

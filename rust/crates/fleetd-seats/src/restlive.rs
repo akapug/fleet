@@ -1,7 +1,7 @@
 //! THE CONSUMER. Each pass reads the task union (duty 8's fold, the `Rows` seam) and, for every open row naming seats,
-//! rests each one through the one rest writer (`wake::rest::mark`); when that row's go-live is recorded (its `landed`
-//! record carries a `go_live` step, an observation of THIS land is recorded, or it closed), the rest this consumer wrote
-//! is ENDED, and the seat let go on, or relaunched if its process is gone
+//! rests each one through the one rest writer (`wake::rest::mark`); when that row's go-live is recorded (a check is
+//! recorded on it, or it closed), the rest this consumer wrote is ENDED, and the seat let go on, or relaunched if its
+//! process is gone
 //! ([`crate::SeatsDuty::after_rest`]). When another hand ends the rest, the seat is RELEASED: it
 //! leaves the projection and is never rested again for that row.
 //!
@@ -214,19 +214,13 @@ pub fn standing(row: &Value) -> Option<String> {
     None
 }
 
+/// True when the row's go-live step is recorded: it closed, or a check is recorded on it (`observed`).
 pub fn gate(row: &Value) -> bool {
     let status = row.get("status").or_else(|| row.get("state")).and_then(Value::as_str).unwrap_or("");
     if CLOSED.contains(&status) {
         return true;
     }
-    let land = row.get("landed").filter(|l| l.is_object());
-    let sha = |v: Option<&Value>| v.filter(|s| !s.is_null()).cloned();
-    if let Some(seen) = row.get("observed").and_then(Value::as_object).filter(|o| !o.is_empty()) {
-        if sha(seen.get("sha")) == sha(land.and_then(|l| l.get("sha"))) {
-            return true;
-        }
-    }
-    land.and_then(|l| l.get("go_live")).and_then(Value::as_str).is_some_and(|g| !g.trim().is_empty())
+    row.get("observed").and_then(Value::as_object).is_some_and(|o| !o.is_empty())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -240,7 +234,7 @@ pub enum Act {
 
 pub type Step = (Act, String, String, String);
 
-/// `rows` is {id: row} carrying `affects`, `go_live_down`, `affects_by` and the go-live half; `rested` the consumer's own
+/// `rows` is {id: row} carrying `affects`, `go_live_down`, `affects_by` and `observed`; `rested` the consumer's own
 /// record ({seat: {row, at[, released]}}); `held(seat)` the seat's rest record as the three-way reader answers it;
 /// `admit_row(row)` why a row may not rest its seats, else None.
 pub fn plan(rows: &BTreeMap<String, Value>, rested: &Map<String, Value>, held: &dyn Fn(&str) -> Reader<RestRecord>, now: f64,

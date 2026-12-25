@@ -900,6 +900,10 @@ fn room_status(ctx: &Ctx, common: &Path, room: &Path, now: f64, held: bool) -> S
     let limit = ctx.st.board.watch_max;
     let deps = || gitdir.as_deref().and_then(|g| kept::room_deps(common, g, room, limit)).unwrap_or_default();
     let quiet = gitdir.as_deref().filter(|_| !held).and_then(|g| quiet_status(ctx, common, g, room));
+    if quiet.is_some() {
+        // The watch it had while somebody worked in it ends with the work, not `work.git_kept_s` later.
+        ctx.gate.with_resident(ctx.what, ctx.st, |r| r.kept(ctx.st).let_go(room, &STATUS_ARGS, STATUS_HOW));
+    }
     let ran = quiet.unwrap_or_else(|| ctx.gate.kept_run(ctx.what, ctx.st, &ctx.git, room, &STATUS_ARGS, deps, STATUS_HOW));
     if !ran.ok() {
         let why = if ran.err.is_empty() { "unknown error".into() } else { ran.err.clone() };
@@ -1427,7 +1431,7 @@ impl Loose {
         let unknown = || self.unknown.clone().unwrap_or_default();
         match &self.occupants {
             None => ("UNKNOWN".into(), unknown()),
-            Some(o) if !o.is_empty() => ("OCCUPIED".into(), format!("cwd pid(s) {}", o.join(","))),
+            Some(o) if !o.is_empty() => ("OCCUPIED".into(), format!("pid(s) {}", o.join(","))),
             _ if self.harness == "live" => ("LIVE-HARNESS".into(), self.harness_note.clone()),
             _ if self.hard_unknown.is_some() => ("UNKNOWN".into(), unknown()),
             _ if self.status.wrote_ago.is_some_and(|w| w <= RECENT_WRITE_S) => (
@@ -1482,11 +1486,13 @@ fn unguarded(ctx: &Ctx, root: &Path, common: &Path, registered: &[Worktree], reg
         candidates.push((w, issue));
     }
     let safe: Vec<&str> = candidates.iter().filter(|(_, i)| i.is_none()).map(|(w, _)| w.path.as_str()).collect();
-    let (occupants, census_ok) = if safe.is_empty() {
-        (HashMap::new(), true)
+    let census = if safe.is_empty() {
+        Census::default()
     } else {
-        occupants_in(&safe, Path::new(PROC), CWD_CENSUS_PROCS)
+        // The board's own read stays a cwd walk: its 2 s budget does not carry a readlink per fd of every process.
+        occupants_in(&safe, Path::new(PROC), CWD_CENSUS_PROCS, false)
     };
+    let (occupants, census_ok) = (census.cwd, census.read);
     let homes = fleetd_seats::home::config_homes(&ctx.st.hook_homes, root_parent(ctx.env.root()));
     let mut sessions: Option<Option<BTreeSet<String>>> = None;
     let mut rows = Vec::new();
@@ -1575,27 +1581,70 @@ fn small(path: &Path) -> Result<String, String> {
 /// incomplete rather than spending a second per thousand on a census whose answer is "none of them sit in my rooms".
 const CWD_CENSUS_PROCS: usize = 4096;
 
+/// What one pass answered, per room.
+#[derive(Default)]
+pub(crate) struct Census {
+    pub cwd: HashMap<String, Vec<String>>,
+    pub files: HashMap<String, Vec<String>>,
+    pub read: bool,
+}
+
+impl Census {
+    fn unknown(paths: &[&str]) -> Self {
+        Census { cwd: seeds(paths), files: seeds(paths), read: false }
+    }
+}
+
+fn seeds(paths: &[&str]) -> HashMap<String, Vec<String>> {
+    paths.iter().map(|p| (p.to_string(), Vec::new())).collect()
+}
+
+impl Census {
+    /// Why a room is occupied, in the words its keeper reads, or None when nobody is in it. A cwd-only room keeps the
+    /// wording every caller has always said; the open-file case names the pids that hold a file in it.
+    pub(crate) fn why(&self, path: &str) -> Option<String> {
+        let (cwd, files) = (self.cwd.get(path)?, self.files.get(path)?);
+        match (cwd.is_empty(), files.is_empty()) {
+            (true, true) => None,
+            (false, true) => Some(format!("occupied: cwd of pid {}", cwd.join(","))),
+            (true, false) => Some(format!("occupied: pid {} holds a file in it open", files.join(","))),
+            _ => Some(format!("occupied: cwd of pid {}, and pid {} holds a file in it open", cwd.join(","), files.join(","))),
+        }
+    }
+
+    /// Every pid that sits in the room or holds a file in it, sorted and deduplicated.
+    pub(crate) fn pids(&self, path: &str) -> Vec<String> {
+        let mut all: Vec<String> = self.cwd.get(path).cloned().unwrap_or_default();
+        all.extend(self.files.get(path).cloned().unwrap_or_default());
+        all.sort_by_key(|p| p.parse::<i64>().unwrap_or(-1));
+        all.dedup();
+        all
+    }
+}
+
+pub(crate) fn occupants(paths: &[&str]) -> Census {
+    occupants_in(paths, Path::new(PROC), usize::MAX, true)
+}
+
+/// Every process of the box, and every file each one holds open: the pass a release and the cleaner act on.
+#[cfg(test)]
+fn whole_box(paths: &[&str], proc_root: &Path) -> Census {
+    occupants_in(paths, proc_root, usize::MAX, true)
+}
+
 /// The board's own pass ([`occupants_in`]) is bounded, so its cost does not ride on the box's process count: it
 /// reads at most [`CWD_CENSUS_PROCS`] processes, and past that it answers incomplete rather than grinding on.
 /// Reading every `/proc/<pid>/cwd` on a loaded box cost a board 1.4 s of its caller's 2 s budget. The walk is
 /// unchanged below the bound: a box of this estate's size reads every process exactly as before, and only a box far
 /// past it trades the census for the budget.
-pub(crate) fn occupants(paths: &[&str]) -> (HashMap<String, Vec<String>>, bool) {
-    occupants_at(paths, Path::new(PROC))
-}
-
-fn occupants_at(paths: &[&str], proc_root: &Path) -> (HashMap<String, Vec<String>>, bool) {
-    occupants_in(paths, proc_root, usize::MAX)
-}
-
-fn occupants_in(paths: &[&str], proc_root: &Path, limit: usize) -> (HashMap<String, Vec<String>>, bool) {
+fn occupants_in(paths: &[&str], proc_root: &Path, limit: usize, files: bool) -> Census {
     let roots: Vec<(String, String)> = paths
         .iter()
         .map(|p| (p.to_string(), std::fs::canonicalize(p).map(|r| r.display().to_string()).unwrap_or_else(|_| p.to_string())))
         .collect();
-    let mut out: HashMap<String, Vec<String>> = paths.iter().map(|p| (p.to_string(), Vec::new())).collect();
+    let mut out = Census { cwd: seeds(paths), files: seeds(paths), read: false };
     let Ok(names) = std::fs::read_dir(proc_root) else {
-        return (paths.iter().map(|p| (p.to_string(), vec!["unknown".to_owned()])).collect(), false);
+        return Census::unknown(paths);
     };
     let me = std::process::id().to_string();
     let (mut read, mut attempted) = (0, 0);
@@ -1606,10 +1655,11 @@ fn occupants_in(paths: &[&str], proc_root: &Path, limit: usize) -> (HashMap<Stri
         }
         // A denied or vanished cwd costs a lookup too; read counts evidence, not work.
         if attempted >= limit {
-            return (paths.iter().map(|p| (p.to_string(), vec!["unknown".to_owned()])).collect(), false);
+            return Census::unknown(paths);
         }
         attempted += 1;
-        let Ok(link) = std::fs::read_link(entry.path().join("cwd")) else { continue };
+        let base = entry.path();
+        let Ok(link) = std::fs::read_link(base.join("cwd")) else { continue };
         read += 1;
         if pid == me {
             continue;
@@ -1618,18 +1668,50 @@ fn occupants_in(paths: &[&str], proc_root: &Path, limit: usize) -> (HashMap<Stri
         let cwd = cwd.trim_end_matches('/');
         for (path, root) in &roots {
             if cwd == *root || cwd.starts_with(&format!("{root}/")) {
-                out.get_mut(path).expect("seeded").push(pid.clone());
+                out.cwd.get_mut(path).expect("seeded").push(pid.clone());
+            }
+        }
+        if files {
+            let fds = std::fs::read_dir(base.join("fd")).into_iter().flatten().flatten().map(|fd| fd.path());
+            for held in fds.chain([base.join("exe")]) {
+                let Ok(link) = std::fs::read_link(&held) else { continue };
+                let target = link.display().to_string();
+                let target = target.strip_suffix(" (deleted)").unwrap_or(&target);
+                let target = target.trim_end_matches('/');
+                for (path, root) in &roots {
+                    if target == root || target.starts_with(&format!("{root}/")) {
+                        if fleetd_infra::proc::is_own_copy(&pid, &held, &link) {
+                            continue;
+                        }
+                        out.files.get_mut(path).expect("seeded").push(pid.clone());
+                    }
+                }
             }
         }
     }
     if attempted > 0 && read == 0 {
-        return (paths.iter().map(|p| (p.to_string(), vec!["unknown".to_owned()])).collect(), false);
+        return Census::unknown(paths);
     }
-    for pids in out.values_mut() {
+    out.read = true;
+    for pids in out.cwd.values_mut().chain(out.files.values_mut()) {
         pids.retain(|p| !git_housekeeping(p));
         pids.sort_by_key(|p| p.parse::<i64>().unwrap_or(-1));
+        pids.dedup();
     }
-    (out, true)
+    out
+}
+
+/// The systemd units `pids` run in, each once, from the kernel's own record (`<proc>/<pid>/cgroup`): a unit made with
+/// `systemd-run` is named like any other, and no command starts for it.
+pub(crate) fn units_of(pids: &[String], proc_root: &Path) -> BTreeSet<String> {
+    pids.iter()
+        // fail-open-allow: the pid already keeps the room; without its unit's name the answer says the pid alone.
+        .filter_map(|pid| std::fs::read_to_string(proc_root.join(pid).join("cgroup")).ok())
+        .filter_map(|text| {
+            let group = text.lines().find_map(|l| l.strip_prefix("0::"))?.to_owned();
+            group.rsplit('/').find(|part| part.ends_with(".service") || part.ends_with(".scope")).map(str::to_owned)
+        })
+        .collect()
 }
 
 fn git_housekeeping(pid: &str) -> bool {
@@ -1690,7 +1772,7 @@ fn harness_state(root: &str, path: &str, homes: &[PathBuf], sessions: &mut Optio
                     uncertain = true;
                     continue;
                 }
-                if last_agent_terminal(&entry.path().join("subagents").join(format!("{room}.jsonl"))) {
+                if fleetd_infra::transcript::in_folder(&entry.path().join("subagents"), room).is_some_and(|(p, _)| last_agent_terminal(&p)) {
                     continue;
                 }
                 match live(&sid) {
@@ -1734,7 +1816,7 @@ fn small_json(path: &Path) -> Option<Value> {
 }
 
 fn last_agent_terminal(path: &Path) -> bool {
-    let Ok((bytes, _)) = fleetd_infra::fs::read_no_follow(path, 512 * 1024, true) else {
+    let Ok((bytes, _)) = fleetd_infra::transcript::tail(path, 512 * 1024) else {
         return false;
     };
     for raw in bytes.split(|b| *b == b'\n').rev().filter(|l| !l.is_empty()) {
@@ -1766,11 +1848,11 @@ mod tests {
         std::os::unix::fs::symlink(&dir, dir.join("1/cwd")).unwrap();
         let room = dir.join("self");
         let paths = [room.to_str().unwrap()];
-        let at_limit = occupants_in(&paths, &dir, 3);
-        let over_limit = occupants_in(&paths, &dir, 2);
+        let at_limit = occupants_in(&paths, &dir, 3, false);
+        let over_limit = occupants_in(&paths, &dir, 2, false);
         std::fs::remove_dir_all(&dir).unwrap();
-        assert!(at_limit.1 && at_limit.0[paths[0]].is_empty());
-        assert!(!over_limit.1, "missing cwd links must count against the limit");
+        assert!(at_limit.read && at_limit.cwd[paths[0]].is_empty());
+        assert!(!over_limit.read, "missing cwd links must count against the limit");
     }
 
     #[test]
@@ -1784,11 +1866,36 @@ mod tests {
             std::os::unix::fs::symlink(&room, at.join("cwd")).unwrap();
         }
         let paths = [room.to_str().unwrap()];
-        let (whole, bounded) = (occupants_at(&paths, &dir), occupants_in(&paths, &dir, CWD_CENSUS_PROCS));
+        let whole = whole_box(&paths, &dir);
+        let bounded = occupants_in(&paths, &dir, CWD_CENSUS_PROCS, false);
         std::fs::remove_dir_all(&dir).unwrap();
-        assert!(!bounded.1, "the board's own read stays bounded");
-        assert!(whole.1, "a release reads them all");
-        assert_eq!(whole.0[paths[0]].len(), CWD_CENSUS_PROCS + 1);
+        assert!(!bounded.read, "the board's own read stays bounded");
+        assert!(whole.read, "a release reads them all");
+        assert_eq!(whole.cwd[paths[0]].len(), CWD_CENSUS_PROCS + 1);
+    }
+
+    // danger: lost-data: without it the cleaner takes a room, with what was never committed, from under a running program.
+    #[test]
+    fn a_room_a_program_only_has_open_or_was_started_from_is_held_and_its_unit_named() {
+        let dir = std::env::temp_dir().join(format!("board-census-open-{}", std::process::id()));
+        let link = |to: String, at: &str| {
+            let at = dir.join(at);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(to, at).unwrap();
+        };
+        let rooms = ["script", "build"].map(|r| dir.join(r).display().to_string());
+        for (pid, held, room) in [("7", "fd/255", 0), ("8", "exe", 1)] {
+            link("/".to_owned(), &format!("{pid}/cwd"));
+            link(format!("{}/night_chain.sh (deleted)", rooms[room]), &format!("{pid}/{held}"));
+        }
+        std::fs::write(dir.join("8/cgroup"), "0::/user.slice/user@1000.service/c1-night.service/inner\n").unwrap();
+        let census = whole_box(&[&rooms[0], &rooms[1]], &dir);
+        let units = units_of(&census.pids(&rooms[1]), &dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        for (room, pid) in rooms.iter().zip(["7", "8"]) {
+            assert_eq!(census.why(room), Some(format!("occupied: pid {pid} holds a file in it open")));
+        }
+        assert_eq!(units.into_iter().collect::<Vec<_>>(), ["c1-night.service"]);
     }
 
     #[test]
@@ -1862,6 +1969,29 @@ mod hardening_w3_tests {
         std::os::unix::fs::symlink(&target, &link).unwrap();
         assert!(last_agent_terminal(&target));
         assert!(!last_agent_terminal(&link), "last_agent_terminal must refuse symlinks");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_packed_subagent_transcript_reads_terminal() {
+        use fleetd_infra::transcript::stored_frame;
+
+        let dir = std::env::temp_dir().join(format!("g5-board-packed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let row = serde_json::json!({
+            "type": "assistant",
+            "message": {
+                "stop_reason": "end_turn",
+                "content": [{"type": "text", "text": "finished"}],
+            },
+        });
+        let plain = format!("{row}\n");
+        let packed = dir.join("agent-abcdefgh12.jsonl.zst");
+        std::fs::write(&packed, stored_frame(plain.as_bytes())).unwrap();
+        assert!(last_agent_terminal(&packed), "packed terminal transcript must read true");
+        std::fs::write(&packed, b"corrupt-zst").unwrap();
+        assert!(!last_agent_terminal(&packed), "corrupt packed transcript must fail closed to false");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

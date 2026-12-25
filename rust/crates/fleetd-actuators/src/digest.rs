@@ -387,7 +387,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "fleet-digest-{label}-{}-{nanos}",
             std::process::id()
-        ));
+        )).join("_global");   // every folder beside a fleet's own is read as a project, and the machine's /tmp holds other tests'
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }

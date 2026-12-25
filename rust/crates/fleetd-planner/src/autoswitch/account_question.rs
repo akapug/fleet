@@ -29,7 +29,12 @@
 use super::{helpers, email_of, login, read_json, real, rule, safe_secs, DialogBinding, DialogKey, DialogPane, HostAccount, Pass, DIALOG_SPENT};
 use fleetd_seats::duty::process_of;
 use fleetd_seats::host::claude_box_live;
-use fleetd_seats::accountpage::{drawn, forget_told, lists_read, never_names, note_told, phone_words, phone_words_unknown, question_id, unknown, read, same_question, told_by, Closed, Key, Page, Pages, Question, COPY_READS, EMAIL, FRONT_KEY, SENSOR, SHARED_KEY, UNNAMED};
+use fleetd_seats::accountpage::{
+    drawn, forget_told, front_target, lists_read, never_names, note_told, phone_words, phone_words_unknown,
+    post_copy_live, question_id, read, same_question, told_by, unknown, unproven_key, walk, Closed, Key, Page, Pages,
+    Question, SendErr, StepSeam, WalkHalt, ALARM_CLASS, AUTOSWITCH_TELLER, COPY_READS, FRONT_KEY, PUSH_CLASSES_KEY,
+    SENSOR, SHARED_KEY, UNNAMED,
+};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader};
@@ -90,11 +95,6 @@ enum Halt {
     Unread(String),
 }
 
-/// What is filed of a key no read proved.
-fn unproven(key: DialogKey, option: &str) -> String {
-    format!("{key:?} on \"{option}\" was sent, but no read proved what it did")
-}
-
 /// The row of a question fleet answered: the seat's copied session is owed its name, and its helpers when it had any
 /// ([`helpers::before_copy`]). `email` is the account it was copied to: the next switch asks again, for another one.
 fn answered(bound: &Value, after: &Option<DialogBinding>, helpers: &Value, email: &Value, at: f64) -> Value {
@@ -110,6 +110,13 @@ const FOLLOW_READS: usize = 10;
 /// Whether `now` was read whole and of the process that `asked` names (its pid and birth). Unknown is no proof.
 fn same_process(asked: &str, now: Option<&DialogBinding>) -> bool {
     process_of(asked).is_some_and(|was| now.filter(|b| b.known()).and_then(|b| process_of(&b.generation)) == Some(was))
+}
+
+/// Seat metadata inspected by [`Pass::unknown_page`].
+pub(super) struct UnknownPageSeat<'a> {
+    pub(super) seat: &'a str,
+    pub(super) rec: &'a Value,
+    pub(super) home: Option<&'a Path>,
 }
 
 impl Pass<'_> {
@@ -369,7 +376,7 @@ impl Pass<'_> {
             return None;
         }
         let pages = self.pages();
-        let (copy, go_on) = (pages.choose.options[pages.choose.pick].replace(EMAIL, &question.email), &pages.confirm.options[pages.confirm.pick]);
+        let (copy, go_on) = pages.pick_texts(Some(&question.email)).unwrap_or_default();
         let choice = match &allowed {
             Ok(()) if question.page == Page::Confirm => format!("\"{go_on}\""),
             Ok(()) => format!("\"{copy}\", then \"{go_on}\""),
@@ -380,8 +387,7 @@ impl Pass<'_> {
             format!(" Naming that account in {SHARED_KEY} ends this question for good; name it only if it is the owner's own.")
         } else { String::new() };
         // Where the cursor starts on each page: its first option, then the second page's other one.
-        let (first_at, then_at) = (pages.choose.options.first().map_or("", String::as_str),
-            pages.confirm.options.iter().enumerate().find(|(i, _)| *i != pages.confirm.pick).map_or("", |(_, o)| o.as_str()));
+        let (first_at, then_at) = pages.cursor_starts();
         // Off, held, or of an unknown generation, nothing looked at what the conversation is.
         let unchecked = if allowed.is_ok() && !checked { " Copy it only if its project has no account of its own and it holds no customer data: fleet did not check that." } else { "" };
         let pressed = if kind == "stuck" { "fleet sends it nothing more" } else { "fleet pressed nothing" };
@@ -402,7 +408,7 @@ needs: {choice}. Move the cursor there before Enter: it starts on \"{first_at}\"
         lines.push(format!("account question {seat}: {why}; {pressed}; {told}{front}.{ends}"));
         // A row in the room alone woke nobody, so the pane sensor still pages for it.
         if sensor.is_none() && (told.starts_with("page: ") || front.starts_with("; page: ")) {
-            if let Err(e) = note_told(&self.root, seat, "the autoswitch pass", &id, self.now) { lines.push(format!("account question {seat}: its telling was not kept ({e})")); }
+            if let Err(e) = note_told(&self.root, seat, AUTOSWITCH_TELLER, &id, self.now) { lines.push(format!("account question {seat}: its telling was not kept ({e})")); }
         }
         // A page that did not go is owed: the next pass tells it. A stuck attempt is kept either way, so it is never replayed.
         if kind == "stuck" || (front_told && (told.starts_with("page: ") || told.ends_with("posted"))) {
@@ -437,7 +443,8 @@ needs: {choice}. Move the cursor there before Enter: it starts on \"{first_at}\"
         unknown(screen, max, &pages, known).is_some()
     }
 
-    pub(super) fn unknown_page(&self, seat: &str, home: Option<&Path>, pane: &DialogPane, known: &[fleetd_seats::cliprompt::Prompt], asked: &mut Map<String, Value>, lines: &mut Vec<String>) -> bool {
+    pub(super) fn unknown_page(&self, target: &UnknownPageSeat<'_>, pane: &DialogPane, known: &[fleetd_seats::cliprompt::Prompt], asked: &mut Map<String, Value>, lines: &mut Vec<String>) -> bool {
+        let seat = target.seat;
         if claude_box_live(&pane.screen) || rule::dialog_state(&pane.screen, self.num("autoswitch.dialog_last_rows").max(1.0) as usize) != "none" {
             self.forget_unknown(seat, asked);
             return false;
@@ -467,7 +474,7 @@ needs: {choice}. Move the cursor there before Enter: it starts on \"{first_at}\"
             return true;
         }
         let calls = |(row, _): (Value, f64)| row["type"] == "assistant" && row["message"]["content"].as_array().is_some_and(|parts| parts.iter().any(|p| p["type"] == "tool_use"));
-        if home.and_then(|home| self.last_word(home, &binding.session)).is_some_and(calls) { return false; }
+        if target.home.and_then(|home| self.last_word(home, &binding.session)).is_some_and(calls) { return false; }
         if self.dry {
             lines.push(format!("account question {seat}: a page fleet does not know ({:?}); WOULD press nothing and tell its lead once", page.heading));
             return true;
@@ -481,11 +488,24 @@ needs: {choice}. Move the cursor there before Enter: it starts on \"{first_at}\"
                 return false;
             }
         }
-        let told = self.tell_question(seat, &body, &key, &phone_words_unknown(seat), lines);
-        let (front, front_told) = self.tell_front(seat, &body, &key);
+        let id = question_id(target.rec.as_object().unwrap_or(&Map::new()), None);
+        let sensor = told_by(&self.root, seat, &id).filter(|by| by == SENSOR);
+        let (told, front, front_told) = match &sensor {
+            Some(by) => (format!("page: none, {by} told of it"), String::new(), true),
+            None => {
+                let told = self.tell_question(seat, &body, &key, &phone_words_unknown(seat), lines);
+                let (front, front_told) = self.tell_front(seat, &body, &key);
+                (told, front, front_told)
+            }
+        };
         lines.push(format!("account question {seat}: a page fleet does not know ({begins}); fleet pressed nothing; {told}{front}"));
-        // Once the primary lead/phone was told, latch so the owner is never re-phoned; if front delivery failed, retry only front.
-        if told.starts_with("page: ") || told.ends_with("posted") {
+        if sensor.is_none() && (told.starts_with("page: ") || front.starts_with("; page: ")) {
+            if let Err(e) = note_told(&self.root, seat, AUTOSWITCH_TELLER, &id, self.now) {
+                lines.push(format!("account question {seat}: its telling was not kept ({e})"));
+            }
+        }
+        // Once the primary lead/phone was told (or the pane sensor already told), latch so the owner is never re-phoned; if front delivery failed, retry only front.
+        if sensor.is_some() || told.starts_with("page: ") || told.ends_with("posted") {
             let mut row = json!({"kind": "told", "binding": bound, "heading": page.heading, "rows": page.rows, "at": self.now});
             if !front_told { row["front_owed"] = json!(true); }
             if let Some(held) = asked.entry(seat.to_owned()).or_insert_with(|| json!({})).as_object_mut() { held.insert("unknown".into(), row); }
@@ -496,14 +516,15 @@ needs: {choice}. Move the cursor there before Enter: it starts on \"{first_at}\"
     /// Nothing when none is named, or it is the stopped seat or its lead. -> the words for the pass's line, and whether
     /// nothing more is owed to it (the page's own key keeps a second try from posting twice).
     fn tell_front(&self, seat: &str, body: &str, key: &str) -> (String, bool) {
-        let front = self.s.text(FRONT_KEY).trim().to_owned();
-        if front.is_empty() || front == seat || matches!(self.seams.lead(seat), Ok(Some(lead)) if lead == front) {
+        let front = self.s.text(FRONT_KEY);
+        let lead = self.seams.lead(seat).ok().flatten();
+        let Some(front) = front_target(&front, seat, lead.as_deref()) else {
             return (String::new(), true);
-        }
-        if super::resting(&self.root, &front, self.now) {
+        };
+        if super::resting(&self.root, front, self.now) {
             return (format!("; {FRONT_KEY} {front} rests or is archived, so it was not paged"), true);
         }
-        match self.seams.say(&self.s.text("autoswitch.chat_room"), body, Some(&front), Some(&format!("{key}/front"))) {
+        match self.seams.say(&self.s.text("autoswitch.chat_room"), body, Some(front), Some(&format!("{key}/front"))) {
             Ok(()) => (format!("; page: {FRONT_KEY} {front}"), true),
             Err(e) => (format!("; page to {FRONT_KEY} {front} failed ({e})"), false),
         }
@@ -520,8 +541,8 @@ needs: {choice}. Move the cursor there before Enter: it starts on \"{first_at}\"
             Err(e) => return self.page_to(Err(e), body, key),
         };
         let posted = self.say(body);
-        if !self.phone_alarm_enabled("account_question") {
-            return format!("{who} and autoswitch.push_alarm_classes does not name account_question, so the owner's phone was not paged; the room: {posted}");
+        if !self.phone_alarm_enabled(ALARM_CLASS) {
+            return format!("{who} and {PUSH_CLASSES_KEY} does not name {ALARM_CLASS}, so the owner's phone was not paged; the room: {posted}");
         }
         if self.phone_alarm(phone, lines) {
             format!("page: the owner's phone, as {who}; the room: {posted}")
@@ -586,53 +607,75 @@ needs: {choice}. Move the cursor there before Enter: it starts on \"{first_at}\"
         }
     }
 
-    /// The keys, each chosen from the page read last and pressed only while the fence still reads that very page: the cursor
-    /// to the copy, Enter, the cursor to Continue, Enter. After each the pane is read again, and only the one page that key
-    /// should have made lets the next go, so an Enter never lands on a row no read proved.
-    fn answer_account(&self, seat: &str, binding: &DialogBinding, mut now: Question, lines: &mut Vec<String>) -> Result<DialogPane, Halt> {
-        let settle = safe_secs(self.num("autoswitch.dialog_settle_s"), 60.0, 0.0);
-        let mut pressed = false;
-        loop {
-            let at = now.cursor.clone().map_err(|why| if pressed { Halt::Stuck(why) } else { Halt::Untouched(why) })?;
-            let (step_key, next) = now.next_key().map_err(|why| if pressed { Halt::Stuck(why) } else { Halt::Untouched(why) })?;
-            let key = match step_key { Key::Down => DialogKey::Down, Key::Up => DialogKey::Up, Key::Enter => DialogKey::Enter };
-            let step = format!("{:?}/{key:?}/{at}", now.page).to_lowercase();
-            let sent = self.seams.account_key(seat, binding, key, &step, &|screen| self.question_on(screen).as_ref() == Some(&now)).map_err(|e| {
-                let why = format!("{key:?} on \"{}\" was not sent ({e})", now.options[at]);
-                if pressed || e.contains(DIALOG_SPENT) { Halt::Stuck(why) } else { Halt::Untouched(why) }
-            })?;
-            pressed = true;
-            let last = key == DialogKey::Enter && now.page == Page::Confirm;
-            let halt = |why: String| if last { Halt::Unread(why) } else { Halt::Stuck(why) };
-            lines.push(format!("account question {seat}: {key:?} on \"{}\" {} ({})", now.options[at], if sent.confirmed { "sent" } else { "UNKNOWN" }, sent.window));
-            if !sent.confirmed {
-                return Err(halt(format!("the host did not confirm {key:?} on \"{}\" ({})", now.options[at], sent.why.as_deref().unwrap_or("no reason given"))));
-            }
-            std::thread::sleep(settle);
-            let unproven = || halt(unproven(key, &now.options[at]));
-            let read = || self.seams.pane(seat).ok().flatten().filter(|p| !p.screen.trim().is_empty());
-            if last {
-                // Claude Code draws the copied conversation anew, which can outlast one settle: until these reads are spent the
-                // old page, a blank screen and a pane that does not read are "not yet". The copy is a conversation of its own, so
-                // the generation may change here, and only here; the pane and its process may not.
-                for look in 0..=COPY_READS {
-                    if look > 0 { std::thread::sleep(settle); }
-                    if let Some(pane) = read().filter(|p| self.goes_on(&p.screen) && same_process(&binding.generation, p.binding.as_ref()) && p.binding.as_ref().is_some_and(|b| b.pane == binding.pane)) {
-                        return Ok(pane);
-                    }
-                }
-                return Err(unproven());
-            }
-            let pane = read().ok_or_else(unproven)?;
-            let expected = |q: &Question| now.moved_to(step_key, next, q);
-            now = self.question_on(&pane.screen).filter(|q| pane.binding.as_ref() == Some(binding) && expected(q)).ok_or_else(unproven)?;
+    /// The keys, each chosen from the page read last and pressed only while the fence still reads that very page: delegates
+    /// to [`fleetd_seats::accountpage::walk`] over this pass's fenced `account_key` seam, `COPY_READS` settle window, and
+    /// process/pane ownership checks.
+    fn answer_account(&self, seat: &str, binding: &DialogBinding, now: Question, lines: &mut Vec<String>) -> Result<DialogPane, Halt> {
+        struct AutoswitchSeam<'a, 'b> {
+            pass: &'a Pass<'b>,
+            seat: &'a str,
+            binding: &'a DialogBinding,
+            pages: Pages,
+            last_rows: usize,
+            settle: std::time::Duration,
+            lines: &'a mut Vec<String>,
         }
+        impl StepSeam for AutoswitchSeam<'_, '_> {
+            type Read = DialogPane;
+            fn pages(&self) -> &Pages { &self.pages }
+            fn last_rows(&self) -> usize { self.last_rows }
+            fn send(&mut self, now: &Question, step_key: Key, at: usize) -> Result<(), SendErr> {
+                let key = match step_key { Key::Down => DialogKey::Down, Key::Up => DialogKey::Up, Key::Enter => DialogKey::Enter };
+                let step = format!("{:?}/{key:?}/{at}", now.page).to_lowercase();
+                let sent = self.pass.seams.account_key(self.seat, self.binding, key, &step, &|screen| self.pass.question_on(screen).as_ref() == Some(now)).map_err(|e| SendErr {
+                    why: format!("{key:?} on \"{}\" was not sent ({e})", now.options[at]),
+                    halt: e.contains(DIALOG_SPENT).then_some(WalkHalt::Stuck),
+                })?;
+                self.lines.push(format!("account question {}: {key:?} on \"{}\" {} ({})", self.seat, now.options[at], if sent.confirmed { "sent" } else { "UNKNOWN" }, sent.window));
+                if !sent.confirmed {
+                    let last = step_key == Key::Enter && now.page == Page::Confirm;
+                    return Err(SendErr {
+                        why: format!("the host did not confirm {key:?} on \"{}\" ({})", now.options[at], sent.why.as_deref().unwrap_or("no reason given")),
+                        halt: Some(if last { WalkHalt::Unread } else { WalkHalt::Stuck }),
+                    });
+                }
+                Ok(())
+            }
+            fn max_reads(&self, last: bool) -> usize { if last { COPY_READS + 1 } else { 1 } }
+            fn sleep(&mut self) { std::thread::sleep(self.settle); }
+            fn read(&mut self) -> Option<DialogPane> {
+                self.pass.seams.pane(self.seat).ok().flatten().filter(|p| !p.screen.trim().is_empty())
+            }
+            fn screen<'a>(&self, pane: &'a DialogPane) -> &'a str { &pane.screen }
+            fn same_owner(&self, pane: &DialogPane) -> bool { pane.binding.as_ref() == Some(self.binding) }
+            fn copy_ready(&self, pane: &DialogPane) -> bool {
+                self.pass.goes_on(&pane.screen)
+                    && same_process(&self.binding.generation, pane.binding.as_ref())
+                    && pane.binding.as_ref().is_some_and(|b| b.pane == self.binding.pane)
+            }
+        }
+        let mut seam = AutoswitchSeam {
+            pass: self,
+            seat,
+            binding,
+            pages: self.pages(),
+            last_rows: self.num("autoswitch.dialog_last_rows").max(1.0) as usize,
+            settle: safe_secs(self.num("autoswitch.dialog_settle_s"), 60.0, 0.0),
+            lines,
+        };
+        walk(now, &mut seam).map_err(|err| match err.kind {
+            WalkHalt::Untouched => Halt::Untouched(err.why),
+            WalkHalt::Stuck => Halt::Stuck(err.why),
+            WalkHalt::Unread => Halt::Unread(err.why),
+        })
     }
 
     /// Whether `screen` is Claude Code's own after the copy: no account question, and its input box live or the old limit menu
     /// over it. A shell or a page fleet does not know is neither.
     fn goes_on(&self, screen: &str) -> bool {
-        !self.asks_account(screen) && (claude_box_live(screen) || rule::dialog_state(screen, self.num("autoswitch.dialog_last_rows").max(1.0) as usize) != "none")
+        let last_rows = self.num("autoswitch.dialog_last_rows").max(1.0) as usize;
+        post_copy_live(screen, last_rows, &self.pages())
+            || (!self.asks_account(screen) && rule::dialog_state(screen, last_rows) != "none")
     }
 
     /// A SEAT FILED STUCK WHOSE COPY WAS MADE, read by a later pass: no read proved its last Enter, on "Continue", and now the
@@ -643,7 +686,7 @@ needs: {choice}. Move the cursor there before Enter: it starts on \"{first_at}\"
         let Some(row) = asked.get_mut(seat).filter(|row| row["kind"] == "stuck") else { return };
         let confirm = self.pages().confirm;
         // A row from before `last_enter` was kept names that key in its reason alone.
-        if row["last_enter"] != true && confirm.options.get(confirm.pick).is_none_or(|pick| row["why"] != unproven(DialogKey::Enter, pick).as_str()) { return; }
+        if row["last_enter"] != true && confirm.options.get(confirm.pick).is_none_or(|pick| row["why"] != unproven_key(Key::Enter, pick).as_str()) { return; }
         let Ok(Some(pane)) = read else { return };
         let copied = same_process(row["binding"]["generation"].as_str().unwrap_or_default(), pane.binding.as_ref())
             && pane.binding.as_ref().is_some_and(|b| row["binding"]["session"].as_str().is_some_and(|old| old != b.session));

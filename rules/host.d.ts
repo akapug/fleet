@@ -295,6 +295,7 @@ export interface FactTable {
   };
   /** `shared_checkout.opted_in(top)`: `work.shared_checkout_projects` names the top by its basename, or by a registry
    * project's key or `name`. */
+  "shared.followed": { args: []; answer: string | null };
   "shared.opted_in": { args: [{ readonly top: string; readonly projects: readonly string[] }]; answer: boolean };
   /** `fabd.workclaims.read_claims_strict(<chat>/.claims.json)`: the decoded lease ledger (`state`, null when it could
    * not be read), `now_mono` — the monotone clock its rows expire against — and `unreadable`, the reason the ledger
@@ -772,6 +773,12 @@ export interface FactTable {
       | readonly ShellCommand[]
       | { readonly not_moved: string };
   };
+  /** Bounded `systemctl [--user] list-units` expansion for `journalctl -u <glob>` patterns: `{ ok: true, units }`
+   *  when 1..=cap safe unit names match, else `{ ok: false }`. */
+  "hubcost.unit_glob": {
+    args: [{ readonly user: boolean; readonly patterns: readonly string[]; readonly cap: number }];
+    answer: { readonly ok: boolean; readonly units?: readonly string[] };
+  };
 }
 
 
@@ -1104,6 +1111,9 @@ export type StopReplyData =
  * yet to expand it, and whether it is a glob. */
 export interface GitCall {
   readonly at: string | null;
+  readonly places?: readonly (string | null)[];
+  /** The folder the call starts in, which judges what `places` cannot say. */
+  readonly start?: string | null;
   readonly verb: string;
   readonly rest: readonly ShellWord[];
   readonly help: boolean;
@@ -1350,7 +1360,7 @@ export interface EffectTable {
   /** `owedasks.refresh(seat)`: the seat's stale owed-ask ledger scanned, after its told marks. */
   owed_refresh: { readonly seat: string };
   hubcost_trap: { readonly folder: string; readonly script: string; readonly text: string };
-  hubcost_pend: { readonly tool_use_id: string; readonly keys: Json; readonly command: string | null; readonly cwd: string | null; readonly root: string | null; readonly bg: boolean; readonly hub_only?: boolean };
+  hubcost_pend: { readonly tool_use_id: string; readonly keys: Json; readonly command: string | null; readonly cwd: string | null; readonly root: string | null; readonly bg: boolean; readonly hub_only?: boolean; readonly walk?: boolean };
   hubcost_settle: { readonly tool_use_id: string | null };
   touch_seen: { readonly path: string };
   saecho_sweep: { readonly agent_id: string; readonly chat_dir: string; readonly session_id: Json; readonly transcript_path: string | null; readonly agent_transcript_path: string | null; readonly seat: string };

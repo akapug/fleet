@@ -645,7 +645,7 @@ impl FleetEffectSink {
             root: opt_str(&effect.args, "root"),
             bg: effect.args.get("bg").and_then(Value::as_bool).unwrap_or(false),
             recorded_at: now_rfc3339(),
-            extra: effect.args.get("hub_only").map(|v| ("hub_only".to_owned(), v.clone())).into_iter().collect(),
+            extra: ["hub_only", "walk"].into_iter().filter_map(|k| effect.args.get(k).map(|v| (k.to_owned(), v.clone()))).collect(),
         };
         write_json_unsynced(&path, &rec, &self.config).map_err(SinkError::Transient)
     }
@@ -1151,6 +1151,15 @@ impl FleetEffectSink {
                     &at.global_dir,
                     req_str(&effect.args, "session")?,
                     req_str(&effect.args, "offset")?,
+                );
+            }
+            "editcheck_hint_spend" => {
+                let at = self.estate("editcheck_hint_spend")?;
+                crate::editcheck::spend_hint(
+                    &at.global_dir,
+                    req_str(&effect.args, "session")?,
+                    req_str(&effect.args, "offset")?,
+                    effect.args.get("told").unwrap_or(&Value::Null),
                 );
             }
             "commit_skill_receipt" => self.apply_commit_skill_receipt(effect)?,

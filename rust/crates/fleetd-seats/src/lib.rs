@@ -8,6 +8,7 @@
 #[path = "../../../testsupport/census_row.rs"]
 mod census_row;
 pub mod admission;
+pub mod agy_signin;
 pub mod atrest;
 pub mod autocompact;
 pub mod backlog;
@@ -28,6 +29,7 @@ pub mod clock;
 pub mod corpus;
 pub mod cvsource;
 pub(crate) mod desk;
+pub mod devincensus;
 pub mod devinstore;
 pub mod opencodestore;
 #[path = "duty/mod.rs"]
@@ -80,6 +82,7 @@ pub mod recipe;
 pub mod record;
 pub mod relaunchqueue;
 pub mod relaunchstop;
+pub mod relaunchwatch;
 pub mod roles;
 pub mod rehome;
 pub mod rename;
@@ -116,10 +119,6 @@ pub mod wake;
 pub mod waketick;
 pub mod walldoor;
 pub mod wallfront;
-pub mod wallpark;
-pub mod wallparksrc;
-pub mod wallstate;
-pub mod wallturn;
 pub mod fleet;
 pub mod fleetdrain;
 pub mod who;

@@ -240,6 +240,15 @@ pub fn pair_fyi(settings: &Settings, m: &Row, names: &[String]) -> bool {
     holding(body) || needs_act::report_lead(settings, body).is_some()
 }
 
+/// True when `row` is a DM sent by a helper of a seat (stamped with a non-empty `helper` id and truthy `dm`).
+/// Such a row is from the helper, not the seat's main thread, so own-post suppression must not hide it from its lead.
+pub fn is_helper_dm(row: &Row) -> bool {
+    row.get("helper")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty())
+        && truthy(row.get("dm"))
+}
+
 /// `deliverable`: does this row reach `seat` at a tool boundary, given the ROOM it sits in?
 ///
 /// `ambient` is the boundary/pending default (true); the idle beacon passes false, which drops the whole home-room tier.
@@ -283,7 +292,7 @@ pub fn deliverable(
     if parent_addressed(m, &names) {
         return true; // independent parent echo, even parent -> child
     }
-    if names_match(&frm, names.iter()) {
+    if names_match(&frm, names.iter()) && !is_helper_dm(m) {
         return false; // own-post suppression casefolds like every seat-identity match here
     }
     if let Some(dm) = m.get("dm").filter(|v| truthy(Some(v))) {

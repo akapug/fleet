@@ -19,6 +19,7 @@ pub static PAGE: crate::registry::Page = crate::registry::Page {
     key: "activity",
     path: PATH,
     title: "Activity",
+    words: "busy share history",
     state: "stable",
     cli: "this page with ?format=json; the seat activity graph reads the chat store",
     reader: "activity_page.read",
@@ -26,7 +27,7 @@ pub static PAGE: crate::registry::Page = crate::registry::Page {
     supports_stream: false,
     parts: &[],
 };
-/// Seat share rows drawn inline; more seats read "…and N more".
+/// Seat share rows drawn inline; the others stand behind one press.
 pub(crate) const ROWS_MAX: usize = 24;
 /// The reader refreshes the document on each read; a document whose own stamp is older than this reads stale,
 /// never fresh (the stamp is the read's `at_epoch`, so this fires only when the reader itself ran long ago).
@@ -258,7 +259,8 @@ fn legend(doc: &Value) -> String {
     let cats = categories(doc);
     let all: i64 = cats.iter().filter_map(|(key, _)| category_total(doc, key)).sum();
     let mut out = String::from("<p class=\"legend\">");
-    for (key, label) in &cats {
+    let (small, named): (Vec<_>, Vec<_>) = cats.iter().partition(|(key, _)| color(key) == crate::activity_lanes::SMALL_COLOR);
+    for (key, label) in named {
         let share = match category_total(doc, key) {
             Some(n) if all > 0 => pct(n as f64 / all as f64),
             Some(_) => "0".into(),
@@ -269,6 +271,12 @@ fn legend(doc: &Value) -> String {
         }
         let title = about(doc, key).unwrap_or_default();
         let _ = write!(out, "<span title=\"{}\">{}{} <b>{share}</b></span>", esc(&title), look::swatch(color(key)), esc(label));
+    }
+    let rest: Vec<(&str, i64)> = small.iter().filter_map(|(key, label)| category_total(doc, key).filter(|n| *n > 0).map(|n| (label.as_str(), n))).collect();
+    if !rest.is_empty() {
+        let names = rest.iter().map(|(label, _)| *label).collect::<Vec<_>>().join(", ");
+        let share = pct(rest.iter().map(|(_, n)| n).sum::<i64>() as f64 / all.max(1) as f64);
+        let _ = write!(out, "<span title=\"{}\">{}smaller projects <b>{share}</b></span>", esc(&names), look::swatch(crate::activity_lanes::SMALL_COLOR));
     }
     out.push_str("</p>");
     out
@@ -384,48 +392,43 @@ fn seats_table(doc: &Value) -> String {
     if seats.is_empty() {
         return format!("{head}<p class=\"sub\">No seat posted in the window.</p>{}", footnote(doc));
     }
-    let heads: String = cats
-        .iter()
-        .map(|(key, label)| format!("<th class=\"num\" title=\"{}\">{}{}</th>", esc(label), look::swatch(color(key)), esc(label)))
-        .collect();
     // An unread or expired census gives the producer an empty live set, not evidence of inactivity.
     let census_warned = doc.get("live_warning").and_then(Value::as_str).is_some_and(|w| !w.trim().is_empty());
     let hours_per_bucket = doc.get("bucket_s").and_then(Value::as_f64).unwrap_or(1800.0) / 3600.0;
-    let mut body = String::new();
-    for s in seats.iter().take(ROWS_MAX) {
+    let row = |s: &Value| {
         let marker = match s.get("live").and_then(Value::as_bool) {
             Some(true) => "",
             Some(false) if !census_warned => " <small>not live</small>",
             _ => " <small>liveness unknown</small>",
         };
         let hours = s.get("buckets_present").and_then(Value::as_f64).map_or_else(|| "unread".into(), |b| format!("{:.1}", b * hours_per_bucket));
-        let (mut bar, mut cells) = (String::new(), String::new());
-        match s.get("share").and_then(Value::as_object) {
+        // The bar is the whole of it: the legend names the colours, and each part says its share on hover.
+        let bar = match s.get("share").and_then(Value::as_object) {
             Some(share) => {
-                for (key, _) in &cats {
+                let mut parts = String::new();
+                for (key, label) in &cats {
                     let mine = if key == "project" { share.keys().find(|k| k.contains(':')).map(String::as_str) } else { Some(key.as_str()) };
                     let part = mine.and_then(|k| share.get(k)).and_then(Value::as_f64).unwrap_or(0.0);
                     if part > 0.0 {
-                        let _ = write!(bar, "<i style=\"width:{:.1}%;background:{}\"></i>", part * 100.0, color(mine.unwrap_or(key)));
+                        let _ = write!(parts, "<i title=\"{} {}\" style=\"width:{:.1}%;background:{}\"></i>", esc(label), pct(part), part * 100.0, color(mine.unwrap_or(key)));
                     }
-                    let _ = write!(cells, "<td class=\"num{}\">{}</td>", if part > 0.0 { "" } else { " none" }, pct(part));
                 }
+                format!("<div class=\"sbar\">{parts}</div>")
             }
-            None => {
-                let _ = write!(cells, "<td colspan=\"{}\">unread: the document carries no share for this seat</td>", cats.len());
-            }
-        }
-        let project = if named { format!("<td>{}</td>", esc(s.get("project").and_then(Value::as_str).unwrap_or("unread"))) } else { String::new() };
-        let _ = write!(
-            body,
-            "<tr><td><code>{}</code>{marker}</td>{project}<td class=\"num\">{}</td><td class=\"num\">{hours}</td><td><div class=\"sbar\">{bar}</div></td>{cells}</tr>",
+            None => "unread: the document carries no share for this seat".into(),
+        };
+        // Under the agent's name, so that every column fits a phone.
+        let project = if named { format!(" <small>{}</small>", esc(s.get("project").and_then(Value::as_str).unwrap_or("unread"))) } else { String::new() };
+        format!(
+            "<tr><td><code>{}</code>{project}{marker}</td><td>{bar}</td><td class=\"num\">{}</td><td class=\"num\">{hours}</td></tr>",
             esc(s.get("seat").and_then(Value::as_str).unwrap_or("unnamed")),
             n_or_q(s.get("posts")),
-        );
-    }
-    let more = seats.len().saturating_sub(ROWS_MAX);
-    let tail = if more > 0 { format!("<p class=\"sub\">…and {more} more agents (the whole share table reads ?format=json).</p>") } else { String::new() };
-    format!("{head}{}<div class=\"scroll\"><table class=\"act\"><tr><th>Agent</th>{project_head}<th class=\"num\">Posts</th><th class=\"num\">Hours</th><th>Share</th>{heads}</tr>{body}</table></div>{tail}{}", legend(doc), footnote(doc), project_head = if named { "<th>Project</th>" } else { "" })
+        )
+    };
+    let table = |seats: &[Value]| format!("<div class=\"scroll\"><table class=\"act\"><tr><th>Agent</th><th>Share</th><th class=\"num\">Posts</th><th class=\"num\">Hours</th></tr>{}</table></div>", seats.iter().map(row).collect::<String>());
+    let (first, more) = seats.split_at(seats.len().min(ROWS_MAX));
+    let tail = if more.is_empty() { String::new() } else { format!("<details><summary>{} more agents</summary>{}</details>", more.len(), table(more)) };
+    format!("{head}{}{}{tail}{}", legend(doc), table(first), footnote(doc))
 }
 
 #[cfg(test)]
@@ -514,8 +517,7 @@ mod tests {
         doc["categories"].as_array_mut().unwrap().push(json!({"key": "coord", "label": "coordination"}));
         let html = seats_table(&doc);
         assert!(html.contains("<code>seat-a</code>"), "seat names read in code font: {html}");
-        assert!(html.contains("<td class=\"num none\">0</td>"), "quiet is 0 for seat-a: {html}");
-        assert!(html.contains("&lt;1%"), "a small share is not 0: {html}");
+        assert!(html.contains("title=\"coordination &lt;1%\""), "a small share is not 0: {html}");
         assert!(html.contains("unread: the document carries no share"), "{html}");
         assert!(!html.contains("?</td>") && !html.contains(">?<"), "{html}");
     }
@@ -675,6 +677,6 @@ mod tests {
             let body = tab(&data, key);
             assert!(body.len() < 27_000, "full live {key} body too heavy: {} B", body.len());
         }
-        assert!(html.contains("…and 4 more agents"), "seats share tail must report omitted rows: {html}");
+        assert!(html.contains("<summary>4 more agents</summary>"), "seats share tail must report omitted rows: {html}");
     }
 }

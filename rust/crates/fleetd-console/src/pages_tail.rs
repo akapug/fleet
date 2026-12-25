@@ -8,7 +8,7 @@ use crate::backing::PageData;
 use crate::pages_b2::{arr_field, bopt, kept_query, now_epoch as now_f64, qenc, qv, row_window, same_cli, sv, sv_any, unknown_panel, val_str as val_text};
 use crate::render::{ago_words, esc};
 use crate::settings::{WINDOW_LENGTHS, WINDOW_TTL};
-use crate::{look, look_feed, navplan};
+use crate::{look, look_feed, navplan, signed};
 use fleetd_infra::time::{UtcTimestamp, Zone};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,7 +18,6 @@ const DUTY_KEYS: &[&str] = &["seatconfig.auto_compact_enabled"];
 const HTML_ROWS_SHOWN: usize = 20;
 const SETTINGS_ROWS_SHOWN: usize = 200;
 const SETTINGS_PAGE_SIZE: usize = 12;
-const LANDS_SHOWN: usize = 12;
 const FEED_SHOWN: usize = 8;
 const RULES_SHOWN: usize = 8;
 const LOG_SHOWN: usize = 6;
@@ -178,18 +177,20 @@ fn draw_sessions(data: &PageData, door: Option<&str>, query: &Map<String, Value>
 
     let now = now_f64();
     let (shown, nav) = row_window(&matching, query, "page", "/sessions", HTML_ROWS_SHOWN);
-    let mut rows_html = String::new();
+    let (mut rows_html, mut unsized_rows) = (String::new(), false);
     for r in shown {
         let (sid, cwd, proj, harness) = (sv_any(r, &["id", "session"]), sv(r, "cwd"), sv(r, "project"), sv(r, "harness"));
         let title = match sv(r, "title") { "" => "(untitled)", t => t };
         let ago = r.get("updated_at").or_else(|| r.get("updated")).or_else(|| r.get("ts")).and_then(stamp_epoch).map_or_else(|| "?".into(), |at| ago_words((now - at) as i64));
+        let bytes = u64_val(r, &["bytes", "size_bytes"]);
         let size = u64_val(r, &["messages", "message_count"]).map_or_else(
-            || match sv(r, "size") { "" => "not read".into(), s => s.to_owned() },
-            |m| format!("{m} messages, {}", u64_val(r, &["bytes", "size_bytes"]).map_or_else(|| "?".into(), size_words)),
+            || match sv(r, "size") { "" => bytes.map_or_else(|| "not read".into(), size_words), s => s.to_owned() },
+            |m| format!("{m} messages, {}", bytes.map_or_else(|| "?".into(), size_words)),
         );
-        let add = if sid.is_empty() { String::new() } else if held.iter().any(|x| x == sid) { r#"<span class="pill ok">in the tray</span>"#.into() } else {
+        unsized_rows |= size == "not read";
+        let add = if sid.is_empty() { String::new() } else if held.iter().any(|x| x == sid) { r#"<span class="pill ok">picked</span>"#.into() } else {
             let mut next = held.clone(); next.push(sid.to_owned());
-            let mut btn = format!(r#"<a class="pill" href="{}">+ tray</a>"#, esc(&tray_href(&next, q, all, synthetic)));
+            let mut btn = format!(r#"<a class="pill" href="{}">get resume line</a>"#, esc(&tray_href(&next, q, all, synthetic)));
             if door.is_some() && matches!(harness, "claude" | "codex") {
                 btn.push_str(&format!(r#" <a class="pill" href="{}">move or shrink</a>"#, esc(&crate::owner_forms::href("session", sid))));
             }
@@ -213,7 +214,7 @@ fn draw_sessions(data: &PageData, door: Option<&str>, query: &Map<String, Value>
         if held.is_empty() { String::new() } else { format!(r#"<input type="hidden" name="tray" value="{}">"#, esc(&held.join(","))) },
         if synthetic { r#"<input type="hidden" name="synthetic" value="1">"# } else { "" }, esc(q)
     );
-    let table = if rows_html.is_empty() { r#"<p class="sub">No sessions match.</p>"#.to_owned() } else { format!(r#"<div class="scroll"><table class="cols"><tr><th>Updated</th><th>Title</th><th>Project</th><th>Harness</th><th>Size</th><th>Id</th></tr>{rows_html}</table></div>{nav}"#) };
+    let table = if rows_html.is_empty() { r#"<p class="sub">No sessions match.</p>"#.to_owned() } else { format!(r#"<div class="scroll"><table class="cols"><tr><th>Updated</th><th>Title</th><th>Project</th><th>Program</th><th>Size</th><th>Id</th></tr>{rows_html}</table></div>{}{nav}"#, if unsized_rows { r#"<p class="sub">Size not read: no transcript file of that session can be read on this computer.</p>"# } else { "" }) };
 
     let panel = if held.is_empty() { String::new() } else {
         let cards: String = held.iter().enumerate().map(|(i, sid)| {
@@ -233,7 +234,7 @@ fn draw_sessions(data: &PageData, door: Option<&str>, query: &Map<String, Value>
             || format!(r#"<p class="notice">{}<span class="cli"> Each line, with --go, opens its pane from a terminal.</span></p>"#, crate::pages_b2::READS_ONLY),
             |_| String::new(), // its button stands above the page (crate::owner_forms::tray)
         );
-        format!(r#"<h2>Launch tray <small>{} session{} to resume together. Bookmark this page to keep the set. <a href="{}">Empty it</a></small></h2>{go}<div class="nodes">{cards}</div>"#, held.len(), if held.len() == 1 { "" } else { "s" }, esc(&tray_href(&[], q, all, synthetic)))
+        format!(r#"<h2>Picked sessions <small>{} session{} to resume together. Bookmark this page to keep the set. <a href="{}">Empty it</a></small></h2>{go}<div class="nodes">{cards}</div>"#, held.len(), if held.len() == 1 { "" } else { "s" }, esc(&tray_href(&[], q, all, synthetic)))
     };
     let scope = if all { "every session the catalog holds:" } else { "the newest" };
     let age = ago_words(page_age_s(data, None).unwrap_or(0));
@@ -600,6 +601,8 @@ fn draw_settings(data: &PageData, door: Option<&str>, query: &Map<String, Value>
         let form = if open && eff_door.is_some() && setting_grant(&row.key).is_none() && !DUTY_KEYS.contains(&row.key.as_str()) {
             setting_form(row, &format!("/settings?q={}&page={}", qenc(view.q), qenc(page)))
         } else { String::new() };
+        // A description that lost a command to hiding says so once, whole.
+        let doc_t = if doc_t.contains("`\u{2026}`") { signed::SIGN_IN.to_owned() } else { doc_t };
         format!(r#"<tr><td><code>{}</code><p class="sub">{}</p></td><td>{val_cell}</td><td>{}</td><td>{act}</td></tr>{form}"#, esc(&row.key), esc(&doc_t), esc(&row.source))
     }).collect();
     let lost = if asked.is_empty() || view.shown.iter().any(|r| r.key == asked) { String::new() }
@@ -973,13 +976,14 @@ fn draw_signing_agent(row: &Value) -> String {
 fn draw_signing_kinds(lands: Option<&Value>, seats: Option<&Value>, transport: Option<&Value>, chat: Option<&Value>, chain: Option<&Value>, chain_count: Option<u64>, clock: &Clock<'_>) -> String {
     let mut rows: Vec<(String, String, String, String, String, String, String)> = Vec::new();
     if let Some(l) = lands.filter(|l| matches!(sv(l, "state"), "ok" | "unchecked")) {
-        let lr = l.get("rows").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+        // A land with no receipt is no record kept, so it is not counted as one.
+        let lr: Vec<&Value> = rows_of(Some(l)).iter().filter(|r| sv(r, "state") != "absent").collect();
         let (alt, chk) = (lr.iter().filter(|r| sv(r, "state") == "altered").count(), lr.iter().filter(|r| sv(r, "state") == "unaltered").count());
         let (st, sub) = if lr.is_empty() { (NO_RECORD.into(), "the push hook keeps no receipt here now".into()) }
             else if sv(l, "state") == "unchecked" { (format!("{NOT_YET} as a checked receipt"), "the push hook keeps these; the check is not in this release yet".into()) }
             else { (if chk > 0 { SELF_STRENGTH } else if alt > 0 { "ALTERED" } else { "not checked" }.into(), format!("{chk} receipts read as the hook wrote them")) };
         let since = l.get("oldest").filter(|v| !v.is_null()).map_or_else(|| NO_RECORD.into(), |v| format!("{} (older ones are pruned)", clock.say(Some(v))));
-        rows.push(("Changes that landed".into(), link_n(&format!("{}{}", lr.len(), if bopt(l, "capped") { " or more" } else { "" }), "/signing?tab=landed"), esc(&st), esc(&sub), since, "none: no other box holds them".into(), if sv(l, "state") == "ok" { alt.to_string() } else { "not checked".into() }));
+        rows.push(("Changes that landed".into(), link_n(&format!("{}{}", lr.len(), if bopt(l, "capped") { " or more" } else { "" }), "/landed"), esc(&st), esc(&sub), since, "none: no other box holds them".into(), if sv(l, "state") == "ok" { alt.to_string() } else { "not checked".into() }));
     } else {
         rows.push(("Changes that landed".into(), NO_RECORD.into(), esc(lands.map_or("not bound", |l| sv(l, "state"))), esc(lands.map_or("land receipts are not bound here", |l| sv(l, "why"))), NO_RECORD.into(), NO_RECORD.into(), "not checked".into()));
     }
@@ -1005,8 +1009,8 @@ fn draw_signing_kinds(lands: Option<&Value>, seats: Option<&Value>, transport: O
     rows.push(("Paid test runs".into(), NOT_YET.into(), NOT_YET.into(), format!(r#"fleet keeps no receipt for a paid test run yet; when kept here it reads &quot;{}&quot;"#, esc(SIGNED_STRENGTH)), NO_RECORD.into(), NO_RECORD.into(), "not checked".into()));
     let chat_rows = chat.and_then(|c| if sv(c, "state") == "reading" { Some("reading".into()) } else { u64_val(c, &["rows"]).map(|n| n.to_string()) }).unwrap_or_else(|| NOT_READ.into());
     if let Some(tr) = transport.filter(|t| t.get("refused").is_none()) {
-        let last = tr.get("lines").and_then(Value::as_array).and_then(|a| a.last()).map(val_text).unwrap_or_else(|| "UNKNOWN".into());
-        rows.push(("Chat messages".into(), link_n(&chat_rows, "/chat"), "not checked as a whole history".into(), format!("the census reads: {}", esc(&last)), NO_RECORD.into(), "none: no other box holds them".into(), r#"<span class="cli">see <code>fleet chat verify</code></span>"#.into()));
+        let last = tr.get("lines").and_then(Value::as_array).and_then(|a| a.last()).map(val_text).unwrap_or_default();
+        rows.push(("Chat messages".into(), link_n(&chat_rows, "/chat"), "not checked as a whole history".into(), if last.is_empty() { String::new() } else { esc(&last) }, NO_RECORD.into(), "none: no other box holds them".into(), r#"not checked <span class="cli">see <code>fleet chat verify</code></span>"#.into()));
     } else {
         rows.push(("Chat messages".into(), link_n(&chat_rows, "/chat"), "not read".into(), esc(transport.map_or("chat.transport is not bound here", |t| sv(t, "refused"))), NO_RECORD.into(), NO_RECORD.into(), "not checked".into()));
     }
@@ -1018,29 +1022,8 @@ fn draw_signing_kinds(lands: Option<&Value>, seats: Option<&Value>, transport: O
     format!(r#"<h2 id="records">What can be checked <small>each kind of record fleet keeps, and how far its check goes</small></h2><div class="scroll"><table class="cols"><tr><th class="prose">Record</th><th class="id">How many</th><th class="prose">What its check shows</th><th>Kept since</th><th>Last held by another box</th><th>Changed since</th></tr>{body}</table></div>"#)
 }
 
-fn draw_signing_lands(lands: Option<&Value>, query: &Map<String, Value>, clock: &Clock<'_>) -> String {
-    let Some(lands) = lands else { return r#"<h2 id="lands">Changes that landed</h2><p class="notice warn">UNKNOWN: land receipts are not bound to this console.</p>"#.into(); };
-    let state = sv(lands, "state");
-    if !matches!(state, "ok" | "unchecked") {
-        return format!(r#"<h2 id="lands">Changes that landed</h2><p class="notice warn">{}: {}</p>"#, esc(if state.is_empty() { "UNKNOWN" } else { state }), esc(sv(lands, "why")));
-    }
-    let rows = rows_of(Some(lands));
-    if rows.is_empty() { return format!(r#"<h2 id="lands">Changes that landed</h2><p>{NO_RECORD}: the push hook keeps no receipt here now.</p>"#); }
-    let (shown, nav) = row_window(rows, query, "lands_page", "/signing", LANDS_SHOWN);
-    let body: String = shown.iter().map(|r| {
-        let (sha, st) = (sv(r, "sha"), sv(r, "state"));
-        let short: String = sha.chars().take(12).collect();
-        let saw = match st {
-            "unaltered" => format!("{}, {} of {} selected modules ran, {} red{}", esc(match sv(r, "verdict") { "" => "verdict not read", v => v }), count_words(r, "ran"), count_words(r, "selected"), count_words(r, "reds"), if u64_val(r, &["reds"]) == Some(1) { "" } else { "s" }),
-            "unchecked" => "&mdash;".into(), "unreadable" => "could not be read; open the change for the reason".into(), _ => esc(sv(r, "why")),
-        };
-        let rec = match st { "unaltered" => "self-signed only", "altered" => "ALTERED", "unchecked" => NOT_YET, "absent" => NO_RECORD, "unreadable" => NOT_READ, o => o };
-        format!(r#"<tr><td>{}</td><td class="prose" title="{}"><code>{}</code> {}</td><td class="prose">{saw}</td><td class="id" data-l="Receipt">{}</td></tr>"#, look_feed::stamp(land_at(r).unwrap_or(f64::NAN), clock.now, clock.zone), esc(sha), link_n(&short, &format!("/signing?land={sha}#record")), esc(&if sv(r, "subject").is_empty() { String::new() } else { clip(&land_name(r), 70) }), esc(rec))
-    }).collect();
-    let missing = rows.iter().filter(|r| sv(r, "state") == "absent").count();
-    let self_n = if shown.iter().any(|r| sv(r, "state") == "unaltered") { format!(" Each receipt read as unaltered is {}.", esc(SELF_STRENGTH)) } else { String::new() };
-    format!(r#"<h2 id="lands">Changes that landed <small>the newest {}, each with the test run it saw; {missing} with {NO_RECORD}</small></h2><div class="scroll"><table class="cols"><tr><th>When</th><th>Change</th><th class="prose">Test run it saw</th><th class="id">Receipt</th></tr>{body}</table></div>{nav}<p class="sub">Each receipt says which tree the pre-push test run saw, which modules it chose and ran, and what it found. The machine that ran it is not a field of these records, so it is not named.{self_n}</p>"#, rows.len())
-}
+/// The one line that stands where a column of receipts would say nothing.
+pub(crate) fn no_receipt_since(at: f64, now: f64, zone: &Zone) -> String { format!("No receipt is kept for a change landed since {}.", look_feed::stamp(at, now, zone)) }
 
 /// What the Signing page draws from, each source as it was read.
 struct Signing<'a> {
@@ -1053,9 +1036,14 @@ struct Signing<'a> {
     chat: Option<&'a Value>,
     chain_recs: &'a [Value],
     clock: Clock<'a>,
+    /// A reader without a session, whose page lost its words (crate::signed).
+    withheld: bool,
     /// How long a held reading of the agents' records stands for now (console.signing_seats_ttl_s and the page's own hold).
     hold_s: f64,
 }
+
+/// How long the names of the parts nobody could check may be beside their count: one line of a phone.
+const UNCHECKED_CHARS: usize = 14;
 
 impl Signing<'_> {
     /// Every record that no longer reads as it was written, one line each.
@@ -1084,9 +1072,10 @@ impl Signing<'_> {
     }
 
     /// Everything that could not be read or checked, by name, with the reason.
-    fn unread(&self) -> Vec<String> {
+    fn unread(&self) -> Vec<(String, String)> {
         let mut out = Vec::new();
-        let mut say = |what: &str, why: &str| out.push(format!("<b>{}</b> ({})", esc(what), esc(&clip(if why.is_empty() { "no reason was given" } else { look_feed::unchecked(why) }, 120))));
+        let none = if self.withheld { signed::SIGN_IN_WHY } else { "no reason was given" };
+        let mut say = |what: &str, why: &str| out.push((what.to_owned(), clip(if why.is_empty() { none } else { look_feed::unchecked(why) }, 120)));
         match self.seats {
             None => say("the agents' records", "not bound to this console"),
             Some(s) if sv(s, "state") != "ok" => say("the agents' records", sv(s, "why")),
@@ -1149,13 +1138,21 @@ impl Signing<'_> {
             0 => String::new(),
             n => format!(" <b>{n}</b> change{} landed at a time that was not read.", if n == 1 { "" } else { "s" }),
         };
-        if day.is_empty() { return if undated.is_empty() { "No change landed.".into() } else { undated.trim_start().to_owned() }; }
-        // A list cut at its length that never leaves the day is what is at least there.
-        let floor = bopt(lands, "capped") && day.len() == rows.len();
+        if day.is_empty() && lands.get("day").and_then(Value::as_u64).unwrap_or(0) == 0 { return if undated.is_empty() { "No change landed.".into() } else { undated.trim_start().to_owned() }; }
+        // Home's count of the day, where it was read; else the list, which cut short of leaving the day is a floor.
+        let count = lands.get("day").and_then(Value::as_u64).map_or(day.len(), |n| n as usize);
+        let floor = if lands.get("day").is_some() { bopt(lands, "partial") } else { bopt(lands, "capped") && day.len() == rows.len() };
+        let one = count == 1 && !floor;
         let sealed = day.iter().filter(|r| sv(r, "state") == "unaltered").count();
-        let kept = if sealed == day.len() { "each with a sealed receipt".to_owned() } else { format!("{sealed} of them with a sealed receipt that could be read") };
-        let one = day.len() == 1 && !floor;
-        format!("<b>{}{}</b> change{} landed, {}.{undated}", day.len(), if floor { " or more" } else { "" }, if one { "" } else { "s" }, if one && sealed == 1 { "with a sealed receipt".into() } else { kept })
+        let kept = match lands.get("receipts_until") {
+            Some(at) => at.as_f64().map_or_else(String::new, |at| format!(" {}", no_receipt_since(at, self.clock.now, self.clock.zone))),
+            None if sealed == count => format!(", {} a sealed receipt", if one { "with" } else { "each with" }),
+            None if day.len() < count => format!(", {sealed} of the newest {} with a sealed receipt that could be read", day.len()),
+            None => format!(", {sealed} of them with a sealed receipt that could be read"),
+        };
+        let stop = if lands.get("receipts_until").is_some() { "" } else { "." };
+        let lead = if lands.get("receipts_until").is_some() { "." } else { "" };
+        format!("<b>{count}{}</b> change{} landed{lead}{kept}{stop}{undated}", if floor { " or more" } else { "" }, if one { "" } else { "s" })
     }
 
     /// The newest things that were written down: what agents asked for, and what landed. Never the unsigned machine log.
@@ -1188,6 +1185,8 @@ impl Signing<'_> {
                     (v, _) => format!("its test run says {v}"),
                 },
                 "altered" => "its receipt is ALTERED".into(),
+                // Said once, over the list, where no change of late has one.
+                "absent" if self.lands.is_some_and(|l| l.get("receipts_until").is_some()) => String::new(),
                 "absent" => "no receipt was kept".into(),
                 _ => "its receipt was not read".into(),
             };
@@ -1202,7 +1201,11 @@ impl Signing<'_> {
         let unread = self.unread();
         let checked = rows_of(self.seats).len() + rows_of(self.lands).len() + self.chain_recs.len();
         let first = if !unread.is_empty() {
-            look_feed::verdict_fold(&format!("{} part{} could not be checked", unread.len(), if unread.len() == 1 { "" } else { "s" }), &unread)
+            // The parts are named on the line where that keeps it one line on a phone; the press lists each with its reason.
+            let named = unread.iter().map(|(what, _)| what.as_str()).collect::<Vec<_>>().join(", ");
+            let named = if named.chars().count() <= UNCHECKED_CHARS { named } else { "see which".into() };
+            let parts: Vec<String> = unread.iter().map(|(what, why)| format!("<b>{}</b> ({})", esc(what), esc(why))).collect();
+            look_feed::verdict_fold(&format!("{} part{} could not be checked: {named}", unread.len(), if unread.len() == 1 { "" } else { "s" }), &parts)
         } else if altered { String::new() } else if checked == 0 {
             look_feed::verdict(look_feed::Mood::Unsure, "There is nothing here to check yet.")
         } else if let Some(at) = self.old_reading() {
@@ -1232,6 +1235,7 @@ impl Signing<'_> {
         let chat = r#"<h2 id="transport">Chat messages <small>the chat transport&#39;s own count</small></h2>"#;
         let chat = if let Some(tr) = self.transport.filter(|t| t.get("refused").is_none()) {
             let lines: String = ["lines", "notes"].iter().flat_map(|&k| arr_field(tr, k)).map(|i| format!("<p>{}</p>", esc(&val_text(i)))).collect();
+            let lines = if !lines.is_empty() { lines } else { format!("<p class=\"sub\">{}.</p>", if self.withheld { signed::SIGN_IN } else { "The chat service answered with no count" }) };
             format!("{chat}{lines}")
         } else {
             format!(r#"{chat}<p class="notice warn">UNKNOWN: {}</p>"#, esc(self.transport.map_or("chat.transport is not bound to this console", |t| sv(t, "refused"))))
@@ -1241,7 +1245,7 @@ impl Signing<'_> {
             let word = |k: &str| id.get(k).filter(|v| !v.is_null()).map_or_else(|| NOT_READ.into(), |v| esc(&val_text(v)));
             let refused = match id.get("refused").and_then(Value::as_object) { None => NOT_READ.into(), Some(m) if m.is_empty() => "none".into(), Some(m) => m.iter().map(|(k, v)| format!("{k} {}", val_text(v))).collect::<Vec<_>>().join(", ") };
             // The gate counts in its process (fleetd-seats identity_admin.rs `identity_stats`), so the count starts with it.
-            format!("{keys}<dl><dt>Mode</dt><dd>{}</dd><dt>Seats enrolled</dt><dd>{}</dd><dt>Calls signed with an enrolled key</dt><dd>{} <small>since fleet&#39;s service last started</small></dd><dt>Refused</dt><dd>{}</dd></dl>", word("mode"), word("seats_enrolled"), word("proved"), esc(&refused))
+            format!("{keys}<dl><dt>A call with no key</dt><dd>{}</dd><dt>Seats enrolled</dt><dd>{}</dd><dt>Calls signed with an enrolled key</dt><dd>{} <small>since fleet&#39;s service last started</small></dd><dt>Refused</dt><dd>{}</dd></dl>", match id.get("mode").and_then(Value::as_str) { Some("enforce") => "is refused".into(), Some("report") => "is let through and counted".into(), Some("off") => "is let through, unchecked".into(), _ => word("mode") }, word("seats_enrolled"), word("proved"), esc(&refused))
         } else {
             format!(r#"{keys}<p class="notice warn">UNKNOWN: {}</p>"#, esc(self.identity.map_or("seat identity stats are not bound to this console", |i| sv(i, "refused"))))
         };
@@ -1255,18 +1259,21 @@ impl Signing<'_> {
             return format!(r#"<h2 id="chain">Rule records</h2><p class="notice warn">{}: {}</p>"#, esc(state), esc(chain.map_or("", |c| sv_any(c, &["why", "path"]))));
         }
         let det = chain.map_or("", |c| sv(c, "detail"));
-        let sub = match chain.and_then(|c| c.get("verified").and_then(Value::as_bool)) { Some(true) => "links re-hashed whole when the file changes; no key, so anyone who can write the file could rebuild it", _ if !det.is_empty() => det, _ => "its links were not checked" };
+        let sub = match chain.and_then(|c| c.get("verified").and_then(Value::as_bool)) { Some(true) => "Each record carries a mark made from the one before it, and the marks fit. No key signs them, so anyone who can write the file could make them again.", _ if !det.is_empty() => det, _ => "its links were not checked" };
         // Only the fleet before this one wrote these records; nothing here adds to them.
-        let newest = chain.and_then(|c| c.get("newest")).filter(|v| !v.is_null()).map_or_else(|| "closed, its last date not read; ".into(), |v| format!("closed, the last was written {}; ", self.clock.say(Some(v))));
+        let newest = chain.and_then(|c| c.get("newest")).filter(|v| !v.is_null()).map_or_else(|| "Nothing is added to this list any more; its last date was not read. ".into(), |v| format!("Nothing is added to this list any more; the last was written {}. ", self.clock.say(Some(v))));
         let (win, nav) = row_window(self.chain_recs, query, "chain_page", "/signing", RULES_SHOWN);
+        let signer = |r: &Value| sv_any(r, &["attest_by", "by", "actor"]).to_owned();
+        let named = win.iter().any(|r| !signer(r).is_empty());
         let body: String = win.iter().map(|r| {
             let rid = r.get("chain_index").filter(|v| !v.is_null()).map_or_else(|| sv(r, "id").to_owned(), |v| format!("#{}", val_text(v)));
-            let (rule, by, hash) = (sv_any(r, &["premise_id", "rule"]), sv_any(r, &["attest_by", "by", "actor"]), sv_any(r, &["rec_hash", "hash"]));
+            let (rule, by, hash) = (sv_any(r, &["premise_id", "rule"]), esc(&signer(r)), sv_any(r, &["rec_hash", "hash"]));
+            let by = if named { format!(r#"<td class="prose" title="{by}" data-l="By">{by}</td>"#) } else { String::new() };
             let ctx = [sv(r, "root"), sv(r, "project")].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
             let sh: String = hash.chars().take(12).collect();
-            format!(r#"<tr><td class="id">{}</td><td class="prose" title="{}"><span class="id">{}</span><p class="sub">{}</p></td><td class="id" data-l="Op">{}</td><td class="seat" title="{}" data-l="By">{}</td><td class="id" title="{}" data-l="Hash"><code>{}</code></td></tr>"#, esc(&rid), esc(rule), esc(rule), esc(&ctx), esc(sv(r, "op")), esc(by), esc(by), esc(hash), esc(&sh))
+            format!(r#"<tr><td class="id">{}</td><td class="prose" title="{}"><span class="id">{}</span><p class="sub">{}</p></td><td class="id" data-l="Op">{}</td>{by}<td class="id" title="{}" data-l="Hash"><code>{}</code></td></tr>"#, esc(&rid), esc(rule), esc(rule), esc(&ctx), esc(sv(r, "op")), esc(hash), esc(&sh))
         }).collect();
-        format!(r#"<h2 id="chain">Rule records <small>{newest}{}</small></h2>{nav}<div class="scroll"><table class="chain cols"><tr><th>Record</th><th>Rule</th><th>Op</th><th>By</th><th>Hash</th></tr>{body}</table></div>"#, esc(sub))
+        format!(r#"<h2 id="chain">Rule records <small>{newest}{}</small></h2>{nav}<div class="scroll"><table class="chain cols"><tr><th>Record</th><th>Rule</th><th>Op</th>{}<th>Hash</th></tr>{body}</table></div>"#, esc(sub), if named { "<th>By</th>" } else { "" })
     }
 
     fn log(&self, query: &Map<String, Value>) -> String {
@@ -1277,11 +1284,26 @@ impl Signing<'_> {
             Some(ev) if sv(ev, "state") != "ok" => format!(r#"<p class="notice warn">{}: {}</p>"#, esc(sv(ev, "state")), esc(sv_any(ev, &["path", "why"]))),
             Some(ev) => {
                 let (win, nav) = row_window(rows_of(Some(ev)), query, "activity_page", "/signing", LOG_SHOWN);
-                let body: String = win.iter().map(|r| format!(r#"<tr><td>{}</td><td><b>{}</b><p class="sub"><code>{}</code></p></td><td>{}</td></tr>"#, self.clock.say(r.get("ts")), esc(sv(r, "verb")), esc(sv(r, "target")), esc(sv(r, "summary")))).collect();
-                format!(r#"{nav}<div class="scroll"><table class="cols"><tr><th>When</th><th>What</th><th>Said</th></tr>{body}</table></div>"#)
+                let said = |r| signed::said(self.withheld, r, &["summary"]);
+                let col = signed::Column::of("Said", win.iter().map(said));
+                let body: String = win.iter().map(|r| format!("<tr>{}</tr>", col.row(vec![format!("<td>{}</td>", self.clock.say(r.get("ts"))), format!(r#"<td><b>{}</b><p class="sub"><code>{}</code></p></td>"#, esc(did(sv(r, "verb"))), esc(sv(r, "target"))), format!("<td>{}</td>", esc(said(r).unwrap_or("nothing was written with it")))], 2).concat())).collect();
+                format!(r#"{nav}{}<div class="scroll"><table class="cols"><tr>{}</tr>{body}</table></div>"#, col.line(), col.row(vec!["<th>When</th>", "<th>What</th>", "<th>Said</th>"], 2).concat())
             }
         };
         format!("{title}{body}{receipts}")
+    }
+}
+
+/// A journal verb as a person would say it; one not listed here is shown as it is written.
+fn did(verb: &str) -> &str {
+    match verb {
+        "store.add" => "wrote down a rule",
+        "store.confirm" => "confirmed a rule",
+        "store.revise" => "rewrote a rule",
+        "store.retag" => "changed a rule's tags",
+        "store.gloss" => "shortened a rule",
+        "store.retire" => "retired a rule",
+        _ => verb,
     }
 }
 
@@ -1297,7 +1319,7 @@ fn asked_record(data: &PageData, snap: Option<&Value>, lands: Option<&Value>, qu
 }
 
 /// The page's sections; the menu's table (crate::navplan) draws them as its one strip.
-pub(crate) const SIGNING_TABS: [(&str, &str); 7] = [("now", "Now"), ("agents", "Agents"), ("landed", "Landed"), ("proves", "What it shows"), ("keys", "Keys and chat"), ("rules", "Rules"), ("log", "Machine log")];
+pub(crate) const SIGNING_TABS: [(&str, &str); 6] = [("now", "Now"), ("agents", "Agents"), ("proves", "What it shows"), ("keys", "Keys and chat"), ("rules", "Rules"), ("log", "Machine log")];
 
 /// The Signing page: the answer and the newest events on one screen, each kind of record behind its own tab, and a named
 /// record alone above them.
@@ -1311,6 +1333,7 @@ fn draw_signing(data: &PageData, query: &Map<String, Value>, zone: &Zone, board:
         lands: field("lands"), seats: field("seats"), transport: field("transport"), identity: field("identity"), chain, events: field("events"), chat: field("chat"),
         chain_recs: chain.and_then(|c| c.get("records")).and_then(Value::as_array).map_or(&flat[..], Vec::as_slice),
         clock: Clock { now: now_f64(), zone },
+        withheld: signed::withheld(data),
         hold_s,
     };
     let asked = asked_record(data, snap, page.lands, query);
@@ -1320,7 +1343,6 @@ fn draw_signing(data: &PageData, query: &Map<String, Value>, zone: &Zone, board:
     let tab = look::tab_on(&SIGNING_TABS, query);
     let body = match tab {
         "agents" => draw_signing_agents(page.seats, &page.clock),
-        "landed" => draw_signing_lands(page.lands, query, &page.clock),
         "proves" => page.proves(),
         "keys" => page.keys(),
         "rules" => page.rules(query),
@@ -1368,8 +1390,9 @@ fn draw_slice(data: &PageData) -> String {
         let text: String = sv(r, "text").chars().take(160).collect();
         let fired = u64_val(r, &["fired"]).unwrap_or(0);
         let fc = u64_val(r, &["observed"]).map_or_else(|| fired.to_string(), |o| format!("{fired} of {o}"));
-        let rc = if let Some(rs) = r.get("right_share") { rs.as_f64().map_or_else(|| "UNKNOWN".into(), |f| format!("{}%", (100.0 * f).round_ties_even() as i64)) }
-            else { r.get("right_turns").filter(|v| !v.is_null()).map_or_else(|| "UNKNOWN".into(), val_text) };
+        let none = || if fired == 0 { "never fired".into() } else { "no turn of it was judged".into() };
+        let rc = if let Some(rs) = r.get("right_share") { rs.as_f64().map_or_else(none, |f| format!("{}%", (100.0 * f).round_ties_even() as i64)) }
+            else { r.get("right_turns").filter(|v| !v.is_null()).map_or_else(none, val_text) };
         let tc = if let Some(arr) = r.get("fired_on").and_then(Value::as_array) {
             let s: Vec<String> = arr.iter().take(5).map(val_text).filter(|x| !x.is_empty()).collect();
             if s.is_empty() { "-".into() } else { s.join(", ") }
@@ -1435,7 +1458,7 @@ fn draw_whispers(data: &PageData, door: Option<&str>, query: &Map<String, Value>
         .unwrap_or(24).clamp(1, 720);
     let sel_seat = qv(query, "seat");
     let sort_key = NOTE_COLUMNS.iter().find_map(|&(k, _)| (k == qv(query, "sort")).then_some(k)).unwrap_or("fired");
-    let turns_shown = data.facts.get("turns_shown").and_then(Value::as_u64).unwrap_or(40).clamp(1, 1_000) as usize;
+    let turns_shown = data.facts.get("turns_shown").and_then(Value::as_u64).unwrap_or(20).clamp(1, 1_000) as usize;
     let on = look::tab_on(&WHISPERS_TABS, query);
     let keep = kept_query(query, &["seats_page", "notes_page", "turns_page"]);
     let strip = navplan::experimental_strip("whispers", "/whispers", navplan::Here { route: "/whispers", on: Some(on), keep: &keep });

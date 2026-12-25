@@ -17,6 +17,8 @@ pub struct StallSettings {
     pub timer_wake_p99_ms: f64,
     pub timer_wake_max_ms: f64,
     pub echo_p99_ms: f64,
+    /// So many readings running over `echo_p99_ms` break the item; one or two are shown.
+    pub echo_p99_runs: usize,
     pub echo_tail_ms: f64,
     pub echo_tail_trips_max: u64,
     pub echo_hard_max_ms: f64,
@@ -36,6 +38,7 @@ impl StallSettings {
             timer_wake_p99_ms: num("stack.hub.timer_wake_p99_ms")?,
             timer_wake_max_ms: num("stack.hub.timer_wake_max_ms")?,
             echo_p99_ms: num("stack.hub.echo_p99_ms")?,
+            echo_p99_runs: cnt("stack.hub.echo_p99_runs")? as usize,
             echo_tail_ms: num("stack.hub.echo_tail_ms")?,
             echo_tail_trips_max: cnt("stack.hub.echo_tail_trips_max")?,
             echo_hard_max_ms: num("stack.hub.echo_hard_max_ms")?,
@@ -374,12 +377,15 @@ struct EchoRunEval {
     worst_max: Option<f64>,
     worst_tail: u64,
     total_unanswered: u64,
+    /// Its p99 is over the bar: broken when it stands, or at once when it is over the tail too.
+    slow: bool,
     reasons: Vec<String>,
 }
 
 fn judge_echo_run(run: &Value, s: &StallSettings) -> EchoRunEval {
     let mut reasons = Vec::new();
     let mut fail = false;
+    let mut slow = false;
     let mut unknown = false;
     if let Some(driver) = run.get("driver").filter(|v| !v.is_null()) {
         let ok = driver.get("in_app_slice").and_then(Value::as_bool).unwrap_or(false)
@@ -391,6 +397,7 @@ fn judge_echo_run(run: &Value, s: &StallSettings) -> EchoRunEval {
                 worst_max: None,
                 worst_tail: 0,
                 total_unanswered: 0,
+                slow: false,
                 reasons: vec!["probe driver did not run in app.slice at nice 0".into()],
             };
         }
@@ -402,6 +409,7 @@ fn judge_echo_run(run: &Value, s: &StallSettings) -> EchoRunEval {
             worst_max: None,
             worst_tail: 0,
             total_unanswered: 0,
+            slow: false,
             reasons: vec!["no echo phases recorded".into()],
         };
     };
@@ -448,15 +456,12 @@ fn judge_echo_run(run: &Value, s: &StallSettings) -> EchoRunEval {
             fail = true;
             reasons.push(format!("{pname}: {unanswered} unanswered keys"));
         }
-        if p99 >= s.echo_p99_ms {
-            fail = true;
-            reasons.push(format!("{pname}: echo p99 {p99:.2}ms >= {}ms", fmt_g(s.echo_p99_ms)));
-        }
-        if let Some(hub_out_p99) = phase.get("hub_out").and_then(|h| finite_nonneg(h.get("p99_ms"))) {
-            if hub_out_p99 >= s.echo_p99_ms {
-                fail = true;
-                reasons.push(format!("{pname}: hub_out p99 {hub_out_p99:.2}ms >= {}ms", fmt_g(s.echo_p99_ms)));
-            }
+        let hub_out = phase.get("hub_out").and_then(|h| finite_nonneg(h.get("p99_ms")));
+        for (what, p99) in [Some(("echo", p99)), hub_out.map(|p| ("hub_out", p))].into_iter().flatten().filter(|(_, p)| *p >= s.echo_p99_ms) {
+            slow = true;
+            // Over the tail, one reading is enough.
+            fail |= p99 > s.echo_tail_ms;
+            reasons.push(format!("{pname}: {what} p99 {p99:.2}ms >= {}ms", fmt_g(s.echo_p99_ms)));
         }
         if over_tail > s.echo_tail_trips_max {
             fail = true;
@@ -478,7 +483,7 @@ fn judge_echo_run(run: &Value, s: &StallSettings) -> EchoRunEval {
     } else {
         LayerState::Ok
     };
-    EchoRunEval { state, worst_p99, worst_max, worst_tail, total_unanswered, reasons }
+    EchoRunEval { state, worst_p99, worst_max, worst_tail, total_unanswered, slow, reasons }
 }
 
 /// Hub items `timer-wake p99` and `keystroke echo` from the desktop-stall receipt.
@@ -490,8 +495,10 @@ pub(crate) fn items(s: &StallSettings, reading: &StallReading, now: f64) -> Vec<
         fmt_g(crate::desktop_wake::SELF_COST_MAX_PCT)
     );
     let echo_bar = format!(
-        "p99 < {}ms, tail(>{}ms) <= {}, max <= {}ms, 0 unanswered",
+        "p99 < {}ms ({} running over it break it, or one over {}ms), tail(>{}ms) <= {}, max <= {}ms, 0 unanswered",
         fmt_g(s.echo_p99_ms),
+        s.echo_p99_runs.clamp(1, s.runs_judged.max(1)),
+        fmt_g(s.echo_tail_ms),
         fmt_g(s.echo_tail_ms),
         s.echo_tail_trips_max,
         fmt_g(s.echo_hard_max_ms)
@@ -583,6 +590,8 @@ fn echo_item(s: &StallSettings, runs: &BTreeMap<String, Value>, now: f64, bar: S
     }
     let (mut any_broken, mut any_unmeasured, mut pass_n) = (false, false, 0usize);
     let (mut worst_p99, mut worst_max, mut worst_tail, mut total_unanswered) = (None::<f64>, None::<f64>, 0u64, 0u64);
+    // The readings running, up to the newest, whose p99 is over the bar; one that measured nothing neither counts nor ends them.
+    let (mut slow, stands) = (0usize, s.echo_p99_runs.clamp(1, s.runs_judged.max(1)));
     let mut notes = Vec::new();
     let mut names = Vec::new();
     for (name, run) in &window {
@@ -596,6 +605,7 @@ fn echo_item(s: &StallSettings, runs: &BTreeMap<String, Value>, now: f64, bar: S
         }
         worst_tail = worst_tail.max(ev.worst_tail);
         total_unanswered = total_unanswered.saturating_add(ev.total_unanswered);
+        if ev.slow { slow += 1; } else if ev.state != LayerState::Unmeasured { slow = 0; }
         match ev.state {
             LayerState::Broken => {
                 any_broken = true;
@@ -605,13 +615,17 @@ fn echo_item(s: &StallSettings, runs: &BTreeMap<String, Value>, now: f64, bar: S
                 any_unmeasured = true;
                 notes.push(format!("{name}: {}", ev.reasons.join("; ")));
             }
+            LayerState::Ok | LayerState::Amber if ev.slow => notes.push(format!("{name}: {}", ev.reasons.join("; "))),
             LayerState::Ok | LayerState::Amber => pass_n += 1,
         }
     }
-    let state = if any_broken {
+    let state = if any_broken || slow >= stands {
         LayerState::Broken
     } else if any_unmeasured {
         LayerState::Unmeasured
+    } else if slow > 0 {
+        notes.push(format!("shown, not broken: slow in the last {slow}, broken at {stands} running (stack.hub.echo_p99_runs)"));
+        LayerState::Amber
     } else {
         LayerState::Ok
     };

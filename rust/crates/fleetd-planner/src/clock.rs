@@ -52,6 +52,15 @@ impl Clock {
         format!("{day} {} {}", self.zone.clock_12h(t), self.zone.abbr_at(t))
     }
 
+    /// An instant as the owner says it, its day named when it is not today's: `Dec 24, 9:15 PM PDT` (today's own: `9:15 PM PDT`).
+    pub fn day_said(&self, t: f64) -> String {
+        let t = t.floor() as i64;
+        let today = self.zone.date_at(self.now.floor() as i64);
+        let clock = self.zone.day_clock(t, today);
+        let abbr = self.zone.abbr_at(t);
+        if abbr.is_empty() { clock } else { format!("{clock} {abbr}") }
+    }
+
     /// The owner-zone date at `self.now`, as YYYY-MM-DD.
     pub fn today(&self) -> String {
         let (y, m, d) = self.zone.date_at(self.now.floor() as i64);

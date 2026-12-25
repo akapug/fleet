@@ -11,6 +11,7 @@ pub(crate) mod wait;
 pub mod doctor;
 pub mod doctor_estate;
 pub mod doctor_store;
+pub mod devin_stores;
 pub mod disk_fill;
 pub mod gc_disk;
 pub mod gc_loop;
@@ -41,6 +42,7 @@ pub mod settings_lapse;
 pub mod shared_ff;
 pub mod tierguard;
 pub mod tmp_quota;
+pub mod upgrade_engine;
 pub mod upgrades;
 pub mod upstream_watch;
 pub mod vitals;
@@ -59,7 +61,7 @@ use std::path::{Path, PathBuf};
 pub const DUTY: &str = "gc, health, housekeeping";
 
 /// The `cli.run` verbs this duty answers (their CLI ledger rows name duty 13).
-pub const VERBS: [&str; 15] = [
+pub const VERBS: [&str; 16] = [
     "doctor",
     "gc",
     "incidents",
@@ -73,6 +75,7 @@ pub const VERBS: [&str; 15] = [
     "session doctor",
     "store doctor",
     "tmp-quota",
+    "upgrades",
     "upstream-watch",
     "vitals",
 ];
@@ -194,6 +197,10 @@ pub struct HousekeepingDuty {
     owner_pager: Option<OwnerPager>,
     shared_checkout: Option<SharedCheckout>,
     incidents: incidents::SharedIncidentSnapshot,
+    /// Persistent tierguard instance across `timer:pass:tierguard` ticks so `Guard::clean`,
+    /// `Guard::moved`, `Guard::rounds`, and `Guard::started` survive instead of re-reading every
+    /// scope's `/proc/<pid>/environ` every 5 seconds.
+    tierguard: std::sync::Mutex<Option<tierguard::Guard>>,
 }
 
 pub type Sources = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
@@ -237,6 +244,28 @@ pub(crate) fn estate_roots(global: &Path) -> (PathBuf, PathBuf, PathBuf) {
     (fleet_global, fleet_home, fab_global)
 }
 
+/// The `record` check for a seat nothing records: n/a when the name is a FORMER name of a renamed seat, whose
+/// record lives under its current name, UNKNOWN when whether it is one did not read, and the FAULT it was when the
+/// name is simply unknown.
+pub fn record_check(seat: &str, seats: &fleetd_seats::SeatsDuty) -> doctor::Check {
+    let absent = doctor::Check::new(
+        "record",
+        doctor::FAULT,
+        format!("no seat record names {seat}"),
+        format!("`fleet seat add {seat} --harness ...` records one"),
+        None,
+    );
+    match seats.current_name_of()(seat) {
+        Some(Ok(now)) => doctor::Check::say(
+            "record",
+            doctor::NA,
+            format!("a former name of {now}: the rename keeps its record under that name"),
+        ),
+        Some(Err((now, why))) => doctor::Check::unknown("record", format!("{seat} is a former name of {now}, but {why}")),
+        None => absent,
+    }
+}
+
 impl HousekeepingDuty {
     pub fn new(global: &Path, state_root: &Path, chat_dir: &Path) -> Self {
         let (fleet_global, _, _) = estate_roots(global);
@@ -256,6 +285,7 @@ impl HousekeepingDuty {
             owner_pager: None,
             shared_checkout: None,
             incidents: Arc::default(),
+            tierguard: std::sync::Mutex::new(None),
         }
     }
 
@@ -316,9 +346,26 @@ impl HousekeepingDuty {
     pub fn tierguard_tick(&self, fold: &fleetd_store::SettingsDuty) -> Option<u32> {
         let manager = fleetd_bones::stack_pass::look::user_manager(&fleetd_bones::stack_pass::look::Roots::live())?;
         let proc_root = Path::new("/proc").to_path_buf();
-        let mut guard = tierguard::Guard::new(tierguard::Guard::from_fold(fold), &self.global, manager, proc_root);
+        self.tierguard_tick_with(tierguard::Guard::from_fold(fold), manager, proc_root, &mut tierguard::run_argv)
+    }
+
+    pub(crate) fn tierguard_tick_with(
+        &self,
+        settings: tierguard::SettingsRef,
+        manager: PathBuf,
+        proc_root: PathBuf,
+        run: &mut dyn FnMut(&[String]) -> (i32, String),
+    ) -> Option<u32> {
+        let mut slot = self.tierguard.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = match slot.as_mut() {
+            Some(existing) if existing.matches_roots(&manager, &proc_root) => {
+                existing.set_settings(settings);
+                existing
+            }
+            _ => slot.insert(tierguard::Guard::new(settings, &self.global, manager, proc_root)),
+        };
         guard.watched()?;
-        let moved = guard.sweep(&mut tierguard::run_argv);
+        let moved = guard.sweep(run);
         guard.save();
         Some(moved)
     }
@@ -387,13 +434,7 @@ impl HousekeepingDuty {
         let fleet_home = self.global.parent().unwrap_or(&self.global);
         let fab_global = fleet_home.parent().map(|p| p.join(".fab").join("_global"));
         let mut checks = match self.register().get_map(seat) {
-            Ok(None) => vec![doctor::Check::new(
-                "record",
-                doctor::FAULT,
-                format!("no seat record names {seat}"),
-                format!("`fleet seat add {seat} --harness ...` records one"),
-                None,
-            )],
+            Ok(None) => vec![record_check(seat, &estate.seats)],
             Err(e) => vec![doctor::Check::unknown("record", format!("its record does not read: {e}"))],
             Ok(Some(record)) => {
                 let proc_root = Path::new("/proc");
@@ -419,12 +460,13 @@ impl HousekeepingDuty {
                         fleetd_store::ProjectLens::new(&self.global).project_for_cwd(tree)
                     }),
                     seat_health::seat_api_check(&self.global, &self.state_root, seat, &record, now_s),
-                    doctor::effort_check(&record, settings, &self.global),
+                    doctor::effort_check(seat, &record, settings, &self.global, census, proc_root),
                     doctor::harness_keys_check(&record, &self.global, &self.state_root),
                 ]);
-                // Shown only for a record that holds an episode: one with none keeps the card it had.
-                if record.contains_key(fleetd_seats::lifecycle::PARK_FIELD) {
-                    checks.push(doctor::wall_park_check(seat, &record));
+                // Shown only when the seat holds an open walldoor entry or wall-door.json is unreadable.
+                let door_check = doctor::wall_door_check(seat, &self.global, now_s);
+                if door_check.verdict != doctor::NA {
+                    checks.push(door_check);
                 }
                 checks
             }
@@ -507,6 +549,14 @@ impl HousekeepingDuty {
                 let dark_path = incidents_dark::dark_file_path(&self.global, Some(&settings.text("incidents.dark_file")));
                 let by = caller_name.unwrap_or("");
                 incidents_dark::serve_dark(&rest[1..], &dark_path, settings.int("incidents.dark_max_s"), by, unix_now_f64())
+            }
+            "upgrades" => {
+                let room = Some(settings.text("chat.alerts_room")).filter(|r| !r.is_empty());
+                let (get, download) = (upstream_watch::curl_http_get, upgrade_engine::curl_download);
+                upgrade_engine::serve(&self.global, &settings, rest, now_s, &get, &download, |text, key| match room.as_deref() {
+                    Some(room) => self.post_machine_row(room, upstream_watch::SENDER, text, key),
+                    None => Ok(None),
+                })
             }
             "upstream-watch" => {
                 let watch = upstream_watch::UpstreamWatchSettings::from_settings(&settings);
@@ -693,3 +743,125 @@ impl Duty for HousekeepingDuty {
 fn writes_request(request: &Map<String, Value>) -> bool {
     writes::writes_request(request)
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod tierguard_tick_tests {
+    use super::*;
+    use fleetd_store::settings::val::Value as SettingVal;
+
+    fn test_settings() -> tierguard::SettingsRef {
+        Arc::new(|key: &str| match key {
+            "tierguard.from_slice" => Some(SettingVal::Str("app.slice".into())),
+            "tierguard.to_slice" => Some(SettingVal::Str("agents.slice".into())),
+            "tierguard.prefixes" => Some(SettingVal::Array(vec![SettingVal::Str("run-r".into())])),
+            "tierguard.agent_env" => Some(SettingVal::Array(vec![SettingVal::Str("FLEET_AGENT".into())])),
+            "tierguard.unit_prefix" => Some(SettingVal::Str("tg-".into())),
+            "tierguard.sweep_s" => Some(SettingVal::Float(5.0)),
+            _ => None,
+        })
+    }
+
+    /// danger: stuck: tierguard_tick constructed a brand-new Guard on every 5s tick, discarding Guard::clean and re-reading /proc/<pid>/environ for every scope every 5s
+    #[test]
+    fn tierguard_tick_reuses_clean_cache_across_ticks_without_rereading_environ() {
+        let dir = std::env::temp_dir().join(format!(
+            "fleet-tierguard-tick-rchar-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let global = dir.join("global");
+        let state = dir.join("state");
+        let chat = dir.join("chat");
+        let manager = dir.join("cgroup");
+        let proc_root = dir.join("proc");
+        let app_slice = manager.join("app.slice");
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&chat).unwrap();
+        std::fs::create_dir_all(&app_slice).unwrap();
+        std::fs::create_dir_all(&proc_root).unwrap();
+
+        let big_env = format!("HOME=/mock\0PATH=/usr/bin\0PAD={}\0", "e".repeat(16 * 1024));
+        for s in 0..20u32 {
+            let scope = app_slice.join(format!("app-clean-{s}.scope"));
+            std::fs::create_dir_all(&scope).unwrap();
+            let mut pids = String::new();
+            for p in 0..3u32 {
+                let pid = 10_000 + s * 10 + p;
+                pids.push_str(&format!("{pid}\n"));
+                let pdir = proc_root.join(pid.to_string());
+                std::fs::create_dir_all(&pdir).unwrap();
+                std::fs::write(pdir.join("environ"), &big_env).unwrap();
+            }
+            std::fs::write(scope.join("cgroup.procs"), &pids).unwrap();
+        }
+
+        let duty = HousekeepingDuty::new(&global, &state, &chat);
+        let settings = test_settings();
+        let mut run = |_argv: &[String]| (0, String::new());
+
+        // Cold tick populates Guard::clean.
+        assert_eq!(
+            duty.tierguard_tick_with(Arc::clone(&settings), manager.clone(), proc_root.clone(), &mut run),
+            Some(0)
+        );
+
+        // 40 warm ticks over unchanged scopes must not re-read the 20 x 3 x 16 KiB environ files (~38 MB if uncached).
+        let r0 = fleetd_infra::proc::thread_read_bytes().unwrap_or(0);
+        for _ in 0..40 {
+            assert_eq!(
+                duty.tierguard_tick_with(Arc::clone(&settings), manager.clone(), proc_root.clone(), &mut run),
+                Some(0)
+            );
+        }
+        let warm_rchar = fleetd_infra::proc::thread_read_bytes().unwrap_or(0).saturating_sub(r0);
+        eprintln!("[METRIC tierguard_tick_40x_warm] warm_rchar={warm_rchar}");
+        assert!(
+            warm_rchar < 512 * 1024,
+            "40 warm tierguard_tick calls read {warm_rchar} B (expected < 512 KiB via persistent Guard::clean)"
+        );
+
+        // Removing a scope must prune it from Guard::clean (no unbounded growth).
+        assert_eq!(
+            duty.tierguard.lock().unwrap().as_ref().map(|g| g.clean_len()),
+            Some(20),
+            "all 20 clean scopes should be cached"
+        );
+        std::fs::remove_dir_all(app_slice.join("app-clean-0.scope")).unwrap();
+        assert_eq!(
+            duty.tierguard_tick_with(Arc::clone(&settings), manager.clone(), proc_root.clone(), &mut run),
+            Some(0)
+        );
+        assert_eq!(
+            duty.tierguard.lock().unwrap().as_ref().map(|g| g.clean_len()),
+            Some(19),
+            "departed scope must be pruned from Guard::clean"
+        );
+
+        // A newly added scope carrying FLEET_AGENT must still be detected and adopted immediately.
+        let agent_scope = app_slice.join("app-agent.scope");
+        std::fs::create_dir_all(&agent_scope).unwrap();
+        let agent_pid = 99_999u32;
+        let agent_pdir = proc_root.join(agent_pid.to_string());
+        std::fs::create_dir_all(&agent_pdir).unwrap();
+        std::fs::write(agent_pdir.join("environ"), "FLEET_AGENT=1\0HOME=/mock\0").unwrap();
+        std::fs::write(agent_scope.join("cgroup.procs"), format!("{agent_pid}\n")).unwrap();
+        let mut calls = 0usize;
+        let mut run_adopt = |_argv: &[String]| {
+            calls += 1;
+            let _ = std::fs::write(agent_scope.join("cgroup.procs"), "");
+            (0, String::new())
+        };
+        assert_eq!(
+            duty.tierguard_tick_with(Arc::clone(&settings), manager.clone(), proc_root.clone(), &mut run_adopt),
+            Some(1)
+        );
+        assert_eq!(calls, 1, "new agent-marked scope must be adopted on the next tick");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+

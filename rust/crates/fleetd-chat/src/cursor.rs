@@ -300,7 +300,7 @@ fn durable_json(target: &Path, row: &Value) -> Result<()> {
     Ok(())
 }
 
-const TXN_MEMO_MAX: usize = 512;
+const TXN_MEMO_MAX: usize = 2048;
 
 #[derive(Default)]
 struct TxnSettledMemo {
@@ -904,7 +904,8 @@ mod tests {
         let store = ChatStore::new(scratch.path(), scratch.path());
         // Test an isolated CursorMemo instance so parallel unit tests reading/forgetting cursors
         // through the process-global memo() never race exact entry-count assertions or get evicted.
-        let local_memo: Memo = Mutex::new(CursorMemo::default());
+        let (test_max_entries, test_max_bytes) = (4096usize, 4 << 20);
+        let local_memo: Memo = Mutex::new(CursorMemo::with_caps(test_max_entries, test_max_bytes));
 
         // Write 4,500 realistic v2 cursor files (matching live ~216 B hub cursor files).
         let n_cursors = 4500usize;
@@ -921,7 +922,7 @@ mod tests {
         let extra_json = json!({"v": 2, "off": 99, "row": null, "held": ["a1", "b2"], "future_field": {"nested": [1, true, "ok"]}});
         fs::write(&extra_path, serde_json::to_vec_pretty(&extra_json).unwrap()).unwrap();
         let big_path = cur_dir.join("oversized.cursor.seat-a");
-        let big_pad = "x".repeat(CURSOR_MEMO_MAX_BYTES + 1024);
+        let big_pad = "x".repeat(test_max_bytes + 1024);
         let big_json = json!({"v": 2, "off": 7, "pad": big_pad});
         fs::write(&big_path, serde_json::to_vec(&big_json).unwrap()).unwrap();
 
@@ -942,7 +943,7 @@ mod tests {
                 "cursor memo LRU index drifted from entries map"
             );
             assert!(
-                held.bytes <= CURSOR_MEMO_MAX_BYTES,
+                held.bytes <= test_max_bytes,
                 "cursor memo tracked bytes exceeded cap: {}",
                 held.bytes
             );
@@ -956,8 +957,8 @@ mod tests {
             (held.entries.len(), bytes)
         };
         assert_eq!(
-            entries, CURSOR_MEMO_MAX,
-            "cursor memo tooth must populate and evict at CURSOR_MEMO_MAX (got {entries} after {n_cursors} settled cursors)"
+            entries, test_max_entries,
+            "cursor memo tooth must populate and evict at cap (got {entries} after {n_cursors} settled cursors)"
         );
 
         // Re-read the hottest entry to verify roundtrip with unknown extra fields, and verify oversized cursor does not evict existing entries.
@@ -1127,6 +1128,77 @@ mod tests {
 
         let readings = census();
         assert!(readings.iter().any(|r| r.owner == "chat.cursor.txn_memo" && r.bound == Some(TXN_MEMO_MAX)));
+    }
+
+    /// danger: stuck: live hub `chat.cursor.memo` pinned at 4096/4096 (160.2% of 2 MiB bound_bytes) and
+    /// `chat.cursor.txn_memo` at 473/512 while `beacon-pass` walks 35 seats x 200+ rooms, thrashing cursor
+    /// disk reads; working sets > 4096 cursors and > 512 room journals must stay warm and within bound_bytes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cursor_memo_and_txn_memo_hold_active_hub_working_set_without_thrashing() {
+        let scratch = ScratchDir::new("working-set");
+        let store = ChatStore::new(scratch.path().join("chat"), scratch.path().join("global"));
+        let local_memo: Memo = Mutex::new(CursorMemo::default());
+        let cur_dir = scratch.path().join("state").join("cursor");
+        fs::create_dir_all(&cur_dir).unwrap();
+
+        let payload = serde_json::to_string(&json!({
+            "active": true, "at": [27, 73391, 1823436], "base": 0, "ct": 1796703932785731310i64,
+            "dev": 27, "ino": 73391, "off": 1823436, "rid": "499353945a15", "row": "499353945a15", "v": 2
+        }))
+        .unwrap();
+        let mut cur_paths = Vec::with_capacity(5000);
+        for i in 0..5000usize {
+            let p = cur_dir.join(format!("room-{i:04}.cursor.seat-alpha"));
+            fs::write(&p, &payload).unwrap();
+            cur_paths.push(p);
+        }
+        let mut rooms = Vec::with_capacity(600);
+        for i in 0..600usize {
+            let room = format!("ws-room-{i:04}");
+            let t = txn_pointer(&store, &room);
+            fs::create_dir_all(t.parent().unwrap()).unwrap();
+            let body = json!({
+                "v": JOURNAL_VERSION, "room": &room, "tx": format!("tx-{i:04}"), "state": "committed",
+                "paths": [], "before": {}, "after": {}
+            });
+            fs::write(&t, serde_json::to_string(&body).unwrap() + "\n").unwrap();
+            rooms.push(room);
+        }
+        let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
+
+        let pass = || {
+            for p in &cur_paths {
+                assert_eq!(read_through_memo_in(&local_memo, p).unwrap().get("off").and_then(Value::as_i64), Some(1823436));
+            }
+            for room in &rooms {
+                let _g = lock_room(&store, room).unwrap();
+            }
+        };
+        pass();
+
+        let (r0, _) = thread_io();
+        pass();
+        let (r1, _) = thread_io();
+        let warm_rchar = r1.saturating_sub(r0);
+        let (entries, census_bytes) = {
+            let held = local_memo.lock().unwrap();
+            let b = fleetd_infra::heap::shallow_hash(&held.entries)
+                + fleetd_infra::heap::shallow_tree(&held.order)
+                + held.bytes;
+            (held.entries.len(), b)
+        };
+        eprintln!(
+            "[METRIC cursor_working_set] warm_rchar={warm_rchar} entries={entries} census_bytes={census_bytes} cap={CURSOR_MEMO_MAX_BYTES}"
+        );
+        assert!(
+            warm_rchar < 64 * 1024,
+            "warm pass over 5000 cursors + 600 txns must read < 64 KiB, read {warm_rchar} B"
+        );
+        assert!(
+            census_bytes <= CURSOR_MEMO_MAX_BYTES,
+            "chat.cursor.memo census bytes ({census_bytes}) must stay within CURSOR_MEMO_MAX_BYTES ({CURSOR_MEMO_MAX_BYTES})"
+        );
     }
 }
 

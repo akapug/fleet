@@ -61,8 +61,20 @@ impl ChatDuty {
             .caller
             .and_then(|c| c.get("seat_id"))
             .is_none_or(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty()));
+        let helper = call
+            .request
+            .get("env")
+            .and_then(|e| {
+                e.get(crate::delivery::HELPER_CALL)
+                    .or_else(|| e.get(crate::delivery::HELPER_AGENT_ENV))
+            })
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| crate::delivery::valid_helper_id(s))
+            .map(str::to_owned);
         Ok(crate::postop::Poster::new(&self.store, &self.settings, &self.wake, me)
             .with_party(party)
+            .with_helper(helper)
             .with_seats(self.census.as_ref().map(|c| &**c.seats()))
             .with_pane(self.census.as_ref().zip(self.pane.as_deref()))
             .with_read_any_lane(caller_has_capability(call, "chat.read_any_lane")))
@@ -351,7 +363,7 @@ impl ChatDuty {
                     None => return err_reply(format!("fleet chat: no message matches id '{id}' in #{r}")),
                 }
             }
-            None => match crate::locate::locate_rows(&self.store, &[id.to_owned()], "react").into_iter().next() {
+            None => match crate::locate::locate_rows_for_seat(&self.store, &[id.to_owned()], "react", &seat).into_iter().next() {
                 Some(Ok(found)) => found,
                 Some(Err(why)) => return err_reply(format!("fleet chat: {why}")),
                 None => return err_reply("fleet chat: react needs a message id".into()),

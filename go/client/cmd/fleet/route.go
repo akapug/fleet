@@ -321,6 +321,7 @@ var routeHandlers = map[string]func(args []string, call routeCall) routeOutcome{
 	"fleet stale sweep":           serveCLI("stale", "sweep"),
 	"fleet stale doctor":          serveCLI("stale", "doctor"),
 	"fleet superfan":              serveCLI("superfan"),
+	"fleet upgrades":              serveCLI("upgrades"),
 	"fleet upstream-watch":        serveCLI("upstream-watch"),
 	"fleet jobs":                  serveCLI("jobs"),
 	"fleet notary":                serveCLI("notary"),

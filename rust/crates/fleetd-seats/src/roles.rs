@@ -24,15 +24,16 @@ pub const ROLE_SECTION: &str = "subagent_roles";
 pub const DESCRIPTION_CHARS_KEY: &str = "culture.agent_description_chars";
 pub const PROMPT_CHARS_KEY: &str = "culture.agent_prompt_chars";
 pub const SNIPPETS: &str = "snippets";
-pub const SLOT_KEYS: [(&str, &str); 7] = [
+pub const SLOT_KEYS: [(&str, &str); 8] = [
     ("commit_author", "culture.commit_author"),
     ("tool_feedback", "culture.tool_feedback_seat"),
     ("lane_brief", "culture.lane_brief"),
     ("tool_guide", "culture.tool_guide"),
     ("land_by_lander", LAND_BY_LANDER_KEY),
     ("land_by_self", LAND_BY_SELF_KEY),
-    // A seat guide's own slot: crate::guide fills it with the page, and any other text that names it gets nothing.
+    // Seat-guide-only slots: crate::guide fills them, and any other text that names them gets nothing.
     (crate::guide::PAGE_ONE_SLOT, crate::guide::CONSTITUTION_PATH_KEY),
+    (crate::guide::PINNED_RULES_SLOT, "inject.pinned_budget"),
 ];
 /// How finished work reaches main, said once for a guide, a role and a started helper ([`land_words`]): in a project one
 /// lander lands (`land.next.projects` holds it), `{room}` standing for its room, and in any other.
@@ -234,7 +235,7 @@ pub fn slot_values(settings: &Map<String, Value>) -> BTreeMap<String, String> {
         let v = settings.get(*key).and_then(Value::as_str).unwrap_or("").trim();
         let ok = !v.is_empty() && !v.contains(['\n', '\r', '\u{60}']);
         let text = match (*slot, ok) {
-            (crate::guide::PAGE_ONE_SLOT, _) => String::new(),
+            (crate::guide::PAGE_ONE_SLOT | crate::guide::PINNED_RULES_SLOT, _) => String::new(),
             ("tool_guide", _) if v.is_empty() => String::new(),
             ("tool_guide", _) => format!("{v}\n"),
             ("land_by_lander" | "land_by_self", _) => v.replace("{room}", "<the project's room>"),

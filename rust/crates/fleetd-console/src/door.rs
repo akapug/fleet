@@ -1044,6 +1044,7 @@ pub fn validate_post_shape(path: &str, payload: &Map<String, Value>) -> Result<(
         "/api/owner/reply" => &["room", "to", "text"],
         "/api/owner/break-glass" => &["sha", "reason"],
         "/api/owner/kudos" => &["seat", "sticker"],
+        "/api/owner/land/keep" | "/api/owner/land/take-out" => &["project", "commit"],
         "/api/owner/seat" => &["seat", "action"],
         "/api/owner/seat/rename" => &["seat", "new"],
         "/api/owner/launch" => &["session"],

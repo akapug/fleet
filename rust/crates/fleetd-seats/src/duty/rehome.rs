@@ -11,6 +11,55 @@ fn rehome_setting(duty: &SeatsDuty, key: &str) -> Option<Value> {
     }
 }
 
+/// ONE PUBLIC VERSION CALLED THE FLEET HOME OTHERWISE. In 0.1.6 the export had put a neutral seat name into the shipped
+/// default of `accounts.fleet_home_path`: `fleet-demo<letters>-claude-home`. Where only that link stands, the one the default
+/// names is made beside it, to the same target; the old link stays, for the agents that run on it. A record that
+/// names such a link starts its seat on the fleet home from now on, while both lead to the same folder: a start refuses
+/// the old one, which fleet no longer manages. Only for the shipped default; no folder, login or setting is touched.
+// writes: fleet's own
+pub(super) fn take_over_fleet_home(duty: &SeatsDuty) {
+    const KEY: &str = "accounts.fleet_home_path";
+    let shipped = super::settings::shipped_defaults().get(KEY);
+    // Settings that do not read are nobody's default: then nothing is touched.
+    if shipped.is_none() || rehome_setting(duty, KEY).as_ref() != shipped { return; }
+    let Some(home) = crate::rehome::fleet_home(shipped, &duty.global_dir) else { return };
+    let Some(there) = home.parent().and_then(|fleet| std::fs::read_dir(fleet).ok()) else { return };
+    let olds: Vec<PathBuf> = there.flatten().filter(|f| {
+        f.file_name().to_str().and_then(|n| n.strip_prefix("fleet-demo")?.strip_suffix("-claude-home"))
+            .is_some_and(|word| !word.is_empty() && word.bytes().all(|b| b.is_ascii_lowercase()))
+    }).map(|f| f.path()).collect();
+    if olds.is_empty() { return; }
+    // A start takes a link only when it names its folder outright (home::config_dir).
+    let absolute = |link: &Path| std::fs::read_link(link).ok().filter(|to| to.is_absolute());
+    if home.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        let [old] = olds.as_slice() else { return };
+        let Some(target) = absolute(old).filter(|_| old.is_dir()) else { return };
+        // It replaces nothing: a link that came to stand there meanwhile stays.
+        if let Err(e) = std::os::unix::fs::symlink(target, &home) {
+            eprintln!("fleetd: the fleet home {} was not made from {}: {e}", home.display(), old.display());
+            return;
+        }
+    }
+    let usable = absolute(&home).is_some() || home.symlink_metadata().is_ok_and(|md| md.is_dir());
+    let Some(folder) = std::fs::canonicalize(&home).ok().filter(|real| usable && real.is_dir()) else { return };
+    let same: Vec<&PathBuf> = olds.iter().filter(|old| absolute(old).is_some() && std::fs::canonicalize(old).is_ok_and(|real| real == folder)).collect();
+    let names_old = |v: Option<&Value>| v.and_then(Value::as_str).is_some_and(|h| same.iter().any(|old| old.as_path() == Path::new(h.trim())));
+    let register = duty.register();
+    for seat in register.own_names().unwrap_or_default() {
+        if !register.get_map(&seat).is_ok_and(|rec| rec.is_some_and(|rec| names_old(rec.get("config_home")))) { continue; }
+        let moved = register.update_map(&seat, |rec| {
+            if !names_old(rec.get("config_home")) { return false; }
+            let new = json!(home.to_string_lossy());
+            if let Some(stamp) = rec.get_mut("minted_home").and_then(Value::as_object_mut).filter(|s| names_old(s.get("config_home"))) {
+                stamp.insert("config_home".into(), new.clone());
+            }
+            rec.insert("config_home".into(), new);
+            true
+        });
+        if let Err(e) = moved { eprintln!("fleetd: {seat}'s record still names an old link of the fleet home: {e}"); }
+    }
+}
+
 /// Why `record` is project-homed under THE POOL-SEAT LAW, or None for a pool seat.
 fn pool_law(duty: &SeatsDuty, record: &Map<String, Value>) -> Option<String> {
     let setting = |key: &str| rehome_setting(duty, key);

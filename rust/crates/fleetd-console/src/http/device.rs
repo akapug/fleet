@@ -27,6 +27,8 @@ pub(super) fn control_post(path: &str) -> bool {
             | "/api/owner/kudos"
             | "/api/owner/burn/declare"
             | "/api/owner/capacity/set"
+            | "/api/owner/land/keep"
+            | "/api/owner/land/take-out"
     )
 }
 

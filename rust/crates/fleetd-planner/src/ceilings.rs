@@ -50,6 +50,8 @@ pub struct Ceiling {
     pub fallback: bool,
     /// For a seat with its own word: what the split that follows the work would give it.
     pub would: Option<i64>,
+    /// When the pool that gives no more refills, where its mode is a wall, empty or its reserve and its reset read.
+    pub until: Option<f64>,
 }
 
 impl Ceiling {
@@ -77,7 +79,7 @@ impl Ceiling {
 
 /// How many times its width a seat's working and parked helpers may reach together (`subagent_cap.waiting_ceiling_x`); 1 where a
 /// parked one holds a lane (`subagent_cap.waiting_holds_lane`). Accepts the shipped keyed words list
-/// (`["*=2", "qwen4=1", "fleet-democc-qwen-2=1"]`: `@seat` > `seat` > `family` > `*` > bare number > shipped default 2) or a legacy scalar.
+/// (`["*=2", "qwen4=1", "fleet-demofc-qwen-2=1"]`: `@seat` > `seat` > `family` > `*` > bare number > shipped default 2) or a legacy scalar.
 pub fn parked_x(s: &crate::settings::Settings, seat: Option<&str>, family: Option<&str>) -> f64 {
     if s.flag("subagent_cap.waiting_holds_lane") {
         return 1.0;
@@ -117,6 +119,12 @@ pub fn parked_x(s: &crate::settings::Settings, seat: Option<&str>, family: Optio
         }
     }
     best.map_or(fleetd_infra::scoped_words::DEFAULT_WAITING_CEILING_X, |(_, v)| v)
+}
+
+/// Whether a published ceiling's source (`mode <family> <MODE>: <n> lanes ...`, written below) is a SIP mode's: the pace
+/// holding the family back, as a walled, empty or reserved pool is not.
+pub(crate) fn is_pace_source(source: &str) -> bool {
+    source.strip_prefix("mode ").and_then(|rest| rest.split_once(' ')).is_some_and(|(_, rest)| rest.starts_with("SIP:"))
 }
 
 /// The most helpers a seat of `effective` lanes may have alive, parked ones with the working (rules/subagent_cap.ts `over`).
@@ -238,7 +246,7 @@ at planpace.headroom_cut_share {fill}", axes["minutes"], rows.len(), if rows.len
                                      if lanes == 1 { "" } else { "s" }, live.len(), if live.len() == 1 { "" } else { "s" }, rows.len(),
                                      row.basis, row.why);
                 let ev = Ceiling { source: Some(source), pool_id: Some(row.pool.clone()), mode: Some(row.mode.clone()),
-                                   measured_at: row.read_at, ..Ceiling::default() };
+                                   until: row.reset_at.filter(|_| !admits), measured_at: row.read_at, ..Ceiling::default() };
                 let burst = |name: &str| modes::main_burst(name, s, row.at).is_some();
                 // A family in WALLED, EMPTY or RESERVED admits no lane, and a parked seat or one with no live memo keeps none.
                 let floor_of = |x: &Seat<'_>| {
@@ -644,7 +652,7 @@ mod tests {
             "a=burst:until=20250101T0001Z", "b=burst:until=20250101T0002Z"
         ]))]));
         let pool = crate::pools::from_room(&json!({"name": "pool", "family": "codex", "scope": "shared", "left_pct": 0}), now).unwrap();
-        let mut modes = modes::modes(&[pool], &[], Ok(&BTreeMap::new()), &BTreeMap::new(), &s, now);
+        let mut modes = modes::modes(std::path::Path::new(""), &[pool], &[], Ok(&BTreeMap::new()), &BTreeMap::new(), &s, now);
         let mut split = |elapsed, lanes, cap| {
             let row = modes.get_mut("codex").unwrap();
             row.at = now + elapsed;
@@ -689,7 +697,7 @@ mod tests {
         let roster = ["a", "b"].map(|n| modes::RosterSeat { name: n.into(), family: Some("codex".into()), ..Default::default() });
         let budgets = crate::words::budgets(&["codex=8:split=a/1+b/1:override=owner-1203:valid_until=2099-12-31".into()],
                                            &crate::clock::Clock::utc(now));
-        let modes = modes::modes_with_roster(&pools, &[], Some(&roster), Ok(&BTreeMap::new()), &budgets, &s, now);
+        let modes = modes::modes_with_roster(std::path::Path::new(""), &pools, &[], Some(&roster), Ok(&BTreeMap::new()), &budgets, &s, now);
         let view = &modes["codex"].by_pool["b"];
         assert_eq!((view.mode.as_str(), view.window_lanes, view.lanes), ("EMPTY", Some(1), Some(8)));
         let got = seat_caps(&[seat("a", Some(4), None), seat("b", Some(4), None)], Ok(()), &modes, &Value::Null, &s);
@@ -716,7 +724,7 @@ mod tests {
         let spenders: Vec<_> = seats.iter().map(|x| modes::Spender {
             name: x.name, family: x.family, project: x.project, running: x.running, refused: None
         }).collect();
-        let modes = modes::modes_with_roster(&pools, &spenders, Some(&roster), Ok(&BTreeMap::new()), &BTreeMap::new(), &s, now);
+        let modes = modes::modes_with_roster(std::path::Path::new(""), &pools, &spenders, Some(&roster), Ok(&BTreeMap::new()), &BTreeMap::new(), &s, now);
         let family = &modes["codex"];
         let view = &family.by_pool["a"];
         assert_eq!(family.pool, "a");
@@ -748,7 +756,7 @@ mod tests {
     fn a_lead_keeps_the_default_floor_only_on_a_stated_positive_window() {
         let now = 1_800_000_000.0;
         let pool = crate::pools::from_room(&json!({"name": "pool", "family": "codex", "scope": "shared", "left_pct": 0}), now).unwrap();
-        let mut modes = modes::modes(&[pool], &[], Ok(&BTreeMap::new()), &BTreeMap::new(), &Settings::empty(), now);
+        let mut modes = modes::modes(std::path::Path::new(""), &[pool], &[], Ok(&BTreeMap::new()), &BTreeMap::new(), &Settings::empty(), now);
         let row = modes.get_mut("codex").unwrap();
         row.mode = "MIDDLE".into();
         row.window_lanes = Some(1);
@@ -839,22 +847,22 @@ mod tests {
     #[test]
     fn parked_x_resolves_seat_over_family_over_star_and_honors_waiting_holds_lane() {
         let mut doc = serde_json::Map::new();
-        doc.insert("subagent_cap.waiting_ceiling_x".into(), json!(["*=2", "qwen4=1", "claude=1.5", "fleet-demobc-qwen-3=1.25", "@qwen4=3"]));
+        doc.insert("subagent_cap.waiting_ceiling_x".into(), json!(["*=2", "qwen4=1", "claude=1.5", "fleet-demodc-qwen-3=1.25", "@qwen4=3"]));
         let s = Settings::from_doc(doc);
-        assert_eq!(parked_x(&s, Some("fleet-democc-qwen-2"), Some("qwen4")), 1.0);
-        assert_eq!(parked_x(&s, Some("fleet-demobc-qwen-3"), Some("qwen4")), 1.25);
+        assert_eq!(parked_x(&s, Some("fleet-demofc-qwen-2"), Some("qwen4")), 1.0);
+        assert_eq!(parked_x(&s, Some("fleet-demodc-qwen-3"), Some("qwen4")), 1.25);
         assert_eq!(parked_x(&s, Some("qwen4"), Some("qwen4")), 3.0);
         // Memo provider word `anthropic` canonicalizes to `claude` via capacity.provider_families.
-        assert_eq!(parked_x(&s, Some("fleet-demopb-claude"), Some("anthropic")), 1.5);
+        assert_eq!(parked_x(&s, Some("fleet-demoqb-claude"), Some("anthropic")), 1.5);
         assert_eq!(parked_x(&s, Some("fleet-devin"), Some("devin")), 2.0);
         // Legacy scalar and waiting_holds_lane rollback switch.
         let legacy = Settings::from_doc(serde_json::Map::from_iter([("subagent_cap.waiting_ceiling_x".into(), json!(3.0))]));
-        assert_eq!(parked_x(&legacy, Some("fleet-democc-qwen-2"), Some("qwen4")), 3.0);
+        assert_eq!(parked_x(&legacy, Some("fleet-demofc-qwen-2"), Some("qwen4")), 3.0);
         let holds = Settings::from_doc(serde_json::Map::from_iter([
             ("subagent_cap.waiting_holds_lane".into(), json!(true)),
-            ("subagent_cap.waiting_ceiling_x".into(), json!(["*=2", "fleet-democc-qwen-2=4"])),
+            ("subagent_cap.waiting_ceiling_x".into(), json!(["*=2", "fleet-demofc-qwen-2=4"])),
         ]));
-        assert_eq!(parked_x(&holds, Some("fleet-democc-qwen-2"), Some("qwen4")), 1.0);
+        assert_eq!(parked_x(&holds, Some("fleet-demofc-qwen-2"), Some("qwen4")), 1.0);
     }
 
     fn morph_reading(builders: Value, uncached: Value, output: Value, key_total: Value) -> Value {

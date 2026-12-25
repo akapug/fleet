@@ -38,7 +38,6 @@ const DEFAULT_OFFER_ESCALATE_S: f64 = 1800.0;
 const DEFAULT_ALERT_REPEAT_S: f64 = 3600.0;
 const FOLLOW_CAP_BYTES: u64 = 8 << 20;
 const FOLLOW_PROBE_BYTES: usize = 128;
-const FOLLOW_RACY_NS: i128 = 2_000_000_000;
 const MAX_OFFERS: usize = 400;
 const OFFER_SENDER: &str = "bones";
 
@@ -151,32 +150,10 @@ struct FollowLine {
     row: FollowRow,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FollowStamp {
-    dev: u64,
-    ino: u64,
-    len: u64,
-    mtime_ns: i128,
-    ctime_ns: i128,
-}
+type FollowStamp = fleetd_infra::filecache::FileStamp;
 
-impl FollowStamp {
-    #[cfg(unix)]
-    fn from_meta(m: &std::fs::Metadata) -> Self {
-        use std::os::unix::fs::MetadataExt;
-        Self {
-            dev: m.dev(),
-            ino: m.ino(),
-            len: m.len(),
-            mtime_ns: i128::from(m.mtime()) * 1_000_000_000 + i128::from(m.mtime_nsec()),
-            ctime_ns: i128::from(m.ctime()) * 1_000_000_000 + i128::from(m.ctime_nsec()),
-        }
-    }
-
-    fn is_settled(&self) -> bool {
-        fleetd_infra::time::unix_now_ns()
-            .is_some_and(|now| now - self.mtime_ns.max(self.ctime_ns) >= FOLLOW_RACY_NS)
-    }
+fn follow_stamp_settled(stamp: &FollowStamp) -> bool {
+    stamp.settled()
 }
 
 /// Incremental sliding-window cache for unclaimed rows in `<global>/follow.jsonl`:
@@ -404,7 +381,7 @@ fn unclaimed_rows_by_project_cached(
             }
         };
         let pre_stamp = FollowStamp::from_meta(&pre_meta);
-        if pre_stamp.is_settled() && cache.stamp == Some(pre_stamp) && cache.cap == cap {
+        if follow_stamp_settled(&pre_stamp) && cache.stamp == Some(pre_stamp) && cache.cap == cap {
             return cache.by_project.clone();
         }
 
@@ -563,22 +540,34 @@ fn unclaimed_rows_by_project_cached(
     }
 }
 
+/// The `seats.role_traits` rows as the setting resolves them, read once per look.
+fn trait_rows(settings: &Map<String, Value>) -> Vec<String> {
+    settings
+        .get(fleetd_infra::role_traits::KEY)
+        .and_then(Value::as_array)
+        .map(|rows| rows.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+        .unwrap_or_default()
+}
+
+/// Whether `seat` takes the work fleet routes to it as offers: its `seats.role_traits` answer `offers` on, read through
+/// the one resolver over the role its record names — the never-route-work mark `standing_for` and the idle offer share.
+fn takes_offers(traits: &[String], seat: &str, role: Option<&str>) -> bool {
+    fleetd_infra::role_traits::Traits::new(traits, seat, role).on(fleetd_infra::role_traits::OFFERS)
+}
+
 /// The standing briefs of `project`: each `bones.lanecap.standing_work` entry (shipped: none) whose glob matches and whose
 /// brief names its fixed `MEASURE:`. None for a seat recorded as lead or expert, or whose role takes no offer
 /// (`seats.role_traits`, trait offers).
 fn standing_for(settings: &Map<String, Value>, seat: &str, role: Option<&str>, project: &str) -> Vec<String> {
     if role.is_some_and(|r| ["lead", "expert"].iter().any(|senior| r.trim().eq_ignore_ascii_case(senior)))
         || settings.get(INCIDENTS_LEAD_KEY).and_then(Value::as_str).is_some_and(|lead| lead.trim() == seat)
+        || !takes_offers(&trait_rows(settings), seat, role)
     {
         return Vec::new();
     }
     let words = |key: &str| -> Option<Vec<String>> {
         Some(settings.get(key)?.as_array()?.iter().filter_map(Value::as_str).map(str::to_owned).collect())
     };
-    let traits = words(fleetd_infra::role_traits::KEY).unwrap_or_default();
-    if !fleetd_infra::role_traits::Traits::new(&traits, seat, role).on(fleetd_infra::role_traits::OFFERS) {
-        return Vec::new();
-    }
     words(STANDING_WORK_KEY)
         .unwrap_or_default()
         .iter()
@@ -650,6 +639,7 @@ impl IdleAlertState {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let traits = trait_rows(settings);
 
         // An idle spell ends when the seat is seen at its share of lanes again.
         for seat in row.get("seats").and_then(Value::as_array).into_iter().flatten() {
@@ -700,7 +690,11 @@ impl IdleAlertState {
                 .seats
                 .iter()
                 .filter_map(|(seat, project, run, eff)| {
-                    if self.finishing.contains(seat) || draining(seat) {
+                    // A seat whose role_traits answer offers:off takes no work fleet routes to it: no idle offer DM.
+                    if self.finishing.contains(seat)
+                        || draining(seat)
+                        || !takes_offers(&traits, seat, self.roles.get(seat).map(String::as_str))
+                    {
                         return None;
                     }
                     let rows = unclaimed.takes(project, seat, &stance);
@@ -793,7 +787,9 @@ impl IdleAlertState {
         keys.sort_by(|a, b| self.offers[a].at.total_cmp(&self.offers[b].at));
         for key in keys {
             let (fam, seat, sig) = (&key.0, &key.1, &key.2);
-            if self.records_dir.as_deref().is_some_and(|dir| offer::seat_held_out_why(dir, seat, now, bound_h).is_some()) {
+            if self.records_dir.as_deref().is_some_and(|dir| offer::seat_held_out_why(dir, seat, now, bound_h).is_some())
+                || !takes_offers(&traits, seat, self.roles.get(seat).map(String::as_str))
+            {
                 self.offers.remove(&key);
                 continue;
             }
@@ -1027,15 +1023,24 @@ mod tests {
         m
     }
 
-    #[test]
-    fn idle_window_s_zero_disables_idle_family_offers() {
-        let mut state = IdleAlertState::default();
-        let sent = Arc::new(Mutex::new(Vec::<(String, String, String)>::new()));
+    /// The record a [`captured`] deliver fills: `(seat, text, key)` per DM asked of it.
+    type Sent = Arc<Mutex<Vec<(String, String, String)>>>;
+
+    /// A deliver that records every `(seat, text, key)` it is asked to send, and the record it fills.
+    fn captured() -> (Sent, DeliverFn) {
+        let sent = Arc::new(Mutex::new(Vec::new()));
         let sent_c = Arc::clone(&sent);
         let deliver: DeliverFn = Arc::new(move |s, t, k| {
             sent_c.lock().unwrap().push((s.into(), t.into(), k.into()));
             Ok(())
         });
+        (sent, deliver)
+    }
+
+    #[test]
+    fn idle_window_s_zero_disables_idle_family_offers() {
+        let mut state = IdleAlertState::default();
+        let (sent, deliver) = captured();
         let unclaimed = BTreeMap::from([("fleet".to_owned(), vec!["task/1".to_owned()])]);
         let cfg = settings(0.0, 0.5, 1800.0);
         state.evaluate(sample_row(1000.0, 0, 5), 1000.0, &cfg, &unclaimed, &deliver);
@@ -1045,12 +1050,7 @@ mod tests {
 
     #[test]
     fn idle_share_and_offer_escalate_s_control_offers_and_escalations() {
-        let sent = Arc::new(Mutex::new(Vec::<(String, String, String)>::new()));
-        let sent_c = Arc::clone(&sent);
-        let deliver: DeliverFn = Arc::new(move |s, t, k| {
-            sent_c.lock().unwrap().push((s.into(), t.into(), k.into()));
-            Ok(())
-        });
+        let (sent, deliver) = captured();
         let unclaimed = BTreeMap::from([("fleet".to_owned(), vec!["task/42".to_owned()])]);
 
         // Family at 2/5 (40%): under idle_share=0.3 it is NOT idle.
@@ -1090,6 +1090,37 @@ mod tests {
         // Subsequent pass does not duplicate escalation.
         state.evaluate(sample_row(1460.0, 2, 5), 1460.0, &cfg, &unclaimed, &deliver);
         assert_eq!(sent.lock().unwrap().len(), 2);
+    }
+
+    // danger: reached-people: without this test, the lanes-idle-offer DM reaches a seat marked takes-no-work
+    // (seats.role_traits offers:off) — an offer of work fleet never routes to it.
+    #[test]
+    fn an_idle_offer_never_reaches_a_seat_whose_traits_take_no_offers() {
+        for (rows, role, offered) in [
+            (vec!["seat:worker-a=offers:off"], None, false),
+            (vec!["worker=offers:off"], Some("worker"), false),
+            (vec!["seat:worker-a=offers:on"], None, true),
+            (Vec::new(), None, true),
+        ] {
+            let (sent, deliver) = captured();
+            let mut cfg = settings(100.0, 0.5, 300.0);
+            if !rows.is_empty() {
+                cfg.insert(fleetd_infra::role_traits::KEY.into(), json!(rows));
+            }
+            let unclaimed = BTreeMap::from([("fleet".to_owned(), vec!["task/42".to_owned()])]);
+            let mut state = IdleAlertState::default();
+            if let Some(role) = role {
+                state.roles.insert("worker-a".to_owned(), role.to_owned());
+            }
+            state.evaluate(sample_row(1000.0, 2, 5), 1000.0, &cfg, &unclaimed, &deliver);
+            state.evaluate(sample_row(1095.0, 2, 5), 1095.0, &cfg, &unclaimed, &deliver);
+            let got = sent.lock().unwrap();
+            assert_eq!(got.len(), usize::from(offered), "{rows:?} as {role:?}: {got:?}");
+            if offered {
+                assert_eq!(got[0].0, "worker-a");
+                assert!(got[0].2.starts_with("lanes-idle-offer/"), "{got:?}");
+            }
+        }
     }
 
     // danger: stuck: an offer nobody took is marked escalated and no lead ever hears of it.

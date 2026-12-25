@@ -28,6 +28,8 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("runnext.starved_again_s", "21600"),
     // The rows the tick hands to a seat with room (crate::rowmove).
     ("runnext.move_seats", "[]"),
+    ("runnext.lend_projects", "[]"),
+    ("custody.any_project_seats", "[]"),
     ("runnext.move_settle_s", "900"),
     ("runnext.keep_free_h", "2"),
     ("runnext.move_rows", "2"),
@@ -71,6 +73,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("subagent_cap.quiet_task_s", "1800"),
     ("subagent_cap.unasked_call_s", "900"),
     ("subagent_cap.asked_call_s", "120"),
+    ("subagent_cap.asked_min_stood_s", "30"),
     ("subagent_cap.waiting_ceiling_x", r#"["*=2"]"#),
     // From how much of its window a finished helper counts as nearly full when a message wakes it (resident.rs `nearly_full`).
     ("subagent_cap.full_share", r#"["qwen4=0.60"]"#),
@@ -318,6 +321,8 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("seats.vendor_reset_zone", r#"["zai=Asia/Shanghai", "opencode=local"]"#),
     ("planner.money_record", r#"".state/money-readers.json""#),
     ("moneyread.enabled", "true"),
+    // Whose usage readings fleet takes (`meter_off`): ours, orca, none.
+    ("usage.meters", r#""ours""#),
     ("moneyread.first_s", "45"),
     ("moneyread.interval_s", "1800"),
     ("vendorread.max_age_s", "2400"),
@@ -437,7 +442,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("accounts.store", "true"),
     ("accounts.store_root", r#""{global}/accounts/claude""#),
     ("accounts.retire_suffix", r#"".retired-%Y-%m-%d""#),
-    ("accounts.fleet_home_path", r#""{fleet}/fleet-demopb-claude-home""#),
+    ("accounts.fleet_home_path", r#""{fleet}/fleet-claude-home""#),
     ("accounts.fleet_home_history_file", r#""fleet-home-targets.json""#),
     ("accounts.fleet_home_history_max", r#"8"#),
     ("autoswitch.state_file", r#""autoswitch.json""#),
@@ -569,7 +574,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
         r#"["claude-opus-5-6:4/20", "claude-opus-5-5:4/20", "claude-fable-5-2:8/40", "claude-sonnet-5-6:2/10", "claude-sonnet-5-5:2/10", "claude-haiku-5-5:0.1/0.5", "claude-haiku-4-5-20251001:1/5", "deepseek-v4.1-flash:0.3/1.2", "glm-5.3:1.4/4.4", "gpt-6.1-sol:2/10", "gpt-6.2-sol:2/10", "gpt-6-luna:0.1/0.5", "gpt-6.2-astra:8/40", "gpt-image-2:8/30"]"#,
     ),
     ("seatconfig.code_mode_seats", "[]"),
-    ("seatconfig.claude_homes", r#"["{fleet_home}/fleet-demopb-claude-home"]"#),
+    ("seatconfig.claude_homes", r#"["{fleet_home}/fleet-claude-home"]"#),
     ("codemode.hours", "24.0"),
     ("codemode.lookback_hours", "48.0"),
     ("codemode.slack_s", "3600.0"),
@@ -670,7 +675,7 @@ pub struct Settings {
     doc: std::sync::Arc<Map<String, Value>>,
 }
 
-type SettingsStamp = (u64, u64, u64, i64, i64, i64, i64);
+type SettingsStamp = fleetd_infra::filecache::FileStamp;
 type SettingsEntry = (std::path::PathBuf, SettingsStamp, std::sync::Arc<Map<String, Value>>);
 
 fn settings_cache() -> &'static std::sync::Mutex<Vec<SettingsEntry>> {
@@ -720,7 +725,7 @@ impl Settings {
         let path = root.join(OVERRIDES);
         let stat = match std::fs::symlink_metadata(&path) {
             Ok(m) if m.is_file() => {
-                let stamp = (m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec());
+                let stamp = fleetd_infra::filecache::FileStamp::from_meta(&m);
                 let now = fleetd_infra::time::unix_now_ns().map_or(0.0, |ns| ns as f64 * 1e-9);
                 let changed = (m.mtime() as f64 + m.mtime_nsec() as f64 * 1e-9).max(m.ctime() as f64 + m.ctime_nsec() as f64 * 1e-9);
                 Some((stamp, now - changed >= fleetd_infra::filecache::RACY_S))
@@ -803,8 +808,24 @@ impl Settings {
         self.get(key).as_f64()
     }
 
+    /// `proxy.provider` above the proxy passes' own switches.
+    pub fn own_proxy(&self) -> bool {
+        fleetd_infra::parts::own_proxy(self.get(fleetd_infra::parts::PROXY).as_str())
+    }
+
     pub fn flag(&self, key: &str) -> bool {
         self.get(key).as_bool().unwrap_or(false)
+    }
+
+    /// The setting that keeps the usage reader behind `switch` from running, None while it may run: `usage.meters` first
+    /// (`none` rests every reader, `orca` every one that asks a vendor itself), then the reader's own switch.
+    pub fn meter_off(&self, switch: &'static str) -> Option<&'static str> {
+        let rests = match self.text("usage.meters").as_str() {
+            "none" => true,
+            "orca" => !matches!(switch, "orcaread.enabled" | "usageread.enabled" | "autoswitch.agy_enabled"),
+            _ => false,
+        };
+        if rests { Some("usage.meters") } else { (!self.flag(switch)).then_some(switch) }
     }
 
     /// A path setting resolved beneath `root` (an absolute value stands as typed).

@@ -1079,7 +1079,7 @@ fn each_family_reads_its_provider() {
     };
     assert_eq!(got(&["codex"]), (0.05, Some("codex".into())));
     assert_eq!(got(&["openai-codex"]), (0.05, Some("openai".into())));
-    assert_eq!(got(&["alpha-morph-demomc-ds41f", "acme-morph-ultra-k31"]), (0.01, Some("morph".into())));
+    assert_eq!(got(&["ada-morph-alpha-ds41f", "acme-morph-beta-k31"]), (0.01, Some("morph".into())));
     assert_eq!(got(&["codex", "morph"]), (0.01, Some("morph".into())));
     assert_eq!(got(&["zai"]), (0.01, None));
     let custom = make_settings(&[("bones.key429.share", json!(0.02))]);
@@ -1176,7 +1176,7 @@ fn synth_row(n429: u64, attempts: u64, project: &str, families: &[&str], ident: 
 fn a_breach_asks_a_hold_then_a_sustained_one_a_pause_then_the_owner_then_clears() {
     let c = cred(KEY);
     let mut h = AlarmHarness::new("lifecycle", &[("bones.key429.share.morph", json!(0.01))]);
-    h.set_rows(vec![synth_row(15, 515, "fleet-main", &["acme-morph-ultra-k31"], &c)]);
+    h.set_rows(vec![synth_row(15, 515, "fleet-main", &["acme-morph-beta-k31"], &c)]);
     for i in 0..31 {
         h.pass.fire(NOW + i as f64 * 60.0).unwrap();
     }

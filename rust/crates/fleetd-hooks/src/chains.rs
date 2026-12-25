@@ -23,7 +23,7 @@ use crate::apart::{
 };
 use crate::door_store::{DoorStoreConfig, DoorStoreWarmService};
 use crate::duty::POLICY_WORKERS_KEY;
-use fleetd_store::settings_ops::{ResolvedSetting, SettingLayer};
+use fleetd_store::settings::products::{Layer, Resolved};
 use crate::effects::sinks::FleetEffectSink;
 use crate::effects::{batch_of, EffectExecutor, EffectsConfig, Phase, Ran, ValidatedEffect};
 use crate::facts::{FactCaps, Scalars};
@@ -137,11 +137,11 @@ pub struct ChainConfig {
 /// an unset key with its catalog default as a present `Default` layer, so reading the value alone would size the pool
 /// from the catalog default (8) even when a host overrode the legacy key, and would never see the override at all.
 /// `Default` (the catalog default, incl. any `defaults.d` extension) is not a supplied value; Culture/Host/Project is.
-fn rulehost_pool_size_from(resolved: &BTreeMap<String, ResolvedSetting>) -> usize {
+fn rulehost_pool_size_from(resolved: &BTreeMap<String, Resolved>) -> usize {
     let supplied = |key: &str| {
         resolved
             .get(key)
-            .filter(|r| r.layer != SettingLayer::Default)
+            .filter(|r| r.layer != Layer::Default)
             .and_then(|r| r.value.as_u64().and_then(|n| usize::try_from(n).ok()).filter(|&n| n >= 1))
     };
     supplied(POOL_SIZE_KEY).or_else(|| supplied(POLICY_WORKERS_KEY)).unwrap_or(DEFAULT_POOL_SIZE)
@@ -730,11 +730,14 @@ impl ProductionRuleHost {
             let gate = check_max_command_chars(&scalars, max_chars).map(|r| ("max-command-chars", r)).or_else(|| {
                 crate::holds::nested(&self.config.settings, call.payload()).map(|r| ("nested-spawn", r))
             }).or_else(|| {
-                let tool = call.payload().get("tool_name").and_then(Value::as_str)?;
-                let door_seat = proved.or_else(|| call.payload().get("seat").and_then(Value::as_str).filter(|_| tool == DEVIN_SPAWN));
+                let tool = call.payload().get("tool_name").and_then(Value::as_str).filter(|t| fleetd_seats::helperdoor::SPAWNS.contains(t))?;
+                let seat = self.judged_seat(call)?;
                 let now = UtcTimestamp::now().map(UtcTimestamp::as_unix_f64).unwrap_or(0.0);
                 let knobs = fleetd_seats::helperdoor::Knobs::of(&|key| self.config.settings.get(key).and_then(Value::as_f64));
-                fleetd_seats::helperdoor::refusal(&self.config.front_state_root().join("seats"), door_seat?, tool, now, knobs).map(|r| ("restart-door", r))
+                fleetd_seats::helperdoor::refusal(&self.config.front_state_root().join("seats"), &seat, tool, now, knobs)
+                    // Nor while a whole-fleet drain's soft phase stands, or the drain runs.
+                    .or_else(|| fleetd_seats::fleetdrain::refusal(&self.config.global_dir, &seat, tool, now))
+                    .map(|r| ("restart-door", r))
             }).or_else(|| crate::adapters::unread_write(call.payload()).map(|r| ("unread-write", r)));
             if let Some((rung, refusal)) = gate {
                 return Ok(Ok(EvaluatedCall {
@@ -758,8 +761,10 @@ impl ProductionRuleHost {
                     hint: None,
                 }));
             }
-            if let Some(bindings) = call.bound().map(|b| &b.plan_bindings) {
-                if let Some(refusal) = crate::plancases::refusal(call.payload(), bindings, &self.config.settings) {
+            let spawns = call.payload().get("tool_name").and_then(Value::as_str).is_some_and(crate::plancases::is_spawn_tool);
+            if let Some(seat) = spawns.then(|| self.judged_seat(call)).flatten() {
+                let bindings = self.resolve_plan_bindings(&seat, call.payload().get("cwd").and_then(Value::as_str));
+                if let Some(refusal) = crate::plancases::refusal(call.payload(), &bindings, &self.config.settings) {
                     return Ok(Ok(EvaluatedCall {
                         judgment: Judgment {
                             verdict: Verdict::Refuse { reason: refusal },
@@ -854,18 +859,32 @@ impl ProductionRuleHost {
             fence_note = note;
         }
 
+        // 1.7. Harmless pre-judge rewrites (`pa grep | head` -> `--limit`, supported `git grep | wc -l` -> `pa grep | wc -l`):
+        //      rewritten BEFORE the hosted batch so every rung still judges the rewritten command (zero relaxation).
+        let pa_hints = self.config.effective_pa_hints();
+        let environ = call.peer_environ().unwrap_or(&self.config.environ);
+        let pre_rewrite = if event == Event::PreToolUse
+            && normalized_tool == Some("Bash")
+            && self.config.rungs.iter().any(|r| pa_hints.rules.contains(r))
+        {
+            pa_hints.pre_rewrite(call.payload(), environ.get("PATH").map(String::as_str))
+        } else {
+            None
+        };
+        let rewritten_call = pre_rewrite.as_ref().map(|rw| call.with_command(rw.command.clone()));
+        let eval_base = rewritten_call.as_ref().unwrap_or(call);
+
         // 2. Run the hosted batch ONCE through `BoundHostedHost::run_for_settlement`.
         // 2. With the chat-delivery deferral the chat duty's boundary pass answers as it arrives: its beat, the entry it
         //    publishes and its cursor moves are After effects, settled with the answer and never for a call left unanswered.
-        let environ = call.peer_environ().unwrap_or(&self.config.environ);
-        let payload = call.payload();
+        let payload = eval_base.payload();
         let text = |key: &str| payload.get(key).and_then(Value::as_str).filter(|s| !s.is_empty());
         let seam = self.config.chat.as_ref().filter(|_| matches!(event, Event::PostToolUse | Event::PostToolUseFailure));
         let seat = seam.and_then(|seam| {
             crate::facts::seat::seat_of(scalars.seat.as_deref(), environ, text("session_id"), &self.config.state_root, seam.0.chat_dir(), &self.config.global_dir, self.config.front_state_root())
         });
         let now = UtcTimestamp::now().map(UtcTimestamp::as_unix_f64).unwrap_or(0.0);
-        let rest = seat.as_deref().map_or(Ok(None), |s| crate::facts::seat::rest_sig(&self.config.global_dir, s));
+        let rest = seat.as_deref().map_or(Ok(None), |s| crate::facts::seat::rest_sig_at(&self.config.global_dir, self.config.front_state_root(), s));
         let held = if rest.as_ref().ok().and_then(|o| o.as_ref()).is_some() {
             seat.as_deref().is_some_and(|s| crate::facts::seat::rest_held(&self.config.global_dir, s, now))
         } else {
@@ -929,8 +948,8 @@ impl ProductionRuleHost {
                 }
             }
         };
-        let timed = deadline.map(|d| call.clone().with_deadline(Some(d)));
-        let timed_call = timed.as_ref().unwrap_or(call);
+        let timed = deadline.map(|d| eval_base.clone().with_deadline(Some(d)));
+        let timed_call = timed.as_ref().unwrap_or(eval_base);
         // The call's one fact host, built on the chain's first run and read by its settle packs too.
         let mut facts = None;
         let (answers, mut rung_timings) = match self.run_hosted_batch(timed_call, normalized_tool, mode, &mut native, &mut facts) {
@@ -968,13 +987,13 @@ impl ProductionRuleHost {
 
         // 3. Validate the effects; commit the claims before publishing the judgment and stage the after-work with it.
         let (effects_committed, mut after) = if !answers.is_empty() {
-            self.commit_effects(call_id, event, call, &answers)?
+            self.commit_effects(call_id, event, eval_base, &answers)?
         } else {
             (0, Vec::new())
         };
 
         // What the fact readers staged for after the answer (a carried power-compact fold's consumption) rides with it.
-        after.extend(call.take_staged());
+        after.extend(eval_base.take_staged());
         // The spawn's lane reservation is released once this answer has left, whatever the batch said: it is the
         // run's own take, not a rule's effect (crate::spawnreserve).
         after.extend(lane_reservation);
@@ -990,10 +1009,20 @@ impl ProductionRuleHost {
             deferral: self.config.deferral_policy(),
             prior_art_sweep: self.config.effective_prior_art_sweep(),
             brief_lines_hold: self.config.brief_lines_hold(),
-            pa: self.config.effective_pa_hints(),
+            pa: pa_hints,
         };
-        let (mut judgment, composer_rewrite) = compose_answers(call, &answers, &compose_opts)?;
-        let tool_name = call.payload().get("tool_name").and_then(Value::as_str);
+        let (mut judgment, composer_rewrite) = compose_answers(eval_base, &answers, &compose_opts)?;
+        let mut pre_rewrite_rung: Option<&'static str> = None;
+        if let Some(rw) = pre_rewrite {
+            if let Verdict::Allow { ref mut updated_input } = judgment.verdict {
+                if updated_input.is_none() {
+                    *updated_input = eval_base.payload().get("tool_input").and_then(Value::as_object).cloned();
+                }
+                judgment.notes.push(rw.note.to_owned());
+                pre_rewrite_rung = Some(rw.rung);
+            }
+        }
+        let tool_name = eval_base.payload().get("tool_name").and_then(Value::as_str);
         let deferred = crate::deferral::deferrals(&answers, event, tool_name, &compose_opts.deferral);
         // A class-brief answer the composer said as a note refused nothing, so the ledger counts no refusal for it.
         let held = |a: &&RuleAnswer| compose_opts.brief_lines_hold || a.id != crate::hosted::CLASS_BRIEF || !matches!(a.verdict, RuleVerdict::Missing { .. });
@@ -1006,6 +1035,11 @@ impl ProductionRuleHost {
         );
         // The composer's own rewrite (a heavy `git grep` run as the configured assistant grep, crate::pa_hint) is one more counted row.
         friction.rewrites.extend(composer_rewrite.map(str::to_owned));
+        if let Some(rung) = pre_rewrite_rung {
+            if !friction.rewrites.iter().any(|r| r == rung) {
+                friction.rewrites.push(rung.to_owned());
+            }
+        }
         // A skipped deferral is a step of its own in the table; a refusing one is the refusal the ledger counts when no
         // rule refused before it.
         for d in &deferred {
@@ -1063,16 +1097,15 @@ impl ProductionRuleHost {
                         .get("conversationId")
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty());
-                    let bound_mismatch = call
-                        .bound()
-                        .and_then(|b| b.session.as_deref())
-                        .is_some_and(|s| Some(s) != agy_conv);
-                    let agy_sidechain = ["agent_id", "agentId", "isSidechain"]
+                    let sidechain = ["agent_id", "agentId", "isSidechain"]
                         .iter()
                         .any(|k| call.payload().get(*k).is_some_and(crate::facts::truthy));
                     if agy_conv.is_some()
-                        && !bound_mismatch
-                        && !agy_sidechain
+                        && !call
+                            .bound()
+                            .and_then(|b| b.session.as_deref())
+                            .is_some_and(|s| Some(s) != agy_conv)
+                        && !sidechain
                         && !self.is_stamped_machine(call)
                     {
                         let seat = self.call_seat(call);
@@ -1102,11 +1135,51 @@ impl ProductionRuleHost {
                 } else {
                     None
                 };
-                let agy_carry_remaining = agy_carry.as_ref().and_then(|(c, inline_max)| {
-                    (*inline_max > 0).then(|| inline_max.saturating_sub(c.len().saturating_add(2)))
-                });
+                // Devin main-agent post-compaction owner-words carry (Devin fires PreCompact/PostCompact
+                // and never SessionStart(compact); delivered once on the first post-compaction prompt or tool call).
+                let devin_carry = if matches!(judgment.verdict, Verdict::Allow { .. })
+                    && call.adapter() == Some("devin")
+                    && !self.is_stamped_machine(call)
+                {
+                    let devin_sid = call
+                        .payload()
+                        .get("session_id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty());
+                    let bound_mismatch = call
+                        .bound()
+                        .and_then(|b| b.session.as_deref())
+                        .is_some_and(|s| Some(s) != devin_sid);
+                    if devin_sid.is_some() && !bound_mismatch {
+                        let seat = self.call_seat(call);
+                        let live = self.live_settings();
+                        let knobs = crate::powercompact::Knobs::new(&self.config.global_dir, &live)
+                            .with_state_root(self.config.front_state_root());
+                        let inline_max = knobs.inline_max_bytes(seat.as_deref());
+                        crate::powercompact::devin_compact_carry(
+                            &self.config.global_dir,
+                            Some(self.config.front_state_root()),
+                            &live,
+                            call.payload(),
+                            seat.as_deref(),
+                            false,
+                        )
+                        .map(|(block, consume)| (block, consume, inline_max))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let compact_carry_remaining = agy_carry
+                    .as_ref()
+                    .map(|(c, inline_max)| (c.len(), *inline_max))
+                    .or_else(|| devin_carry.as_ref().map(|(c, _, inline_max)| (c.len(), *inline_max)))
+                    .and_then(|(len, inline_max)| {
+                        (inline_max > 0).then(|| inline_max.saturating_sub(len.saturating_add(2)))
+                    });
                 // The lanes' sample rides the answer to its settlement, which writes the prompt's ledgers.
-                let mut rendered = self.enrich_user_prompt_submit(call, &mut judgment, agy_carry_remaining, deadline)?;
+                let mut rendered = self.enrich_user_prompt_submit(call, &mut judgment, compact_carry_remaining, deadline)?;
                 self.mood_ask_short(&mut judgment, rendered.seat.as_deref());
                 let rendered_seat = rendered.seat.clone();
                 if bg_held {
@@ -1162,6 +1235,10 @@ impl ProductionRuleHost {
                     if let Some((carry, _)) = agy_carry {
                         judgment.notes.insert(0, carry);
                     }
+                    if let Some((carry, consume, _)) = devin_carry {
+                        judgment.notes.insert(0, carry);
+                        after.push(consume);
+                    }
                     if let Some(whole) = self.monitor_truncated_owner_wake(call, prompt, rendered_seat.as_deref()) {
                         judgment.notes.insert(0, whole);
                     }
@@ -1178,20 +1255,35 @@ impl ProductionRuleHost {
                 }
             }
             Event::SubagentStart => {
-                self.enrich_subagent_start(call, &mut judgment)?;
+                let _ = self.enrich_subagent_start(call, &mut judgment)?;
                 crate::history::History::started(&self.config.global_dir, &self.live_settings(), call.payload(), self.call_seat(call));
             }
             Event::PreCompact | Event::PostCompact => {
                 let environ = call.peer_environ().unwrap_or(&self.config.environ);
+                let devin_env;
+                let pc_environ = if call
+                    .harness_words()
+                    .get("FLEET_AGENT_HARNESS")
+                    .is_some_and(|h| h.trim().eq_ignore_ascii_case("devin"))
+                    && !environ.get("FLEET_AGENT_HARNESS").is_some_and(|h| h.trim().eq_ignore_ascii_case("devin"))
+                {
+                    let mut m = environ.clone();
+                    m.insert("FLEET_AGENT_HARNESS".to_string(), "devin".to_string());
+                    devin_env = m;
+                    &devin_env
+                } else {
+                    environ
+                };
                 let session = call.payload().get("session_id").and_then(Value::as_str).unwrap_or("");
+                let live_settings = self.live_settings();
                 if let crate::powercompact::CallerSeat::Seat(seat) =
-                    crate::powercompact::caller_seat(call.bound(), session, || self.compact_seat(call, environ))
+                    crate::powercompact::caller_seat(call.bound(), session, || self.compact_seat(call, pc_environ))
                 {
                     let (hint, mut capture) = crate::powercompact::precompact_in(
                         Some(self.config.front_state_root()),
                         &self.config.global_dir,
-                        &self.config.settings,
-                        environ,
+                        &live_settings,
+                        pc_environ,
                         call.payload(),
                         seat.as_deref(),
                         event == Event::PostCompact,
@@ -1207,14 +1299,13 @@ impl ProductionRuleHost {
                         if power {
                             if let Some(root) = self.config.fallback_root.get() {
                                 let generation = crate::powercompact::fallback::rules_generation();
-                                let settings = self.live_settings();
-                                let laid = fleetd_seats::profiles::laid(&settings, Some(self.config.front_state_root()), &self.config.global_dir, seat.as_deref());
-                                let no_rules = fleetd_infra::seatkeeps::of_value(settings.get(fleetd_infra::seatkeeps::KEY), seat.as_deref())
+                                let laid = fleetd_seats::profiles::laid(&live_settings, Some(self.config.front_state_root()), &self.config.global_dir, seat.as_deref());
+                                let no_rules = fleetd_infra::seatkeeps::of_value(live_settings.get(fleetd_infra::seatkeeps::KEY), seat.as_deref())
                                     .is_some_and(|kept| !kept.contains("rules"));
                                 let rules = if no_rules { String::new() } else { self.lane.rules_restore(call.payload(), laid.as_ref()).unwrap_or_default() };
                                 // A start that gets no answer still prints what the seat measured as its best.
                                 let best = self.call_seat(call).map_or_else(String::new, |s| {
-                                    crate::powercompact::best_ever(&self.config.global_dir, Some(self.config.front_state_root()), &self.live_settings(), &s)
+                                    crate::powercompact::best_ever(&self.config.global_dir, Some(self.config.front_state_root()), &live_settings, &s)
                                 });
                                 let rules = [rules, best].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n");
                                 if let Some(cap) = effect.args.get_mut("capture").and_then(Value::as_object_mut) {
@@ -1240,7 +1331,7 @@ impl ProductionRuleHost {
                     after.extend(crate::sessionstart::precompact_boundary_effect(
                         call,
                         &self.config.environ,
-                        &self.config.settings,
+                        &live_settings,
                     ));
                 }
             }
@@ -1266,11 +1357,13 @@ impl ProductionRuleHost {
                         judgment.notes.push(line);
                     }
                 }
-                // The other side of the mark: the seat's own chat call carries the proof that it is the seat's
-                // (crate::chatdelivery::own_call), and a delegate's call that writes that proof itself is refused.
                 if event == Event::PreToolUse {
                     if let Some(reason) = matches!(judgment.verdict, Verdict::Allow { .. })
-                        .then(|| crate::chatdelivery::claims_the_seats_run(payload)).flatten()
+                        .then(|| {
+                            crate::chatdelivery::claims_the_seats_run(payload)
+                                .or_else(|| crate::chatdelivery::claims_a_helpers_run(payload))
+                        })
+                        .flatten()
                     {
                         judgment.notes.clear();
                         judgment.verdict = Verdict::Refuse { reason };
@@ -1279,7 +1372,8 @@ impl ProductionRuleHost {
                     }
                     if let Verdict::Allow { updated_input } = &mut judgment.verdict {
                         let own = crate::chatdelivery::own_call(
-                            &self.call_chat_dir(environ), &self.config.global_dir, payload, updated_input.is_some());
+                            &self.call_chat_dir(environ), &self.config.global_dir, payload, updated_input.is_some())
+                            .or_else(|| crate::chatdelivery::helper_call(payload, updated_input.is_some()));
                         let given = payload.get("tool_input").and_then(Value::as_object);
                         if let (Some(own), Some(given)) = (own, given) {
                             let input = updated_input.get_or_insert_with(|| given.clone());
@@ -1297,6 +1391,9 @@ impl ProductionRuleHost {
                 // environment — which only the chain holds.
                 if event == Event::PostToolUse && matches!(judgment.verdict, Verdict::Allow { .. }) {
                     crate::editcheck::observe(&self.config.global_dir, self.config.front_state_root(), &self.live_settings(), environ, call.payload());
+                }
+                if event == Event::PostToolUse && matches!(judgment.verdict, Verdict::Allow { .. }) && call.adapter() == Some("devin") {
+                    self.enrich_devin_post_tool(call, &mut judgment, &mut after)?;
                 }
             }
             Event::Stop => {
@@ -1322,12 +1419,37 @@ impl ProductionRuleHost {
             // own (agent_id): the standing orders come back in it, in the same words and budget, and after them the helper's
             // own brief. A seat has the carry instead.
             Event::SessionStart if text("source") == Some("compact") && text("agent_id").is_some_and(|a| !a.trim().is_empty()) => {
-                self.enrich_subagent_start(call, &mut judgment)?;
+                let pinned = self.enrich_subagent_start(call, &mut judgment)?;
+                if matches!(text("agent_type"), Some(crate::duty::HEADLESS_HELPER | "agy-subagent")) {
+                    if let (Some(pinned_text), Some(session)) = (pinned, text("session_id").or_else(|| text("conversationId"))) {
+                        let digest = crate::settle::prompt::pinned_digest(&pinned_text);
+                        after.extend(crate::settle::prompt::session_pinned_effect(session, &digest));
+                    }
+                }
                 let said = judgment.notes.iter().map(|n| n.chars().count() + 1).sum();
                 judgment.notes.extend(if text("agent_type") == Some(crate::duty::HEADLESS_HELPER) { self.runner_again(call, said) } else { crate::history::brief_again(call.payload(), said) });
             }
+            // A headless helper or agy subagent never fires SubagentStart and its prompt hooks are silenced by
+            // `is_stamped_machine`, so its fresh SessionStart delivers its standing brief and always-on rules once.
             Event::SessionStart
-            | Event::PostToolUseFailure
+                if matches!(text("source"), None | Some("startup" | "clear" | ""))
+                    && text("agent_id").is_some_and(|a| !a.trim().is_empty())
+                    && matches!(text("agent_type"), Some(crate::duty::HEADLESS_HELPER | "agy-subagent")) =>
+            {
+                if let (Some(pinned_text), Some(session)) = (
+                    self.enrich_subagent_start(call, &mut judgment)?,
+                    text("session_id").or_else(|| text("conversationId")),
+                ) {
+                    let digest = crate::settle::prompt::pinned_digest(&pinned_text);
+                    after.extend(crate::settle::prompt::session_pinned_effect(session, &digest));
+                }
+            }
+            Event::PostToolUseFailure => {
+                if matches!(judgment.verdict, Verdict::Allow { .. }) && call.adapter() == Some("devin") {
+                    self.enrich_devin_post_tool(call, &mut judgment, &mut after)?;
+                }
+            }
+            Event::SessionStart
             | Event::SessionEnd
             | Event::StopFailure => {}
         }
@@ -1374,9 +1496,11 @@ impl ProductionRuleHost {
             crate::askedpane::deliver(&self.config.global_dir, &self.config.state_root, call.payload(), &mut judgment.notes, &mut after);
             crate::turnnote::deliver(&self.config.global_dir, &self.config.state_root, call.payload(), &mut judgment.notes, &mut after);
             // A helper of a seat whose restart is due is told once, at its next call, to commit and note where it is.
-            if let (Some(seat), Some(agent), true) = (proved, call.payload().get("agent_id").and_then(Value::as_str), matches!(event, Event::PreToolUse | Event::PostToolUse | Event::PostToolUseFailure)) {
-                let now = UtcTimestamp::now().map(UtcTimestamp::as_unix_f64).unwrap_or(0.0);
-                judgment.notes.extend(fleetd_seats::helperdoor::tell(&self.config.front_state_root().join("seats"), seat, agent, now));
+            if let (Some(agent), true) = (call.payload().get("agent_id").and_then(Value::as_str), matches!(event, Event::PreToolUse | Event::PostToolUse | Event::PostToolUseFailure)) {
+                if let Some(seat) = self.judged_seat(call) {
+                    let now = UtcTimestamp::now().map(UtcTimestamp::as_unix_f64).unwrap_or(0.0);
+                    judgment.notes.extend(fleetd_seats::helperdoor::tell(&self.config.front_state_root().join("seats"), &seat, agent, now));
+                }
             }
             if event == Event::PreToolUse {
                 if let Some(note) = self.grep_hint(call, &compose_opts.pa, composer_rewrite.is_some()) {
@@ -1483,6 +1607,13 @@ impl ProductionRuleHost {
             }
         };
         crate::history::order_again(call.payload(), id.as_deref(), row, said)
+    }
+
+    /// The seat a rule that only refuses or tells judges this call by: the one its key proves, else the one it names. A Claude
+    /// seat's hook is unsigned, so a rule that waits for the proof is off for every Claude seat. Whatever grants, spends or
+    /// acts as the seat asks [`Call::bound`] and never this.
+    fn judged_seat(&self, call: &Call) -> Option<String> {
+        call.bound().map(|b| b.seat.clone()).filter(|s| !s.is_empty()).or_else(|| self.call_seat(call))
     }
 
     /// Resolve the seat a call speaks for: caller env `FLEET_CHAT_NAME`/`MELD_CHAT_NAME`, else the seat its key proves
@@ -1621,7 +1752,7 @@ impl ProductionRuleHost {
         }
     }
 
-    pub(crate) fn resolve_plan_bindings(
+    fn resolve_plan_bindings(
         &self,
         seat: &str,
         cwd: Option<&str>,
@@ -1638,9 +1769,7 @@ impl ProductionRuleHost {
     /// words and mood blocker, so this guard takes no lane ahead of it).
     fn spawn_reserve_limit(&self, call: &Call, seat: Option<&str>) -> Option<i64> {
         let seat = seat.filter(|s| !s.is_empty())?;
-        // The takes live under the front's bound state root, the one this guard's census counts from (census_live).
-        let reserve_root = self.config.fallback_root.get().cloned();
-        let mut host = self.fact_host(call, reserve_root.as_deref());
+        let mut host = self.fact_host(call);
         let mut ask = |fact: &str| host.read(fact, &Value::String(seat.to_owned())).ok();
         if let Some(qual) = ask("subagent_cap.qualification") {
             if qual.get("not_moved").is_some() || qual.get("raised").is_some() {
@@ -1658,7 +1787,7 @@ impl ProductionRuleHost {
     }
 
     /// The fact host of this call, as the hosted rules read it: every live reader and every fact another duty serves.
-    fn fact_host(&self, call: &Call, reserve_root: Option<&Path>) -> crate::facts::CallFactHost {
+    fn fact_host(&self, call: &Call) -> crate::facts::CallFactHost {
         let ctx = crate::facts::LiveFactContext::new(
             self.config.global_dir.clone(),
             self.config.state_root.clone(),
@@ -1669,10 +1798,6 @@ impl ProductionRuleHost {
             Arc::new(self.config.fact_caps.clone()),
             None,
         );
-        let ctx = match reserve_root {
-            Some(root) => ctx.with_reserve_root(root),
-            None => ctx,
-        };
         let ctx = Arc::new(ctx);
         let mut host = crate::facts::CallFactHost::with_live_readers(Arc::clone(&ctx));
         for (name, read) in &self.config.external_facts {
@@ -1688,6 +1813,9 @@ impl ProductionRuleHost {
     /// take N different lanes and the last one past the cap is refused here. `live` is the disk count ONLY: the takes
     /// are what this guard adds to it, and the census a rule reads counts them too (`census::Knobs::reserving`), so
     /// both instruments judge the same number.
+    ///
+    /// `seat` is the proved one, so an unsigned Claude launch takes no lane yet: `census_live` counts a waiting child, which
+    /// `subagent_cap.ts` lets pass (`subagent_cap.waiting_holds_lane` off), and the take would refuse what the rule admits.
     fn reserve_spawn_lane(&self, call: &Call, seat: Option<&str>) -> (Option<ValidatedEffect>, Option<String>) {
         let payload = call.payload();
         let Some(tool) = payload.get("tool_name").and_then(Value::as_str) else { return (None, None) };
@@ -1709,7 +1837,7 @@ impl ProductionRuleHost {
         // one at the decision: a count sampled before the lock can go stale while another launch's record appears.
         let mut sampled: Option<Option<i64>> = None;
         let census = || {
-            *sampled.get_or_insert_with(|| self.census_live(call, cap))
+            *sampled.get_or_insert_with(|| self.census_live(call, cap, seat))
         };
         let outcome = crate::spawnreserve::reserve(&self.config.state_root, cap, census, payload, seat, ttl, now);
         let live = sampled.flatten().unwrap_or(0).max(0);
@@ -1723,21 +1851,22 @@ impl ProductionRuleHost {
             // A census that did not read is the rule's own unread case: it admits with a note, never a refusal here.
             Ok(None) if sampled.flatten().is_none() => (None, None),
             Ok(None) => {
+                let tail = self.xfam_tail(call, seat);
                 let reason = if tool == DEVIN_SPAWN {
                     format!(
-                        "subagent cap (spawn): seat {} may run {cap} helper(s) at once and {live} run now{}, so this one is not started. Do the work yourself, or start it when one has ended; a helper hands the rest back to its parent.",
+                        "subagent cap (spawn): seat {} may run {cap} helper(s) at once and {live} run now{}, so this one is not started. {tail}",
                         seat.unwrap_or("?"),
                         if live < cap { ", with the rest of them just starting" } else { "" },
                     )
                 } else if live >= cap {
                     format!(
-                        "subagent cap (spawn): seat {} has {live} live subagent(s) (subagents on disk and launch reservations), cap {cap}: this spawn would make {}, over the cap [source: subagent_cap.limit]. Drain existing children through land; kill none.",
+                        "subagent cap (spawn): seat {} has {live} live subagent(s) (subagents on disk and launch reservations), cap {cap}: this spawn would make {}, over the cap [source: subagent_cap.limit]. Drain existing children through land; kill none. {tail}",
                         seat.unwrap_or("?"),
                         live.saturating_add(1),
                     )
                 } else {
                     format!(
-                        "subagent cap (spawn): seat {} cannot reserve this launch ({live} live on disk): its tool id is already reserved or in-flight launches fill cap {cap} [source: subagent_cap.limit]. Drain existing children through land; kill none.",
+                        "subagent cap (spawn): seat {} cannot reserve this launch ({live} live on disk): its tool id is already reserved or in-flight launches fill cap {cap} [source: subagent_cap.limit]. Drain existing children through land; kill none. {tail}",
                         seat.unwrap_or("?"),
                     )
                 };
@@ -1749,11 +1878,89 @@ impl ProductionRuleHost {
     }
 
     /// The hook fact reads the disk census. The reservation adds this seat's outstanding takes under lock;
-    /// the planner's separate free-slots memo uses `Knobs::reserving` to include them itself.
-    fn census_live(&self, call: &Call, cap: i64) -> Option<i64> {
-        self.fact_host(call, None).read("subagents.live", &json!({"enough": cap})).ok()
-            .and_then(|v| v.get("live").and_then(Value::as_i64))
-            .filter(|n| *n >= 0)
+    /// the planner's separate free-slots memo uses `Knobs::reserving` to include them itself. What the reservation
+    /// judges on is [`door_taken`], the places this seat's helpers take of `cap`: the census's `parts.waiting` names
+    /// the ones that only wait, and they fill no lane up to `subagent_cap.waiting_ceiling_x`.
+    fn census_live(&self, call: &Call, cap: i64, seat: Option<&str>) -> Option<i64> {
+        let got = self.fact_host(call).read("subagents.live", &json!({"enough": cap})).ok()?;
+        let live = got.get("live").and_then(Value::as_i64).filter(|n| *n >= 0)?;
+        let waiting = got.get("parts").and_then(|p| p.get("waiting")).and_then(Value::as_i64).filter(|n| *n >= 0);
+        Some(door_taken(cap, live, waiting, seat, &self.config.settings))
+    }
+
+    fn xfam_mates(&self, call: &Call, seat: &str) -> (Vec<String>, Option<String>) {
+        let word = |v: &Value| -> Option<String> {
+            v.get("family_word")
+                .and_then(Value::as_str)
+                .or_else(|| v.get("family").and_then(Value::as_str))
+                .filter(|f| !f.is_empty())
+                .map(str::to_lowercase)
+        };
+        let mut host = self.fact_host(call);
+        let read = host.read("capacity.read", &json!(seat)).unwrap_or(Value::Null);
+        let Some(rows) = read
+            .get("seats_room")
+            .and_then(|room| room.get("seats"))
+            .and_then(Value::as_array)
+        else {
+            return (Vec::new(), Some("the seats' room did not read".to_owned()));
+        };
+        struct Row {
+            name: String,
+            family: Option<String>,
+            room: Option<f64>,
+            live: Option<bool>,
+        }
+        let mut own: Option<String> = None;
+        let mut rows_out: Vec<Row> = Vec::new();
+        for row in rows {
+            let Some(name) = row.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()) else { continue };
+            let fam = word(row);
+            if name == seat {
+                own = fam.clone();
+            }
+            rows_out.push(Row {
+                name: name.to_owned(),
+                family: fam,
+                room: row.get("room").and_then(Value::as_f64),
+                live: row.get("live").and_then(Value::as_bool),
+            });
+        }
+        if own.is_none() {
+            own = host.read("seat.record", &json!(seat)).ok().and_then(|rec| word(&rec));
+        }
+        let Some(own) = own else { return (Vec::new(), Some("your family did not read".to_owned())) };
+        let names = rows_out
+            .iter()
+            .filter(|row| {
+                row.name != seat
+                    && row.family.as_deref().is_some_and(|f| f != own)
+                    && row.room.is_some_and(|r| r > 0.0)
+                    && row.live == Some(true)
+            })
+            .take(2)
+            .map(|row| row.name.clone())
+            .collect();
+        (names, None)
+    }
+
+    fn xfam_tail(&self, call: &Call, seat: Option<&str>) -> String {
+        let Some(seat) = seat.filter(|s| !s.is_empty()) else {
+            return "the seats' room did not read, so no teammate of another family is named; a strong seat writes the red test, they build, you read the end.".to_owned();
+        };
+        let (names, why) = self.xfam_mates(call, seat);
+        let room = if !names.is_empty() {
+            format!(
+                "{} of another family {} a free place",
+                names.join(" and "),
+                if names.len() == 1 { "has" } else { "have" },
+            )
+        } else if let Some(why) = why {
+            format!("{why}, so no teammate of another family is named")
+        } else {
+            "no teammate of another family has a free place".to_owned()
+        };
+        format!("{room}; a strong seat writes the red test, they build, you read the end.")
     }
 
     fn commit_effects(
@@ -1887,34 +2094,63 @@ fn unsaid_for_working_mood(&self, call: &Call, answers: &mut [RuleAnswer]) {
             Some(format!("[fleet chat whole \u{2014} {label}] {speaker}: {hdr}{shown}"))
         };
         let mut recovered = Vec::new();
-        let mut rest = prompt;
-        while let Some(open) = rest.find("<event>") {
-            let body_start = &rest[open + 7..];
-            let (ev, next) = match body_start.find("</event>") {
-                Some(end) => (&body_start[..end], &body_start[end + 8..]),
-                None => (body_start, ""),
+        let mut blocks = prompt;
+        while let Some(start) = blocks.find("<task-notification>") {
+            let inner = &blocks[start + "<task-notification>".len()..];
+            let (block, next_blocks) = match inner.find("</task-notification>") {
+                Some(end) => (&inner[..end], &inner[end + "</task-notification>".len()..]),
+                None => (inner, ""),
             };
-            rest = next;
-            if let Some(trimmed) = ev.trim().strip_suffix("...(truncated)") {
-                recovered.extend(recover(trimmed, "Monitor cut the event above"));
+            blocks = next_blocks;
+            let before = recovered.len();
+            let mut rest = block;
+            while let Some(open) = rest.find("<event") {
+                let after_tag = &rest[open + 6..];
+                let Some(gt) = after_tag.find('>') else { break };
+                let attrs = &after_tag[..gt];
+                let body_start = &after_tag[gt + 1..];
+                if !attrs.is_empty() && !attrs.starts_with(char::is_whitespace) {
+                    rest = body_start;
+                    continue;
+                }
+                let (ev, next) = match body_start.find("</event>") {
+                    Some(end) => (&body_start[..end], &body_start[end + 8..]),
+                    None => (body_start, ""),
+                };
+                rest = next;
+                for ev_line in ev.lines() {
+                    if let Some(trimmed) = ev_line.trim().strip_suffix("...(truncated)") {
+                        let decoded = unescape_xml(strip_partial_xml_entity(trimmed));
+                        recovered.extend(recover(&decoded, "Monitor cut the event above"));
+                    }
+                }
             }
-        }
-        if recovered.is_empty() && !prompt.contains("<result>") {
-            let summary = prompt
-                .split_once("<summary>")
-                .and_then(|(_, r)| r.split_once("</summary>"))
-                .map(|(s, _)| s)
-                .unwrap_or("");
-            if summary.contains("chat wait") {
-                if let Some(path) = prompt
-                    .split_once("<output-file>")
-                    .and_then(|(_, r)| r.split_once("</output-file>"))
-                    .map(|(p, _)| p.trim())
-                    .filter(|p| !p.is_empty())
-                {
-                    if let Ok((bytes, _)) = fleetd_infra::fs::read_no_follow(Path::new(path), 64 * 1024, false) {
-                        for line in String::from_utf8_lossy(&bytes).lines() {
-                            recovered.extend(recover(line.trim(), "background wait output"));
+            if recovered.len() == before && !block.contains("<result>") {
+                let status = block
+                    .split_once("<status>")
+                    .and_then(|(_, r)| r.split_once("</status>"))
+                    .map(|(s, _)| s.trim())
+                    .unwrap_or("");
+                let summary = block
+                    .split_once("<summary>")
+                    .and_then(|(_, r)| r.split_once("</summary>"))
+                    .map(|(s, _)| s)
+                    .unwrap_or("");
+                if matches!(status, "" | "completed") && (summary.starts_with("Background command ") || summary.contains("chat wait")) {
+                    if let Some(path) = block
+                        .split_once("<output-file>")
+                        .and_then(|(_, r)| r.split_once("</output-file>"))
+                        .map(|(p, _)| p.trim())
+                        .filter(|p| !p.is_empty())
+                    {
+                        let path = unescape_xml(path);
+                        if let Ok((bytes, _)) = fleetd_infra::fs::read_no_follow(Path::new(&path), 64 * 1024, false) {
+                            for line in String::from_utf8_lossy(&bytes).lines() {
+                                let trimmed = line.trim();
+                                if trimmed.starts_with("[fleet chat ") || trimmed.starts_with("[fab chat ") {
+                                    recovered.extend(recover(trimmed, "background wait output"));
+                                }
+                            }
                         }
                     }
                 }
@@ -2014,6 +2250,19 @@ fn unsaid_for_working_mood(&self, call: &Call, answers: &mut [RuleAnswer]) {
                     rendered.ending = Some(lane.clone());
                     judgment.notes.push(lane);
                 }
+            }
+            if inject_enabled
+                && !self.is_stamped_machine(call)
+                && !crate::settle::prompt::bg_result(prompt)
+            {
+                self.deliver_post_compact_rules_on_envelope(
+                    call,
+                    prompt,
+                    project.as_deref(),
+                    agy_carry_remaining,
+                    judgment,
+                    &mut rendered,
+                )?;
             }
             judgment.notes.extend(looked);
             return Ok(rendered);
@@ -2752,19 +3001,203 @@ fn unsaid_for_working_mood(&self, call: &Call, answers: &mut [RuleAnswer]) {
         self.lane.project_for_cwd(&repo)
     }
 
+    fn deliver_post_compact_rules_on_envelope(
+        &self,
+        call: &Call,
+        prompt: &str,
+        project: Option<&str>,
+        agy_carry_remaining: Option<usize>,
+        judgment: &mut Judgment,
+        rendered: &mut crate::settle::prompt::Rendered,
+    ) -> Result<(), EvaluationError> {
+        let Some(sid) = call.payload().get("session_id").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+            return Ok(());
+        };
+        let environ = call.peer_environ().unwrap_or(&self.config.environ);
+        let home = self.config.environ.get("HOME").map(String::as_str);
+        let seen_dir = crate::settle::inject_seen_dir(&self.config.global_dir, &self.config.settings, home);
+        let kept = crate::inject_format::keeps(
+            &self.config.settings,
+            self.live_settings().get(fleetd_infra::seatkeeps::KEY),
+            environ,
+            home,
+            rendered.seat.as_deref(),
+        );
+        let staged = if kept.keeps("rules") {
+            self.config
+                .fallback_root
+                .get()
+                .and_then(|root| crate::powercompact::pending_first_turn(root, sid))
+        } else {
+            None
+        };
+        let compact_epoch = crate::settle::prompt::is_compact_epoch(&seen_dir, sid);
+        if staged.is_none() && !compact_epoch {
+            return Ok(());
+        }
+        let mut restored = String::new();
+        if let Some((digest, text)) = staged {
+            rendered.first_turn = Some(digest);
+            restored.clone_from(&text);
+            judgment.notes.push(text);
+        }
+        if !kept.keeps("store") {
+            return Ok(());
+        }
+        let mut pinned_cfg = self.effective_pinned_config();
+        let prompt_budget_raw = crate::inject_format::prompt_budget(&self.config.settings);
+        let prompt_budget = if prompt_budget_raw > 0
+            && !(pinned_cfg.pinned_budget > crate::pinned::DEFAULT_PINNED_BUDGET && prompt_budget_raw == 2400)
+        {
+            prompt_budget_raw
+        } else {
+            0
+        };
+        let Some(mut lane) = self.lane.build_pinned_lane(project) else {
+            return Ok(());
+        };
+        if prompt_budget > 0 {
+            crate::pinned::order_by_prompt(&mut lane.always, prompt);
+            pinned_cfg.pinned_budget = crate::inject_format::prompt_pinned_budget(
+                &self.config.settings,
+                prompt_budget,
+                pinned_cfg.pinned_budget,
+            );
+        }
+        let mut admitted = pinned_admission(&lane, &[], &pinned_cfg)
+            .map_err(|e| EvaluationError::Failed(format!("pinned admission: {e}")))?;
+        if prompt_budget > 0 {
+            admitted.by_prompt = true;
+        }
+        let delivered_ids: Vec<String> = admitted
+            .plan
+            .iter()
+            .filter(|item| {
+                item.delivered && matches!(item.kind, PlanKind::Entry | PlanKind::GateEarned | PlanKind::Gate)
+            })
+            .filter_map(|item| item.typed_id.clone())
+            .collect();
+        let lines = render_pinned(&admitted, &pinned_cfg);
+        if lines.is_empty() {
+            return Ok(());
+        }
+        let text = lines.join("\n");
+        let digest = crate::settle::prompt::pinned_digest(&text);
+        // If `first-turn.txt` already delivered every pinned line, stamp `seen.pinned` so later
+        // prompts in the same context do not duplicate the 18 standing rules.
+        if !restored.is_empty() && crate::answer_limit::unsaid(&text, &restored).is_empty() {
+            rendered.pinned = text.len();
+            rendered.pinned_block = Some(digest);
+            rendered.fired_pinned = delivered_ids.clone();
+            rendered.fired.extend(delivered_ids);
+            return Ok(());
+        }
+        if !compact_epoch {
+            return Ok(());
+        }
+        let max_bytes = self.config.setting_usize("inject.max_bytes", 200);
+        if text.len() >= max_bytes || agy_carry_remaining.is_some_and(|room| text.len() > room) {
+            return Ok(());
+        }
+        let (once_per_context, cadence) = self.pinned_delivery_policy();
+        let already_heard = once_per_context
+            && matches!(
+                crate::settle::prompt::heard_pinned(&seen_dir, sid),
+                Ok(Some(ref prior)) if prior.is_fresh(&digest, cadence, true)
+            );
+        if already_heard {
+            rendered.in_context = rendered.in_context.saturating_add(delivered_ids.len());
+            return Ok(());
+        }
+        let remainder = if restored.is_empty() {
+            text
+        } else {
+            crate::answer_limit::unsaid(&text, &restored)
+        };
+        rendered.pinned = remainder.len();
+        rendered.pinned_block = Some(digest);
+        rendered.fired_pinned = delivered_ids.clone();
+        rendered.fired.extend(delivered_ids);
+        if !remainder.is_empty() {
+            judgment.notes.push(remainder);
+        }
+        Ok(())
+    }
+
+    /// PostToolUse/PostToolUseFailure enrichment for Devin (`adapter == "devin"`):
+    /// 1. Placed Devin helpers (`agent_id` resolved from `sessions.db`, excluding `UNNAMED`) fire no
+    ///    `SubagentStart` or `SessionStart`, so their first `devin:PostToolUse` delivers the helper
+    ///    guide and all always-on rules ONCE per helper context (stamped under an isolated seen key).
+    /// 2. Main Devin agent after `devin:PostCompact` carries the owner's words + standing grants
+    ///    once per compaction generation if a tool call runs before the next prompt.
+    fn enrich_devin_post_tool(
+        &self,
+        call: &Call,
+        judgment: &mut Judgment,
+        after: &mut Vec<ValidatedEffect>,
+    ) -> Result<(), EvaluationError> {
+        let text = |k: &str| call.payload().get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
+        let Some(sid) = text("session_id") else {
+            return Ok(());
+        };
+        if let Some(aid) = text("agent_id").map(str::trim).filter(|a| !a.is_empty()) {
+            if aid == fleetd_seats::devinstore::UNNAMED {
+                return Ok(());
+            }
+            let settings = self.live_settings.current();
+            if !settings.get("inject.enabled").and_then(Value::as_bool).unwrap_or(false) {
+                return Ok(());
+            }
+            let home = self.config.environ.get("HOME").map(String::as_str);
+            let seen_dir = crate::settle::inject_seen_dir(&self.config.global_dir, &settings, home);
+            let helper_key = crate::settle::prompt::devin_helper_seen_key(sid, aid);
+            let mut probe = Judgment { verdict: Verdict::Allow { updated_input: None }, notes: Vec::new() };
+            let pinned = self.enrich_subagent_start(call, &mut probe)?;
+            let Some(note) = probe.notes.into_iter().next().filter(|n| !n.is_empty()) else {
+                return Ok(());
+            };
+            let digest_source = pinned.as_deref().unwrap_or(note.as_str());
+            let digest = crate::settle::prompt::pinned_digest(digest_source);
+            let already_heard = matches!(
+                crate::settle::prompt::heard_pinned(&seen_dir, &helper_key),
+                Ok(Some(ref prior)) if prior.digest_matches(&digest)
+            );
+            if !already_heard {
+                judgment.notes.push(note);
+                after.extend(crate::settle::prompt::session_pinned_effect(&helper_key, &digest));
+            }
+            return Ok(());
+        }
+        if !self.is_stamped_machine(call) {
+            let seat = self.call_seat(call);
+            if let Some((carry, consume)) = crate::powercompact::devin_compact_carry(
+                &self.config.global_dir,
+                Some(self.config.front_state_root()),
+                &self.live_settings(),
+                call.payload(),
+                seat.as_deref(),
+                true,
+            ) {
+                judgment.notes.insert(0, carry);
+                after.push(consume);
+            }
+        }
+        Ok(())
+    }
+
     fn enrich_subagent_start(
         &self,
         call: &Call,
         judgment: &mut Judgment,
-    ) -> Result<(), EvaluationError> {
+    ) -> Result<Option<String>, EvaluationError> {
         let settings = self.live_settings.current();
         if !settings.get("inject.enabled").and_then(Value::as_bool).unwrap_or(false) {
-            return Ok(());
+            return Ok(None);
         }
         let mut inject_cfg = self.config.inject_config.clone().with_settings(&|key| settings.get(key).cloned());
         inject_cfg.subagent_helper_lines = self.config.subagent_helper_lines.clone();
-        // A helper's compact start has the constitution's line already (sessionstart::answer).
-        let owed = call.payload().get("source").and_then(Value::as_str) != Some("compact");
+        // A SessionStart (startup or compact) already carries the constitution's line (sessionstart::answer).
+        let owed = call.event() != Event::SessionStart;
         if let Some(path) = crate::sessionstart::constitution_path(&self.config.global_dir, &settings).filter(|_| owed) {
             inject_cfg.subagent_helper_lines.push(crate::inject::subagent_constitution_line(&path));
         }
@@ -2810,8 +3243,9 @@ fn unsaid_for_working_mood(&self, call: &Call, answers: &mut [RuleAnswer]) {
             if !guide.additional_context.is_empty() {
                 judgment.notes.push(guide.additional_context);
             }
+            return Ok(guide.pinned_text);
         }
-        Ok(())
+        Ok(None)
     }
 
     pub(crate) fn render_agy_wake_pinned(&self, cwd: Option<&str>) -> Result<Option<WakePinned>, String> {
@@ -2980,6 +3414,46 @@ pub(crate) fn send_line(acts: &[String], command: &str) -> Option<String> {
     ))
 }
 
+fn unescape_xml(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp..];
+        let decoded = [("&amp;", '&'), ("&lt;", '<'), ("&gt;", '>'), ("&quot;", '"'), ("&apos;", '\'')]
+            .into_iter()
+            .find_map(|(ent, ch)| after.strip_prefix(ent).map(|tail| (ch, tail)));
+        match decoded {
+            Some((ch, tail)) => {
+                out.push(ch);
+                rest = tail;
+            }
+            None => {
+                out.push('&');
+                rest = &after[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Strip a trailing incomplete XML entity prefix left if Monitor's truncation cut mid-entity before `...(truncated)`.
+fn strip_partial_xml_entity(s: &str) -> &str {
+    const PREFIXES: [&str; 15] = [
+        "&amp", "&am", "&a", "&apos", "&apo", "&ap", "&quot", "&quo", "&qu", "&q", "&lt", "&l", "&gt", "&g", "&",
+    ];
+    for p in PREFIXES {
+        if let Some(head) = s.strip_suffix(p) {
+            return head;
+        }
+    }
+    s
+}
+
 /// `mood_ask_mark`, refocus's and quote-check's `mark_scope_note`, beacon-stopped's `set_state` stay unwritten and the seat's next prompt that can carry the note says it.
 fn unsaid_on_background(call: &Call, answers: &mut [RuleAnswer]) {
     let prompt = call.payload().get("prompt").and_then(Value::as_str).unwrap_or("");
@@ -3135,6 +3609,16 @@ const SPEAKER_LINE: &str = "speaker-line";
 const WIDTH_NOTE: &str = "width-note";
 const STATE_CLAIM: &str = "state-claim";
 const HUB_LOAD_GUARD: &str = "hub-load-guard";
+/// The last look before a start: the places this seat's helpers take of `cap`, as the board and the hand judge them, never every subagent alive.
+pub fn door_taken(cap: i64, live: i64, waiting: Option<i64>, seat: Option<&str>, settings: &BTreeMap<String, Value>) -> i64 {
+    let parked_x = fleetd_planner::ceilings::parked_x(
+        &fleetd_planner::settings::Settings::from_doc(settings.iter().map(|(k, v)| (k.clone(), v.clone())).collect()),
+        seat,
+        None,
+    );
+    fleetd_planner::ceilings::taken_of(cap, live, waiting, parked_x)
+}
+
 const SPAWN_WIP: &str = "spawn-wip";
 /// Retired legacy release door fenced by hand (rules/legacy_fence.ts): native-only, so beside the list.
 const LEGACY_FENCE: &str = "legacy-fence";

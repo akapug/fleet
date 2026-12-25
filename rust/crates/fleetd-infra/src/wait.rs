@@ -193,6 +193,8 @@ pub enum Signal {
     Woken,
 }
 
+/// Left as its own stamp on purpose: `is_file` distinguishes a file entry from a directory entry in
+/// the polled-dir watch, which the canonical `FileStamp` (a present-file stat) does not carry.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct EntrySnap {
     is_file: bool,
@@ -489,7 +491,7 @@ mod imp {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::OpenOptionsExt;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::{Duration, Instant};
 
@@ -517,8 +519,9 @@ mod imp {
         _permit: WatchFdPermit,
         inotify: File,
         wake: Arc<File>,
-        dirs: HashMap<i32, PathBuf>,
-        watched: HashMap<PathBuf, i32>,
+        /// A watched path is held once, by both maps (and by the caller of `watch_shared`): one waiter can hold 262,144.
+        dirs: HashMap<i32, Arc<Path>>,
+        watched: HashMap<Arc<Path>, i32>,
         others: Vec<(File, Other, u64, WatchFdPermit)>,
         polled_exits: HashMap<libc::pid_t, Vec<u64>>,
         pending: Vec<Signal>,
@@ -639,7 +642,15 @@ mod imp {
         /// Watch a directory (once however often it is asked). It must exist.
         pub fn watch_dir(&mut self, dir: &Path) -> io::Result<()> {
             match &mut self.0 {
-                Inner::Inotify(w) => w.watch_dir(dir),
+                Inner::Inotify(w) => w.watch_dir(dir, || Arc::from(dir)),
+                Inner::TimePoll(t) => t.watch_dir(dir),
+            }
+        }
+
+        /// `watch_dir` of a name the caller holds too: it is shared, not copied.
+        pub fn watch_shared(&mut self, dir: &Arc<Path>) -> io::Result<()> {
+            match &mut self.0 {
+                Inner::Inotify(w) => w.watch_dir(dir, || Arc::clone(dir)),
                 Inner::TimePoll(t) => t.watch_dir(dir),
             }
         }
@@ -705,7 +716,7 @@ mod imp {
     }
 
     impl InotifyWaiter {
-        fn watch_dir(&mut self, dir: &Path) -> io::Result<()> {
+        fn watch_dir(&mut self, dir: &Path, held: impl FnOnce() -> Arc<Path>) -> io::Result<()> {
             if self.watched.contains_key(dir) {
                 return Ok(());
             }
@@ -725,18 +736,19 @@ mod imp {
             }
             // The kernel answers an inode it already watches with that watch: the directory moved here, so its old path
             // names nothing watched any more.
-            if let Some(old) = self.dirs.insert(wd, dir.to_path_buf()) {
-                if old != dir {
+            let held = held();
+            if let Some(old) = self.dirs.insert(wd, Arc::clone(&held)) {
+                if old != held {
                     self.watched.remove(&old);
                 }
             }
-            self.watched.insert(dir.to_path_buf(), wd);
+            self.watched.insert(held, wd);
             Ok(())
         }
 
         fn unwatch_dir(&mut self, dir: &Path) {
             let Some(wd) = self.watched.remove(dir) else { return };
-            if self.dirs.get(&wd).map(PathBuf::as_path) == Some(dir) {
+            if self.dirs.get(&wd).is_some_and(|held| **held == *dir) {
                 self.dirs.remove(&wd);
                 // SAFETY: our own inotify descriptor and a watch it returned.
                 #[allow(unsafe_code)]
@@ -972,7 +984,7 @@ mod imp {
                             | libc::IN_IGNORED)
                         != 0;
                     out.push(Signal::Dir {
-                        dir,
+                        dir: dir.to_path_buf(),
                         name: (!name.is_empty()).then(|| OsStr::from_bytes(name).to_os_string()),
                         settled,
                     });
@@ -1341,6 +1353,11 @@ mod imp {
                 Inner::Kqueue(k) => k.watch_dir(dir),
                 Inner::TimePoll(t) => t.watch_dir(dir),
             }
+        }
+
+        /// `watch_dir` of a name the caller holds too.
+        pub fn watch_shared(&mut self, dir: &Arc<Path>) -> io::Result<()> {
+            self.watch_dir(dir)
         }
 
         /// Stop watching `dir`. A watched directory that moved keeps its watch under its old path; a caller that finds a

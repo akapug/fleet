@@ -4,7 +4,7 @@
 
 use super::{held, Board, Cause, Engine, Look, Now, Pace, Seen};
 use crate::joined::Confirm;
-use crate::kinds::{Answer, Because, Change, ChangeId, Check, Entered, Fault, Landed, Oid, Place, Proof, TestId};
+use crate::kinds::{Answer, Because, Change, ChangeId, Check, Danger, Entered, Fault, Landed, Oid, Place, Proof, TestId};
 use crate::seams::{Ask, Enter, For, Lack, Red, Road, Run};
 use crate::take_out::{BisectPick, BisectPoint, Made, StillRed, Trees};
 use std::cmp::Reverse;
@@ -1139,6 +1139,9 @@ impl Enter for BatchedEnter<'_> {
     fn worded(&self, change: &Change) -> Result<Change, Fault> {
         self.seen.worded(change)
     }
+    fn still_unread(&self, change: &Change) -> Result<Option<BTreeSet<Danger>>, Fault> {
+        self.seen.still_unread(change)
+    }
     fn undo(&self, change: &ChangeId, because: &Because) -> Result<Entered, Fault> {
         self.participant.away(|| self.seen.undo(change, because))
     }
@@ -1189,7 +1192,7 @@ mod tests {
                 unreachable!()
             }
         }
-        let whole = Landed { change: ChangeId("bad".into()), author: "ann".into(), place: place(5), touched: Default::default(), chosen: vec![], asked_at_ms: 1, waited: vec![], undoes: None };
+        let whole = Landed { change: ChangeId("bad".into()), author: "ann".into(), place: place(5), touched: Default::default(), chosen: vec![], asked_at_ms: 1, waited: vec![], undoes: None, unread: false };
         let mut part = whole.clone();
         part.place.parent = oid(8);
         let trees = SharedTrees::new(&ByParent);

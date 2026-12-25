@@ -189,6 +189,44 @@ fn days(settings: &BTreeMap<String, Value>, global_dir: &Path, seat: Option<&str
         .clamp(0, DAYS_MAX)
 }
 
+fn take_index(record: &Path) -> (std::sync::MutexGuard<'static, Vec<(PathBuf, Index)>>, Index) {
+    let mut held = HELD.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    let index = match held.iter().position(|(p, _)| p == record) {
+        Some(at) => held.remove(at).1,
+        None => Index::default(),
+    };
+    (held, index)
+}
+
+fn return_index(mut held: std::sync::MutexGuard<'static, Vec<(PathBuf, Index)>>, record: PathBuf, index: Index) {
+    while held.len() >= HELD_MAX {
+        held.remove(0);
+    }
+    held.push((record, index));
+}
+
+/// Owner words recorded in `owner-words.jsonl` for `session` itself (newest first, non-withdrawn), for harnesses
+/// without a `.jsonl` transcript (e.g. Devin) whose owner prompts are logged in the global owner-words record.
+pub fn session_words(global_dir: &Path, settings: &BTreeMap<String, Value>, session: &str, now: f64) -> Vec<OwnerWord> {
+    let session = session.trim();
+    if session.is_empty() {
+        return Vec::new();
+    }
+    let record = crate::settle::expand_dir(global_dir, settings, None, "quote_check.record_file", None);
+    let (held, mut index) = take_index(&record);
+    let _ = index.refresh(&record, settings, now, false);
+    let mut taken = Taken::default();
+    let mut words: Vec<OwnerWord> = index
+        .rows
+        .iter()
+        .filter(|r| r.session == session && !index.gone.contains(&r.word.id) && taken.take(&r.word))
+        .map(|r| r.word.clone())
+        .collect();
+    return_index(held, record, index);
+    words.sort_by_cached_key(|w| std::cmp::Reverse(stamp_epoch(&w.ts).map_or(0, |t| (t * 1000.0) as i64)));
+    words
+}
+
 /// `own` (this session's words, newest first) with what the owner said to `seat` in its other sessions over the last
 /// `compaction.carry_days` days. This session's own words are never dropped for their age.
 pub fn across_sessions(global_dir: &Path, settings: &BTreeMap<String, Value>, seat: Option<&str>, session: &str, own: Vec<OwnerWord>, now: f64) -> Lineage {
@@ -201,11 +239,7 @@ pub fn across_sessions(global_dir: &Path, settings: &BTreeMap<String, Value>, se
         return Lineage { words: own, ..Lineage::default() };
     };
     let record = crate::settle::expand_dir(global_dir, settings, None, "quote_check.record_file", None);
-    let mut held = HELD.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
-    let mut index = match held.iter().position(|(p, _)| *p == record) {
-        Some(at) => held.remove(at).1,
-        None => Index::default(),
-    };
+    let (held, mut index) = take_index(&record);
     if let Err(why) = index.refresh(&record, settings, now, !last_text("oldest").is_empty()) {
         // What earlier sessions heard does not change, so an index read whole before still holds it.
         if !index.ready {
@@ -232,11 +266,7 @@ pub fn across_sessions(global_dir: &Path, settings: &BTreeMap<String, Value>, se
     let heard: Vec<&Row> = heard.into_iter().filter(|r| taken.take(&r.word)).collect();
     let said_in: BTreeMap<String, String> = heard.iter().map(|r| (r.word.id.clone(), r.session.clone())).collect();
     let mut earlier: Vec<OwnerWord> = heard.into_iter().map(|r| r.word.clone()).collect();
-    while held.len() >= HELD_MAX {
-        held.remove(0);
-    }
-    held.push((record, index));
-    drop(held);
+    return_index(held, record, index);
     let count = earlier.len();
     let mut words = own;
     if count > 0 {

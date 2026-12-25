@@ -325,6 +325,8 @@ pub fn mount(bones: &Bones, duty: Arc<SeatsDuty>, seams: Seams, gates: Option<cr
     crate::seatmem::mount(bones, Arc::clone(&duty), seams.clone()).map_err(|e| format!("duty 2 seat-memory: {e}"))?;
     crate::harnessver::mount(bones, Arc::clone(&duty), seams.clone()).map_err(|e| format!("duty 2 seat-harness: {e}"))?;
     crate::orcaroll::mount(bones, Arc::clone(&duty), seams.clone()).map_err(|e| format!("duty 2 orca-roll: {e}"))?;
+    crate::relaunchwatch::mount_unified_projection(bones, duty.fleet_global().to_path_buf(), duty.seat_register().records_dir().to_path_buf())
+        .map_err(|e| format!("duty 2 relaunch-watch: {e}"))?;
     crate::facemirror::mount(bones, Arc::clone(&duty), seams.clone()).map_err(|e| format!("duty 2 face-mirror: {e}"))?;
     crate::seatvalue::mount(bones, duty.fleet_global(), seams.lands.clone()).map_err(|e| format!("duty 2 seat-value: {e}"))?;
     crate::moodsub::mount(bones, duty.fleet_global(), duty.state_root(), duty.chat_dir(), seams).map_err(|e| format!("duty 2 mood: {e}"))

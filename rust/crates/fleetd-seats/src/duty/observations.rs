@@ -618,7 +618,7 @@ fn unread_box(duty: &SeatsDuty, record: &Map<String, Value>, pane: &crate::host:
     if !crate::host::draft_counts(agent) { return None; }
     match resolve_host(duty, text("pane_host"), "state").ok()?.draft(&pane.handle) {
         None => Some("its input box cannot be read"),
-        Some(Ok((_, state))) if !state.is_string() => Some("its input box is unknown"),
+        Some(Ok((_, state))) if !state.is_string() && state != crate::host::DraftState::Busy => Some("its input box is unknown"),
         Some(_) => None,
     }
 }
@@ -1208,7 +1208,50 @@ impl SeatsDuty {
     /// to `CENSUS_CACHE_TTL` old: a page or a list reads this. A caller that ACTS on the word reads
     /// [`SeatsDuty::verdicts_now`].
     pub fn verdicts(&self, seats: &[String]) -> std::collections::BTreeMap<String, Result<String, String>> {
-        self.verdicts_over(seats, || self.walk_census_cached())
+        if seats.is_empty() {
+            return std::collections::BTreeMap::new();
+        }
+        if self.census_fn.is_some() {
+            return self.verdicts_over(seats, || self.walk_census_cached());
+        }
+        let ttl = self.census_ttl();
+        if ttl.is_zero() {
+            return self.verdicts_over(seats, || self.walk_census_cached());
+        }
+        let now = std::time::Instant::now();
+        let mut out = std::collections::BTreeMap::new();
+        let mut missing = Vec::new();
+        if let Ok(cache) = self.verdict_cache.lock() {
+            for seat in seats {
+                if let Some((at, verdict)) = cache.entries.get(seat) {
+                    if now.saturating_duration_since(*at) < ttl {
+                        out.insert(seat.clone(), verdict.clone());
+                        continue;
+                    }
+                }
+                missing.push(seat.clone());
+            }
+        } else {
+            missing.extend(seats.iter().cloned());
+        }
+        if missing.is_empty() {
+            return out;
+        }
+        let fresh = self.verdicts_over(&missing, || self.walk_census_cached());
+        let done_at = std::time::Instant::now();
+        if let Ok(mut cache) = self.verdict_cache.lock() {
+            cache.entries.retain(|_, (at, _)| done_at.saturating_duration_since(*at) < ttl);
+            for (seat, verdict) in &fresh {
+                if !cache.entries.contains_key(seat) && cache.entries.len() >= super::VERDICT_CACHE_CAP {
+                    if let Some(oldest) = cache.entries.iter().min_by_key(|(_, (at, _))| *at).map(|(k, _)| k.clone()) {
+                        cache.entries.remove(&oldest);
+                    }
+                }
+                cache.entries.insert(seat.clone(), (done_at, verdict.clone()));
+            }
+        }
+        out.extend(fresh);
+        out
     }
 
     /// [`SeatsDuty::verdicts`] over a walk made by this call, for a caller that moves work on the answer (the handoff
@@ -2032,6 +2075,58 @@ mod acting_reads_walk_now_tests {
         assert_eq!(duty.holder_liveness_now("late-seat", None), Some("live"), "a lease would be freed under a live holder");
         assert_eq!(duty.programs_now(&names).remove("late-seat"), running);
         assert_ne!(duty.verdicts_now(&names), before, "the sweep would move a live seat's rows");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// danger: stuck: repeat verdicts() calls inside seats.census_ttl_s re-read rest/record/hook files for every seat
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn verdicts_caches_per_seat_results_within_census_ttl_and_invalidates() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("g5-verdicts-ttl-cache-{}-{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proc_root = root.join("proc");
+        std::fs::create_dir_all(&proc_root).unwrap();
+        let rest_dir = root.join(".state/rest");
+        std::fs::create_dir_all(&rest_dir).unwrap();
+        let mut duty = SeatsDuty::new(&root, &root, None);
+        duty.proc_root = proc_root.clone();
+        let mut names = Vec::new();
+        let pad = "r".repeat(1500);
+        for i in 0..25u32 {
+            let seat = format!("seat-{i:02}");
+            if i > 0 {
+                claude(&proc_root, 5000 + i as i32, &seat);
+            }
+            let Value::Object(mut rec) = json!({"seat": seat, "harness": "claude-native"}) else { unreachable!() };
+            record::put_map(&duty.register(), &seat, &mut rec).unwrap();
+            std::fs::write(
+                rest_dir.join(format!("{seat}.json")),
+                json!({"seat": seat, "at": 1_700_000_000.0, "until": 2_000_000_000.0, "because": pad}).to_string(),
+            )
+            .unwrap();
+            names.push(seat);
+        }
+
+        let first = duty.verdicts(&names);
+        assert_eq!(first.len(), 25);
+
+        let b = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        for _ in 0..10 {
+            let got = duty.verdicts(&names);
+            assert_eq!(got, first);
+        }
+        let d = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(b);
+        assert!(
+            d < 16 * 1024,
+            "10 repeat verdicts() calls within census_ttl_s must hit verdict cache (< 16 KiB, got {d} B)"
+        );
+
+        // Starting seat-00 and invalidating cache must immediately yield fresh verdicts.
+        claude(&proc_root, 5000, "seat-00");
+        duty.invalidate_census_cache();
+        let after = duty.verdicts(&names);
+        assert_ne!(after.get("seat-00"), first.get("seat-00"), "invalidate_census_cache must clear verdict cache");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

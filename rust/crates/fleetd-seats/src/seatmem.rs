@@ -9,8 +9,8 @@
 //! `seat.memory` event; the record `<fleet global>/.state/seat-memory.json` keeps the asks, the unchanged counts and the
 //! clocks (`busy`) across restarts.
 
-use crate::bodies::{num, on, read_record, text, words, write_record, Emitted, Pass, Seams, Tick};
-use crate::health_read::SeatPassCache;
+use crate::bodies::{num, on, read_record, words, write_record, Emitted, Pass, Seams, Worker};
+use crate::relaunchwatch::LivePass;
 use crate::SeatsDuty;
 use fleetd_bones::clock::{hold, Mount};
 use fleetd_bones::seat_passes::SeatMemState;
@@ -91,22 +91,20 @@ pub fn what_ends(duty: &SeatsDuty, record: &Map<String, Value>, pids: &[i32]) ->
     ends
 }
 
-/// {conversation: its running subagents} of every Devin conversation the seat's processes hold that has some, by the
-/// bound `census.rs` reader (`HelperCensus::devin_sessions`), falling back to `devin_census` in crate-local unit tests.
-/// None where the CLI never made a store. A conversation no lock proves, or a data home its record does not name, is
-/// Err: what nobody can name nobody can count, and an uncounted one ends no process.
+/// {conversation: its running subagents} of every Devin conversation the seat's processes hold that has some, by the bound `census.rs` reader (`HelperCensus::devin_sessions`), falling back to `devin_census` in crate-local unit tests.
 fn devin_subagents(duty: &SeatsDuty, record: &Map<String, Value>, pids: &[i32]) -> Result<BTreeMap<String, u64>, String> {
     if let Some(hc) = duty.helper_census() {
         return (hc.devin_sessions)(record, pids, duty.proc_dir());
     }
     let store = crate::devinstore::store_of(record).ok_or("its record names no Devin data home")?;
-    if matches!(std::fs::symlink_metadata(&store), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+    let held = crate::devinstore::held_sessions(&store, duty.proc_dir(), pids)?;
+    if held.is_empty() {
         return Ok(BTreeMap::new());
     }
     let live = duty.devin_census().ok_or("no Devin subagent census is bound")?;
     let since = record.get("started_at").and_then(Value::as_f64);
     let mut running = BTreeMap::new();
-    for session in crate::devinstore::held_sessions(&store, duty.proc_dir(), pids)? {
+    for session in held {
         let count = live(&store, &session, since)?;
         if count > 0 { running.insert(session, count); }
     }
@@ -334,19 +332,19 @@ impl<R: Readers> Watch<R> {
     }
 
     fn paged(&self, unit: Unit, kind: &str, seat: &str, what: &str, said: &str) -> Result<bool, String> {
-        let s = &self.seams.setting;
-        let to = [text(s, "seats.integrator_seat"), text(s, "tasks.trunk_keeper.escalation_seat")].into_iter().find(|t| !t.is_empty());
+        let to = crate::relaunchwatch::escalation_seat(&self.seams.setting, &[]);
         let (Some(tell), Some(to)) = (&self.seams.tell, to) else { return Ok(false) };
         let body = format!("[ACT] @{to} {seat} is over its {} and the memory bound is not relaunching it. It was {said}. \
                             `fleet q seat-memory` reads it.", if unit == Unit::Nodes { "conversation's node limit" } else { "memory ceiling" });
-        Self::told(tell(&to, &body, &format!("bones/seat-memory/{kind}/{seat}/{what}")))
+        crate::relaunchwatch::deliver_once(tell, &to, &body, &format!("bones/seat-memory/{kind}/{seat}/{what}"))
+            .map(|_| true)
             .map_err(|why| format!("its page to {to} did not deliver ({why})"))
     }
 
     /// Whether a keyed row stands: written now, or by the key's earlier delivery.
     fn told(answer: Result<(), String>) -> Result<bool, String> {
         match answer {
-            Err(why) if !why.starts_with(fleetd_bones::bnw::REUSED) => Err(why),
+            Err(why) if !why.contains(fleetd_bones::bnw::REUSED) => Err(why),
             _ => Ok(true),
         }
     }
@@ -421,8 +419,7 @@ impl<R: Readers> Watch<R> {
     /// clean turn end it runs now, else it stands in the relaunch queue until one (crate::relaunchqueue).
     fn ask_relaunch(&self, o: &Over<'_>, session: Option<&str>, st: &mut PassState, out: &mut Vec<Emitted>) -> String {
         let why = format!("memory bound: {}", o.against());
-        let args: Vec<String> = ["--expect-pid", &o.pid.to_string(), "--keep-rest", "--why", &why].iter().map(|s| (*s).to_owned()).collect();
-        let (rc, line) = self.seams.relaunch(o.seat, &args);
+        let (rc, line) = crate::relaunchwatch::ask_relaunch(&self.seams, o.seat, o.pid, true, &why);
         let accepted = rc.is_none_or(|rc| rc == 0);
         out.push(o.event(if accepted { "relaunch" } else { "refused" }, json!(session), rc, &line, &[]));
         let mut asked = o.unit.sizes(o.kb, o.ceiling);
@@ -600,9 +597,6 @@ impl<R: Readers> Watch<R> {
     }
 }
 
-/// A seat, its record, its family and that family's memory ceiling, None where only its nodes are bounded.
-type MemCandidate = (String, Arc<Map<String, Value>>, Option<String>, Option<i64>);
-
 impl<R: Readers> Pass for Watch<R> {
     fn tick(&mut self, now: f64) -> Vec<Emitted> {
         let s = self.seams.setting.clone();
@@ -631,40 +625,23 @@ impl<R: Readers> Pass for Watch<R> {
                                  busy_page_s: num(&s, BUSY_PAGE_KEY, 1800.0),
                                  retry_s: num(&s, "bones.seat_memory.retry_s", 3600.0) };
         let idle_s = num(&s, "bones.seat_memory.idle_s", 120.0);
-        let register = self.duty.seat_register();
-        let names = match register.names() {
-            Ok(n) => n,
-            Err(e) => {
-                self.why = Some(format!("the seat register did not read: {e}"));
-                return Vec::new();
-            }
+        let Some(scan) = crate::relaunchwatch::scan_seats(
+            &self.duty,
+            &mut self.why,
+            |register, seat| self.readers.seat_record(register, seat),
+            |seat, record| {
+                let family = self.readers.family(&record);
+                let ceiling = family.as_ref().and_then(|f| bound.get(f)).copied();
+                (ceiling.is_some() || (limit > 0 && family.as_deref() == Some("devin")))
+                    .then_some((seat, record, family, ceiling))
+            },
+        ) else {
+            return Vec::new();
         };
-        let state_root = register
-            .records_dir()
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| self.duty.fleet_global().to_path_buf());
-        let mut active_seats: BTreeSet<String> = BTreeSet::new();
-        let mut vendored: BTreeSet<String> = BTreeSet::new();
-        let mut candidates: Vec<MemCandidate> = Vec::new();
-        for seat in names {
-            active_seats.insert(seat.clone());
-            // One unreadable record is no reason to skip the others.
-            let Ok(Some(record)) = self.readers.seat_record(&register, &seat) else { continue };
-            vendored.extend(crate::census::vendor_names(&record));
-            if record.get("error").is_some_and(|v| !v.is_null()) {
-                continue;
-            }
-            let family = self.readers.family(&record);
-            let ceiling = family.as_ref().and_then(|f| bound.get(f)).copied();
-            if ceiling.is_none() && !(limit > 0 && family.as_deref() == Some("devin")) { continue }
-            candidates.push((seat, record, family, ceiling));
-        }
-
-        self.readers.set_pass_context(vendored, state_root);
+        self.readers.set_pass_context(scan.vendored, scan.state_root);
         let (mut out, mut seen) = (Vec::new(), Map::new());
         let _pass = self.readers.enter_pass();
-        for (seat, record, family, ceiling) in candidates {
+        for (seat, record, family, ceiling) in scan.candidates {
             let outgrown = (limit > 0 && family.as_deref() == Some("devin")).then(|| self.outgrown(&seat, &record, limit, now, &mut st, &mut out)).flatten();
             let mut got = match (outgrown, ceiling) {
                 (Some(got), _) => got,
@@ -679,8 +656,8 @@ impl<R: Readers> Pass for Watch<R> {
             seen.insert(seat, got);
         }
         drop(_pass);
-        self.readers.finish_pass(&active_seats);
-        st.busy.retain(|seat, _| active_seats.contains(seat)); // a clock of a seat no longer in the register is of nobody
+        self.readers.finish_pass(&scan.active_seats);
+        st.busy.retain(|seat, _| scan.active_seats.contains(seat)); // a clock of a seat no longer in the register is of nobody
 
         let state_unchanged = st.asked == initial_asked && st.unchanged == initial_unchanged && st.busy == initial_busy;
         let empty = st.asked.is_empty() && st.unchanged.is_empty() && st.busy.is_empty();
@@ -700,24 +677,22 @@ impl<R: Readers> Pass for Watch<R> {
 }
 
 pub struct Live {
-    pub duty: Arc<SeatsDuty>,
-    census: crate::bodies::PassCensus,
-    cache: SeatPassCache,
+    pass: LivePass,
 }
 
 impl Live {
     pub fn new(duty: Arc<SeatsDuty>) -> Self {
-        Self { duty, census: Default::default(), cache: SeatPassCache::default() }
+        Self { pass: LivePass::new(duty) }
     }
 
     fn rows(&self, seat: &str) -> Vec<crate::census::Row> {
-        self.cache.with_census(&self.duty, &self.census, |c| {
+        self.pass.cache.with_census(&self.pass.duty, &self.pass.census, |c| {
             c.rows.iter().filter(|r| r.seat.as_deref() == Some(seat)).cloned().collect()
         })
     }
 
     fn proc(&self) -> PathBuf {
-        self.duty.proc_dir().to_path_buf()
+        self.pass.duty.proc_dir().to_path_buf()
     }
 }
 
@@ -736,39 +711,15 @@ fn subagents(duty: &SeatsDuty, pid: i64, session: &str) -> Result<u64, String> {
 }
 
 impl Readers for Live {
-    fn enter_pass(&self) -> Option<crate::bodies::PassGuard<'_>> {
-        self.cache.clear_census();
-        Some(self.census.enter())
-    }
-
-    fn seat_record(&self, register: &crate::record::Register, seat: &str) -> Result<Option<Arc<Map<String, Value>>>, crate::Error> {
-        self.cache.seat_record(register, seat)
-    }
-
-    fn family(&self, record: &Map<String, Value>) -> Option<String> {
-        crate::recipe::program_row(record).map(|f| f.name.to_owned())
-    }
-
-    fn mains(&self, seat: &str) -> Vec<i64> {
-        let Ok(Some(record)) = self.duty.seat_register().get(seat) else { return Vec::new() };
-        crate::lifecycle::own_window(&record, &self.census.seat_process_rows(&self.duty, seat)).unwrap_or_default()
-    }
-
-    fn mains_for(&self, seat: &str, record: &Map<String, Value>) -> Vec<i64> {
-        self.cache.mains_over(&self.duty, &self.census, seat, record)
-    }
-
-    fn set_pass_context(&self, vendored: BTreeSet<String>, state_root: PathBuf) {
-        self.cache.set_pass_context(vendored, state_root);
-    }
-
-    fn read_state_record(&self, path: &Path) -> Result<Option<Value>, String> {
-        self.cache.state_record(RECORD, path)
-    }
-
-    fn finish_pass(&self, active_seats: &BTreeSet<String>) {
-        self.cache.finish_pass(active_seats);
-    }
+    fn enter_pass(&self) -> Option<crate::bodies::PassGuard<'_>> { self.pass.enter_pass() }
+    fn seat_record(&self, register: &crate::record::Register, seat: &str) -> Result<Option<Arc<Map<String, Value>>>, crate::Error> { self.pass.seat_record(register, seat) }
+    fn family(&self, record: &Map<String, Value>) -> Option<String> { LivePass::family(record) }
+    fn mains(&self, seat: &str) -> Vec<i64> { self.pass.mains(seat) }
+    fn mains_for(&self, seat: &str, record: &Map<String, Value>) -> Vec<i64> { self.pass.mains_for(seat, record) }
+    fn set_pass_context(&self, vendored: BTreeSet<String>, state_root: PathBuf) { self.pass.set_pass_context(vendored, state_root); }
+    fn read_state_record(&self, path: &Path) -> Result<Option<Value>, String> { self.pass.read_state_record(RECORD, path) }
+    fn finish_pass(&self, active_seats: &BTreeSet<String>) { self.pass.finish_pass(active_seats); }
+    fn starttime(&self, pid: i64) -> Option<u64> { self.pass.starttime(pid) }
 
     fn memory_kb(&self, pid: i64) -> Option<i64> {
         crate::health::memory_kb(pid, &self.proc().to_string_lossy())
@@ -784,10 +735,6 @@ impl Readers for Live {
         self.rows(seat).into_iter().filter(|r| pids.contains(&i64::from(r.pid))).filter_map(|r| r.session).collect()
     }
 
-    fn starttime(&self, pid: i64) -> Option<u64> {
-        self.cache.with_census(&self.duty, &self.census, |c| c.rows.iter().find(|r| i64::from(r.pid) == pid).map(|r| r.starttime))
-    }
-
     fn age_s(&self, starttime: Option<u64>) -> Option<f64> {
         let ticks = starttime? as f64;
         // fail-open-allow: an unread uptime is None, and the caller holds on it ("its replacement process age did not read").
@@ -798,16 +745,16 @@ impl Readers for Live {
     }
 
     fn turn(&self, session: &str, now: f64, record: &Map<String, Value>) -> (Option<String>, String) {
-        let (state, why) = crate::atrest::session_turn(&self.duty, session, now, record);
+        let (state, why) = crate::atrest::session_turn(&self.pass.duty, session, now, record);
         (state.map(str::to_owned), why)
     }
 
     fn last_edge(&self, session: &str, now: f64) -> (Option<f64>, String) {
-        crate::gather::last_edge(self.duty.global(), session, now)
+        crate::gather::last_edge(self.pass.duty.global(), session, now)
     }
 
     fn work(&self, _seat: &str, pid: i64, session: &str) -> Result<Vec<String>, String> {
-        held_work(&self.duty, pid, session)
+        held_work(&self.pass.duty, pid, session)
     }
 
     fn listener(&self, _seat: &str) -> Option<String> {
@@ -821,18 +768,18 @@ impl Readers for Live {
     }
 }
 
-/// The Tick of a watch whose pass leaves, in the projection's `state`, the seats it read at or over their ceiling and why
-/// it did not relaunch each (`Watch.last`; divergence `seat-memory-query-reads-its-record-after-a-restart`). Its events
-/// reach the projection through the kernel, which folds them (crate::memoryproj).
-struct Reading<R: Readers> {
-    tick: Tick<Watch<R>>,
+/// Pass wrapper that publishes the seats read at or over their ceiling into `state` (`Watch.last`;
+/// divergence `seat-memory-query-reads-its-record-after-a-restart`) from the `"seat-memory"` worker thread
+/// so `fleet q seat-memory` sees them as soon as each pass finishes without blocking the clock thread.
+struct Publishing<R: Readers> {
+    pass: Watch<R>,
     state: Arc<Mutex<SeatMemState>>,
 }
 
-impl<R: Readers> fleetd_bones::clock::Body for Reading<R> {
-    fn run(&mut self, ctx: &mut fleetd_bones::clock::Ctx) -> fleetd_bones::clock::Outcome {
-        let outcome = fleetd_bones::clock::Body::run(&mut self.tick, ctx);
-        let last = &self.tick.pass.last;
+impl<R: Readers> Pass for Publishing<R> {
+    fn tick(&mut self, now: f64) -> Vec<Emitted> {
+        let out = self.pass.tick(now);
+        let last = &self.pass.last;
         if let Some(at) = last.get("at").and_then(Value::as_f64) {
             let over = last.get("seats").and_then(Value::as_object).into_iter().flatten()
                 .filter(|(_, d)| d.get("nodes").is_some() || matches!((d.get("kb").and_then(Value::as_i64), d.get("ceiling_kb").and_then(Value::as_i64)),
@@ -841,11 +788,14 @@ impl<R: Readers> fleetd_bones::clock::Body for Reading<R> {
                 .collect();
             hold(&self.state).set_now(at, over);
         }
-        outcome
+        out
+    }
+
+    fn why(&self) -> Option<String> {
+        self.pass.why()
     }
 }
 
-/// The clock mount of a watch reading into `state`: at start, then every `bones.seat_memory.look_s`.
 pub fn mount_of<R: Readers + 'static>(watch: Watch<R>, state: Arc<Mutex<SeatMemState>>) -> Mount {
     let setting = watch.seams.setting.clone();
     Mount {
@@ -853,10 +803,7 @@ pub fn mount_of<R: Readers + 'static>(watch: Watch<R>, state: Arc<Mutex<SeatMemS
         due_in: None,
         at_start: true,
         doc: "seats relaunched at idle for passing their family's memory ceiling".into(),
-        body: Box::new(Reading {
-            tick: Tick { pass: watch, setting, look_key: LOOK_KEY, look_default: 300.0, fold: Box::new(|_: &str, _: f64, _: &Value| {}) },
-            state,
-        }),
+        body: Box::new(Worker::new(Publishing { pass: watch, state }, "seat-memory", setting, LOOK_KEY, 300.0, Box::new(|_, _, _| {}))),
     }
 }
 

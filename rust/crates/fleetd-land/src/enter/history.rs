@@ -50,6 +50,18 @@ pub fn touching(git: &Merger, from: &Oid, to: &Oid, paths: &[String], most: usiz
     Ok(got)
 }
 
+/// The newest `most` landings after `from`, each with the lines it added and took away.
+pub fn changed(git: &Merger, from: &Oid, to: &Oid, most: usize) -> Said<Vec<(Oid, String)>> {
+    let (range, most) = (format!("{from}..{to}"), format!("--max-count={most}"));
+    let all = git.git(&["log", "--first-parent", "--diff-merges=first-parent", "--patch", "--unified=0", "--no-ext-diff", "--no-textconv", "--no-color", "--format=%x00%H", &most, &range])?;
+    let one = |text: &str| -> Said<(Oid, String)> {
+        let (commit, lines) = text.split_once('\n').unwrap_or((text, ""));
+        let changed = |l: &&str| l.starts_with(['+', '-']) && !l.starts_with("+++ ") && !l.starts_with("--- ");
+        Ok((oid(commit)?, lines.lines().filter(changed).collect::<Vec<_>>().join("\n")))
+    };
+    all.split('\0').filter(|t| !t.trim().is_empty()).map(one).collect()
+}
+
 /// The commit of main's own line that brought `tip`.
 pub fn brought(git: &Merger, head: &Oid, tip: &Oid) -> Said<Option<Oid>> {
     let range = format!("{tip}..{head}");

@@ -3,6 +3,7 @@
 //! (console.chat_ttl_s) serves draws in between, retired by the owner's own writes.
 
 use crate::render::{ago_words, esc};
+use crate::sensors::Agent;
 use crate::settings::ConsoleSettings;
 use fleetd_chat::meld;
 use fleetd_chat::needs_act::sender_is_machine;
@@ -27,7 +28,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const DM_PREFIX: &str = "dm-";
 const CONSOLE_DOOR: &str = "web";
@@ -87,9 +88,6 @@ const VOICE_STT_MAX_KEEP_TURNS: u64 = 1000;
 /// upstream a 502, either way the voice call falls back to its local engine.
 const VOICE_STT_DEFAULT_MODEL: &str = "nemo-parakeet-tdt-0.6b-v3";
 
-/// A room file's (dev, inode, size, mtime ns): the hold re-reads a room only when this changes.
-type Stamp = (u64, u64, u64, i64);
-
 /// One listed room's row, and its incremental summary when the room could be read.
 type Listed = (Map<String, Value>, Option<Arc<RoomSummary>>);
 
@@ -139,9 +137,6 @@ fn regular_meta(path: &Path) -> Meta {
     }
 }
 
-fn file_stamp(m: &Metadata) -> Stamp {
-    (m.dev(), m.ino(), m.len(), m.mtime_nsec() + m.mtime() * 1_000_000_000)
-}
 
 fn open_ro(path: &Path) -> Option<std::fs::File> {
     // fail-open-allow: callers treat None as incremental-fallback, explicit unreadable, or no mark (cursor 0)
@@ -175,51 +170,34 @@ fn web_opts() -> PostOptions {
     PostOptions { origin: Some("web".into()), ..Default::default() }
 }
 
-const LIFT_VERB: &str = "/back";
 /// The fleet notice's file, the same one the away card writes (`DecisionStore::write_notice`).
 const NOTICE_FILE: &str = "owner-notice";
 
-/// `away.prompt_verbs`, the shipped words, read through the catalog's own default: the engine refuses `value` for a key
-/// this crate's catalog does not carry, so a missing row would answer none and turn the door off.
-fn prompt_verbs(settings: &ChatSettings) -> Vec<String> {
-    let shipped = fleetd_store::settings::catalog::Catalog::shipped_fleet_arc()
-        .default_of("away.prompt_verbs")
-        .map(fleetd_store::settings::val::to_serde)
-        .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default();
-    settings.foreign("away.prompt_verbs")
-        .and_then(|v| v.as_array().cloned())
-        .unwrap_or(shipped)
-        .iter()
-        .filter_map(Value::as_str)
-        .map(str::to_owned)
-        .collect()
+/// The words a message carries AFTER his word, as the fleet notice a pane's `/away <message>` writes. "" when he typed
+/// none after it. [`owneraway::verb_of`]'s reading of a word, punctuation and all.
+fn notice_after(text: &str, verb: &str) -> String {
+    const PUNCT: &str = ".,;:!?()[]{}<>\"'`*~";
+    let mut words = text.split_whitespace();
+    while let Some(word) = words.next() {
+        if word.trim_matches(|c: char| PUNCT.contains(c) || c.is_whitespace()) == verb { return words.collect::<Vec<_>>().join(" "); }
+    }
+    String::new()
 }
 
-/// The one away writer, the same one the away card and the pane's prompt door use: `owneraway::declare` publishes and
-/// `owneraway::lift` lifts, so what a console chat reads back is the flag every other reader reads. Words after the word are
-/// the fleet notice, as a pane's `/away <message>` writes it, capped at `away.notice_max` and folded onto one line.
-fn posture_by_word(chat_dir: &Path, owner: &str, word: &str, rest: &str) -> Result<String, String> {
-    if word == LIFT_VERB {
-        return Ok(if owneraway::lift(chat_dir)? { "Welcome back." } else { "You were not marked away." }.to_owned());
-    }
-    let notice = rest.trim();
-    if !notice.is_empty() {
-        let max = fleetd_store::settings::catalog::Catalog::shipped_fleet_arc()
-            .default_of("away.notice_max")
-            .and_then(|v| fleetd_store::settings::val::to_serde(v).as_u64())
-            .unwrap_or(240) as usize;
-        let text: String = notice.chars().take(max).collect();
-        let rec = json!({"v": 1, "text": text, "by": owner, "door": "web", "ts": now_s()});
-        let mut bytes = serde_json::to_vec(&rec).map_err(|e| format!("encode notice: {e}"))?;
-        bytes.push(b'\n');
-        fleetd_infra::fs::replace_atomic(&owneraway::private_parent(chat_dir)?.join(NOTICE_FILE), &bytes, fleetd_infra::fs::ReplaceOptions { mode: 0o600 })
-            .map_err(|e| format!("could not write notice: {e}"))?;
-    }
-    match owneraway::declare(chat_dir, owner, &format!("{}console", owneraway::PROMPT_DOOR_PREFIX))? {
-        owneraway::Declared::Published => Ok("You are marked away. No agent is told or woken: say it to the one that should know.".to_owned()),
-        owneraway::Declared::Standing(_) => Ok("You were already marked away.".to_owned()),
-    }
+/// The notice his word carries, written under the same bar as the flag itself: private parent, 0600, atomic, capped at
+/// `away.notice_max`. A word of his carrying no words goes without one.
+fn write_notice(chat_dir: &Path, owner: &str, text: &str) -> Result<(), String> {
+    if text.is_empty() { return Ok(()); }
+    let max = fleetd_store::settings::catalog::Catalog::shipped_fleet_arc()
+        .default_of("away.notice_max")
+        .and_then(|v| fleetd_store::settings::val::to_serde(v).as_u64())
+        .unwrap_or(240) as usize;
+    let notice: String = text.chars().take(max).collect();
+    let rec = json!({"v": 1, "text": notice, "by": owner, "door": CONSOLE_DOOR, "ts": now_s()});
+    let mut bytes = serde_json::to_vec(&rec).map_err(|e| format!("encode notice: {e}"))?;
+    bytes.push(b'\n');
+    fleetd_infra::fs::replace_atomic(&owneraway::private_parent(chat_dir)?.join(NOTICE_FILE), &bytes, fleetd_infra::fs::ReplaceOptions { mode: 0o600 })
+        .map_err(|e| format!("could not write notice: {e}"))
 }
 
 /// `answer` with what he is told beside it; none when there is nothing to tell.
@@ -353,9 +331,123 @@ fn scan_incremental(path: &Path, prev: &RoomSummary, new_len: u64) -> Option<Roo
 /// Bounded, LRU, symlink-safe, racy-clean (2 s) cache for `read_row_range` room tail slices.
 /// Eliminates full tail re-reads on repeated `/chat` and `/chat/<room>?format=json` draws
 /// (which bypass `PageCache`). Registered in `fleetd_infra::heap::register` under `console.chat.row_range`.
-const ROW_RANGE_CACHE_MAX_ENTRIES: usize = 512;
-const ROW_RANGE_CACHE_MAX_BYTES: usize = 16 << 20;
+const ROW_RANGE_CACHE_MAX_ENTRIES: usize = 1024;
+const ROW_RANGE_CACHE_MAX_BYTES: usize = 32 << 20;
 const ROW_RANGE_CACHE_MAX_ITEM_BYTES: usize = 4 << 20;
+
+/// Bounded, LRU, symlink-safe, racy-clean (2 s) verdict cache for `unread_from_summary` and `lane_new`.
+/// Keeps compact counts/mentions (~16 B for `lane_new`, ~200 B for `unread`) across hundreds of rooms
+/// and DM lanes so `/chat` draws never pin multi-hundred-KiB full-lane `Vec<Row>` buffers into
+/// `ROW_RANGE_CACHE` and thrash it at 99.9% full. Registered under `console.chat.unread_summary`.
+const SUMMARY_VERDICT_MAX_ENTRIES: usize = 2048;
+const SUMMARY_VERDICT_MAX_BYTES: usize = 4 << 20;
+const SUMMARY_VERDICT_MAX_ITEM_BYTES: usize = 256 << 10;
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+enum VerdictKey {
+    Unread { path: PathBuf, first: usize, total: usize, names_hash: u64 },
+    LaneNew { path: PathBuf, cap: usize, total: usize, names_hash: u64 },
+}
+
+impl VerdictKey {
+    fn path_len(&self) -> usize {
+        match self {
+            Self::Unread { path, .. } | Self::LaneNew { path, .. } => path.as_os_str().len(),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum VerdictValue {
+    Unread { tail_unread: usize, mentions: usize, answers: Vec<Value> },
+    LaneNew(usize, bool),
+}
+
+struct CachedVerdict {
+    stamp: crate::backing::FileStamp,
+    value: VerdictValue,
+    approx_bytes: usize,
+    tick: u64,
+}
+
+#[derive(Default)]
+struct SummaryVerdictCacheState {
+    map: HashMap<VerdictKey, CachedVerdict>,
+    bytes: usize,
+    tick: u64,
+}
+
+impl SummaryVerdictCacheState {
+    fn remove(&mut self, key: &VerdictKey) {
+        if let Some(old) = self.map.remove(key) {
+            self.bytes = self.bytes.saturating_sub(old.approx_bytes);
+        }
+    }
+
+    fn insert(&mut self, key: VerdictKey, mut entry: CachedVerdict) {
+        if entry.approx_bytes > SUMMARY_VERDICT_MAX_ITEM_BYTES || entry.approx_bytes > SUMMARY_VERDICT_MAX_BYTES {
+            return;
+        }
+        self.remove(&key);
+        while self.map.len() >= SUMMARY_VERDICT_MAX_ENTRIES
+            || self.bytes.saturating_add(entry.approx_bytes) > SUMMARY_VERDICT_MAX_BYTES
+        {
+            let Some(oldest) = self.map.iter().min_by_key(|(_, v)| v.tick).map(|(k, _)| k.clone()) else {
+                break;
+            };
+            self.remove(&oldest);
+        }
+        self.tick = self.tick.wrapping_add(1);
+        entry.tick = self.tick;
+        self.bytes = self.bytes.saturating_add(entry.approx_bytes);
+        self.map.insert(key, entry);
+    }
+}
+
+static SUMMARY_VERDICT_CACHE: OnceLock<Mutex<SummaryVerdictCacheState>> = OnceLock::new();
+
+fn summary_verdict_cache() -> &'static Mutex<SummaryVerdictCacheState> {
+    SUMMARY_VERDICT_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| Some(vec![summary_verdict_cache_census()]));
+        Mutex::new(SummaryVerdictCacheState::default())
+    })
+}
+
+fn summary_verdict_cache_census() -> fleetd_infra::heap::Reading {
+    use fleetd_infra::heap::Reading;
+    let r = Reading::new(
+        "console.chat.unread_summary",
+        "chat.rs:SUMMARY_VERDICT_CACHE",
+        "settled compact verdict cache for unread_from_summary and lane_new",
+    )
+    .bound(SUMMARY_VERDICT_MAX_ENTRIES)
+    .bound_bytes(SUMMARY_VERDICT_MAX_BYTES as u64);
+    let Some(cache) = SUMMARY_VERDICT_CACHE.get() else {
+        return r.entries(0).bytes(0);
+    };
+    r.read(cache, |r, st| r.entries(st.map.len()).bytes(st.bytes as u64))
+}
+
+fn verdict_approx_bytes(key: &VerdictKey, value: &VerdictValue) -> usize {
+    let val_bytes = match value {
+        VerdictValue::LaneNew(_, _) => 32,
+        VerdictValue::Unread { answers, .. } => {
+            64 + answers.capacity().saturating_mul(std::mem::size_of::<Value>())
+                + answers.iter().map(value_heap_bytes).sum::<usize>()
+        }
+    };
+    key.path_len().saturating_add(128).saturating_add(val_bytes)
+}
+
+fn names_fingerprint(names: &[String]) -> u64 {
+    let mut joined = String::new();
+    for n in names {
+        joined.push_str(n);
+        joined.push('\0');
+    }
+    let hex = fleetd_infra::crypto::sha256_hex(joined.as_bytes());
+    u64::from_str_radix(&hex[..16], 16).unwrap_or(0)
+}
 
 struct CachedRowRange {
     stamp: crate::backing::FileStamp,
@@ -442,6 +534,16 @@ const ROW_RANGE_KEEP_WIDER_MAX_ROWS: usize = 2048;
 /// `ROW_RANGE_CACHE` on settled `FileStamp` hits and O(delta)
 /// proof-verified sliding appends, failing closed on truncation, rewrite, inode swap, or symlink.
 fn read_row_range(store: &ChatStore, room: &str, summary: &RoomSummary, start_idx: usize) -> Option<Arc<Vec<Row>>> {
+    read_row_range_inner(store, room, summary, start_idx, true)
+}
+
+fn read_row_range_inner(
+    store: &ChatStore,
+    room: &str,
+    summary: &RoomSummary,
+    start_idx: usize,
+    cache_on_miss: bool,
+) -> Option<Arc<Vec<Row>>> {
     if summary.is_unreadable() { return None; }
     let total = summary.spans.len();
     if start_idx >= total { return Some(Arc::new(Vec::new())); }
@@ -590,24 +692,26 @@ fn read_row_range(store: &ChatStore, room: &str, summary: &RoomSummary, start_id
         if let Some(row) = parse_obj(slice.strip_suffix(b"\n").unwrap_or(slice)) { out.push(row); }
     }
     let arc = Arc::new(out);
-    let tail_proof = buf[buf.len().saturating_sub(PROOF_BYTES)..].to_vec();
-    if let Meta::File(post) = regular_meta(&room_path) {
-        if crate::backing::FileStamp::from_meta(&post) == cur_stamp {
-            let approx_bytes = row_range_approx_bytes(&room_path, span_len, arc.len(), tail_proof.len());
-            lock_unpoison(row_range_cache()).insert(
-                room_path,
-                CachedRowRange {
-                    stamp: cur_stamp,
-                    start_idx,
-                    base,
-                    end,
-                    span_count,
-                    tail_proof,
-                    rows: Arc::clone(&arc),
-                    approx_bytes,
-                    tick: 0,
-                },
-            );
+    if cache_on_miss {
+        let tail_proof = buf[buf.len().saturating_sub(PROOF_BYTES)..].to_vec();
+        if let Meta::File(post) = regular_meta(&room_path) {
+            if crate::backing::FileStamp::from_meta(&post) == cur_stamp {
+                let approx_bytes = row_range_approx_bytes(&room_path, span_len, arc.len(), tail_proof.len());
+                lock_unpoison(row_range_cache()).insert(
+                    room_path,
+                    CachedRowRange {
+                        stamp: cur_stamp,
+                        start_idx,
+                        base,
+                        end,
+                        span_count,
+                        tail_proof,
+                        rows: Arc::clone(&arc),
+                        approx_bytes,
+                        tick: 0,
+                    },
+                );
+            }
         }
     }
     Some(arc)
@@ -637,19 +741,44 @@ fn unread_from_summary(store: &ChatStore, room: &str, summary: &RoomSummary, cap
     }
     let first = start.max(total.saturating_sub(cap));
     let omitted = first - start;
-    let tail = read_row_range(store, room, summary, first)?;
-    let mut out = ownerread::Unread { unread: omitted, mentions: 0, more: omitted, answers: Vec::new() };
+    let room_path = store.room_path(room);
+    let pre_stamp = crate::backing::settled_file_stamp(&room_path);
+    let key = VerdictKey::Unread { path: room_path.clone(), first, total, names_hash: names_fingerprint(names) };
+    if let Some(st) = pre_stamp {
+        let mut guard = lock_unpoison(summary_verdict_cache());
+        if let Some(hit) = guard.map.get(&key).filter(|e| e.stamp == st).map(|e| e.value.clone()) {
+            guard.tick = guard.tick.wrapping_add(1);
+            let tick = guard.tick;
+            if let Some(entry) = guard.map.get_mut(&key) {
+                entry.tick = tick;
+            }
+            if let VerdictValue::Unread { tail_unread, mentions, answers } = hit {
+                return Some(ownerread::Unread { unread: omitted + tail_unread, mentions, more: omitted, answers });
+            }
+        }
+    }
+    // Avoid polluting `ROW_RANGE_CACHE` with ~450 room `Vec<Row>` slices on unread-summary scans;
+    // any already-cached `room_view` slice is still reused at 0 B, and the compact verdict goes into `SUMMARY_VERDICT_CACHE`.
+    let tail = read_row_range_inner(store, room, summary, first, false)?;
+    let (mut tail_unread, mut mentions, mut answers) = (0usize, 0usize, Vec::new());
     for row in tail.iter() {
         let text = row.get("text").and_then(Value::as_str).unwrap_or("");
         if text.is_empty() || truthy(row.get("react")) || fleetd_chat::needs_act::owner_message_with_names(row, names) { continue; }
-        out.unread += 1;
+        tail_unread += 1;
         if ownerread::mentions(text, names) {
-            out.mentions += 1;
+            mentions += 1;
             let from = nonempty_str(row, "from").unwrap_or("?");
-            out.answers.insert(0, json!({"room": room, "id": row.get("id"), "from": from, "ts": row.get("ts"), "text": text}));
+            answers.insert(0, json!({"room": room, "id": row.get("id"), "from": from, "ts": row.get("ts"), "text": text}));
         }
     }
-    Some(out)
+    if let Some(st) = pre_stamp {
+        if crate::backing::settled_file_stamp(&room_path) == Some(st) {
+            let value = VerdictValue::Unread { tail_unread, mentions, answers: answers.clone() };
+            let approx_bytes = verdict_approx_bytes(&key, &value);
+            lock_unpoison(summary_verdict_cache()).insert(key, CachedVerdict { stamp: st, value, approx_bytes, tick: 0 });
+        }
+    }
+    Some(ownerread::Unread { unread: omitted + tail_unread, mentions, more: omitted, answers })
 }
 
 /// What is new for the owner in a private lane, which no read mark covers: his own lane holds what anybody sent him, and an
@@ -657,24 +786,68 @@ fn unread_from_summary(store: &ChatStore, room: &str, summary: &RoomSummary, cap
 /// `(rows, more than that)`; `None` when the lane does not read.
 fn lane_new(store: &ChatStore, lane: &str, summary: &RoomSummary, cap: usize, names: &[String]) -> Option<(usize, bool)> {
     if summary.is_unreadable() { return None; }
+    let total = summary.total();
+    let lane_path = store.room_path(lane);
+    let pre_stamp = crate::backing::settled_file_stamp(&lane_path);
+    let key = VerdictKey::LaneNew { path: lane_path.clone(), cap, total, names_hash: names_fingerprint(names) };
+    if let Some(st) = pre_stamp {
+        let mut guard = lock_unpoison(summary_verdict_cache());
+        if let Some(VerdictValue::LaneNew(n, more)) = guard.map.get(&key).filter(|e| e.stamp == st).map(|e| e.value.clone()) {
+            guard.tick = guard.tick.wrapping_add(1);
+            let tick = guard.tick;
+            if let Some(entry) = guard.map.get_mut(&key) {
+                entry.tick = tick;
+            }
+            return Some((n, more));
+        }
+    }
     let belongs = |who: &str| dm_room(who).eq_ignore_ascii_case(lane);
     let own = names.iter().any(|n| belongs(n));
-    let mut start = summary.total().saturating_sub(cap);
-    loop {
-        let rows = read_row_range(store, lane, summary, start)?;
+    let mut start = total.saturating_sub(cap);
+    let result = loop {
+        // Avoid pinning multi-hundred-KiB full-lane `Vec<Row>` fallback slices into `ROW_RANGE_CACHE`;
+        // the compact 16-byte verdict goes into `SUMMARY_VERDICT_CACHE` instead.
+        let rows = read_row_range_inner(store, lane, summary, start, start > 0)?;
         let wrote = rows.iter().rposition(|r| fleetd_chat::needs_act::owner_message_with_names(r, names));
         let new = rows[wrote.map_or(0, |i| i + 1)..].iter()
             .filter(|r| nonempty_str(r, "text").is_some() && !automatic(r) && (own || nonempty_str(r, "from").is_some_and(belongs)))
             .count();
         // An answer whose question is further back than the cap: only the whole lane can say whether he ever asked.
-        if wrote.is_some() || new == 0 || own { return Some((new, own && wrote.is_none() && start > 0)); }
-        if start == 0 { return Some((0, false)); }
+        if wrote.is_some() || new == 0 || own { break (new, own && wrote.is_none() && start > 0); }
+        if start == 0 { break (0, false); }
         start = 0;
+    };
+    if let Some(st) = pre_stamp {
+        if crate::backing::settled_file_stamp(&lane_path) == Some(st) {
+            let value = VerdictValue::LaneNew(result.0, result.1);
+            let approx_bytes = verdict_approx_bytes(&key, &value);
+            lock_unpoison(summary_verdict_cache()).insert(key, CachedVerdict { stamp: st, value, approx_bytes, tick: 0 });
+        }
     }
+    Some(result)
 }
 
 /// The left list's tabs, by their word in the address; the first is the bare address.
-const TABS: [(&str, &str); 4] = [("rooms", "Rooms"), ("agents", "Agents"), ("melds", "Melds"), ("quiet", "Quiet")];
+const TABS: [(&str, &str); 4] = [("rooms", "Rooms"), ("agents", "Agents"), ("melds", "Meetings"), ("quiet", "Quiet")];
+
+/// What a meeting room is called: who is in it where the room is a pair's standing one, else what it is about. None for
+/// any other room, and for a pair whose names are not among `seats`.
+fn meeting_name(room: &str, seats: &[String]) -> Option<String> {
+    if let Some(rest) = room.strip_prefix(fleetd_chat::meld::standing::PREFIX) {
+        let cut = |s: &str| s.to_lowercase().chars().take(14).collect::<String>().trim_matches('-').to_owned();
+        let near: Vec<&String> = seats.iter().filter(|s| rest.contains(&cut(s))).collect();
+        let pair = near.iter().enumerate().flat_map(|(i, a)| near[i + 1..].iter().map(move |b| (a, b)))
+            .find(|(a, b)| fleetd_chat::meld::standing::room_for(a, b) == room);
+        return Some(pair.map_or_else(|| format!("meeting of {rest}"), |(a, b)| format!("{a} and {b}")));
+    }
+    let rest = room.strip_prefix("meld-")?;
+    // Each agent answers alone in a room of its own before such a meeting (fleetd-chat meld/converge.rs blind_room).
+    if let Some((_, key)) = rest.strip_prefix("blind-").and_then(|r| r.split_once('-')) {
+        return Some(format!("one agent's own answer for a meeting ({})", key.chars().take(6).collect::<String>()));
+    }
+    let about = rest.split_once('-').filter(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).map_or(rest, |(_, about)| about);
+    Some(format!("meeting on {}", about.replace('-', " ")))
+}
 
 /// The tab a room is listed under, by its newest word: a room only services write in is a quiet one, marked `auto`.
 fn group_of(name: &str, row: &Map<String, Value>, quiet_s: f64) -> &'static str {
@@ -698,7 +871,7 @@ fn chat_dir_flags(store: &ChatStore) -> (BTreeSet<String>, BTreeSet<String>) {
     (marked, unread)
 }
 
-struct HeldRoom { stamp: Stamp, summary: Arc<RoomSummary>, approx_bytes: usize, tick: u64 }
+struct HeldRoom { stamp: crate::backing::FileStamp, summary: Arc<RoomSummary>, approx_bytes: usize, tick: u64 }
 
 #[derive(Default)]
 struct RoomRowsState { map: HashMap<String, HeldRoom>, bytes: usize, tick: u64 }
@@ -742,7 +915,10 @@ impl RoomRows {
             Meta::Missing => { self.evict_room(room); return (Arc::new(RoomSummary::default()), None); }
             Meta::Unreadable => { self.evict_room(room); return (Arc::new(RoomSummary::unreadable()), None); }
         };
-        let (stamp, mtime) = (file_stamp(&meta), meta.mtime() as f64 + meta.mtime_nsec() as f64 / 1e9);
+        let (stamp, mtime) = (
+            crate::backing::FileStamp::from_meta(&meta),
+            meta.mtime() as f64 + meta.mtime_nsec() as f64 / 1e9,
+        );
         let prev = {
             let mut st = lock_unpoison(&self.held);
             let next_tick = st.tick.saturating_add(1);
@@ -753,10 +929,13 @@ impl RoomRows {
                     st.tick = next_tick;
                     return (hit, Some(mtime));
                 }
-                (entry.stamp.0 == stamp.0 && entry.stamp.1 == stamp.1).then(|| Arc::clone(&entry.summary))
+                (entry.stamp.dev == stamp.dev && entry.stamp.ino == stamp.ino).then(|| Arc::clone(&entry.summary))
             } else { None }
         };
-        let next = prev.as_deref().and_then(|p| scan_incremental(&path, p, stamp.2)).unwrap_or_else(|| scan_full(&path));
+        let next = prev
+            .as_deref()
+            .and_then(|p| scan_incremental(&path, p, stamp.len))
+            .unwrap_or_else(|| scan_full(&path));
         let approx_bytes = next.approx_bytes(room.len());
         let cacheable = !next.is_unreadable() && approx_bytes <= self.max_bytes;
         let arc = Arc::new(next);
@@ -798,7 +977,7 @@ impl UnreadSummary {
 const UNREAD_CACHE_MAX_ENTRIES: usize = 4096;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct CachedRoomUnread { stamp: Stamp, mark: (Option<String>, Option<u64>), unread: usize, mentions: usize, more: bool }
+struct CachedRoomUnread { stamp: crate::backing::FileStamp, mark: (Option<String>, Option<u64>), unread: usize, mentions: usize, more: bool }
 
 /// Bounded per-room stamp-keyed cache for [`ChatPage::unread_summary_cached`].
 #[derive(Default)]
@@ -810,7 +989,7 @@ pub struct ChatPage {
     settings: ChatSettings,
     rows: RoomRows,
     briefing: OnceLock<Arc<dyn Fn() -> crate::voice_front::LiveBriefing + Send + Sync>>,
-    voice_front: Arc<crate::voice_front::VoiceFront>,
+    pub(crate) voice_front: Arc<crate::voice_front::VoiceFront>,
     /// Disambiguates voice turn captures written inside the same clock tick.
     voice_turn_seq: AtomicU64,
 }
@@ -850,7 +1029,7 @@ impl ChatPage {
                         st.get("n").and_then(Value::as_u64),
                     ))
                 } else { (None, None) };
-                targets.push((room, file_stamp(&meta), mark));
+                targets.push((room, crate::backing::FileStamp::from_meta(&meta), mark));
             }
         }
         let mut misses = Vec::new();
@@ -1064,14 +1243,17 @@ impl ChatPage {
     pub fn read(&self, arg: &str, query: &Map<String, Value>, cs: &ConsoleSettings) -> (u16, Value) {
         let q = |k: &str| query.get(k).and_then(Value::as_str).unwrap_or("");
         // The list and the open room are two questions: a tab changes the list and leaves the room.
-        let asked = if q("dms") == "1" { Some("agents") } else { (!q("tab").is_empty()).then(|| crate::look::tab_on(&TABS, query)) };
+        let mut asked = if q("dms") == "1" { Some("agents") } else { (!q("tab").is_empty()).then(|| crate::look::tab_on(&TABS, query)) };
         let arg_dm = arg.starts_with(DM_PREFIX);
-        let dms = asked.map_or(arg_dm, |tab| tab == "agents");
         // Read before the rows, so a row that lands meanwhile leaves this answer behind the room, never ahead of it.
         let gen = self.generation(arg);
         let (names, cap, quiet_s) = (self.owner_names(), cs.chat_unread_cap, cs.chat_quiet_days * 86_400.0);
         let (marked_slugs, unread_slugs) = chat_dir_flags(&self.store);
         let (rooms, lanes) = (self.listed(false, &unread_slugs), self.listed(true, &unread_slugs));
+        // His own bare address opens on his agents (crate::http sets `his` for a reader who is signed in).
+        let his = q("his") == "1";
+        if his && asked.is_none() && arg.is_empty() && q("q").is_empty() && q("unread").is_empty() && !lanes.rows.is_empty() { asked = Some("agents"); }
+        let dms = asked.map_or(arg_dm, |tab| tab == "agents");
         let lane_news: HashMap<String, (usize, bool)> = lanes.rows.iter()
             .filter_map(|(r, src)| { let lane = r["room"].as_str()?; Some((lane.to_owned(), lane_new(&self.store, lane, src.as_deref()?, cap, &names)?)) })
             .collect();
@@ -1118,9 +1300,18 @@ impl ChatPage {
             }
         };
         // Each tab is cut by itself, so forty newer melds never push a live room off the list.
-        for (r, _) in &mut shown { let g = group(r); r.insert("group".into(), json!(g)); }
+        let seats: Vec<String> = match crate::backing::read_face_book(self.store.fleet_global(), 1 << 20) {
+            crate::backing::Faces::Ready(map) => map.into_keys().collect(),
+            _ => Vec::new(),
+        };
+        for (r, _) in &mut shown {
+            let g = group(r);
+            r.insert("group".into(), json!(g));
+            if let Some(said) = meeting_name(r["room"].as_str().unwrap_or(""), &seats) { r.insert("shown".into(), json!(said)); }
+        }
         let truncate = |list: &mut Vec<Listed>| {
-            if q("all") == "1" { return; }
+            // His agents are put in order first and cut after (his_agents).
+            if q("all") == "1" || (his && dms) { return; }
             let mut kept: HashMap<String, usize> = HashMap::new();
             list.retain(|(r, _)| {
                 let n = kept.entry(tab_of(r["group"].as_str().unwrap_or("")).to_owned()).or_default();
@@ -1166,8 +1357,81 @@ impl ChatPage {
         let v = verifier.as_ref().expect("verifier built when arg_exists");
         let mut room = self.room_view(arg, &src, count, q("full") == "1", q("tome") == "1", marked_slugs.contains(&slug(arg)), arg_dm, &names, cs, v);
         room["gen"] = json!(gen);
+        if let Some(said) = meeting_name(arg, &seats) { room["shown"] = json!(said); }
         data.insert("room".into(), room);
         (200, Value::Object(data))
+    }
+
+    /// His list of private lanes, in the order he looks for them: the agents he wrote to last, then the leads of the
+    /// projects, then the other agents, each group by its newest word; then what agents sent him; then the lanes no agent
+    /// here owns and he never wrote in, which are parts of fleet and agents that left. `agents` is every one here.
+    pub(crate) fn his_agents(&self, facts: &mut Map<String, Value>, agents: &[Agent], global: &Path, shown: usize) {
+        let whole = facts.get("all") == Some(&Value::Bool(true));
+        let Some(rooms) = facts.get_mut("rooms").and_then(Value::as_array_mut) else { return };
+        let me: Vec<String> = self.owner_names().iter().map(|n| dm_room(n)).collect();
+        let by_lane: HashMap<String, &str> = agents.iter().map(|a| (dm_room(&a.seat).to_lowercase(), a.seat.as_str())).collect();
+        let projects: BTreeSet<&str> = agents.iter().filter_map(|a| a.project.as_deref()).collect();
+        let policy = fleetd_seats::team::home_policy(global).ok();
+        let leads: BTreeSet<String> = projects.into_iter().filter_map(|p| fleetd_seats::team::lead(global, p, policy.as_ref()?).ok()?).collect();
+        let wrote = self.wrote_last(agents);
+        let faces = match crate::backing::read_face_book(self.store.fleet_global(), 1 << 20) { crate::backing::Faces::Ready(map) => Some(map), _ => None };
+        for room in rooms.iter_mut() {
+            let lane = room["room"].as_str().unwrap_or("").to_lowercase();
+            if me.iter().any(|m| m.eq_ignore_ascii_case(&lane)) { room["shown"] = json!("What agents sent you"); }
+            else if let Some(seat) = by_lane.get(&lane) {
+                room["seat"] = json!(seat);
+                if let Some(face) = faces.as_ref().and_then(|f| f.get(*seat)) { room["face"] = json!(face); }
+            }
+            else if !wrote.contains_key(&lane) { room["part"] = json!(true); }
+        }
+        rooms.sort_by_cached_key(|room| {
+            let at = wrote.get(&room["room"].as_str().unwrap_or("").to_lowercase());
+            let rank = match room["seat"].as_str() {
+                _ if at.is_some() => 0,
+                Some(seat) => if leads.contains(seat) { 1 } else { 2 },
+                None => if truthy(room.get("part")) { 4 } else { 3 },
+            };
+            (rank, std::cmp::Reverse(at.cloned()))
+        });
+        if !whole { rooms.truncate(shown); }
+        let first = rooms.first().map_or(Value::Null, |r| r["room"].clone());
+        facts.insert("first".into(), first);
+    }
+
+    /// The first `n` of his agents in that order, those without a lane too, and whether each has one. No lane is read: a
+    /// group stands by its lanes' times.
+    pub(crate) fn first_agents(&self, agents: &[Agent], global: &Path, n: usize) -> Vec<(String, bool)> {
+        let mut lanes: Vec<_> = agents.iter().map(|a| {
+            let lane = dm_room(&a.seat);
+            let at = match regular_meta(&self.store.room_path(&lane)) { Meta::File(m) => m.modified().ok(), _ => None };
+            (std::cmp::Reverse(at), lane)
+        }).collect();
+        lanes.sort();
+        let mut facts = json_map(json!({"rooms": lanes.into_iter().map(|(at, lane)| json!({"room": lane, "lane": at.0.is_some()})).collect::<Vec<_>>()}));
+        self.his_agents(&mut facts, agents, global, n);
+        facts["rooms"].as_array().into_iter().flatten().filter_map(|r| Some((r["seat"].as_str()?.to_owned(), r["lane"] == true))).collect()
+    }
+
+    /// When he last wrote to each agent, by its lane, at its pane or in this console: from the end of the record of his words.
+    /// It orders a list and proves nothing.
+    fn wrote_last(&self, agents: &[Agent]) -> HashMap<String, String> {
+        const TAIL: usize = 1 << 20;
+        let raw = self.settings.foreign(fleetd_infra::ownerwords::RECORD_KEY);
+        let record = fleetd_infra::ownerwords::record_path(self.store.fleet_global(), raw.as_ref().and_then(Value::as_str), None);
+        let Ok((bytes, _)) = crate::backing::read_cached_append_tail_bytes(&record, TAIL) else { return HashMap::new() };
+        let of_session: HashMap<&str, &str> = agents.iter().filter_map(|a| Some((a.session.as_deref()?, a.seat.as_str()))).collect();
+        let names = self.owner_names();
+        let mut last: HashMap<String, String> = HashMap::new();
+        for row in bytes.split(|b| *b == b'\n').filter_map(parse_obj) {
+            let word = |k: &str| nonempty_str(&row, k);
+            if word("speaker").is_some_and(|s| !names.iter().any(|n| n.eq_ignore_ascii_case(s))) || fleetd_infra::ownerwords::attributed(&row).is_err() { continue; }
+            let room = row.get("place").and_then(|p| p["room"].as_str()).filter(|r| r.starts_with(DM_PREFIX)).map(str::to_owned);
+            let seat = || word("seat").or_else(|| of_session.get(word("session")?).copied()).map(dm_room);
+            let (Some(lane), Some(at)) = (room.or_else(seat), word("at")) else { continue };
+            let kept = last.entry(lane.to_lowercase()).or_default();
+            if at > kept.as_str() { *kept = at.to_owned(); }
+        }
+        last
     }
 
     pub fn tile_summary(&self, cs: &ConsoleSettings) -> Value {
@@ -1203,7 +1467,10 @@ impl ChatPage {
     pub fn generation(&self, room: &str) -> Option<u64> {
         if room.is_empty() { return None; }
         match regular_meta(&self.store.room_path(room)) {
-            Meta::File(m) => { let s = file_stamp(&m); Some(s.2.rotate_left(40) ^ s.3 as u64 ^ s.1) }
+            Meta::File(m) => {
+                let s = crate::backing::FileStamp::from_meta(&m);
+                Some(s.len.rotate_left(40) ^ s.ino ^ (s.mtime as u64) ^ (s.mtime_nsec as u64) ^ (s.ctime as u64))
+            }
             _ => None,
         }
     }
@@ -1378,6 +1645,10 @@ impl ChatPage {
                 {
                     voice["eot"] = json!(true);
                 }
+                // Only the quick front's own lane has a prompt to warm.
+                if vf_virtual_ok && dm_room(&vf_cfg.seat) == lane && cs.write_routes.contains("/api/owner/voice/warm") {
+                    voice["warm"] = json!(true);
+                }
                 if let Some(db) = self.settings.foreign("console.voice_tts_loudness_db").and_then(|v| v.as_f64()) {
                     voice["tts_loudness_db"] = json!(db.clamp(-40.0, -6.0));
                 }
@@ -1386,6 +1657,7 @@ impl ChatPage {
                     ("console.voice_stt_min_speech_ms", "stt_min_speech_ms", 0, VOICE_STT_MAX_TIMING_MS),
                     ("console.voice_stt_preroll_ms", "stt_preroll_ms", 0, VOICE_STT_MAX_PREROLL_MS),
                     ("console.voice_stt_max_redemption_ms", "stt_max_redemption_ms", 0, VOICE_STT_MAX_MAX_REDEMPTION_MS),
+                    ("console.voice_quiet_end_min", "quiet_end_min", 0, 240),
                 ] {
                     if let Some(n) = self.settings.foreign(key)
                         .and_then(|v| v.as_u64())
@@ -1467,11 +1739,14 @@ impl ChatPage {
     fn posture_of(&self, text: &str, typed: Option<&Typed>) -> String {
         if typed.is_none_or(|typed| typed.from.from != SentFrom::Device) { return String::new(); }
         let verbs = self.posture_verbs();
-        let word = owneraway::verb_of(&fleetd_chat::address::strip_code_spans(text), &verbs);
+        let stripped = fleetd_chat::address::strip_code_spans(text);
+        let word = owneraway::verb_of(&stripped, &verbs);
         let moved = match word.as_deref() {
             Some(owneraway::LIFT_VERB) => owneraway::lift(&self.store.chat_dir).map(|_| ()),
             // A word that declares wins inside this message; a message of his naming no word of his ends what came before.
-            Some(_) => owneraway::declare(&self.store.chat_dir, &self.owner_name(), CONSOLE_DOOR).map(|_| ()),
+            // The words it carries after it are his notice, as a pane's `/away <message>` writes it.
+            Some(verb) => write_notice(&self.store.chat_dir, &self.owner_name(), &notice_after(&stripped, verb))
+                .and_then(|()| owneraway::declare(&self.store.chat_dir, &self.owner_name(), CONSOLE_DOOR).map(|_| ())),
             None => owneraway::lift(&self.store.chat_dir).map(|_| ()),
         };
         match moved {
@@ -1494,21 +1769,6 @@ impl ChatPage {
     fn post_with(&self, payload: &Map<String, Value>, opts: &PostOptions, from: Option<Sender>) -> (u16, Value) {
         let room = match self.room_of(payload) { Ok(r) => r, Err(why) => return err_json(400, why) };
         let Some(text) = trimmed_str(payload, "text") else { return err_json(400, "text is required"); };
-        // The words he opens a pane prompt with (`away.prompt_verbs`) do here what they do in a pane: /away and /afk stand the
-        // away flag, /back lifts it, and the word is his posture, not a chat row. Only a device of his does it — never the hub's
-        // own address — the same bar his typed word counts under, and a word counts as the whole first token.
-        if matches!(from, Some(Sender { from: SentFrom::Device, .. })) {
-            let (word, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
-            let verbs = prompt_verbs(&self.settings);
-            if verbs.iter().any(|v| v == word) {
-                return match posture_by_word(self.chat_dir(), &self.owner_name(), word, rest) {
-                    Ok(said) => (200, json!({"ok": true, "said": said, "room": room})),
-                    Err(why) => err_json(503, format!("the posture was not written: {why}")),
-                };
-            }
-        }
-        // The idle beacon requires an address, even for owner messages. Name just the
-        // room's lead (or stand-in), never an unrelated fallback or the whole room.
         let mut said = format!("Posted in {room}.");
         let typed = text;
         let addressed;
@@ -1704,7 +1964,7 @@ impl ChatPage {
                 let note = self.keep_typed(&row, &room, text, opts.typed.as_ref());
                 let note = format!("{note}{}", self.posture_of(text, opts.typed.as_ref()));
                 if is_voice_front {
-                    let mut digest = self.voice_front_digest(&vf_cfg);
+                    let mut digest = self.voice_front.digest(Instant::now(), false, || self.voice_front_digest(&vf_cfg));
                     digest.dm_history = self.voice_front_dm_history(&vf_cfg, &owner, row.id.as_deref());
                     digest.ask_id = row.id.clone().unwrap_or_default();
                     self.voice_front.dispatch_turn(owner, text.to_owned(), digest, vf_cfg);
@@ -1715,6 +1975,20 @@ impl ChatPage {
             }
             Err(e) => err_json(400, e),
         }
+    }
+
+    /// POST /api/owner/voice/warm: he begins to speak, so the quick model reads the prompt now. It writes no row and says nothing.
+    pub fn voice_warm(self: &Arc<Self>) {
+        let cfg = self.voice_front.config();
+        if !cfg.enabled() || self.voice_off().is_some() {
+            return;
+        }
+        let page = Arc::clone(self);
+        self.voice_front.warm(cfg, move |cfg| {
+            let mut digest = page.voice_front.digest(Instant::now(), true, || page.voice_front_digest(cfg));
+            digest.dm_history = page.voice_front_dm_history(cfg, &page.owner_name(), None);
+            digest
+        });
     }
 
     /// What every `/api/owner/voice/*` route answers when both engines are "none".
@@ -1839,6 +2113,7 @@ impl ChatPage {
             return json(400, json!({"error": "Content-Type audio/* is required"}));
         }
         let meta = turn.cloned().unwrap_or_default();
+        self.voice_front.heard(Instant::now());
         let (status, body) = self.voice_stt_turn(audio, media);
         self.persist_voice_turn(audio, media, &meta, status, &body);
         (status, body)
@@ -2070,16 +2345,18 @@ fn quote(s: &str) -> String {
     out
 }
 
-/// A room's pills. Without his read mark every row it ever held is "unread", so it gives no count, only that it names him.
-fn for_you_pill(got: &Value, marked: bool) -> String {
-    let unread = got["unread"].as_u64().unwrap_or(0);
-    if unread == 0 { return String::new(); }
-    let mentions = got["mentions"].as_u64().unwrap_or(0);
-    let mention = if mentions > 0 { format!(r#"<span class="pill bad">@you {mentions}</span> "#) } else { String::new() };
-    if !marked { return if mention.is_empty() { mention } else { format!(" {}", mention.trim_end()) }; }
-    // Past 99 a count is only "many".
-    let new = if unread > 99 || truthy(got.get("more")) { "99+".to_owned() } else { unread.to_string() };
-    format!(r#" {mention}<span class="pill">{new} new</span>"#)
+/// What a room holds for him: the unread words that name him. How much agents wrote among themselves says nothing to him.
+fn for_you_pill(got: &Value) -> String {
+    match got["mentions"].as_u64().unwrap_or(0) { 0 => String::new(), n => format!(r#" <span class="pill bad">@you {n}</span>"#) }
+}
+
+/// What is new for him in a private lane ([`lane_new`]); past 99 a count is only "many".
+fn lane_pill(got: &Value) -> String {
+    match got["unread"].as_u64().unwrap_or(0) {
+        0 => String::new(),
+        n if n > 99 || truthy(got.get("more")) => r#" <span class="pill">99+ new</span>"#.to_owned(),
+        n => format!(r#" <span class="pill">{n} new</span>"#),
+    }
 }
 
 /// Shared leading day/time stamp splitter for read lines (`split_line`) and list previews (`strip_stamp`).
@@ -2246,7 +2523,7 @@ fn composer(room: &str, seat: Option<&str>, picture: bool) -> String {
         None => (room, r#"data-write="chat""#.to_owned()),
     };
     let (to, picture) = (esc(to), if picture { crate::look_seats::PICTURE } else { "" });
-    format!(r#"<form class="post" {kind}><textarea name="text" rows="1" placeholder="Write to {to}" aria-label="Write to {to}" title="Enter sends, Shift+Enter starts a new line"></textarea>{picture}<button>Send</button></form><p class="said" id="said" role="status"></p>"#)
+    format!(r#"<form class="post" {kind} id="write"><textarea name="text" rows="1" enterkeyhint="send" placeholder="Write to {to}" aria-label="Write to {to}" title="Enter sends, Shift+Enter starts a new line"></textarea>{picture}<button>Send</button></form><p class="said" id="said" role="status"></p>"#)
 }
 
 /// A person's own row carries no seat-signature tag: the console's session is its authentication, and `[unsigned]` on
@@ -2295,7 +2572,7 @@ pub fn draw(data: &Value) -> String {
         esc(tab), esc(q)
     );
     let strip: String = TABS.iter().map(|(key, label)| {
-        let href = if room.is_none() && *key == TABS[0].0 && data["tabs"][*key] != 0 { base.clone() } else { format!("{base}?tab={key}") };
+        let href = format!("{base}?tab={key}");
         let new = match data["lanes_new"].as_u64().unwrap_or(0) { n if n > 0 && *key == "agents" => format!(" <b>{n} new</b>"), _ => String::new() };
         format!(
             r#"<a class="pill{}" href="{}"{}>{label} <small>{}</small>{new}</a>"#,
@@ -2306,33 +2583,40 @@ pub fn draw(data: &Value) -> String {
     // A search, or "only what is new", looks in every room; without one the list is its tab's. A room that names the
     // reader is on the Rooms tab too, whatever it is.
     let wide = !dms && (!q.is_empty() || truthy(data.get("unread_only")));
-    let (mut items, mut auto, mut drawn, mut unmarked) = (String::new(), Vec::new(), 0u64, false);
+    let (mut items, mut auto, mut parts, mut drawn) = (String::new(), Vec::new(), Vec::new(), 0u64);
     for row in data["rooms"].as_array().into_iter().flatten() {
         let (name, group) = (row["room"].as_str().unwrap_or(""), row["group"].as_str().unwrap_or(""));
         let here = tab_of(group) == tab;
         drawn += u64::from(here || wide);
         if !(dms || wide || here || (tab == TABS[0].0 && row["for_you"]["mentions"].as_u64().unwrap_or(0) > 0)) { continue; }
         let age = row["spoke_s"].as_i64().or(row["age_s"].as_i64());
-        let marked = truthy(row.get("marked"));
-        unmarked |= !dms && !marked;
-        let pill = match row.get("lane_new") { Some(new) => for_you_pill(new, true), None => for_you_pill(&row["for_you"], marked) };
+        let pill = row.get("lane_new").map_or_else(|| for_you_pill(&row["for_you"]), lane_pill);
+        // The agent's newest answer and its age, where this draw may show it; an answer it gave in the lane since is newer.
+        let answer = answer_line(row).filter(|(_, since)| row["lane_new"]["unread"].as_u64().unwrap_or(0) == 0 || age.is_none_or(|lane| *since <= lane));
+        let (words, class, age) = match answer {
+            Some((words, since)) => (words, "rl ans", Some(since)),
+            None => (preview(row["spoke"].as_str().or(row["last"].as_str()).map(strip_stamp).unwrap_or("").trim_end_matches(" [unsigned]")), "rl", age),
+        };
         let item = format!(
-            r#"<a href="/chat/{}"{}><span class="rn">{}<small>{}</small>{pill}</span><span class="rl">{}</span></a>"#,
-            quote(name), if name == current { r#" class="on""# } else { "" }, esc(shown_name(name)), age.map_or("?".to_string(), ago_words),
-            esc(&preview(row["spoke"].as_str().or(row["last"].as_str()).map(strip_stamp).unwrap_or("").trim_end_matches(" [unsigned]")))
+            r#"<a href="/chat/{}"{}><span class="rn">{}<small>{}</small>{pill}</span><span class="{class}">{}</span></a>"#,
+            quote(name), if name == current { r#" class="on""# } else { "" }, esc(&row["shown"].as_str().map_or_else(|| room_words(name), str::to_owned)), age.map_or("?".to_string(), ago_words),
+            esc(&words)
         );
-        if group == "auto" && !wide { auto.push(item); } else { items.push_str(&item); }
+        if truthy(row.get("part")) { parts.push(item); }
+        else if group == "auto" && !wide { auto.push(item); } else { items.push_str(&item); }
     }
     if !auto.is_empty() { items.push_str(&format!(r#"<p class="stats">Only automatic messages</p>{}"#, auto.concat())); }
+    if !parts.is_empty() {
+        items.push_str(&format!(r#"<details{}><summary>Parts of fleet, and agents that left <small>{}</small></summary>{}</details>"#, if q.is_empty() { "" } else { " open" }, parts.len(), parts.concat()));
+    }
     let total = if wide || dms { data["matched"].as_u64().unwrap_or(0) } else { data["tabs"][tab].as_u64().unwrap_or(0) };
-    let kind = match tab { _ if wide => "rooms", "agents" => "private lanes", "melds" => "melds", "quiet" => "quiet rooms", _ => "live rooms" };
+    let kind = match tab { _ if wide => "rooms", "agents" => "private lanes", "melds" => "meetings", "quiet" => "quiet rooms", _ => "live rooms" };
     if items.is_empty() {
         items = format!(r#"<p class="stats">{}</p>"#, if q.is_empty() { format!("No {kind} now.") } else { format!("No {what} is called that.") });
     }
     let more = if total > drawn {
         format!(r#"<a class="more" href="?tab={}&amp;all=1&amp;q={}">All {total} {kind}</a>"#, esc(tab), quote(q))
     } else { String::new() };
-    let head = if unmarked { format!(r#"{head}<p class="stats">A room counts what is new once you have read it here.</p>"#) } else { head };
     let pane = if let Some(missing) = data["missing"].as_str() {
         format!(r#"<section class="room empty"><p class="notice warn">No room named {}.</p></section>"#, esc(missing))
     } else if let Some(room) = room {
@@ -2340,15 +2624,28 @@ pub fn draw(data: &Value) -> String {
     } else {
         r#"<section class="room empty"><p>Pick one on the left.</p></section>"#.to_string()
     };
-    items.insert_str(0, &creation_controls(data, dms));
+    // His agents come first; starting a lane with one that has none stands under them.
+    items.insert_str(if dms { items.len() } else { 0 }, &creation_controls(data, dms));
     let side = format!(r#"<section class="list{}">{lanes}{form}<div class="items"{}>{items}</div>{more}{head}</section>"#, if current.is_empty() { "" } else { " has-room" }, opt_attr("data-first", data["first"].as_str()));
     format!(r#"<div class="chat">{side}<div class="raildrag" id="chatrail" title="drag to resize — double-click resets"></div>{pane}</div>"#)
 }
+
+/// A room's name in words, where nothing better is at hand.
+pub(crate) fn room_words(room: &str) -> String { meeting_name(room, &[]).unwrap_or_else(|| shown_name(room).to_owned()) }
 
 /// A room as people name it: a private lane is called after its agent, without the key its file carries.
 fn shown_name(room: &str) -> &str {
     let Some(lane) = room.strip_prefix(DM_PREFIX) else { return room; };
     lane.rsplit_once('-').filter(|(_, key)| key.len() == 8 && key.bytes().all(|b| b.is_ascii_hexdigit())).map_or(lane, |(name, _)| name)
+}
+
+/// The first line of an agent's newest answer, without the marks around it, and how long ago it gave it.
+pub(crate) fn answer_line(row: &Value) -> Option<(String, i64)> {
+    const SHOWN: usize = 140;
+    let since = (now_s() - row["said"]["at"].as_f64()?).max(0.0) as i64;
+    let words = unmarked(crate::sensors::one_line(row["said"]["text"].as_str()?, row["face"].as_str().unwrap_or(""))).0;
+    let line = words.lines().map(|l| l.trim_start_matches(['#', '>', '-', '*', ' ']).replace("**", "").replace('`', "")).find(|l| l.chars().any(char::is_alphanumeric))?;
+    Some((if line.chars().count() <= SHOWN { line } else { line.chars().take(SHOWN - 1).collect::<String>().trim_end().to_owned() + "\u{2026}" }, since))
 }
 
 /// A room's last words for the list: one short line, cut here so the page does not carry what nobody sees.
@@ -2362,7 +2659,8 @@ fn preview(line: &str) -> String {
 }
 
 /// The opened room's rows, oldest first: a run of automatic ones is one folded line, so people's words stand out.
-fn rows_html(room: &Value, total: u64, tones: &HashMap<&str, usize>) -> String {
+/// In an agent's lane they stand in `talk` by their time: what he wrote here is as much his words to it as what he typed to it.
+fn rows_html(room: &Value, total: u64, tones: &HashMap<&str, usize>, mut talk: Talk<'_>) -> String {
     let null = Value::Null;
     let at = |k: &str, i: usize| room[k].as_array().and_then(|a| a.get(i)).unwrap_or(&null);
     let owner_names: Vec<String> = room["owner_names"]
@@ -2387,12 +2685,20 @@ fn rows_html(room: &Value, total: u64, tones: &HashMap<&str, usize>) -> String {
         most[i] = left.saturating_sub(i * OLD_CHARS).clamp(OLD_CHARS, LONG_CHARS);
         left = left.saturating_sub(line.as_str().unwrap_or("").chars().count().min(most[i]));
     }
+    let mut slot = None;
     for (i, line) in lines.iter().enumerate() {
+        let when = at("ts", i).as_str().and_then(fleetd_infra::time::parse_ts_epoch);
+        let here = when.map_or(slot, |t| talk.slot(t)).max(slot);
+        if here != slot {
+            if slot.is_none() { flush(&mut auto, &mut out); }
+            (slot, before) = (here, "");
+        }
         if new_at == Some(i) {
-            flush(&mut auto, &mut out);
+            if slot.is_none() { flush(&mut auto, &mut out); }
             before = "";
             let earlier = match room["new_earlier"].as_u64().unwrap_or(0) { 0 => String::new(), n => format!(", with {n} earlier ones not shown") };
-            out.push_str(&format!(r#"<p class="new" id="new">New since you last looked{earlier}</p>"#));
+            let new = format!(r#"<p class="new" id="new">New since you last looked{earlier}</p>"#);
+            match slot { Some(k) => { talk.exchanges[k].rows.push_str(&new); talk.new_in = slot; } None => out.push_str(&new) }
         }
         let faces = room.get("faces").and_then(Value::as_object);
         let who = split_line(line.as_str().unwrap_or("")).map_or("", |(_, _, who, _)| who);
@@ -2403,7 +2709,15 @@ fn rows_html(room: &Value, total: u64, tones: &HashMap<&str, usize>) -> String {
             reply_to: at("reply_to", i).as_str(), reacts: at("reacts", i), reactors: at("reactors", i), owner_names: &owner_names, quote: at("quotes", i), kind: at("kinds", i).as_str().unwrap_or(""), cut: truthy(Some(at("cut", i))),
             full: truthy(room.get("full")), most: most[i], faces, sent_from: at("sent_from", i).as_str(),
         };
-        if msg.kind == "auto" {
+        if let Some(k) = slot {
+            let one = &mut talk.exchanges[k];
+            match msg.kind {
+                "auto" => one.programs.push(msg.html()),
+                "mine" => one.asks.push((when.unwrap_or(one.begin), msg.html())),
+                _ => one.rows.push_str(&msg.html()),
+            }
+            before = if msg.kind == "auto" || msg.kind == "mine" { "" } else { who };
+        } else if msg.kind == "auto" {
             auto.push((who, msg.html()));
             before = "";
         } else {
@@ -2413,6 +2727,7 @@ fn rows_html(room: &Value, total: u64, tones: &HashMap<&str, usize>) -> String {
         }
     }
     flush(&mut auto, &mut out);
+    out.push_str(&talk.html());
     out
 }
 
@@ -2519,89 +2834,137 @@ fn side_column(room: &Value, tones: &HashMap<&str, usize>) -> String {
     format!(r#"<aside class="side">{waiting}<section><h3>What they do now{note}</h3>{doing}</section></aside>"#)
 }
 
-/// How many turns of the exchange stand at the foot of a lane before the rest folds away.
-const EXCHANGE_TURNS: usize = 5;
+/// One exchange of a lane: the words to the agent, and its last answer to them. What stands between is folded, but for the rows
+/// of the lane's own file that are neither his nor a program's.
+#[derive(Default)]
+struct Exchange<'a> { begin: f64, asks: Vec<(f64, String)>, said: Vec<&'a Value>, unread: u64, programs: Vec<String>, rows: String }
 
-/// One card at the foot of a lane: its class, who said it, what it is and when, its words, and what a long one owes
-/// the reader. `more` is what stands after the words, the Reply on an answer.
-fn lane_card(class: &str, who: &str, label: &str, text: &str, cut: &str, more: &str) -> String {
-    let long = text.len() > LONG_CHARS || text.lines().count() > LONG_LINES;
+/// A lane as a conversation: the last exchanges of the agent whose lane it is, from its own session and from the lane's file,
+/// oldest first. `why` stands in their place when there are none to show.
+#[derive(Default)]
+struct Talk<'a> { seat: &'a str, exchanges: Vec<Exchange<'a>>, earlier: bool, why: String, new_in: Option<usize> }
+
+/// A remark this old is no sign that the agent works now: its longest tools answer within it.
+const WORKING_S: f64 = 900.0;
+
+/// One turn of a lane. `time` is set in the reader's own zone, as every other time of the page (console.js settle).
+fn turn_card(class: &str, who: &str, label: &str, turn: &Value, clip: bool, more: &str) -> String {
+    let text = turn["text"].as_str().unwrap_or("");
+    let long = clip && (text.len() > LONG_CHARS || text.lines().count() > LONG_LINES);
+    let time = turn["at"].as_f64().and_then(|at| fleetd_infra::time::UtcTimestamp::from_unix_parts(at.floor() as i64, 0))
+        .map_or_else(|| "at a time that did not read".to_owned(), |t| format!(r#"<time datetime="{t}"></time>"#));
+    let picture = match turn["pictures"].as_u64().unwrap_or(0) { 0 => String::new(), 1 => ", with a picture".to_owned(), n => format!(", with {n} pictures") };
+    let who = if who.is_empty() { String::new() } else { format!("<b>{}</b> ", esc(who)) };
+    let cut = if truthy(turn.get("cut")) { "<small>Only its first part is here.</small>" } else { "" };
     format!(
-        r##"<article class="{class}{}"><div class="meta"><b>{}</b> {}</div><div class="txt">{}</div>{}{cut}{more}</article>"##,
-        if long { " long" } else { "" }, esc(who), esc(label), esc(text), if long { r##"<a class="whole" href="#">Show more</a>"## } else { "" }
+        r##"<article class="turn{class}{}" data-t="{}{}"><div class="meta">{who}{label} {time}{picture}</div><div class="txt">{}</div>{}{cut}{more}</article>"##,
+        if long { " long" } else { "" }, turn["kind"].as_str().unwrap_or(""), turn["at"], esc(text), if long { r##"<a class="whole" href="#">Show more</a>"## } else { "" }
     )
 }
 
-/// The words a person typed stand under his own name, the words a program typed say whose kind they are, and only what
-/// the agent said in its own session carries its name: a label that names the wrong speaker is worse than no label.
-/// `by` is the kind the transcript itself names for the record (`asked_words`); a record without one reads as `prompt`.
-fn turn_label(turn: &Value, newest: bool) -> (String, &'static str) {
-    let age = turn["at"].as_f64()
-        .map_or_else(|| "at a time that did not read".to_owned(), |at| format!("{} ago", ago_words((now_s() - at).max(0.0) as i64)));
-    if turn["kind"].as_str() == Some("said") {
-        return (format!("{} in its own session, {age}", if newest { "newest answer" } else { "an answer" }), "");
-    }
-    match turn["by"].as_str().unwrap_or("prompt") {
-        "human" => (format!("You, typed in its terminal, {age}",), "mine"),
-        "peer" => (format!("a program typed, {age}"), "foreign"),
-        _ => (format!("a prompt typed to it, {age}"), "foreign"),
-    }
+/// The words a person typed stand under his own name, the words a program typed say whose kind they are, and only what the
+/// agent said in its own session carries its name: a label that names the wrong speaker is worse than no label. `by` is
+/// the kind the transcript itself names for the record (crate::sensors).
+fn asked_card(turn: &Value) -> String {
+    let (label, edge) = match turn["by"].as_str().unwrap_or("prompt") {
+        "human" => ("You, typed in its terminal,", " mine"),
+        "peer" => ("a program typed,", " foreign"),
+        _ => ("a prompt typed to it,", " foreign"),
+    };
+    turn_card(&format!("{edge} asked typed"), "", label, turn, true, "")
 }
 
-/// One turn of the exchange: what he wrote to the agent (`asked`), or what the agent said in its own session (`said`).
-/// The agent's newest turn keeps the Reply on it, so an answer to it needs no trip back up the room.
-fn turn_card(who: &str, turn: &Value, newest: bool) -> String {
-    let said = turn["text"].as_str().unwrap_or("");
-    let (label, edge) = turn_label(turn, newest);
-    let cut = if turn["kind"].as_str() == Some("said") && turn["cut"] == json!(true) { "<small>Only its first part is here.</small>" } else { "" };
-    let more = if turn["kind"].as_str() == Some("said") && newest { r#" <button type="button" class="reply">Reply</button>"# } else { "" };
-    // Only what the agent said in its own session carries its name: the words a person typed stand under his own name,
-    // the words a program typed say whose kind they are.
-    let named = turn["kind"].as_str() == Some("said");
-    lane_card(&format!("turn {}{}{}", edge, if turn["kind"].as_str() == Some("asked") { " asked" } else { "" }, if turn["kind"].as_str() != Some("said") { " typed" } else { "" }), if named { who } else { "" }, &label, said, cut, more)
-}
+const REPLY: &str = r#" <button type="button" class="reply">Reply</button>"#;
 
-/// The last exchanges of the agent whose lane is open, at the foot of it: what he wrote and what it answered, oldest
-/// first and newest last, so a reader sees the exchange and not only its end. What a reader would otherwise open its
-/// pane for.
-fn exchange_cards(room: &Value, data: &Value) -> String {
-    let (Some(seat), Some(said)) = (room["seat"].as_str(), room.get("said")) else { return String::new() };
-    let Some(text) = said["text"].as_str() else {
-        let why = esc(said["why"].as_str().unwrap_or("its words were not read"));
-        return format!(r#"<article class="answer"><div class="meta"><b>{}</b> newest answer in its own session: not shown, {why}</div></article>"#, esc(seat));
-    };
-    // A seat that holds no turns reads the way it always did: its newest answer stands on its own.
-    let turns = said["turns"].as_array().filter(|t| !t.is_empty()).map_or_else(Vec::new, Vec::clone);
-    // console.chat_exchanges says how many turns stand here: 0 takes the page back to the newest answer alone.
-    let shown_n = data["exchanges"].as_u64().map_or(EXCHANGE_TURNS, |n| n as usize).min(EXCHANGE_TURNS).min(turns.len());
-    if shown_n == 0 {
-        let age = said["at"].as_f64()
-            .map_or_else(|| "at a time that did not read".to_owned(), |at| format!("{} ago", ago_words((now_s() - at).max(0.0) as i64)));
-        let cut = if said["cut"] == json!(true) { "<small>Only its first part is here.</small>" } else { "" };
-        return lane_card("answer", seat, &format!("newest answer in its own session, {age}"), text, cut, r#" <button type="button" class="reply">Reply</button>"#);
+impl<'a> Talk<'a> {
+    fn of(room: &'a Value, data: &Value) -> Self {
+        let (Some(seat), Some(said)) = (room["seat"].as_str(), room.get("said")) else { return Self::default() };
+        let mut talk = Self { seat, ..Self::default() };
+        let Some(turns) = said["turns"].as_array() else {
+            let why = esc(said["why"].as_str().unwrap_or("its words were not read"));
+            talk.why = format!(r#"<article class="answer"><div class="meta"><b>{}</b> newest answer in its own session: not shown, {why}</div></article>"#, esc(seat));
+            return talk;
+        };
+        // console.chat_exchanges says how many exchanges stand here: 0 takes the page back to the newest answer alone.
+        let most = data["exchanges"].as_u64().unwrap_or(5) as usize;
+        if most == 0 {
+            talk.why = turn_card(" answer", seat, "", said, false, REPLY);
+            return talk;
+        }
+        // His own rows of the lane open an exchange as his words in the session do.
+        let mine = room["lines"].as_array().map_or(0, Vec::len);
+        let mine = (0..mine).filter(|&i| room["kinds"][i] == "mine").filter_map(|i| Some((fleetd_infra::time::parse_ts_epoch(room["ts"][i].as_str()?)?, None)));
+        let mut last = turns.iter().rev().find_map(|t| t["at"].as_f64()).unwrap_or(0.0);
+        let first = last;
+        // The session's own order stands, whatever its clock did.
+        let mut all: Vec<(f64, Option<&Value>)> = turns.iter().rev().map(|t| { last = t["at"].as_f64().map_or(last, |at| at.max(last)); (last, Some(t)) }).collect();
+        all.extend(mine.filter(|(t, _)| *t >= first));
+        all.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut list: Vec<Exchange> = Vec::new();
+        for (t, turn) in all {
+            let opens = turn.is_none_or(crate::sensors::opens);
+            if list.last().is_none_or(|e| opens && !e.said.is_empty()) { list.push(Exchange { begin: t, ..Exchange::default() }); }
+            let Some((now, turn)) = list.last_mut().zip(turn) else { continue };
+            match turn["kind"].as_str() {
+                Some("said") => now.said.push(turn),
+                Some("more") => now.unread += turn["n"].as_u64().unwrap_or(0),
+                _ if opens => now.asks.push((t, asked_card(turn))),
+                _ => now.programs.push(asked_card(turn)),
+            }
+        }
+        talk.earlier = truthy(said.get("turns_earlier")) || list.len() > most;
+        talk.exchanges = list.split_off(list.len().saturating_sub(most));
+        talk
     }
-    // `turns` stands newest first; the page reads oldest first and newest last, and only the newest turn (the last one
-    // drawn) is the newest answer and keeps the Reply: an older answer says so, never "newest".
-    let visible: Vec<&Value> = turns.iter().take(shown_n).rev().collect();
-    let last = visible.len().saturating_sub(1);
-    let mut out = String::new();
-    for (i, turn) in visible.iter().enumerate() { out.push_str(&turn_card(seat, turn, i == last)); }
-    let folded = &turns[shown_n..];
-    let more = if folded.is_empty() { String::new() } else {
-        let older = folded.iter().rev().map(|turn| turn_card(seat, turn, false)).collect::<String>();
-        let n = folded.len();
-        format!(r##"<details class="turns"><summary>{n} earlier turn{s}</summary>{older}</details>"##,
-            n = n, s = if n == 1 { "" } else { "s" }, older = older)
-    };
-    // The note names only whose words stand under the agent's name: his own question carries its label of its own.
-    let earlier = if truthy(said.get("turns_earlier")) { " Earlier turns are not here." } else { "" };
-    let any_asked = turns.iter().take(shown_n).any(|t| t["kind"].as_str() == Some("asked"));
-    let note = if any_asked {
-        "The answers are from its own session, not from this room; what is labelled You was typed by you.".to_owned()
-    } else {
-        "Its words are from its own session, not from this room.".to_owned()
-    };
-    format!(r##"<section class="exchanges">{out}{more}<p class="turns-note">{earlier}{note}</p></section>"##)
+
+    /// The exchange a row of the lane written at `t` belongs to; None for one older than them all.
+    fn slot(&self, t: f64) -> Option<usize> { self.exchanges.iter().rposition(|e| t >= e.begin) }
+
+    /// One exchange. The newest one with words of the agent keeps the Reply; one that stands open carries its answer whole.
+    fn exchange(&self, k: usize, newest: bool, open: bool) -> String {
+        let Exchange { begin, asks, said, unread, programs, rows } = &self.exchanges[k];
+        let mut asks: Vec<&(f64, String)> = asks.iter().collect();
+        asks.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut out: String = asks.iter().map(|(_, html)| html.as_str()).collect();
+        let s = |n: u64| if n == 1 { "" } else { "s" };
+        if !programs.is_empty() {
+            let n = programs.len() as u64;
+            out.push_str(&format!(r#"<details class="auto" data-t="p{begin}"><summary>{n} message{} from programs</summary>{}</details>"#, s(n), programs.concat()));
+        }
+        let Some((answer, remarks)) = said.split_last() else { return out + rows };
+        let n = remarks.len() as u64 + unread;
+        if n > 0 && remarks.is_empty() {
+            out.push_str(&format!(r#"<p class="turns-note">{n} remark{} while working</p>"#, s(n)));
+        } else if n > 0 {
+            let more = if *unread > 0 { format!(r#"<p class="turns-note">{unread} earlier one{} not shown.</p>"#, if *unread == 1 { " is" } else { "s are" }) } else { String::new() };
+            out.push_str(&format!(r#"<details class="turns" data-t="r{begin}"><summary>{n} remark{} while working</summary>{more}{}</details>"#, s(n),
+                remarks.iter().map(|t| turn_card("", self.seat, "", t, true, "")).collect::<String>()));
+        }
+        out.push_str(rows);
+        let going = truthy(answer.get("going"));
+        let (class, label) = match () {
+            _ if newest && going && now_s() - answer["at"].as_f64().unwrap_or(0.0) < WORKING_S => (" now", "working now,"),
+            _ if going => ("", "its last remark,"),
+            _ => (" last", if newest { "newest answer," } else { "" }),
+        };
+        out.push_str(&turn_card(class, self.seat, label, answer, !open, if newest { REPLY } else { "" }));
+        out
+    }
+
+    /// The newest exchange stands at the foot, beside the box, with the one before it while it has no answer yet; the earlier
+    /// ones are one press away, open when something new to him is among them.
+    fn html(&self) -> String {
+        let Some(end) = self.exchanges.len().checked_sub(1) else { return self.why.clone() };
+        let newest = self.exchanges.iter().rposition(|e| !e.said.is_empty()).unwrap_or(end);
+        let from = self.exchanges.iter().rposition(|e| e.said.last().is_some_and(|t| !truthy(t.get("going")))).unwrap_or(newest);
+        let draw = |k: usize, open: bool| self.exchange(k, k == newest, open);
+        let note = if self.earlier { r#"<p class="turns-note">Older ones are in its own session.</p>"# } else { "" };
+        let earlier = if from == 0 { String::new() } else {
+            format!(r#"<details class="earlier" data-t="e"{}><summary>Earlier <small>{from} exchange{}</small></summary>{note}{}</details>"#,
+                if self.new_in.is_some_and(|k| k < from) { " open" } else { "" }, if from == 1 { "" } else { "s" }, (0..from).map(|k| draw(k, false)).collect::<String>())
+        };
+        format!(r#"<section class="exchanges">{earlier}{}</section>"#, (from..=end).map(|k| draw(k, true)).collect::<String>())
+    }
 }
 
 fn room_pane(data: &Value, room: &Value) -> String {
@@ -2612,12 +2975,12 @@ fn room_pane(data: &Value, room: &Value) -> String {
             r#"<p class="notice">The room can't be read yet; it shows here once it can (<a href="/health">Health</a> says why).<span class="cli"> <code>fleet chat read --room {} --last 40</code> reads it whole.</span></p>"#,
             esc(name)
         )
-    } else { rows_html(room, total, &tones) + &exchange_cards(room, data) };
+    } else { rows_html(room, total, &tones, Talk::of(room, data)) };
     let tab = data["tab"].as_str().unwrap_or(TABS[0].0);
     let older = if total > last { format!(r#"<a class="more" href="?last={}{}">Earlier messages</a>"#, last * 2, if truthy(room.get("tome")) { "&tome=1" } else { "" }) } else { String::new() };
     let (dm, seat, may_write) = (truthy(room.get("dm")), room["seat"].as_str(), truthy(data.get("write")));
     // The change stream is for a session, as the words are.
-    let live = if truthy(data.get("hidden")) { String::new() } else { format!("/chat/{}?stream=1", quote(name)) };
+    let live = if truthy(data.get("hidden")) { String::new() } else { format!("/chat/{}?stream=1{}", quote(name), room["said"]["read_to"].as_u64().map_or_else(String::new, |n| format!("&amp;said={n}"))) };
     let mut attrs = format!(r#" data-live="{live}" data-gen="{}""#, esc(&room["gen"].to_string()));
     let mut read = "";
     let write = if truthy(data.get("hidden")) { r#"<p class="readonly">Sign in to read this room and write in it.</p>"#.to_owned() }
@@ -2650,7 +3013,7 @@ fn room_pane(data: &Value, room: &Value) -> String {
     } else { "" };
     format!(
         r#"<section class="room"{attrs}><h2><a class="back" href="/chat{}">{}</a> <span>{}</span>{}{read}{tome}</h2>{}<div class="rows" id="rows">{older}{body}</div><button class="jump" type="button" hidden>Latest</button>{write}<span class="cli"> Same rows: <code>fleet chat read --room {} --last {last}</code>.</span></section>{}"#,
-        if tab == TABS[0].0 { String::new() } else { format!("?tab={}", esc(tab)) }, TABS.iter().find(|(key, _)| *key == tab).map_or(TABS[0].1, |(_, label)| label), esc(seat.filter(|_| dm).unwrap_or(shown_name(name))), for_you_pill(&room["for_you"], truthy(room.get("marked"))), presence_strip(room.get("presence")), esc(name), side_column(room, &tones)
+        format_args!("?tab={}", esc(tab)), TABS.iter().find(|(key, _)| *key == tab).map_or(TABS[0].1, |(_, label)| label), esc(&seat.filter(|_| dm).or_else(|| room["shown"].as_str()).map_or_else(|| room_words(name), str::to_owned)), for_you_pill(&room["for_you"]), presence_strip(room.get("presence")), esc(name), side_column(room, &tones)
     )
 }
 
@@ -2906,5 +3269,48 @@ mod room_rows_cap_tests {
         // Respect `chat_rooms_shown == 0` identically to `read("")`.
         let cs_zero = ConsoleSettings { chat_rooms_shown: 0, ..Default::default() };
         assert_eq!(page.tile_summary(&cs_zero)["newest"], Value::Null);
+    }
+
+    /// danger: stuck: `unread_from_summary` previously called `read_row_range` with `cache_on_miss=true`,
+    /// stuffing ~450 room `Vec<Row>` slices into `ROW_RANGE_CACHE` (99.9% full = 33.5 MiB on live hub) even
+    /// though `unread_from_summary` already caches its compact 16-byte verdict in `SUMMARY_VERDICT_CACHE`.
+    #[test]
+    fn unread_summary_does_not_pollute_row_range_cache() {
+        let dir = Scratch::new("unread-no-pollute");
+        let chat_dir = dir.0.join("chat");
+        std::fs::create_dir_all(&chat_dir).unwrap();
+        let store = ChatStore::new(&chat_dir, &dir.0);
+        let pad = "p".repeat(512);
+        let mut paths = Vec::new();
+        for i in 0..16usize {
+            let room = format!("pollute-{i:02}");
+            let mut body = String::new();
+            for j in 0..20usize {
+                body.push_str(
+                    &json!({"ts": "2026-12-24T00:00:00Z", "id": format!("r{i}-{j}"), "from": "seat-a", "text": format!("msg {j} {pad}")})
+                        .to_string(),
+                );
+                body.push('\n');
+            }
+            let path = store.room_path(&room);
+            std::fs::write(&path, body).unwrap();
+            paths.push((room, path));
+        }
+        let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
+        let page = ChatPage::new(&chat_dir, &dir.0);
+        let names = vec!["owner".to_owned()];
+        for (room, _) in &paths {
+            let (summary, _) = page.rows.get(&store, room);
+            let u = unread_from_summary(&store, room, &summary, 50, &names).expect("unread");
+            assert_eq!(u.unread, 20);
+        }
+        let polluted: usize = {
+            let st = lock_unpoison(row_range_cache());
+            paths.iter().filter(|(_, p)| st.map.contains_key(p)).count()
+        };
+        assert_eq!(
+            polluted, 0,
+            "unread_from_summary must not populate ROW_RANGE_CACHE on miss (polluted {polluted} of 16 rooms)"
+        );
     }
 }

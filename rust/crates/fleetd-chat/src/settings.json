@@ -66,7 +66,13 @@
         "/var/tmp",
         "/dev/shm"
       ],
-      "doc": "Throwaway working directories that may not replace an existing non-temporary project on join."
+      "doc": "Throwaway working directories that may not replace an existing non-temporary project on join. The file-write rung also lets a tool write under .git of a self-contained repository below one of them.",
+      "authority": {
+        "write": "identity.add",
+        "act": "owner",
+        "read": "rules/file_write.ts",
+        "steers": "protected tool write boundaries"
+      }
     },
     "chat.join_rename_alias_s": {
       "type": "number",
@@ -342,7 +348,7 @@
       "default": 20,
       "min": 1,
       "max": 500,
-      "doc": "the most rows the inbox under `fleet chat read --dm` lists of those addressed to you in rooms and not acked; the header counts them all"
+      "doc": "the most rows the inbox under `fleet chat read --dm` lists of those addressed to you in rooms and not acked, and the most rows the INBOUND half of `fleet chat pending` lists of those you owe an answer to; the headers count them all"
     },
     "chat.inbox_order": {
       "type": "words",
@@ -749,7 +755,7 @@
     },
     "chat.owed_row_cache_bytes": {
       "default": 8388608,
-      "doc": "Maximum encoded bytes the resident's owed index keeps for queried room lines and chat pending projections, sharing one least-recently-used bound. Room lines check identity, size, modification and change times and readability before reuse. Pending projections require unchanged watched room, roster, ack, cursor and seen inputs, the ledger generation and owed threshold, and expire before the next ask becomes owed; faults are never retained. No delivery, signature or authorization judgment is cached. 0 disables reuse; an entry larger than the bound is read normally and never kept. Read at each cache access and insertion.",
+      "doc": "Maximum encoded bytes the resident's owed index keeps for queried room lines, least recently used first out. A line is reused while its room file is the same file, grown only at its end. No delivery, signature or authorization judgment is cached. 0 disables reuse; a line larger than the bound is read normally and never kept. Read at each cache access and insertion.",
       "min": 0,
       "max": 1073741824,
       "type": "int"
@@ -1520,6 +1526,13 @@
       "min": 0,
       "max": 86400,
       "doc": "Seconds an addressed row may stand unseen by its seat (no wake or delivery cursor of the seat's past it: it never rang and was never read) before the resident's beacon pass types it whole into the seat's pane through the fleet seat type door, one row a seat a pass, or tells its lead how the seat stays reachable when the door refuses; once a row and seat, latched in <state root>/.state/reach.json (owner feature ask, PLAN.md: every addressed row reaches the seat whole within chat.reach_s). chat.pending lists the caller's rows past it. The first pass a front runs takes the rows already past it as its baseline. 0 turns it off."
+    },
+    "chat.reach_no_box_s": {
+      "type": "int",
+      "default": 600,
+      "min": 0,
+      "max": 86400,
+      "doc": "Seconds a seat's pane may show neither work nor a readable input box before the reach pass (chat.reach_s) tells the seat's lead it cannot be woken. A pane that shows its agent at work is waited for and never told. 0 tells at the first refusal."
     },
     "chat.reach_max_age_s": {
       "type": "int",

@@ -5,13 +5,11 @@
 pub(crate) mod blobcache;
 pub mod approve;
 pub(crate) mod checks;
-pub mod follow;
 pub mod graph;
 pub mod land;
 pub(crate) mod picture;
 pub mod project;
 pub mod public_copy;
-pub(crate) mod review;
 pub mod scrub;
 pub(crate) mod verdictdisk;
 pub use verdictdisk::{checked_image, inherit_checked_image};
@@ -30,7 +28,6 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 pub const MANIFEST_PATH: &str = "export/manifest.json";
-pub const PUBLIC_CARD_PATH: &str = "WHAT-GOES-PUBLIC.md";
 pub const CHECKER_PATH: &str = "staging/naive_review.py";
 const GIT_TIMEOUT: Duration = Duration::from_secs(120);
 const NO_REPO_PROGRAMS: &[&str] = &["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false", "-c", "tag.gpgSign=false"];
@@ -211,9 +208,6 @@ pub struct ExportOptions {
 
 #[derive(Debug, Clone)]
 pub(crate) struct ResourceLimits {
-    pub memory_max_bytes: Option<u64>,
-    pub low_priority: bool,
-    pub tmp_dir: Option<PathBuf>,
     pub timeout_s: Option<u64>,
     pub verdict_cache_entries: usize,
     /// `Some(dir)` persists per-blob scrub verdicts under `dir` (`<fleet global>/.state/export-verdicts`
@@ -225,9 +219,6 @@ pub(crate) struct ResourceLimits {
 impl Default for ResourceLimits {
     fn default() -> Self {
         Self {
-            memory_max_bytes: None,
-            low_priority: false,
-            tmp_dir: None,
             timeout_s: None,
             verdict_cache_entries: blobcache::VERDICT_CACHE_DEFAULT_ENTRIES,
             verdict_disk_dir: None,
@@ -239,33 +230,13 @@ impl ResourceLimits {
     pub(crate) fn timeout(&self) -> Duration {
         self.timeout_s.map_or(GIT_TIMEOUT, Duration::from_secs)
     }
-
-    pub(crate) fn build_command(&self, program: &str, args: &[&str]) -> Command {
-        let mut prefix: Vec<String> = Vec::new();
-        if self.low_priority { prefix.extend(["nice", "-n", "19", "ionice", "-c", "3"].map(str::to_owned)); }
-        if let Some(bytes) = self.memory_max_bytes.filter(|b| *b > 0) {
-            prefix.extend(["prlimit".to_owned(), format!("--as={bytes}"), "--".to_owned()]);
-        }
-        let mut cmd = if let Some((first, rest)) = prefix.split_first() {
-            let mut c = Command::new(first);
-            c.args(rest).arg(program);
-            c
-        } else {
-            Command::new(program)
-        };
-        cmd.args(args);
-        if let Some(tmp) = &self.tmp_dir {
-            cmd.env("TMPDIR", tmp).env("TMP", tmp).env("TEMP", tmp);
-        }
-        cmd
-    }
 }
 
 pub(crate) struct TempDirGuard(PathBuf);
 impl TempDirGuard {
-    pub(crate) fn new(prefix: &str, base: Option<&Path>) -> Result<Self, ReleaseError> {
+    pub(crate) fn new(prefix: &str) -> Result<Self, ReleaseError> {
         use std::os::unix::fs::DirBuilderExt;
-        let root = base.map(Path::to_path_buf).unwrap_or_else(std::env::temp_dir);
+        let root = std::env::temp_dir();
         fs::create_dir_all(&root).map_err(|e| ReleaseError::Blocked(format!("create temp root {}: {e}", root.display())))?;
         let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let nonce = fleetd_infra::crypto::random_bytes::<8>()
@@ -300,17 +271,13 @@ pub struct ExportOutcome {
     pub summary: String,
 }
 
-pub(crate) enum ExportRunOutcome {
-    Done(ExportOutcome),
-    Deferred(String),
-}
-
-fn prepare_git_command(repo: &Path, args: &[&str], extra_env: &[(&str, &str)], limits: &ResourceLimits) -> Command {
+fn prepare_git_command(repo: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Command {
     let mut full_args: Vec<&str> = Vec::with_capacity(QUIET_GIT.len() + NO_REPO_PROGRAMS.len() + args.len());
     full_args.extend_from_slice(QUIET_GIT);
     full_args.extend_from_slice(NO_REPO_PROGRAMS);
     full_args.extend_from_slice(args);
-    let mut cmd = limits.build_command("git", &full_args);
+    let mut cmd = Command::new("git");
+    cmd.args(&full_args);
     // Raw objects everywhere: a refs/replace stand-in would show the scrub other bytes than pack-objects copies out.
     cmd.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_NO_REPLACE_OBJECTS", "1").current_dir(repo);
     // Export and review require local evidence; a partial clone must not lazy-fetch missing objects.
@@ -336,7 +303,7 @@ pub(crate) fn git_cmd_with_limits(
     extra_env: &[(&str, &str)],
     limits: &ResourceLimits,
 ) -> Result<Bounded, ReleaseError> {
-    let mut cmd = prepare_git_command(repo, args, extra_env, limits);
+    let mut cmd = prepare_git_command(repo, args, extra_env);
     let prog = cmd.get_program().to_string_lossy().into_owned();
     child::bounded(&mut cmd, stdin, limits.timeout()).map_err(|e| ReleaseError::Blocked(format!("git {args:?} failed to start ({prog}): {e}")))
 }
@@ -509,7 +476,7 @@ pub(crate) fn stream_git_objects<F: FnMut(&str, &str, Vec<u8>)>(repo: &Path, oid
     if oids.is_empty() { return Ok(0); }
     let timeout = limits.timeout();
     let deadline = fleetd_infra::time::Deadline::after(timeout).ok_or_else(|| ReleaseError::Blocked("git cat-file --batch deadline unrepresentable".to_owned()))?;
-    let mut cmd = prepare_git_command(repo, &["cat-file", "--batch"], &[], limits);
+    let mut cmd = prepare_git_command(repo, &["cat-file", "--batch"], &[]);
     let prog = cmd.get_program().to_string_lossy().into_owned();
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
     fleetd_infra::isolation::configure_child_isolation(&mut cmd, &[], None).map_err(|e| ReleaseError::Blocked(format!("git cat-file --batch isolation failed ({prog}): {e}")))?;
@@ -653,7 +620,7 @@ pub(crate) fn hash_blobs_batch(
         if !ran.ok() { return Err(ReleaseError::Blocked(format!("git hash-object failed: {}", ran.err_text().trim()))); }
         return Ok(vec![ran.out_text().trim().to_owned()]);
     }
-    let tmp = TempDirGuard::new("export-blobs", limits.tmp_dir.as_deref())?;
+    let tmp = TempDirGuard::new("export-blobs")?;
     let mut paths_in = Vec::new();
     for (idx, body) in items.iter().enumerate() {
         let f = tmp.path().join(format!("b{idx}"));
@@ -926,7 +893,7 @@ fn write_parentless_commit(
             }
         }
     }
-    let idx_dir = TempDirGuard::new("export-index", limits.tmp_dir.as_deref())?;
+    let idx_dir = TempDirGuard::new("export-index")?;
     let idx_path = idx_dir.path().join("index").to_string_lossy().into_owned();
     let idx_env = [("GIT_INDEX_FILE", idx_path.as_str())];
     let mut entries = Vec::with_capacity(kept.len() * 64);
@@ -965,20 +932,6 @@ fn verify_exported_commit(target: &Path, commit: &str, kept: &BTreeMap<String, T
     Ok(())
 }
 
-/// Run a certified export check or clean-history bare-repo export.
-pub fn export_tree(opts: &ExportOptions) -> Result<ExportOutcome, ReleaseError> {
-    export_tree_with_verdict_cache_entries(opts, blobcache::VERDICT_CACHE_DEFAULT_ENTRIES)
-}
-
-/// Run a certified export check or clean-history bare-repo export with an explicit
-/// `export.verdict_cache_entries` bound (`0` disables verdict caching).
-pub fn export_tree_with_verdict_cache_entries(
-    opts: &ExportOptions,
-    verdict_cache_entries: usize,
-) -> Result<ExportOutcome, ReleaseError> {
-    export_tree_with_disk_verdicts(opts, verdict_cache_entries, None)
-}
-
 /// Run a certified export check or clean-history bare-repo export with an explicit
 /// `export.verdict_cache_entries` bound (`0` disables verdict caching) and, when `disk_dir` is
 /// `Some`, per-blob verdicts persisted under it (`<fleet global>/.state/export-verdicts` in
@@ -996,20 +949,7 @@ pub fn export_tree_with_disk_verdicts(
         verdict_disk_dir: disk_dir.map(Path::to_path_buf),
         ..ResourceLimits::default()
     };
-    match export_tree_with_runtime(opts, &limits, || Ok(()))? {
-        ExportRunOutcome::Done(o) => Ok(o),
-        ExportRunOutcome::Deferred(why) => Err(ReleaseError::Blocked(why)),
-    }
-}
-
-pub(crate) fn export_tree_with_runtime<F>(
-    opts: &ExportOptions,
-    limits: &ResourceLimits,
-    mut pre_ref_check: F,
-) -> Result<ExportRunOutcome, ReleaseError>
-where
-    F: FnMut() -> Result<(), String>,
-{
+    let limits = &limits;
     let target_path = match &opts.target {
         Some(raw) => Some(validate_local_bare_target(raw, &opts.repo)?),
         None if opts.mode == ExportMode::Apply => {
@@ -1033,7 +973,7 @@ where
         .flatten();
     if let Some(key) = &check_key {
         if let Some(cached) = blobcache::check_cache_get(key, disk.as_ref()) {
-            return Ok(ExportRunOutcome::Done(cached));
+            return Ok(cached);
         }
     }
     let by_path = read_git_tree(&opts.repo, &full, limits)?;
@@ -1212,6 +1152,8 @@ where
                 &mut blobs,
                 &mut synthetic_oids,
                 limits,
+                lists.names_slice(),
+                lists.needles_slice(),
                 &mut refusals,
                 &mut warnings,
             )?;
@@ -1321,7 +1263,7 @@ where
         if let Some(key) = check_key {
             blobcache::check_cache_put(key, outcome.clone(), limits.verdict_cache_entries, disk.as_ref());
         }
-        return Ok(ExportRunOutcome::Done(outcome));
+        return Ok(outcome);
     }
     if opts.mode == ExportMode::Check {
         let summary = format!("checks passed (--check/--dry-run: {} files, {} bytes; nothing written)", kept.len(), kept_bytes);
@@ -1329,7 +1271,7 @@ where
         if let Some(key) = check_key {
             blobcache::check_cache_put(key, outcome.clone(), limits.verdict_cache_entries, disk.as_ref());
         }
-        return Ok(ExportRunOutcome::Done(outcome));
+        return Ok(outcome);
     }
 
     let target = target_path.expect("validated above for Apply mode");
@@ -1340,7 +1282,7 @@ where
         let commit = existing.out_text().trim().to_owned();
         verify_exported_commit(&target, &commit, &kept, limits)?;
         let summary = format!("already exported: {tag_short} is {commit}");
-        return Ok(ExportRunOutcome::Done(ExportOutcome { ok: true, source: full, commit: Some(commit), tag: Some(tag_short), already_exported: true, written: false, kept_files: kept.len(), kept_bytes, excluded_files: excluded_count, refusals: Vec::new(), warnings, summary }));
+        return Ok(ExportOutcome { ok: true, source: full, commit: Some(commit), tag: Some(tag_short), already_exported: true, written: false, kept_files: kept.len(), kept_bytes, excluded_files: excluded_count, refusals: Vec::new(), warnings, summary });
     }
     let prev = git_cmd_with_limits(&target, &["rev-parse", "--verify", "-q", "refs/heads/main^{commit}"], None, &[], limits)?;
     let previous = if prev.ok() { prev.out_text().trim().to_owned() } else { "0".repeat(full.len()) };
@@ -1350,16 +1292,13 @@ where
     }
     let commit = write_parentless_commit(&opts.repo, &target, &kept, &blobs, &synthetic_oids, &manifest.author, when_epoch, &message, limits)?;
     verify_exported_commit(&target, &commit, &kept, limits)?;
-    if let Err(hold) = pre_ref_check() {
-        return Ok(ExportRunOutcome::Deferred(hold));
-    }
     let updates = format!("start\noption no-deref\nupdate refs/heads/main {commit} {previous}\ncreate {tag_ref} {commit}\nprepare\ncommit\n");
     let up = git_cmd_with_limits(&target, &["update-ref", "--stdin"], Some(updates.as_bytes()), &[], limits)?;
     if !up.ok() { return Err(ReleaseError::Blocked(format!("git update-ref failed: {}", up.err_text().trim()))); }
     let sym = git_cmd_with_limits(&target, &["symbolic-ref", "HEAD", "refs/heads/main"], None, &[], limits)?;
     if !sym.ok() { return Err(ReleaseError::Blocked(format!("git symbolic-ref HEAD failed: {}", sym.err_text().trim()))); }
     let summary = format!("exported {full} as {commit} on main (root), tagged {tag_short}");
-    Ok(ExportRunOutcome::Done(ExportOutcome { ok: true, source: full, commit: Some(commit), tag: Some(tag_short), already_exported: false, written: true, kept_files: kept.len(), kept_bytes, excluded_files: excluded_count, refusals: Vec::new(), warnings, summary }))
+    Ok(ExportOutcome { ok: true, source: full, commit: Some(commit), tag: Some(tag_short), already_exported: false, written: true, kept_files: kept.len(), kept_bytes, excluded_files: excluded_count, refusals: Vec::new(), warnings, summary })
 }
 
 #[cfg(test)]

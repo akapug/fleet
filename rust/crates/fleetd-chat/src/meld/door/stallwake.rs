@@ -8,7 +8,8 @@
 //! woken seat), so a restart reads its typed epoch/count and neither repeats nor forgets one.
 //!
 //! A seat whose registry record names a role in `meeting.stall_skip_roles` (a representative: it takes only its own
-//! person's work) is never invited; the row then says so.
+//! person's work), or whose `seats.role_traits` answer `offers:off` (it takes no work fleet routes to it), is never
+//! invited; the row then says so.
 //!
 //! The same pass reveals a converge meld's blind round when its entry window passes (parts/converge.py `look`), and
 //! ends a rapid meld (door::rapid `look`) that passed its time bound with no party waiting to see it: a room written
@@ -253,7 +254,9 @@ fn invite(
     let team = meeting_team(convener, parties, &roster_rows, &fleet);
     let taken: BTreeSet<String> = parties.iter().map(|p| cf(p)).chain(asked.iter().cloned()).collect();
     let skip_roles: BTreeSet<String> = settings.words(SKIP_ROLES).iter().map(|r| cf(r)).collect();
+    let traits = settings.role_traits();
     let mut own_work: Vec<String> = Vec::new();
+    let mut no_offers: Vec<String> = Vec::new();
     for (seat, memo) in seats {
         if taken.contains(&cf(&seat)) {
             continue;
@@ -266,8 +269,15 @@ fn invite(
         if team.is_none() || theirs != team {
             continue;
         }
-        if let Some(role) = poster.seat_role(&seat).filter(|r| skip_roles.contains(&cf(r))) {
-            own_work.push(format!("{seat} is a {role}"));
+        let role = poster.seat_role(&seat);
+        if let Some(name) = role.as_deref().filter(|r| skip_roles.contains(&cf(r))) {
+            own_work.push(format!("{seat} is a {name}"));
+            continue;
+        }
+        // The never-route-work mark is a trait now (seats.role_traits offers:off, the runnext.pair_skip_seats
+        // successor): a seat it names takes no work fleet routes to it, so no stalled meeting invites it either.
+        if !fleetd_infra::role_traits::Traits::new(&traits, &seat, role.as_deref()).on(fleetd_infra::role_traits::OFFERS) {
+            no_offers.push(seat.clone());
             continue;
         }
         if reach(poster, &seat, now).is_ok() {
@@ -289,6 +299,9 @@ fn invite(
     };
     if !own_work.is_empty() {
         reason = format!("{reason}, or takes only its own person's work: {}", own_work.join(", "));
+    }
+    if !no_offers.is_empty() {
+        reason = format!("{reason}, or takes no offers: {}", no_offers.join(", "));
     }
     let mut kw = c.to_vec();
     kw.push(kv("reason", reason));
@@ -1100,6 +1113,52 @@ mod tests {
             assert_eq!(wakes[1].contains("of=\"dave\""), asked, "{role}: {}", wakes[1]);
             if !asked {
                 assert!(!wakes[1].contains('@') && wakes[1].contains("takes only its own person's work: dave is a representative"), "{}", wakes[1]);
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    // danger: reached-people: without this test, a stalled meeting invites a seat marked takes-no-work
+    // (seats.role_traits offers:off) — a wake reaching a seat fleet never routes work to.
+    #[test]
+    fn a_later_stall_never_invites_a_seat_whose_traits_take_no_offers() {
+        for (rows, asked) in [
+            (vec!["seat:dave=offers:off"], false),
+            (vec!["worker=offers:off"], false),
+            (vec!["seat:dave=offers:on"], true),
+            (Vec::new(), true),
+        ] {
+            let (dir, store, settings, plane) = scratch();
+            if !rows.is_empty() {
+                let path = store.global_dir.join("settings.json");
+                let mut doc: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+                doc["seats.role_traits"] = Value::from(rows.clone());
+                std::fs::write(&path, doc.to_string()).unwrap();
+            }
+            let now = real_now();
+            let (n, e) = (now as i64, now as i64 - 3600);
+            let room = "meld-9-traits";
+            write_rows(&store, room, n, &[(3600, "alice", seed_text(e, "bob")), (3590, "bob", ready_text("bob", e))]);
+            for s in ["alice", "bob", "dave"] {
+                beacon(&store, s);
+            }
+            let slots = store.fleet_global().join(".state").join("stopguard-slots-dave.json");
+            let later = now + 1900.0;
+            std::fs::write(&slots, serde_json::json!({"v": 1, "seat": "dave", "at": later, "free": 3, "running": 0, "effective": 3}).to_string()).unwrap();
+            roster(&store, &[("alice", "fleet"), ("bob", "fleet"), ("dave", "fleet")]);
+            let side = Roles(BTreeMap::from([("dave".to_string(), "worker")]));
+            let mut watch = Watch::new();
+            watch.pass_once(&store, &settings, &plane, Some(&side), now);
+            watch.pass_once(&store, &settings, &plane, Some(&side), later);
+            let wakes: Vec<String> = room_rows(&store, room)
+                .iter()
+                .filter(|r| r.get("from").and_then(Value::as_str) == Some("meetings"))
+                .map(|r| r.get("text").and_then(Value::as_str).unwrap_or("").to_string())
+                .collect();
+            assert_eq!(wakes.len(), 2, "{rows:?}: the first stall and its rewake each post one row: {wakes:?}");
+            assert_eq!(wakes[1].contains("of=\"dave\""), asked, "{rows:?}: {}", wakes[1]);
+            if !asked {
+                assert!(!wakes[1].contains('@') && wakes[1].contains("takes no offers: dave"), "{rows:?}: {}", wakes[1]);
             }
             let _ = std::fs::remove_dir_all(&dir);
         }

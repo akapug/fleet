@@ -317,6 +317,53 @@ pub fn printed(text: &[u8], row: &Row, v: &Verifier, idx: Option<&Index>) -> Opt
         .map(|n| n + words.len())
 }
 
+pub fn helper_short_id(seat: &str, helper_id: &str) -> String {
+    let trimmed = helper_id.trim();
+    let seat_trim = seat.trim();
+    let prefix = format!("helper-{}-", seat_trim.to_lowercase());
+    let lowered = trimmed.to_lowercase();
+    let stripped = if !seat_trim.is_empty() && lowered.starts_with(&prefix) && trimmed.len() > prefix.len() {
+        &trimmed[prefix.len()..]
+    } else {
+        trimmed
+    };
+    let is_uuid = stripped.len() == 36
+        && stripped.as_bytes()[8] == b'-'
+        && stripped.as_bytes()[13] == b'-'
+        && stripped.as_bytes()[18] == b'-'
+        && stripped.as_bytes()[23] == b'-'
+        && stripped
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| matches!(i, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit());
+    let cap = if is_uuid {
+        8
+    } else if stripped.len() != trimmed.len() {
+        24
+    } else {
+        12
+    };
+    let clean: String = launder(stripped)
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != ':')
+        .take(cap)
+        .collect();
+    if clean.is_empty() { "?".to_owned() } else { clean }
+}
+
+/// Sender label as wake, read and pending lines print it when `row` carries a non-empty `helper` field:
+/// `<seat>/helper/<short-id>` (no whitespace or colons so wake-line parsers read it as one author token).
+pub fn helper_sender_label(row: &Row) -> Option<String> {
+    let helper = row
+        .get("helper")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let seat = dsan_field(row, "from", "?");
+    let short = helper_short_id(&seat, helper);
+    Some(format!("{seat}/helper/{short}"))
+}
+
 /// read.py _fmt: one row, rendered. `idx` renders the one-level thread; `body` prints in place of the text.
 pub fn fmt(m: &Row, v: &Verifier, idx: Option<&Index>, body: Option<&str>) -> String {
     let stamp = v.stamp(&field(m, "ts", ""));
@@ -348,7 +395,8 @@ pub fn fmt(m: &Row, v: &Verifier, idx: Option<&Index>, body: Option<&str>) -> St
     let text = body.map(str::to_string).unwrap_or_else(|| field(m, "text", ""));
     // Beside the name, where no row's text can put it.
     let his = if owner_origin(m) && crate::needs_act::owner_message(m, &v.store.settings()) { crate::ownerproof::typed_record(&v.store.settings(), m) } else { None };
-    let from = dsan_field(m, "from", "?") + &his.map_or(String::new(), |id| format!(" {}{id})", crate::names::TYPED_MARK));
+    let base_from = helper_sender_label(m).unwrap_or_else(|| dsan_field(m, "from", "?"));
+    let from = base_from + &his.map_or(String::new(), |id| format!(" {}{id})", crate::names::TYPED_MARK));
     if truthy(m.get("dm")) {
         let to = if truthy(m.get("dm_display")) { dsan_field(m, "dm_display", "") } else { dsan_field(m, "dm", "") };
         return format!("{stamp} {from}{quote} -> @{to} (dm): {text}{thread}{tag}");

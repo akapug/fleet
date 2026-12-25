@@ -22,6 +22,8 @@ struct Form {
 
 const FORMS: &[Form] = &[
     Form { key: "cap", page: "capacity", path: "/capacity?tab=seats", read: "/api/owner/capacity", device: true, draw: cap },
+    // One limit for every agent of one kind: the same reading and the same route, which take a family's name too.
+    Form { key: "family-cap", page: "capacity", path: "/capacity?tab=seats", read: "/api/owner/capacity", device: true, draw: family_cap },
     Form { key: "declare", page: "capacity", path: "/capacity?tab=accounts", read: "/api/owner/burn/families", device: true, draw: declare },
     Form { key: "codex-reset", page: "capacity", path: "/capacity?tab=accounts", read: "/api/owner/codex-reset", device: false, draw: codex_reset },
     Form { key: "account", page: "capacity", path: "/capacity?tab=accounts", read: "/api/owner/accounts", device: false, draw: account },
@@ -69,7 +71,9 @@ pub(crate) fn href_of(query: &Map<String, Value>) -> Option<String> {
 
 /// The form this page's address asks for, over the rest of the page. `hub`: he is at the hub's own address.
 pub(crate) fn panel(page: &str, query: &Map<String, Value>, hub: bool, read: Reading<'_>) -> Option<String> {
-    let Some(f) = FORMS.iter().find(|f| f.page == page && query.contains_key(f.key)) else {
+    // One agent's limit opens on the Agents page too, where its helpers are read, and closes back to where he was.
+    let here = |f: &&Form| query.contains_key(f.key) && (f.page == page || (page == "seats" && f.key == "cap"));
+    let Some(f) = FORMS.iter().find(here) else {
         return (page == "landed").then(|| r#"<p class="sub"><a href="/landed?break-glass=1#form">Break glass</a>: put a commit live ahead of its turn.</p>"#.to_owned());
     };
     let asked = qv(query, f.key);
@@ -84,7 +88,12 @@ pub(crate) fn panel(page: &str, query: &Map<String, Value>, hub: bool, read: Rea
         }
     };
     if body.is_empty() { return None; }
-    let back = if f.key == "tray" { String::new() } else { format!(r#"<p class="sub"><a href="{}">Close</a></p>"#, esc(f.path)) };
+    let from = match qv(query, "seat") {
+        _ if page == f.page => f.path.to_owned(),
+        "" => "/seats".to_owned(),
+        seat => format!("/seats?seat={}", qenc(seat)),
+    };
+    let back = if f.key == "tray" { String::new() } else { format!(r#"<p class="sub"><a href="{}">Close</a></p>"#, esc(&from)) };
     Some(format!(r#"<section class="asked-form" id="form">{body}{back}</section>"#))
 }
 
@@ -111,13 +120,36 @@ fn when(v: Option<&Value>) -> String {
 // -- Capacity ------------------------------------------------------------------------------------------------------------
 
 fn cap(name: &str, now: &Value, _: &Map<String, Value>) -> String {
+    limit_form(name, now, &format!("How many helpers {} may run", esc(name)))
+}
+
+fn family_cap(family: &str, now: &Value, _: &Map<String, Value>) -> String {
+    let title = format!("How many helpers each {} agent may run", esc(family));
+    limit_form(family, now, &title) + r#"<p class="sub">An agent with a limit of its own keeps that one.</p>"#
+}
+
+fn limit_form(name: &str, now: &Value, title: &str) -> String {
     let limit = whole(now, "limit");
     let word = match now.get("word") { None | Some(Value::Null) => String::new(), Some(w) => format!(" You set {}.", esc(&val_str(w))) };
+    let (from, setting) = limit_source(name, sv(now, "source"));
+    let setting = if setting.is_empty() { String::new() } else { format!("<br><small>setting {setting}</small>") };
     format!(
-        r#"{}<h2>How many helpers {} may run</h2><p class="sub">Now {}, from {}.{word}</p><label>At most<input name="n" type="number" min="0" step="1" data-as="number" value="{}" required></label><label>Until the end of<input name="until" type="date"></label>{WHY}<button>Set the limit</button><button name="n" value="-1" data-as="number" formnovalidate>No limit</button><button name="n" value="default" data-drop="until" formnovalidate>Forget what I set</button>{END}"#,
-        form("/api/owner/capacity/set", &format!("cap:{name}"), &json!({"name": name})), esc(name),
-        limit.map_or_else(|| "without a limit".to_owned(), |n| n.to_string()), esc(sv(now, "source")), limit.map_or_else(String::new, |n| n.to_string()),
+        r#"{}<h2>{title}</h2><p class="sub">Now {}, from {}.{word}{setting}</p><label>At most<input name="n" type="number" min="0" step="1" data-as="number" value="{}" required></label><label>Until the end of<input name="until" type="date"></label>{WHY}<button>Set the limit</button><button name="n" value="-1" data-as="number" formnovalidate>No limit</button><button name="n" value="default" data-drop="until" formnovalidate>Forget what I set</button>{END}"#,
+        form("/api/owner/capacity/set", &format!("cap:{name}"), &json!({"name": name})),
+        limit.map_or_else(|| "without a limit".to_owned(), |n| n.to_string()), esc(&from), limit.map_or_else(String::new, |n| n.to_string()),
     )
+}
+
+fn limit_source(name: &str, source: &str) -> (String, &'static str) {
+    if source.starts_with("subagent_cap.default") {
+        ("the limit set for every agent".to_owned(), "subagent_cap.default")
+    } else if let Some((family, _)) = source.strip_prefix("family ").and_then(|s| s.split_once(' ')) {
+        (format!("the limit set for every {family} agent"), "subagent_cap.by_family")
+    } else if source.starts_with("subagent_cap.by_family") {
+        (format!("the limit set for {name}"), "subagent_cap.by_family")
+    } else {
+        (source.to_owned(), "")
+    }
 }
 
 fn declare(_: &str, now: &Value, _: &Map<String, Value>) -> String {
@@ -233,7 +265,7 @@ fn tray(ids: &str, _: &Value, _: &Map<String, Value>) -> String {
     if all.is_empty() { return String::new(); }
     let n = all.len();
     format!(
-        r#"{}<h2>Open what is in the tray</h2><p class="sub">Each opens in a window of its own where it left off. The first that is refused stops the rest.</p><button data-busy="Opening…">Open {}</button>{END}"#,
+        r#"{}<h2>Open the picked sessions</h2><p class="sub">Each opens in a window of its own where it left off. The first that is refused stops the rest.</p><button data-busy="Opening…">Open {}</button>{END}"#,
         form("/api/owner/launch", "tray", &Value::Array(all)), if n == 1 { "it".to_owned() } else { format!("all {n}") },
     )
 }
@@ -466,13 +498,15 @@ mod tests {
             assert_eq!(page.path, f.path.split('?').next().unwrap(), "{key}");
             assert!(href(key, "a b").ends_with(&format!("{key}=a%20b#form")), "{}", href(key, "a b"));
         }
-        assert_eq!(FORMS.len(), old.len() + 1, "and Break glass, which that door never had");
+        assert_eq!(FORMS.len(), old.len() + 2, "and Break glass and one limit for a kind of agent, which that door never had");
     }
 
     #[test]
     fn a_form_shows_what_stands_now_and_sends_back_the_version_it_showed() {
         let html = open("capacity", json!({"cap": "seat-a"}), json!({"name": "seat-a", "limit": 3, "source": "the default", "word": null}));
         assert!(html.contains(r#"value="3""#) && html.contains("Now 3, from the default"), "{html}");
+        let html = open("capacity", json!({"cap": "seat-a"}), json!({"limit": 1, "source": "subagent_cap.default=1"}));
+        assert!(html.contains("from the limit set for every agent.<br><small>setting subagent_cap.default</small>") && !html.contains("default=1"), "{html}");
         let html = open("work", json!({"force": "task/1"}), json!({"row": "task/1", "owner": "seat-a"}));
         assert!(html.contains("Held by seat-a") && html.contains("&quot;expected&quot;:&quot;seat-a&quot;"), "{html}");
         let html = open("configs", json!({"config": "/x/y"}), json!({"editable": true, "content": "</textarea><script>", "revision": "r1", "backups": []}));

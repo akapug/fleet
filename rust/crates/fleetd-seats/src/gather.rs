@@ -1708,6 +1708,26 @@ pub(crate) fn last_edge(global: &Path, session: &str, now: f64) -> (Option<f64>,
     }
 }
 
+/// The newest hook event of the seat's MAIN conversation (`call-at`, `turn-opened-at`, `turn-ended-at`, `session-started-at`),
+/// never a subagent's `helper-call-at`. `None` when the seat has no hook record or dates no main event.
+/// Unlike [`edges`], a v2 (`call-edges: 2`) `call-at` after `turn-ended-at` still counts: `fleetd-hooks` writes `call-at`
+/// only for main-conversation calls (`!sidechain`) and records subagent calls in `helper-call-at`.
+pub(crate) fn main_hook_at(global: &Path, session: Option<&str>, now: f64) -> Option<f64> {
+    let counters = hook_record(global, session).0?;
+    let mut call = edge(counters.get("call-at"), now);
+    let opened = edge(counters.get("turn-opened-at"), now);
+    let ended = edge(counters.get("turn-ended-at"), now);
+    let started = edge(counters.get("session-started-at"), now);
+    if counters.get("call-edges").and_then(Value::as_i64) != Some(2) {
+        if let (Some(cl), Some(e)) = (call, ended) {
+            if cl > e && opened.is_none_or(|o| o <= e) {
+                call = None;
+            }
+        }
+    }
+    [call, opened, ended, started].into_iter().flatten().reduce(f64::max)
+}
+
 /// Whether the seat's own turn is over by its hooks, normally or with an error, whatever its helpers and background shells
 /// still do. Only for a caller that looks at those itself (a seat's home, crate::desk); a closer asks [`hook_word`].
 pub(crate) fn own_turn_over(global: &Path, session: &str, now: f64, record: &Rows, bars: crate::working::Bars) -> bool {
@@ -1861,7 +1881,7 @@ fn edge(v: Option<&Value>, now: f64) -> Option<f64> {
 fn edges(c: &Rows, now: f64) -> (Option<f64>, Option<f64>, Option<f64>) {
     let (mut call, opened, ended) = (edge(c.get("call-at"), now), edge(c.get("turn-opened-at"), now), edge(c.get("turn-ended-at"), now));
     if let (Some(cl), Some(e)) = (call, ended) {
-        if cl > e && opened.is_none_or(|o| o <= e) {
+        if cl > e && opened.is_some_and(|o| o <= e) {
             call = None;
         }
     }
@@ -1939,28 +1959,16 @@ fn dir_stamp_at(path: &Path, now_ns: i64) -> Option<(DirStamp, bool)> {
     Some((DirStamp { dev: meta.dev(), ino: meta.ino(), mtime_ns, ctime_ns }, settled))
 }
 
-#[derive(Clone, PartialEq, Eq)]
-struct FileStamp {
-    dev: u64,
-    ino: u64,
-    size: u64,
-    mtime_ns: i64,
-    ctime_ns: i64,
-}
+type FileStamp = fleetd_infra::filecache::FileStamp;
 
 fn file_stamp(path: &Path) -> Option<(FileStamp, bool)> {
-    use std::os::unix::fs::MetadataExt as _;
     let meta = std::fs::symlink_metadata(path).ok()?;
     if !meta.file_type().is_file() {
         return None;
     }
-    let mtime_ns = meta.mtime().saturating_mul(1_000_000_000).saturating_add(meta.mtime_nsec());
-    let ctime_ns = meta.ctime().saturating_mul(1_000_000_000).saturating_add(meta.ctime_nsec());
-    let now_ns = fleetd_infra::time::unix_now_ns()
-        .map_or(0, |ns| ns.clamp(0, i128::from(i64::MAX)) as i64);
-    let settled = now_ns.saturating_sub(mtime_ns) >= SIDECAR_RACY_NS
-        && now_ns.saturating_sub(ctime_ns) >= SIDECAR_RACY_NS;
-    Some((FileStamp { dev: meta.dev(), ino: meta.ino(), size: meta.size(), mtime_ns, ctime_ns }, settled))
+    let stamp = fleetd_infra::filecache::FileStamp::from_meta(&meta);
+    let settled = stamp.settled();
+    Some((stamp, settled))
 }
 
 type SidecarCache<V> = std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, (FileStamp, V)>>>;
@@ -2005,7 +2013,7 @@ pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
         .bound_bytes(4 << 20);
     out.push(match WATCHED_CACHE.get() {
         Some(m) => w.read(m, |r, c| {
-            let bytes: u64 = c.values().map(|(st, _)| st.size.saturating_mul(2).saturating_add(256)).sum();
+            let bytes: u64 = c.values().map(|(st, _)| st.len.saturating_mul(2).saturating_add(256)).sum();
             r.entries(c.len()).bytes(bytes).estimate()
         }),
         None => w.entries(0).bytes(0),
@@ -2537,10 +2545,82 @@ fn proven_waiter(proc: &dyn ProcFs, pid: i64) -> bool {
     matches!(waiters::prove(owned, before, life(), argv, env), waiters::Proven::Waiter { .. })
 }
 
+/// Result of walking a single root PID's descendant tree through `/proc/<pid>/task/<tid>/children`.
+enum TaskTree {
+    /// Kernel `task/<tid>/children` lists answered the whole subtree without scanning unrelated PIDs.
+    Ready(ProcTable),
+    /// `task/` or `task/<tid>/children` is unavailable on this `proc_root` (synthetic test tree or kernel
+    /// without `CONFIG_PROC_CHILDREN`); caller falls back to full `children_map(proc_root)`.
+    Unsupported,
+    /// A live descendant's `task/` or `children` failed to read with a non-gone error; fail closed.
+    Unreadable,
+}
+
+/// Walk only `root`'s descendants via `/proc/<pid>/task/<tid>/children`, bounded by `TREE_HOPS` depth
+/// and `TASK_TREE_MAX_PIDS` nodes. Avoids reading all `/proc/*/stat` files (~450 KiB on the hub) on
+/// every `open_tool` / `open_calls` check.
+fn descendant_tree_from_tasks(proc_root: &Path, root: i64) -> TaskTree {
+    const TASK_TREE_MAX_PIDS: usize = 4096;
+    let root_task_dir = proc_root.join(root.to_string()).join("task");
+    if let Err(e) = std::fs::read_dir(&root_task_dir) {
+        return if gone(&e) { TaskTree::Unsupported } else { TaskTree::Unreadable };
+    }
+    let (mut children, mut ppids): ProcTable = (BTreeMap::new(), BTreeMap::new());
+    let mut seen = BTreeSet::from([root]);
+    let mut todo = std::collections::VecDeque::from([(root, 0usize)]);
+    let mut saw_children_file = false;
+
+    while let Some((pid, depth)) = todo.pop_front() {
+        let task_dir = proc_root.join(pid.to_string()).join("task");
+        let entries = match std::fs::read_dir(&task_dir) {
+            Ok(rd) => rd,
+            Err(e) if gone(&e) => continue,
+            Err(_) => return TaskTree::Unreadable,
+        };
+        let mut kids = Vec::new();
+        for entry in entries {
+            let Ok(entry) = entry else { continue };
+            let ch_path = entry.path().join("children");
+            // fail-open-allow: non-gone errors fail closed via TaskTree::Unreadable; NotFound/ESRCH skips an exited thread or falls back to children_map when saw_children_file stays false
+            match std::fs::read_to_string(&ch_path) {
+                Ok(text) => {
+                    saw_children_file = true;
+                    kids.extend(text.split_whitespace().filter_map(|w| w.parse::<i64>().ok()));
+                }
+                Err(e) if gone(&e) => {}
+                Err(_) => return TaskTree::Unreadable,
+            }
+        }
+        kids.sort_unstable();
+        kids.dedup();
+        if !kids.is_empty() {
+            for &kid in &kids {
+                ppids.entry(kid).or_insert(pid);
+                if depth < TREE_HOPS && seen.len() < TASK_TREE_MAX_PIDS && seen.insert(kid) {
+                    todo.push_back((kid, depth + 1));
+                }
+            }
+            children.insert(pid, kids);
+        }
+    }
+
+    if !saw_children_file {
+        return TaskTree::Unsupported;
+    }
+    TaskTree::Ready((children, ppids))
+}
+
 pub fn open_calls(proc: &dyn ProcFs, pid: i64) -> Option<Vec<(i64, String)>> {
-    // A process left out of the table for a stat that does not read may be a call of this tree: whose it is nobody can say.
-    let ((children, parent), unread) = children_map(proc)?;
-    if !unread.is_empty() { return None; }
+    let (children, parent) = match proc.root_hint().map(|root| descendant_tree_from_tasks(root, pid)) {
+        Some(TaskTree::Ready(table)) => table,
+        Some(TaskTree::Unreadable) => return None,
+        Some(TaskTree::Unsupported) | None => {
+            // A process left out of the table for a stat that does not read may be a call of this tree: whose it is nobody can say.
+            let ((children, parent), unread) = children_map(proc)?;
+            if !unread.is_empty() { return None; }
+            (children, parent)
+        }
+    };
     let tree: Vec<i64> = pane_tree(&children, pid).into_iter().filter(|m| *m != pid).collect();
     // fail-open-allow: it fails closed: any error but a process gone makes the whole answer None, which its callers hold on
     if tree.iter().any(|m| i32::try_from(*m).is_ok_and(|m| proc.file(m, "cmdline").is_err_and(|e| !gone(&e)))) { return None; }
@@ -2572,7 +2652,11 @@ pub fn open_tool(proc_root: &Path, leader: Option<i64>, now: f64, bar: f64) -> O
         return None;
     }
     let proc = crate::census::RealProc { root: proc_root.to_path_buf() };
-    let (children, ppids) = children_map(&proc)?.0;
+    let (children, ppids) = match descendant_tree_from_tasks(proc_root, leader) {
+        TaskTree::Ready(table) => table,
+        TaskTree::Unreadable => return None,
+        TaskTree::Unsupported => children_map(&proc)?.0,
+    };
     let matched: BTreeSet<i64> = pane_tree(&children, leader).into_iter().filter(|pid| {
         let command = proc_cmdline(&proc, *pid);
         call_sh_end(&command).is_some() || gate_join(&command)
@@ -2874,7 +2958,7 @@ fn rearm_gap_paths(paths: &[PathBuf], now: f64, bound: f64) -> Option<f64> {
                         if guard.len() >= BEACON_CACHE_CAP && !guard.contains_key(path) {
                             guard.clear();
                         }
-                        guard.insert(path.clone(), (key.clone(), v));
+                        guard.insert(path.clone(), (*key, v));
                     }
                     v
                 }
@@ -4071,5 +4155,59 @@ mod tail_creep {
             assert_eq!(tail_window(name, 4096).unwrap(), (whole.as_bytes()[whole.len() - 4096..].to_vec(), true));
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod hooks_answered_tests {
+    use super::*;
+
+    struct NoPanes;
+    impl Panes for NoPanes {
+        fn panes(&self, _host: Option<&str>) -> Result<Vec<Pane>, String> {
+            Ok(Vec::new())
+        }
+        fn tail(&self, _host: Option<&str>, _handle: &str, _lines: usize, _fresh: bool) -> Result<String, String> {
+            Err("no pane is read here".into())
+        }
+    }
+
+    struct RecentBar;
+    impl crate::host::Settings for RecentBar {
+        fn get(&self, key: &str) -> Result<Value, String> {
+            match key {
+                keys::HOOK_RECENT_S => Ok(serde_json::json!(600)),
+                _ => Err(format!("{key} is not set")),
+            }
+        }
+    }
+
+    /// One session's hook record, as agy writes it: a call after the turn's end, and no turn opening to prove whose.
+    fn answered(counters: Value) -> (Fact, Option<String>) {
+        let global = std::env::temp_dir().join(format!("answered-{:?}", counters));
+        let _ = std::fs::remove_dir_all(&global);
+        let dir = counters_path(&global, "s-agy").parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("counters.json"), counters.to_string()).unwrap();
+        let cache = LiveCache::default();
+        let panes = NoPanes;
+        let reads = LiveReads { global_dir: &global, proc_root: Path::new("/proc"), settings: &RecentBar, panes: &panes, now: 4100.0, cache: &cache, chat: None };
+        let out = reads.answered(Some("s-agy"));
+        let _ = std::fs::remove_dir_all(&global);
+        out
+    }
+
+    /// The record that proves the turn opened before its end still reads a later call as a helper's, not the seat's own.
+    #[test]
+    fn a_call_after_a_proved_turn_end_is_still_a_helpers() {
+        let (fact, why) = answered(serde_json::json!({"turn-opened-at": 3900.0, "turn-ended-at": 4000.0, "call-at": 4060.0}));
+        assert_eq!(fact, Fact::Bool(false), "{why:?}");
+    }
+
+    /// A record that never dates a turn opening cannot prove one: its call stands, never reads as no call at all.
+    #[test]
+    fn a_call_with_no_turn_opening_dates_is_the_seats_own() {
+        let (fact, why) = answered(serde_json::json!({"turn-ended-at": 4000.0, "call-at": 4060.0}));
+        assert_eq!(fact, Fact::Bool(true), "{why:?}");
     }
 }

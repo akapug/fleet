@@ -16,9 +16,11 @@ use serde::{Deserialize, Serialize};
 const RUN_GONE: &str = "fab release follow run is gone, nothing flipped: the release follower puts releases live from its own timer, \
 fleet-release-follow; `fab release follow status --channel current` says where it stands, and an urgent one is asked for with \
 `fab release follow --break-glass SHA --actor NAME --reason TEXT --channel current`";
-const USAGE: &str = "usage: fab release follow [status | --break-glass SHA [--reason TEXT] [--actor NAME] [--ttl SECS]]\n\
+/// The channel word of the follower that puts releases live.
+pub(crate) const FOLLOWER_CHANNEL: &str = "current";
+const USAGE: &str = "usage: fab release follow [status | --break-glass SHA --reason TEXT [--actor NAME] [--ttl SECS]]\n\
   | daily\n\
-  | export follow [status | run [--timer] [--dry-run] [--force] [--json] | run --public-cut [--repo PATH] [--json]]\n\
+  | proofs [--json | --ask SHA]\n\
   | export <sha> [--repo PATH] [--to BARE_REPO] [--check [--onto MAIN | --all-tracked] | --dry-run] [--names-file PATH] [--needles-file PATH] [--pull TEXT] [--json]\n\
   | door <subcommand> [options]";
 
@@ -39,20 +41,7 @@ const FOLLOW_GRAMMAR: Grammar<'static> = Grammar {
         val_flag("--actor", Repeat::Reject),
         val_flag("--ttl", Repeat::Reject),
         val_flag("--rollback", Repeat::Reject),
-    ],
-    positionals: Positionals::Intermixed,
-    unknown: UnknownOption::Reject,
-    terminator: Terminator::DoubleDash,
-};
-
-const EXPORT_FOLLOW_GRAMMAR: Grammar<'static> = Grammar {
-    flags: &[
-        switch_flag("--timer", Repeat::Reject),
-        switch_flag("--dry-run", Repeat::Reject),
-        switch_flag("--force", Repeat::Reject),
-        switch_flag("--public-cut", Repeat::Reject),
-        val_flag("--repo", Repeat::Reject),
-        switch_flag("--json", Repeat::Last),
+        val_flag("--channel", Repeat::Reject),
     ],
     positionals: Positionals::Intermixed,
     unknown: UnknownOption::Reject,
@@ -117,13 +106,18 @@ const DOOR_GRAMMAR: Grammar<'static> = Grammar {
 /// Strongly typed result of parsing `fab release ...` argv.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ParsedReleaseCommand {
+    /// The follower's record in two lines.
     FollowStatus,
+    /// All of it: `--channel` named the follower that puts releases live: its own record, not the door's estate.
+    FollowerStatus,
     FollowBreakGlass(BreakGlassRequest),
     FollowHandRollback { target_sha: String, actor: String, reason: String },
     /// The candidate of the next public release (daily.rs).
     Daily,
-    ExportFollowStatus,
-    ExportFollowRun { timer: bool, #[serde(default)] dry_run: bool, #[serde(default)] force: bool, #[serde(default)] public_cut: bool, #[serde(default)] public_repo: Option<String> },
+    /// Which releases are proved, and the proofs that are owed (proofs.rs).
+    Proofs,
+    /// The tests this commit has no answer from, asked once more (answers.rs).
+    ProofsAsk { sha: String },
     /// Read-only inventory, never an export target or a merge verdict.
     ExportNameCounts { sha: String, repo: Option<String>, names_file: String },
     ExportTree {
@@ -188,7 +182,9 @@ impl ParsedReleaseCommand {
         matches!(
             self,
             Self::FollowStatus
-                | Self::ExportFollowStatus
+                | Self::FollowerStatus
+                // Of a front it only reads: the timer's own process alone may start a run (ReleaseSettings::launch).
+                | Self::Proofs
                 | Self::ExportNameCounts { .. }
                 | Self::ExportTree { check: true, .. }
                 | Self::ExportTree { dry_run: true, .. }
@@ -206,7 +202,7 @@ impl ParsedReleaseCommand {
     }
 }
 
-/// Parse argv after `fab release` (e.g., `["follow", "status"]` or `["export", "follow"]`).
+/// Parse argv after `fab release` (e.g., `["follow", "status"]`).
 pub fn parse_release_argv(args: &[String]) -> Result<ParsedReleaseCommand, ReleaseError> {
     let Some(head) = args.first().map(String::as_str) else {
         return Err(ReleaseError::Usage(USAGE.to_owned()));
@@ -214,13 +210,18 @@ pub fn parse_release_argv(args: &[String]) -> Result<ParsedReleaseCommand, Relea
     match head {
         "follow" => parse_follow(&args[1..]),
         "daily" if args.len() == 1 => Ok(ParsedReleaseCommand::Daily),
+        "proofs" => match &args[1..] {
+            [] => Ok(ParsedReleaseCommand::Proofs),
+            [flag] if flag == "--json" => Ok(ParsedReleaseCommand::Proofs),
+            [flag, sha] if flag == "--ask" && sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()) => Ok(ParsedReleaseCommand::ProofsAsk { sha: sha.clone() }),
+            _ => Err(ReleaseError::Usage("usage: fab release proofs [--json | --ask SHA]: SHA is a whole commit".to_owned())),
+        },
         "nightly" => Err(ReleaseError::Usage("fab release nightly is gone: fab release daily, one unit's pass a day, prepares the next public release and never publishes it".to_owned())),
         "export" => {
             if args.get(1).map(String::as_str) == Some("follow") {
-                parse_export_follow(&args[2..])
-            } else {
-                parse_export_tree(&args[1..])
+                return Err(ReleaseError::Usage("fab release export follow is gone: fab release proofs says how far a release is proved, and fab release daily prepares the public one".to_owned()));
             }
+            parse_export_tree(&args[1..])
         }
         "door" => parse_door(&args[1..]),
         _ => Err(ReleaseError::Usage(USAGE.to_owned())),
@@ -236,9 +237,14 @@ fn parse_follow(args: &[String]) -> Result<ParsedReleaseCommand, ReleaseError> {
     }
     let break_glass = flag_value(&parsed, "--break-glass");
     let rollback = flag_value(&parsed, "--rollback");
+    let follower = match flag_value(&parsed, "--channel").as_deref() {
+        None => false,
+        Some(FOLLOWER_CHANNEL) => true,
+        Some(other) => return Err(ReleaseError::Usage(format!("fab release follow knows --channel {FOLLOWER_CHANNEL} alone, not {other}"))),
+    };
 
     if let Some(target_sha) = rollback {
-        if !pos.is_empty() || break_glass.is_some() {
+        if !pos.is_empty() || break_glass.is_some() || follower {
             return Err(ReleaseError::Usage(
                 "usage: fab release follow --rollback SHA --actor NAME --reason TEXT".to_owned(),
             ));
@@ -281,36 +287,7 @@ fn parse_follow(args: &[String]) -> Result<ParsedReleaseCommand, ReleaseError> {
     }
 
     match pos.as_slice() {
-        [] | ["status"] => Ok(ParsedReleaseCommand::FollowStatus),
-        _ => Err(ReleaseError::Usage(USAGE.to_owned())),
-    }
-}
-
-fn parse_export_follow(args: &[String]) -> Result<ParsedReleaseCommand, ReleaseError> {
-    let parsed = argv::parse(EXPORT_FOLLOW_GRAMMAR, args)
-        .map_err(|err| ReleaseError::Usage(err.to_string()))?;
-    let pos: Vec<&str> = parsed.remaining.iter().map(|t| t.text.as_str()).collect();
-    let timer = has_flag(&parsed, "--timer");
-    let dry_run = has_flag(&parsed, "--dry-run");
-    let force = has_flag(&parsed, "--force");
-    let public_cut = has_flag(&parsed, "--public-cut");
-    let public_repo = flag_value(&parsed, "--repo");
-    if public_repo.is_some() && !public_cut {
-        return Err(ReleaseError::Usage("export follow --repo is only valid with `run --public-cut`".to_owned()));
-    }
-    if public_cut && (timer || dry_run || force) {
-        return Err(ReleaseError::Usage("--public-cut is a review-only pass that writes receipts; it cannot be combined with --timer, --dry-run, or --force".to_owned()));
-    }
-    match pos.as_slice() {
-        [] | ["status"] => {
-            if timer || dry_run || force || public_cut {
-                return Err(ReleaseError::Usage(
-                    "--timer/--dry-run/--force/--public-cut are only valid with `export follow run`".to_owned(),
-                ));
-            }
-            Ok(ParsedReleaseCommand::ExportFollowStatus)
-        }
-        ["run"] => Ok(ParsedReleaseCommand::ExportFollowRun { timer, dry_run, force, public_cut, public_repo }),
+        [] | ["status"] => Ok(if follower { ParsedReleaseCommand::FollowerStatus } else { ParsedReleaseCommand::FollowStatus }),
         _ => Err(ReleaseError::Usage(USAGE.to_owned())),
     }
 }
@@ -372,7 +349,7 @@ fn parse_door(args: &[String]) -> Result<ParsedReleaseCommand, ReleaseError> {
     };
     let explicit_channel = flag_value(&parsed, "--channel");
     let gc_follower = match (sub, explicit_channel.as_deref()) {
-        ("gc", Some("current")) => GcFollower::Only,
+        ("gc", Some(FOLLOWER_CHANNEL)) => GcFollower::Only,
         ("gc", None) => GcFollower::Also,
         _ => GcFollower::Skip,
     };

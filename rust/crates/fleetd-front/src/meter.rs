@@ -335,10 +335,12 @@ impl Meter {
         let hook = rows.get("hook");
         let duty_io: Map<String, Value> = fleetd_infra::dutyio::snapshot()
             .into_iter()
-            .map(|(name, runs, rchar)| (name, json!({"runs": runs, "rchar": rchar})))
+            .map(|(name, runs, rchar, cpu_us)| (name, json!({"runs": runs, "rchar": rchar, "cpu_us": cpu_us})))
             .collect();
         json!({
             "pid": std::process::id(), "uptime_s": self.started.elapsed().as_secs(),
+            // Its own threads' CPU: what its unit burned past it is the commands it ran.
+            "cpu_us": fleetd_infra::time::process_cpu().map(|cpu| cpu.as_micros() as u64),
             "totals": total.report(), "ops": ops, "duty_io": duty_io,
             "front_answers": {"answered": hook.map_or(0, |r| r.hook_answers), "handed_back": hook.map_or(0, |r| r.hook_handbacks),
                 // Lifetime counts, so the follower's watch can difference two readings into one window's p95.

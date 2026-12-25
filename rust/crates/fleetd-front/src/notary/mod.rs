@@ -484,7 +484,7 @@ impl Notary {
             }
         } else {
             let checker = if audit {
-                Arc::new(Mutex::new(Checker::new(path, param, limits.threads)))
+                Arc::new(Mutex::new(Checker::new(path, param, limits.threads).without_writer_proof()))
             } else {
                 let mut cache = self.checkers.lock().unwrap_or_else(|p| p.into_inner());
                 cache.limit = limits.checker_bytes;

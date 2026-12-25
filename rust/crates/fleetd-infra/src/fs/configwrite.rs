@@ -883,8 +883,15 @@ mod hardening_tests {
                     gate.wait();
                     let line = format!("seat{n} = true\n");
                     let add = |got: &Read| Ok::<_, String>((!got.content.contains(&line)).then(|| format!("{}{line}", got.content)));
-                    assert!(update(path, "toml", backups, add).unwrap().is_some());
-                    assert!(update(path, "toml", backups, add).unwrap().is_none(), "a file that holds it is not written again");
+                    // Busy is an honest answer of a slow disk, with nothing written: asked again, as its words say.
+                    let save = || loop {
+                        match update(path, "toml", backups, add) {
+                            Err(why) if passing(&why.to_string()) => continue,
+                            saved => break saved.unwrap(),
+                        }
+                    };
+                    assert!(save().is_some());
+                    assert!(save().is_none(), "a file that holds it is not written again");
                 });
             }
         });

@@ -7,9 +7,9 @@
 //! revision/epoch checker, part validator, and 3-question + `"never seen"`/`undoable` guard validator shared with meld
 //! close and `fleet chat meld cases`.
 //!
-//! Joined through the work assignment (`fab dispatch send --plan-cases PATH --part PART [--plan-rev REV]`, bound onto
-//! `Call::bound` in `duty.rs`), never a path the brief can omit; runs as a native `PreToolUse` refusal in `chains.rs`,
-//! so live `classbrief.mode=fields` never downgrades it to a note.
+//! Joined through the work assignment (`fab dispatch send --plan-cases PATH --part PART [--plan-rev REV]`) of the seat the
+//! call is judged by (`ProductionRuleHost::judged_seat`: a Claude seat's hook is unsigned), never a path the brief can omit; runs as a
+//! native `PreToolUse` refusal in `chains.rs`, so live `classbrief.mode=fields` never downgrades it to a note.
 
 use std::collections::BTreeMap;
 use std::path::Path;

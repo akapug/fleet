@@ -646,7 +646,8 @@ fn proxyaddr_watcher(roots: &Roots, setting: &Setting) -> Result<fleetd_housekee
 fn mount_proxyaddr(bones: &fleetd_bones::Bones, roots: &Roots, setting: &Setting) -> Result<(), String> {
     let every = setting.num("proxyaddr.sweep_s").unwrap_or(300.0).max(0.5);
     let live = fleetd_tasks::settings::Settings::load(&roots.global).is_ok_and(|st| roots.global.join(&st.ledger_file).is_file());
-    let enabled = live && setting.value("proxyaddr.enabled").as_bool() == Some(true);
+    let enabled = live && setting.value("proxyaddr.enabled").as_bool() == Some(true)
+        && fleetd_infra::parts::own_proxy(setting.value(fleetd_infra::parts::PROXY).as_str());
     let (watcher, refused) = if enabled {
         match proxyaddr_watcher(roots, setting) {
             Ok(w) => (Some(w), None),

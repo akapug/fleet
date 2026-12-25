@@ -16,10 +16,10 @@ use fleetd_land::enter::{Door, Limits, Others};
 use fleetd_land::enter_merge::{Merge, Merger, Repo, Take};
 use fleetd_land::far::{self, Far};
 use fleetd_land::kinds::{Answer, Because, Change, ChangeId, Check, Entered, Fault, Landed, Oid, Project, Proof, TestId, TestsBehind, Touched};
-use fleetd_land::log::{Entry, Event, Log, Rows, HELD};
+use fleetd_land::log::{Ending, Entry, Event, Log, Rows, HELD};
 use fleetd_land::right::To;
 use fleetd_land::seams::{Enter, Run, Time, Wall};
-use fleetd_land::take_out::{has_said_all, Reach, Trees, BORN_RED, SAYS};
+use fleetd_land::take_out::{self, has_said_all, Reach, Trees, BORN_RED, BY_ROW, GREEN_ON, SAYS};
 use fleetd_land::hands::{Hands, Offer};
 use fleetd_land::names::{self, Names};
 use fleetd_land::unread_book::{self, Book};
@@ -82,8 +82,8 @@ impl Kept {
         if [(&old.secrets, &new_.secrets), (&old.types, &new_.types), (&old.lints, &new_.lints), (&old.tests, &new_.tests)].iter().any(|(a, b)| a.is_empty() != b.is_empty()) {
             return Err(Fault("a kind of check came or went, and that counts from the next start".into()));
         }
-        let Project { secrets, types, lints, test, proof, tests, job, jobs, .. } = new_.clone();
-        let next = Self { project: Project { secrets, types, lints, test, proof, tests, job, jobs, ..old.clone() }, tests_jobs: new.tests_jobs.clone(), ..self.clone() };
+        let Project { secrets, types, lints, test, proof, tests, tests_parts, job, jobs, .. } = new_.clone();
+        let next = Self { project: Project { secrets, types, lints, test, proof, tests, tests_parts, job, jobs, ..old.clone() }, tests_jobs: new.tests_jobs.clone(), ..self.clone() };
         Ok((next.project != self.project || next.tests_jobs != self.tests_jobs).then_some(next))
     }
 }
@@ -153,7 +153,11 @@ const JOBS_SHOWN: usize = 6;
 #[serde(rename_all = "snake_case")]
 pub(super) enum Asks {
     Enter { project: String, asked: Asked },
+    /// The same of a pull request. Its own order, so that a process that does not know requests takes it for no push.
+    Request { project: String, asked: Asked },
     Undo(desk::Undo),
+    /// Drops an undo by name that is not out. Its own order, so that a process that does not know it takes it for no undo.
+    Withdraw { project: String, name: String, by: String },
     Judge { project: String, name: String, by: String, right: bool, why: String },
     /// `by` has read exactly this commit.
     Read { project: String, tip: String, by: String },
@@ -164,6 +168,17 @@ pub(super) enum Asks {
     /// The first of these that nobody has in hand.
     Next { project: String, offers: Vec<Offer>, by: String, family: String, hold_ms: u64 },
     ReadAfter { project: String, change: Oid, commits: Vec<Oid>, by: String, family: String, fix: Option<Oid>, why: String },
+}
+
+impl Asks {
+    pub(super) fn enter(project: String, asked: Asked) -> Self {
+        if asked.request.is_some() { Self::Request { project, asked } } else { Self::Enter { project, asked } }
+    }
+
+    /// The change that is handed in, if one is.
+    fn change(&self) -> Option<&Asked> {
+        if let Self::Enter { asked, .. } | Self::Request { asked, .. } = self { Some(asked) } else { None }
+    }
 }
 
 /// What an order's file holds: an order the front signed after it proved the key of the one who asks, or one written by hand.
@@ -285,7 +300,7 @@ pub(super) fn hand_over(home: &Path, name: &str, mut ask: Asks, seal: &Seal, wai
         let Some(commit) = commit else { return Err(unnamed(change, name)) };
         *change = commit;
     }
-    let tip = if let Asks::Enter { asked, .. } = &ask { Some((asked.tip.clone(), asked.author.clone())) } else { None };
+    let tip = ask.change().map(|asked| (asked.tip.clone(), asked.author.clone()));
     let signed = serde_json::to_string(&Signed { id: next_id(), at_ms: Wall.now_ms(), ask }).map_err(|e| Fault(e.to_string()))?;
     let sig = seal(&[SEALED, signed.as_bytes()].concat()).map_err(|e| Fault(format!("the order was not signed: {e}")))?;
     let paper = Paper::Signed { signed, sig };
@@ -329,14 +344,15 @@ struct Whose {
 /// Whose key the front proved for this order. One by hand is waited for by its shell.
 fn whose(ask: &Result<Came, Fault>) -> Option<Whose> {
     let (seat, about) = match ask {
-        Ok(Came::Order(Asks::Enter { asked, .. }, true)) => (&asked.author, asked.tip.to_string()),
-        Ok(Came::Again(asked)) if seat_of(&asked.author) == asked.author => (&asked.author, asked.tip.to_string()),
-        Ok(Came::Order(Asks::Undo(desk::Undo { name, by, .. }), true)) => (by, format!("undo {name}")),
-        Ok(Came::Order(Asks::Read { tip, by, .. }, true)) => (by, format!("read {tip}")),
-        Ok(Came::Order(Asks::Reread { area, commit, by, .. }, true)) => (by, format!("read {area} whole at {commit}")),
+        Ok(Came::Order(Asks::Enter { asked, .. } | Asks::Request { asked, .. }, true)) => (asked.by(), asked.tip.to_string()),
+        Ok(Came::Again(asked)) if seat_of(asked.by()) == asked.by() => (asked.by(), asked.tip.to_string()),
+        Ok(Came::Order(Asks::Undo(desk::Undo { name, by, .. }), true)) => (by.as_str(), format!("undo {name}")),
+        Ok(Came::Order(Asks::Withdraw { name, by, .. }, true)) => (by.as_str(), format!("withdraw the undo of {name}")),
+        Ok(Came::Order(Asks::Read { tip, by, .. }, true)) => (by.as_str(), format!("read {tip}")),
+        Ok(Came::Order(Asks::Reread { area, commit, by, .. }, true)) => (by.as_str(), format!("read {area} whole at {commit}")),
         _ => return None,
     };
-    (!seat.is_empty()).then(|| Whose { seat: seat.clone(), about })
+    (!seat.is_empty()).then(|| Whose { seat: seat.to_owned(), about })
 }
 
 /// Whoever waits for an answer looks every [LOOK]. One that lies there so long has nobody.
@@ -521,6 +537,38 @@ pub(super) fn preview(home: &Path, project: &Project, name: &str) -> Result<Vec<
     Ok(lines)
 }
 
+/// Picks a cross-family reader for a flagged unread landing: prefers the family named for `author_fam`
+/// in `land.read.pairs` (`from=to`), then round-robins across eligible seats by `turn` so one seat is never flooded.
+pub(super) fn pick_flagged_reader(author: &str, author_fam: &str, seats: &[(String, String)], pairs: &[String], turn: usize) -> Option<String> {
+    let mut eligible: Vec<(&str, &str)> = seats
+        .iter()
+        .filter(|(s, f)| fleetd_land::readers::counts(s, f, author, author_fam))
+        .map(|(s, f)| (s.as_str(), f.as_str()))
+        .collect();
+    eligible.sort_by(|a, b| a.0.cmp(b.0));
+    eligible.dedup_by(|a, b| a.0.eq_ignore_ascii_case(b.0));
+    if eligible.is_empty() {
+        return None;
+    }
+    let preferred = pairs
+        .iter()
+        .filter_map(|p| p.split_once('='))
+        .find_map(|(from, to)| fleetd_infra::seatfamily::same_eyes(from.trim(), author_fam).then(|| to.trim()))
+        .filter(|t| !t.is_empty());
+    let pool: Vec<&str> = match preferred {
+        Some(pref) => {
+            let matched: Vec<&str> = eligible
+                .iter()
+                .filter(|(_, f)| fleetd_infra::seatfamily::same_eyes(f, pref))
+                .map(|(s, _)| *s)
+                .collect();
+            if matched.is_empty() { eligible.iter().map(|(s, _)| *s).collect() } else { matched }
+        }
+        None => eligible.iter().map(|(s, _)| *s).collect(),
+    };
+    Some(pool[turn % pool.len()].to_owned())
+}
+
 const PREVIEW_LOOK: Duration = Duration::from_secs(30);
 
 pub fn cli(args: &[String]) -> i32 {
@@ -531,10 +579,11 @@ pub fn cli(args: &[String]) -> i32 {
         ["run", name] => home().and_then(|h| run(&h, name)).map(|()| Said { done: true, lines: vec!["ended".into()] }),
         ["enter", name] => home().and_then(|h| enter(&h, name, Path::new("."))),
         ["enter", name, dir] => home().and_then(|h| enter(&h, name, Path::new(dir))),
+        ["undo", name, "--withdraw", change] => home().and_then(|h| order(&h, name, &Paper::Hand(Asks::Withdraw { project: (*name).into(), name: (*change).into(), by: seat() }), PATIENCE)),
         ["undo", name, said @ ..] => match plain(said, Some("--preview")).as_ref().and_then(|(words, asks)| Some((words.split_first()?, *asks))) {
             Some(((change, _), true)) => home().and_then(|h| preview(&h, &kept(&h, name)?.project, change)).map(|lines| Said { done: true, lines }),
             Some(((change, why), false)) if !why.is_empty() => home().and_then(|h| {
-                let ask = Asks::Undo(desk::Undo { project: (*name).into(), name: (*change).into(), by: seat(), why: why.join(" ") });
+                let ask = Asks::Undo(desk::Undo { project: (*name).into(), name: (*change).into(), by: seat(), why: why.join(" "), owner: false });
                 order(&h, name, &Paper::Hand(ask), PATIENCE)
             }),
             _ => {
@@ -613,7 +662,7 @@ pub(crate) fn starts(home: &Path, name: &str) -> Result<(), Fault> {
 /// The room of a project, by its name.
 pub(crate) fn room_of(home: &Path, fab_home: &Path, name: &str) -> Result<String, String> {
     let root = with_facts(home, |facts| right::checkout(name, facts)).map_err(|e| format!("{name}: {e}"))?;
-    super::lander::room_of(home, fab_home, &root)
+    super::lead::room_of(home, fab_home, &root)
 }
 
 /// The projects this home's settings know. Settings that do not read are said by whoever starts, not here.
@@ -632,6 +681,7 @@ fn kept(home: &Path, name: &str) -> Result<Kept, Fault> {
     if !private(&kept.project) && project::named(name, &next::words_of(&settings(home), project::PROJECTS)?)? != kept.project {
         return Err(Fault(format!("{}: its project is not the row of {name} in {}. Next: make the two the same", path.display(), project::PROJECTS)));
     }
+    project::check_tests_parts(&kept.project.tests_parts)?;
     Ok(kept)
 }
 
@@ -669,7 +719,7 @@ fn judged(to: To, home: &Path, project: &Project, seat: &str, folder: &Path) -> 
 pub(super) fn with_facts<T>(home: &Path, ask: impl FnOnce(&right::Facts) -> T) -> T {
     let (global, fab_home) = (home.join("_global"), fabhome::beside(home));
     let now = Wall.now_ms() as f64 / 1000.0;
-    ask(&right::Facts { global: &global, fab_home: &fab_home, trunk: &super::lander::trunk_of, slug: &crate::commitguard::hostpath::github_slug, anon_probe: None, native: &|| next::native_family(&settings(home)), now })
+    ask(&right::Facts { global: &global, fab_home: &fab_home, trunk: &super::shared::trunk_of, slug: &crate::commitguard::hostpath::github_slug, anon_probe: None, native: &|| next::native_family(&settings(home)), now })
 }
 
 /// Asks the right first, then hands the change over.
@@ -694,7 +744,7 @@ fn enter(home: &Path, name: &str, dir: &Path) -> Result<Said, Fault> {
     if loose > 0 {
         eprintln!("{loose} changed files of {} are not committed and stay here", entry.lane.display());
     }
-    let asked = Asked { from: entry.lane, branch, tip: place.commit, base: place.parent, author: seat(), author_family: family.unwrap_or_else(|| "unknown".into()), message: None, because: None };
+    let asked = Asked { from: entry.lane, branch, tip: place.commit, base: place.parent, author: seat(), author_family: family.unwrap_or_else(|| "unknown".into()), message: None, because: None, request: None, read_first: false };
     order(home, name, &Paper::Hand(Asks::Enter { project: name.into(), asked }), PATIENCE)
 }
 
@@ -738,7 +788,7 @@ fn waits(home: &Path, name: &str, paper: &Paper) -> Option<String> {
         Paper::Signed { signed, .. } => serde_json::from_str::<Signed>(signed).ok()?.ask, // fail-open-allow: only the words of a wait
         Paper::Hand(ask) => ask.clone(),
     };
-    let Asks::Enter { asked, .. } = ask else { return None };
+    let asked = ask.change()?;
     let id = with_lifecycle(&desk::log_of(home, name), false, |rows| {
         rows.iter().rev().find_map(|e| if let Event::Asked(c) = &e.event { (c.tip == asked.tip).then(|| c.id.clone()) } else { None })
     }).ok()?; // fail-open-allow: only the words of a wait
@@ -905,7 +955,7 @@ fn unread(home: &Path, name: &str, by: &str, words: &[&str], send: &dyn Fn(Asks)
     }
 }
 
-pub(super) const UNREAD: &str = "usage: fleet land unread [--line | next | clean CHANGE | fix CHANGE COMMIT WHY...] [--repo DIR]\nWhat is on main owed a reading: the first rank to zero, and a sample of the day's other landings. next gives you one and keeps it for you a while; clean and fix say what you saw. A finding is a commit of your own.";
+pub(super) const UNREAD: &str = "usage: fleet land unread [--line | --in SHA | next | clean CHANGE | fix CHANGE COMMIT WHY...] [--repo DIR]\nWhat is on main owed a reading: the first rank to zero, and a sample of the day's other landings. --in SHA lists flagged changes up to SHA that nobody of another family has read yet (exit 0 if none, exit 1 if any). next gives you one and keeps it for you a while; clean and fix say what you saw. A finding is a commit of your own.";
 
 /// Month, day, hour and minute.
 fn utc_day(ms: u64) -> String {
@@ -935,6 +985,40 @@ impl Reach for ByPart {
 fn merger(store: &Path, remote: Option<String>, kept: &Kept) -> Merger {
     let trunk = kept.project.trunk.clone();
     Merger::new(Repo { store: store.join(".git"), remote, trunk, joins: kept.project.joins.clone(), name: "landing".into(), email: "landing@localhost".into(), swaps: kept.door.swaps, guard: kept.project.guard.clone() })
+}
+
+/// How long the project's command may take to say what is live.
+const LIVE_WALL: Duration = Duration::from_secs(20);
+
+/// What a take-out's word says of the change that left: whether a commit that the project's command prints (one a line, where
+/// it deploys more than one thing) has it, and not the take-out. No answer is said as such and stops nothing. Without a
+/// command nothing is said.
+fn live_says(argv: &[String], store: &Path, landed: &Oid, out: &Oid) -> String {
+    let Some((program, args)) = argv.split_first() else { return String::new() };
+    let unknown = || " Not known whether it is live.".to_owned();
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args).current_dir(store);
+    let (code, said, _) = super::git::bounded(cmd, "live_at", LIVE_WALL, None);
+    let lives: Result<Vec<Oid>, _> = String::from_utf8_lossy(&said).split_whitespace().map(|s| Oid::try_from(s.to_owned())).collect();
+    let Some(lives) = lives.ok().filter(|l| code == 0 && !l.is_empty()) else { return unknown() };
+    let has = |live: &Oid, commit: &Oid| {
+        let mut cmd = std::process::Command::new("git");
+        cmd.arg("-C").arg(store).args(["merge-base", "--is-ancestor", commit.as_str(), live.as_str()]).env_remove("GIT_DIR");
+        match super::git::bounded(cmd, "git", LIVE_WALL, None).0 {
+            0 => Some(true),
+            1 => Some(false),
+            _ => None,
+        }
+    };
+    let mut answered = true;
+    for live in &lives {
+        match (has(live, landed), has(live, out)) {
+            (Some(true), Some(false)) => return format!(" It is live already (production runs {}): taking it out of main does not take it off production.", &live.as_str()[..12]),
+            (Some(_), Some(_)) => {}
+            _ => answered = false,
+        }
+    }
+    if answered { String::new() } else { unknown() }
 }
 
 /// A line of the standing process, with its time.
@@ -976,7 +1060,7 @@ fn run(home: &Path, name: &str) -> Result<(), Fault> {
                 }
             };
             let others = Others { run: Arc::clone(&run), beside: follows.beside(store, &over), choose: Arc::new(FromLog::new(Rules::default(), log.clone())), log, time: Arc::new(Wall) };
-            let made = Arc::new(Door::open(project.clone(), store, kept.door.clone(), others)?);
+            let made = Arc::new(Door::open(project.clone(), store, kept.door.clone(), others)?.with_forge(super::github::of(project)?)?);
             let _ = door.set((Arc::clone(&made), run)); // fail-open-allow: one process has one project, so this is the first
             Ok(made)
         }
@@ -1028,7 +1112,7 @@ fn run(home: &Path, name: &str) -> Result<(), Fault> {
     say(&Names::read(&log.after(0, usize::MAX)?).say()[0]);
     let jobs = follows.jobs(&store, &over);
     let words = |proof: &Proof| types.words(proof).or_else(|| jobs.words(proof));
-    let clerk = Clerk { home, project: &kept.project, desk: &desk, parts: &parts, words: &words, log, store: &store, orders: &orders, tell, say: &say, hands: Mutex::default(), seen: Mutex::default(), reds: Mutex::new(RedSaid::open(&orders)), trees: &git };
+    let clerk = Clerk { home, project: &kept.project, desk: &desk, parts: &parts, words: &words, log, store: &store, orders: &orders, tell, say: &say, hands: Mutex::default(), seen: Mutex::default(), reds: Mutex::new(RedSaid::open(&orders)), trees: &git, out: &kept.engine.out };
     let left = clerk.left_over()?;
     let pool = OrderPool::new(MAX_ORDER_WORKERS, |work| clerk.run_work(work));
     std::thread::scope(|s| {
@@ -1164,7 +1248,11 @@ fn read_first_line(project: &Project) -> String {
     if rules.is_empty() && judge.is_empty() {
         return "!!!! has NO danger rules: every change enters unread".into();
     }
-    format!("is read first, by its paths: {}{judge}", if rules.is_empty() { "none".into() } else { rules.join(", ") })
+    let how = match project.dangers_mode {
+        fleetd_land::kinds::DangersMode::Flag => "lands flagged for owner veto + first-rank read (door stays read_first)",
+        fleetd_land::kinds::DangersMode::ReadFirst => "is read first",
+    };
+    format!("{how}, by its paths: {}{judge}", if rules.is_empty() { "none".into() } else { rules.join(", ") })
 }
 
 /// Maximum concurrent order worker threads kept warm by [`OrderPool`] (fuse, not a brake: 10k/hr holds hundreds of concurrent enters).
@@ -1393,6 +1481,8 @@ struct Clerk<'a> {
     reds: Mutex<RedSaid>,
     /// The trees that say what lines a landed change touched, for the suspects a red's line names.
     trees: &'a dyn Trees,
+    /// The row's limits on what goes out by itself, and its command that says what is live.
+    out: &'a take_out::Settings,
 }
 
 impl Clerk<'_> {
@@ -1414,7 +1504,7 @@ impl Clerk<'_> {
         let mut left = Vec::new();
         for path in self.files("taken")? {
             let ask = self.read(&path);
-            if let Ok(Came::Order(Asks::Enter { asked, .. }, _)) = &ask {
+            if let Some(asked) = if let Ok(Came::Order(order, _)) = &ask { order.change() } else { None } {
                 open.retain(|c| c.tip != asked.tip || desk::branch_of(&c.id) != asked.branch);
                 // One that went out since is not on main: whoever hands it in again wants it back.
                 let went = |change: &ChangeId| rows.iter().rev().find_map(|e| match &e.event {
@@ -1450,7 +1540,7 @@ impl Clerk<'_> {
     /// A change that goes in again without an order.
     fn again(&self, c: Change) -> Taken {
         (self.say)(&format!("again: {} ({}) of {}", c.id.0, c.tip, c.author));
-        let asked = Asked { from: self.store.to_owned(), branch: desk::branch_of(&c.id).into(), tip: c.tip, base: c.base, author: c.author, author_family: c.author_family, message: c.message, because: c.because };
+        let asked = Asked::again(c, self.store.to_owned());
         (self.orders.join(format!("again-{}", asked.tip)), Ok(Came::Again(asked)))
     }
 
@@ -1535,13 +1625,14 @@ impl Clerk<'_> {
         let since = Wall.now_ms();
         let tip = match &ask {
             Ok(Came::Order(Asks::Read { tip, .. }, _)) => Some(tip.clone()),
-            Ok(Came::Order(Asks::Enter { asked, .. }, _)) => Some(asked.tip.to_string()),
+            Ok(Came::Order(order, _)) => order.change().map(|asked| asked.tip.to_string()),
             _ => None,
         };
         let to = whose(&ask);
         let again = matches!(ask, Ok(Came::Again(_)));
         let done = ask.and_then(|ask| match ask {
             Came::Again(asked) => self.enter(asked, true),
+            Came::Order(Asks::Enter { asked, .. }, _) if asked.request.is_some() => Err(Fault("a request is asked for by fleet land enter --request alone".into())),
             Came::Order(Asks::Enter { project, mut asked }, proved) if project == self.project.name => {
                 if !rehearsal(self.home, self.project) {
                     judged(To::Land, self.home, self.project, &asked.author, &asked.from)?;
@@ -1549,6 +1640,12 @@ impl Clerk<'_> {
                 asked.author.push_str(mark(proved));
                 self.enter(asked, false)
             }
+            // Who may ask for it, and whose it is, the front found out before it signed.
+            Came::Order(Asks::Request { project, asked }, true) if project == self.project.name => {
+                self.may(To::Land, asked.by())?;
+                self.enter(Asked { from: self.project.url.clone().into(), ..asked }, false)
+            }
+            Came::Order(Asks::Request { .. }, false) => Err(Fault("a request is asked for by fleet land enter --request alone".into())),
             Came::Order(Asks::Read { project, tip, mut by }, proved) if project == self.project.name => {
                 if proved {
                     self.may(self.reads(), &by)?;
@@ -1580,7 +1677,13 @@ impl Clerk<'_> {
                 self.log.append(since, Event::Reread { area, commit, by })?;
                 Ok(Said { done: true, lines: vec![line] })
             }
-            Came::Order(Asks::Undo(desk::Undo { project, name, by, why }), proved) if project == self.project.name => self.undo(&name, by, why + mark(proved)),
+            Came::Order(Asks::Undo(desk::Undo { project, name, by, why, owner }), proved) if project == self.project.name => {
+                self.undo(&name, by, why + mark(proved), owner && proved)
+            }
+            Came::Order(Asks::Withdraw { project, name, by }, proved) if project == self.project.name => {
+                self.may(To::Land, &by)?;
+                Ok(Said { done: true, lines: vec![desk::withdraw(self.log, &name, &(by + mark(proved)), since)?] })
+            }
             // Whoever may take a change out by its name may say whether the engine found the right one.
             Came::Order(Asks::Judge { project, name, by, right, why }, proved) if project == self.project.name => {
                 self.may(To::Land, &by)?;
@@ -1674,6 +1777,14 @@ impl Clerk<'_> {
         Ok(jobs.join("; "))
     }
 
+    /// A line for whoever leads the land of this project, by the name its file has once.
+    fn tell_lead(&self, name: String, line: &str) {
+        let seat = self.lead().unwrap_or_else(|| self.project.name.clone());
+        // A name in it wakes nobody but the seat it is for.
+        let lines = vec![line.replace('@', "(at)")];
+        self.answer(&self.orders.join(&name), Said { done: false, lines }, Some(Whose { seat, about: name }));
+    }
+
     /// Tells the author of a change that went out, or that a red test proves guilty: nobody waits for such a word.
     /// The number of the last row it looked at.
     /// And tells whoever leads the land of what came past the door and is red by the look for secrets.
@@ -1681,7 +1792,60 @@ impl Clerk<'_> {
         // By what a fold of the log leaves as it is. A row's number is not that: a process that begins right after a fold told twice.
         let named = |commit: &Oid, whose: &str, at_ms: u64| format!("{commit}-{at_ms}-{}", &crypto::sha256_hex(whose.as_bytes())[..12]);
         let new = self.log.after(from, usize::MAX)?;
+        let has_flagged = new.iter().any(|e| matches!(&e.event, Event::Landed(l) if l.undoes.is_none() && l.unread && !l.touched.dangers.is_empty()));
+        let (mut asked_tip, mut flagged_turn, pairs, seats) = if has_flagged {
+            let all = self.log.after(0, usize::MAX)?;
+            let mut tips: HashMap<ChangeId, Oid> = HashMap::new();
+            let mut prior = 0usize;
+            for row in &all {
+                match &row.event {
+                    Event::Asked(c) if c.through.is_none() => {
+                        tips.insert(c.id.clone(), c.tip.clone());
+                    }
+                    Event::Landed(l) if row.seq <= from && l.undoes.is_none() && l.unread && !l.touched.dangers.is_empty() => {
+                        prior += 1;
+                    }
+                    _ => {}
+                }
+            }
+            let fab = Product::fab(&fabhome::beside(self.home), Some(&self.home.join("_global")), Catalog::shipped_fab());
+            let pairs = next::words_of(&fab, "land.read.pairs").unwrap_or_default();
+            let seats = with_facts(self.home, |facts| super::alone::may_read(self.project, facts)).unwrap_or_default();
+            (tips, prior, pairs, seats)
+        } else {
+            (HashMap::new(), 0, Vec::new(), Vec::new())
+        };
         for e in &new {
+            if let Event::Asked(c) = &e.event {
+                if c.through.is_none() {
+                    asked_tip.insert(c.id.clone(), c.tip.clone());
+                }
+            }
+            if let Event::Landed(l) = &e.event {
+                if l.undoes.is_none() && l.unread && !l.touched.dangers.is_empty() {
+                    let author = seat_of(&l.author);
+                    let author_fam = with_facts(self.home, |facts| right::family_of(author, facts))
+                        .unwrap_or_else(|| self.project.family_of(author, fleetd_land::readers::UNKNOWN));
+                    let reader = pick_flagged_reader(author, &author_fam, &seats, &pairs, flagged_turn);
+                    flagged_turn += 1;
+                    let seat = reader.or_else(|| self.lead()).unwrap_or_else(|| self.project.name.clone());
+                    let read_target = asked_tip.get(&l.change).unwrap_or(&l.place.commit);
+                    let dangers: Vec<String> = l.touched.dangers.iter().map(|d| format!("{d:?}").to_lowercase()).collect();
+                    let urgent = if l.touched.dangers.iter().any(|d| d.veto_rank() == 0) { "URGENT (deletes/migration — read before live) " } else { "" };
+                    let stem = format!("flagged-read-{}-{}", &l.place.commit.as_str()[..12], e.at_ms);
+                    let line = format!(
+                        "[ACT] {urgent}first-rank read, {}: {} (lane tip {}, landed {}) by {author} landed flagged unread ({}) — run: fleet land read {} WORDS",
+                        self.project.name,
+                        l.change.0,
+                        read_target,
+                        l.place.commit,
+                        dangers.join(", "),
+                        read_target
+                    );
+                    self.answer(&self.orders.join(&stem), Said { done: true, lines: vec![line] }, Some(Whose { seat, about: stem }));
+                }
+                continue;
+            }
             if let Some(scan) = if let Event::Beat { did, .. } = &e.event { words::past_scan(did) } else { None } {
                 let name = named(&scan.commit, words::PAST_SCAN, e.at_ms);
                 let seat = self.lead().unwrap_or_else(|| self.project.name.clone());
@@ -1690,6 +1854,39 @@ impl Clerk<'_> {
                 self.answer(&self.orders.join(&name), Said { done: false, lines }, Some(Whose { seat, about: name }));
                 continue;
             }
+            if let Some(none) = if let Event::Beat { did, .. } = &e.event { words::no_answer(did) } else { None } {
+                let first = crypto::sha256_hex(none.tests.first().map(ToString::to_string).unwrap_or_default().as_bytes());
+                let name = format!("no-answer-{}-{}", e.at_ms, &first[..12]);
+                let seat = self.lead().unwrap_or_else(|| self.project.name.clone());
+                let job = if none.job.is_empty() { String::new() } else { format!("; fab job log {}", none.job) };
+                let line = format!("no verdict is a red: two rounds in a row got no answer of {} on {}; its job says \"{}\"{job}. Nothing goes out for it", words::first_tests(&none.tests, none.of), self.project.trunk, none.words);
+                self.answer(&self.orders.join(&name), Said { done: false, lines: vec![line] }, Some(Whose { seat, about: name }));
+                continue;
+            }
+            // A row's limits name a change to whoever leads the land: its author may be nobody we know.
+            match &e.event {
+                Event::Stays { change, why, .. } if why.contains(BY_ROW) => {
+                    let line = format!("{} stays on {}: {why}", change.0, self.project.trunk);
+                    self.tell_lead(format!("stays-{}", &crypto::sha256_hex(line.as_bytes())[..12]), &line);
+                    continue;
+                }
+                Event::Hunted { test, first_red, guilty: Some(change), why: Some(why), .. } if why.contains(BY_ROW) => {
+                    if self.log.after(0, usize::MAX)?.iter().any(|old| old.seq < e.seq && old.event == e.event) {
+                        continue;
+                    }
+                    let author = self.log.after(0, usize::MAX)?.iter().rev().find_map(|r| if let Event::Landed(l) = &r.event { (l.change == *change && l.undoes.is_none()).then(|| l.author.clone()) } else { None }).unwrap_or_default();
+                    let line = format!("{} by {author} makes the test {test} red and is still on {}: {why} ({})", change.0, self.project.trunk, self.jobs(test, e.seq)?);
+                    self.tell_lead(format!("stays-{first_red}-{}", &crypto::sha256_hex(format!("{test}{}", change.0).as_bytes())[..12]), &line);
+                    continue;
+                }
+                // With limits on, whoever leads the land hears the shaky by name: a red that passed when it was asked again.
+                Event::Hunted { test, first_red, end, guilty: None, why } if (self.out.only_asked || !self.out.leave.is_empty()) && (*end == Ending::Unsteady || why.as_deref().is_some_and(|w| w.starts_with(&format!("{GREEN_ON}{first_red}")))) => {
+                    let line = format!("shaky: {test} was red on {} and passed when it was asked again. Nothing was taken out ({})", self.project.trunk, self.jobs(test, e.seq)?);
+                    self.tell_lead(format!("shaky-{first_red}-{}", &crypto::sha256_hex(test.to_string().as_bytes())[..12]), &line);
+                    continue;
+                }
+                _ => {}
+            }
             let (change, name, line, by) = match &e.event {
                 Event::TakenOut { change, commit, because, .. } => {
                     let (why, by) = match because {
@@ -1697,7 +1894,9 @@ impl Clerk<'_> {
                         Because::Word { by, why } => (format!("{by}: {why}"), seat_of(by)),
                     };
                     let or = if is_own_out(because) { " If it was the wrong one, enter it again as it is: that brings it back once" } else { "" };
-                    (change, named(commit, &change.0, e.at_ms), format!("{} went out of {} by {commit}: {why}. {}{or}", change.0, self.project.trunk, words::say_cure_next(desk::branch_of(change))), by)
+                    let landed = self.log.after(0, usize::MAX)?.iter().rev().filter(|r| r.seq < e.seq).find_map(|r| if let Event::Landed(l) = &r.event { (l.change == *change && l.undoes.is_none()).then(|| l.place.commit.clone()) } else { None });
+                    let live = landed.map_or_else(String::new, |landed| live_says(&self.out.live_at, self.store, &landed, commit));
+                    (change, named(commit, &change.0, e.at_ms), format!("{} went out of {} by {commit}: {why}.{live} {}{or}", change.0, self.project.trunk, words::say_cure_next(desk::branch_of(change))), by)
                 }
                 // A hunt that comes to the same again has nothing new to tell.
                 Event::Hunted { guilty: Some(_), .. } if self.log.after(0, usize::MAX)?.iter().any(|old| old.seq < e.seq && old.event == e.event) => continue,
@@ -1982,7 +2181,7 @@ impl Clerk<'_> {
     fn lead(&self) -> Option<String> {
         let root = with_facts(self.home, |facts| right::checkout(&self.project.name, facts)).ok()?;
         let at = Wall.now_ms() as f64 / 1000.0;
-        super::lander::land_lead(self.home, &fabhome::beside(self.home), &root, at).map(|(seat, _)| seat)
+        super::lead::land_lead(self.home, &fabhome::beside(self.home), &root, at).map(|(seat, _)| seat)
     }
 
     fn enter(&self, asked: Asked, by_itself: bool) -> Result<Said, Fault> {
@@ -2085,9 +2284,12 @@ impl Clerk<'_> {
     }
 
     /// The engine takes it out; the answer is the row it writes.
-    fn undo(&self, name: &str, by: String, why: String) -> Result<Said, Fault> {
+    /// `owner_proved` is true ONLY when the front verified the owner (`identity.add`, no seat) AND signed the order.
+    fn undo(&self, name: &str, by: String, why: String, owner_proved: bool) -> Result<Said, Fault> {
         let by = Named::try_from(by).map_err(Fault)?;
-        self.may(To::Land, by.as_str())?;
+        if !owner_proved {
+            self.may(To::Land, by.as_str())?;
+        }
         let rows = self.log.after(0, usize::MAX)?;
         let name = &desk::full_name(&rows, name)?;
         match desk::only_through(&rows, name) {
@@ -2103,7 +2305,9 @@ impl Clerk<'_> {
         self.tell.send(Order::Out { change: change.clone(), by, why }).map_err(|_| Fault("the engine has ended".into()))?;
         let from_then = Instant::now();
         // Asked before, it is on its way.
-        let mut accepted = rows[at..].iter().any(|e| matches!(&e.event, Event::Stays { change: c, by, .. } if c == change && Named::try_from(by.clone()).is_ok()));
+        let mut bad = fleetd_land::bad::Bad::default();
+        bad.read(&rows);
+        let mut accepted = bad.named().contains_key(change);
         // Until the name is in the log this order's file is all that says it: so an order that is not accepted yet has no answer, and the next process serves it again.
         while from_then.elapsed() < PATIENCE || !accepted {
             let new = self.log.after(from, usize::MAX)?;
@@ -2111,7 +2315,8 @@ impl Clerk<'_> {
                 match &e.event {
                     Event::TakenOut { change: c, commit, .. } if c == change => {
                         let with = desk::went_with(&new, change, commit);
-                        return Ok(Said { done: true, lines: std::iter::once(format!("out of main: {} by {commit}", c.0)).chain(words::say_with(&with)).collect() });
+                        let back = words::brought_back(&self.log.after(from, usize::MAX)?, commit);
+                        return Ok(Said { done: true, lines: std::iter::once(format!("out of main: {} by {commit}", c.0)).chain(back).chain(words::say_with(&with)).collect() });
                     }
                     Event::Stays { change: c, .. } if c == change => accepted = true,
                     _ => {}
@@ -2149,6 +2354,11 @@ mod tests {
             for _ in 0..50usize {
                 pool.submit(s, tx.clone());
                 rx.recv().expect("sequential job completed");
+                // An order that comes before its worker has gone back to wait starts one more thread, and may.
+                let mut state = pool.state.lock().unwrap();
+                while state.idle < state.workers {
+                    state = pool.idle_cvar.wait(state).unwrap();
+                }
             }
             pool.close();
         });
@@ -2397,5 +2607,25 @@ mod untaken_stale_tests {
 
         drop(_held);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// danger: stuck: flagged-read asks must honour land.read.pairs and rotate across eligible readers instead of flooding one seat
+    #[test]
+    fn pick_flagged_reader_uses_pairs_and_round_robins() {
+        let seats = vec![
+            ("ann".into(), "claude".into()),
+            ("codex-a".into(), "codex".into()),
+            ("codex-b".into(), "codex".into()),
+            ("gem-a".into(), "gemini".into()),
+        ];
+        let pairs = vec!["claude=codex".to_owned()];
+        // Prefers codex over gemini for claude author, and alternates codex-a / codex-b by turn.
+        assert_eq!(pick_flagged_reader("ann", "claude", &seats, &pairs, 0).as_deref(), Some("codex-a"));
+        assert_eq!(pick_flagged_reader("ann", "claude", &seats, &pairs, 1).as_deref(), Some("codex-b"));
+        assert_eq!(pick_flagged_reader("ann", "claude", &seats, &pairs, 2).as_deref(), Some("codex-a"));
+        // Without a matching pair, rotates across all cross-family readers (codex-a, codex-b, gem-a).
+        assert_eq!(pick_flagged_reader("ann", "claude", &seats, &[], 0).as_deref(), Some("codex-a"));
+        assert_eq!(pick_flagged_reader("ann", "claude", &seats, &[], 1).as_deref(), Some("codex-b"));
+        assert_eq!(pick_flagged_reader("ann", "claude", &seats, &[], 2).as_deref(), Some("gem-a"));
     }
 }

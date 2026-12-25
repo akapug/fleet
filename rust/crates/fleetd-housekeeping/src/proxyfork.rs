@@ -209,7 +209,7 @@ impl ProxyForkConfig {
         };
         let alerts = text_of(ALERTS_ROOM_KEY, DEFAULT_ALERTS_ROOM);
         Self {
-            enabled: bool_of(ENABLED_KEY, true),
+            enabled: bool_of(ENABLED_KEY, true) && fleetd_infra::parts::own_proxy(setting(fleetd_infra::parts::PROXY).as_str()),
             look_s: num_of(LOOK_S_KEY, DEFAULT_LOOK_S).clamp(MIN_LOOK_S, MAX_LOOK_S),
             every_s: num_of(EVERY_S_KEY, DEFAULT_EVERY_S).clamp(MIN_EVERY_S, MAX_EVERY_S),
             max_skip_s: num_of(MAX_SKIP_S_KEY, DEFAULT_MAX_SKIP_S).clamp(0.0, MAX_MAX_SKIP_S),

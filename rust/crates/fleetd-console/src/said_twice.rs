@@ -8,10 +8,6 @@ use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::Arc;
 
-/// The tasks named on the line; the rest are on Work.
-const TASKS_SHOWN: usize = 2;
-/// The characters of a title the line shows; the whole title is its hover text.
-const TITLE_SHOWN: usize = 80;
 /// Bound on `.state/second-time.jsonl` when read through the stat cache.
 const SECOND_TIME_CAP: usize = 16 << 20;
 
@@ -99,14 +95,9 @@ fn week_at(global: &Path, settings: &ConsoleSettings, now: f64, days: f64) -> Va
     json!({"state": "ok", "count": count, "days": days})
 }
 
-/// A long title cut after its last whole word within the width shown.
-fn on_a_word(title: &str) -> String {
-    let Some((end, _)) = title.char_indices().nth(TITLE_SHOWN) else { return title.to_owned() };
-    let head = &title[..end];
-    format!("{}...", head.rsplit_once(' ').map_or(head, |(words, _)| words).trim_end_matches([' ', ',', ';', ':']))
-}
-
-pub(crate) fn line(fact: &Value) -> String {
+/// The count is the press; the tasks it opens to are agents' own words about him, so none stands on the first screen, and a
+/// reader who is not signed in gets the count alone.
+pub(crate) fn line(fact: &Value, signed_in: bool) -> String {
     let draw = |words: &str| format!("<p class=\"said-twice\">{words}</p>");
     match fact["state"].as_str() {
         Some("ok") => {}
@@ -117,21 +108,16 @@ pub(crate) fn line(fact: &Value) -> String {
     let whole = fact["whole"] == true;
     // A 0 is said only when every message of his was read.
     if count == 0 && !whole { return draw("Times you had to repeat yourself today: <small>not all of your messages are read yet</small>"); }
-    let tasks: Vec<(&str, &str)> = fact["tasks"].as_array().into_iter().flatten().filter_map(|t| {
+    let tasks: String = fact["tasks"].as_array().filter(|_| signed_in).into_iter().flatten().filter_map(|t| {
         let id = t["id"].as_str()?;
         // No title the record gave (or none it still holds): the id is the task's words, as before.
         let words = t["title"].as_str().map(str::trim).filter(|w| !w.is_empty()).unwrap_or(id);
-        Some((id, words))
+        Some(format!("<li><a href=\"/work?q={}\">{}</a></li>", esc(id), esc(words)))
     }).collect();
     let (least, times) = (if whole { "" } else { "At least " }, if count == 1 { "time" } else { "times" });
-    let mut words = format!("{least}<b>{count}</b> {times} today you had to repeat yourself");
-    if !tasks.is_empty() {
-        let named: Vec<String> = tasks.iter().take(TASKS_SHOWN).map(|&(id, words)| format!("<a href=\"/work?q={}\" title=\"{}\">{}</a>", esc(id), esc(words), esc(&on_a_word(words)))).collect();
-        let more = tasks.len().saturating_sub(TASKS_SHOWN);
-        let more = if more > 0 { format!(" and {more} more") } else { String::new() };
-        words.push_str(&format!(": <small>{}{more}</small>", named.join("; ")));
-    }
-    draw(&words)
+    let words = format!("{least}<b>{count}</b> {times} today you had to repeat yourself");
+    if tasks.is_empty() { return draw(&words); }
+    format!("<details class=\"said-twice\"><summary>{words}</summary><ul class=\"lines\">{tasks}</ul></details>")
 }
 
 #[cfg(test)]
@@ -148,7 +134,7 @@ mod tests {
         std::fs::write(global.join(".state/second-time.json"), json!({"record": record, "offset": 10, "unread_days": {"2026-12-22": 1}}).to_string()).unwrap();
         std::fs::write(global.join(".state/second-time.jsonl"), json!({"at": "2026-12-22T19:00:00Z", "outcome": "unread"}).to_string()).unwrap();
         let settings = ConsoleSettings { clock_zone: "America/Los_Angeles".into(), ..Default::default() };
-        let said = |now: &str| line(&fact_at(&global, &settings, at(now), &[]));
+        let said = |now: &str| line(&fact_at(&global, &settings, at(now), &[]), true);
         assert!(said("2026-12-22T23:00:00Z").contains("not all of your messages are read"), "3 PM his time");
         assert!(said("2026-12-23T01:00:00Z").contains("not all of your messages are read"), "5 PM his time: {}", said("2026-12-23T01:00:00Z"));
         assert!(said("2026-12-23T09:00:00Z").contains("<b>0</b>"), "1 AM: that message was yesterday's");
@@ -173,9 +159,11 @@ mod tests {
         ];
         let settings = ConsoleSettings { clock_zone: "America/Los_Angeles".into(), ..Default::default() };
         let at = fleetd_infra::time::UtcTimestamp::parse_iso_utc("2026-12-23T19:00:00Z").unwrap().as_unix_f64();
-        let said = line(&fact_at(&global, &settings, at, &tasks));
-        assert!(said.contains(r#"<a href="/work?q=task/7" title="Fix the heron dial and"#) && said.contains("long tail and...</a>"), "a long title is cut on a word, whole on hover: {said}");
-        assert!(said.contains(r#"<a href="/work?q=task/9" title="task/9">task/9</a>"#), "a blank title falls back to the id: {said}");
+        let said = line(&fact_at(&global, &settings, at, &tasks), true);
+        let (count, behind) = said.split_once("</summary>").expect("the count is what he presses");
+        assert!(count.contains("<b>2</b> times") && !count.contains("heron"), "no title on the first screen: {count}");
+        assert!(behind.contains(r#"<a href="/work?q=task/7">Fix the heron dial and"#), "{behind}");
+        assert!(behind.contains(r#"<a href="/work?q=task/9">task/9</a>"#), "a blank title falls back to the id: {behind}");
         let _ = std::fs::remove_dir_all(&global);
     }
 }

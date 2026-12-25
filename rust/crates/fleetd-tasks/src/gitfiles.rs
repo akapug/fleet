@@ -22,11 +22,12 @@
 //! (0 declines everything: the rollback).
 
 use crate::git::{How, Ran};
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt};
+use fleetd_infra::filecache::FileStamp;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -356,15 +357,14 @@ fn full_sha(s: &str) -> bool {
 /// a key written with no `=`), in file order.
 type Entries = Vec<(String, Option<String>)>;
 type PackedMap = HashMap<String, String>;
-type FileStamp = (u64, u64, u64, i64, i64, i64, i64);
 
 const NS_PER_SEC: i128 = 1_000_000_000;
 const SETTLE_NS: i128 = 2 * NS_PER_SEC;
 const PATH_KEY_COPIES: usize = 2; // PathBuf key held in both `entries` and `order`
-const PACKED_REFS_CACHE_MAX: usize = 16;
+const PACKED_REFS_CACHE_MAX: usize = 512;
 const PACKED_REFS_CACHE_MAX_BYTES: usize = 32 << 20;
-const CONFIG_CACHE_MAX: usize = 32;
-const CONFIG_CACHE_MAX_BYTES: usize = 8 << 20;
+const CONFIG_CACHE_MAX: usize = 512;
+const CONFIG_CACHE_MAX_BYTES: usize = 16 << 20;
 
 fn settled_regular_stamp(meta: &std::fs::Metadata) -> Option<FileStamp> {
     if !meta.file_type().is_file() {
@@ -373,15 +373,7 @@ fn settled_regular_stamp(meta: &std::fs::Metadata) -> Option<FileStamp> {
     let mtime_ns = i128::from(meta.mtime()).checked_mul(NS_PER_SEC)?.checked_add(i128::from(meta.mtime_nsec()))?;
     let ctime_ns = i128::from(meta.ctime()).checked_mul(NS_PER_SEC)?.checked_add(i128::from(meta.ctime_nsec()))?;
     let now = fleetd_infra::time::unix_now_ns()?;
-    (now - mtime_ns.max(ctime_ns) >= SETTLE_NS).then_some((
-        meta.dev(),
-        meta.ino(),
-        meta.len(),
-        meta.mtime(),
-        meta.mtime_nsec(),
-        meta.ctime(),
-        meta.ctime_nsec(),
-    ))
+    (now - mtime_ns.max(ctime_ns) >= SETTLE_NS).then(|| FileStamp::from_meta(meta))
 }
 
 struct BoundedCache<V> {
@@ -659,6 +651,10 @@ struct Repo {
     /// Per-call memo over `<common>/packed-refs` so even inside the 2 s racy settle window,
     /// `worktrees()` over hundreds of packed worktrees or `abbrev()`'s 12 probes read it at most once.
     packed_refs: OnceCell<Option<Option<Arc<PackedMap>>>>,
+    /// Per-call memo of individual sorted binary-search lookups + miss counter so single/unsettled lookups
+    /// pay ~13 KiB via `binary_search_sorted_packed_ref` instead of reading a multi-MB `packed-refs` whole.
+    packed_single: RefCell<HashMap<String, Option<String>>>,
+    packed_bsearch_misses: Cell<u8>,
 }
 
 impl Repo {
@@ -713,7 +709,16 @@ impl Repo {
         if small(&common.join("objects/info/alternates"), cap).ok()?.is_some() {
             return None;
         }
-        Some(Repo { gitdir, common, top, config, cap, packed_refs: OnceCell::new() })
+        Some(Repo {
+            gitdir,
+            common,
+            top,
+            config,
+            cap,
+            packed_refs: OnceCell::new(),
+            packed_single: RefCell::new(HashMap::new()),
+            packed_bsearch_misses: Cell::new(0),
+        })
     }
 
     /// A ref's object name, following symbolic refs: Some(None) when it does not exist, None to decline (a broken or
@@ -744,9 +749,56 @@ impl Repo {
 
     /// The object `packed-refs` names for `name`; Some(None) when it holds none.
     fn packed(&self, name: &str) -> Option<Option<String>> {
+        if let Some(loaded) = self.packed_refs.get() {
+            return loaded.as_ref().map(|opt| opt.as_ref().and_then(|map| map.get(name).cloned()));
+        }
+        if let Some(hit) = self.packed_single.borrow().get(name) {
+            return Some(hit.clone());
+        }
+        let path = self.common.join("packed-refs");
+        // Fast path 1: settled cache hit in PACKED_REFS_CACHE (0 bytes read).
+        let settled = match std::fs::symlink_metadata(&path) {
+            Ok(m) if m.file_type().is_file() && m.len() <= self.cap as u64 => {
+                let s = settled_regular_stamp(&m);
+                if let Some(stamp) = s {
+                    if let Ok(mut g) = packed_refs_cache().lock() {
+                        if let Some(hit) = g.get(&path, stamp) {
+                            let ans = hit.get(name).cloned();
+                            let _ = self.packed_refs.set(Some(Some(hit)));
+                            return Some(ans);
+                        }
+                    }
+                }
+                s.is_some()
+            }
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
+                let _ = self.packed_refs.set(Some(None));
+                return Some(None);
+            }
+            _ => return None,
+        };
+        // Fast path 2: O(log N) binary search over large (>= 64 KiB) sorted `packed-refs` whenever the file is
+        // unsettled (inside 2s racy window) OR on sparse single-ref lookups (< 8 misses on this Repo instance).
+        if !settled || self.packed_bsearch_misses.get() < 8 {
+            use fleetd_infra::revlist_cache::{binary_search_sorted_packed_ref, PackedRefStatus};
+            if let Some(status) = binary_search_sorted_packed_ref(&path, name, self.cap as u64, false) {
+                self.packed_bsearch_misses.set(self.packed_bsearch_misses.get().saturating_add(1));
+                return match status {
+                    PackedRefStatus::Resolved(sha) => {
+                        self.packed_single.borrow_mut().insert(name.to_owned(), Some(sha.clone()));
+                        Some(Some(sha))
+                    }
+                    PackedRefStatus::Absent | PackedRefStatus::Missing => {
+                        self.packed_single.borrow_mut().insert(name.to_owned(), None);
+                        Some(None)
+                    }
+                    PackedRefStatus::PresentInvalid | PackedRefStatus::Unreadable => None,
+                };
+            }
+        }
         let loaded = self
             .packed_refs
-            .get_or_init(|| load_packed_refs(&self.common.join("packed-refs"), self.cap))
+            .get_or_init(|| load_packed_refs(&path, self.cap))
             .as_ref()?;
         Some(loaded.as_ref().and_then(|map| map.get(name).cloned()))
     }
@@ -1189,6 +1241,8 @@ mod hardening_tests {
             config: std::sync::Arc::new(Vec::new()),
             cap: 65_536,
             packed_refs: std::cell::OnceCell::new(),
+            packed_single: std::cell::RefCell::new(std::collections::HashMap::new()),
+            packed_bsearch_misses: std::cell::Cell::new(0),
         };
         assert_eq!(repo.has_object(""), None);
         assert_eq!(repo.has_object("a"), None);
@@ -1196,5 +1250,149 @@ mod hardening_tests {
         assert_eq!(repo.has_object(&format!("..{}", secret.display())), None);
         assert_eq!(repo.has_object("a/../../../secret.txt"), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// danger: stuck: live hub `tasks.gitfiles.packed_refs` (16/16, 30% bytes) and `tasks.gitfiles.config`
+    /// (32/32, 47% bytes) saturate entry caps across >32 repos/worktrees, thrashing `work.claim`, `work.release`,
+    /// and `task.close`; 40 settled repos must stay warm on pass 2 (< 64 KiB read).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gitfiles_caches_hold_more_than_thirty_two_repos_without_thrashing() {
+        use super::{answer, How};
+        let base = std::env::temp_dir().join(format!("g5-gitfiles-40repos-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let sha = "a".repeat(40);
+        let mut packed = String::from("# pack-refs with: peeled fully-peeled sorted \n");
+        packed.push_str(&format!("{sha} refs/heads/main\n"));
+        for k in 0..800usize {
+            packed.push_str(&format!("{sha} refs/heads/lane/pad-branch-{k:04}\n"));
+        }
+        let mut cfg = String::from("[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n");
+        for k in 0..200usize {
+            cfg.push_str(&format!("[branch \"lane/pad-{k:04}\"]\n\tremote = origin\n\tmerge = refs/heads/main\n"));
+        }
+        let mut repos = Vec::with_capacity(40);
+        for i in 0..40usize {
+            let repo = base.join(format!("repo-{i:02}"));
+            let git = repo.join(".git");
+            std::fs::create_dir_all(git.join("objects")).unwrap();
+            std::fs::create_dir_all(git.join("refs/heads")).unwrap();
+            std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+            std::fs::write(git.join("config"), &cfg).unwrap();
+            std::fs::write(git.join("packed-refs"), &packed).unwrap();
+            repos.push(repo);
+        }
+        let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
+        let query_all = || {
+            for repo in &repos {
+                let ran = answer(repo, &["rev-parse", "--verify", "-q", "refs/heads/main"], How::default(), 1 << 20)
+                    .expect("gitfiles must answer rev-parse");
+                assert_eq!(ran.code, 0);
+                assert_eq!(ran.out, sha);
+            }
+        };
+        query_all();
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        query_all();
+        let warm_rchar = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+        eprintln!("[METRIC gitfiles_40repos] warm_rchar={warm_rchar}");
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(
+            warm_rchar < 64 * 1024,
+            "warm rev-parse across 40 settled repos must read < 64 KiB, read {warm_rchar} B"
+        );
+    }
+
+    /// danger: stuck: live hub `tasks.gitfiles.packed_refs` (64/64) and `tasks.gitfiles.config` (127/128)
+    /// saturate entry caps at ~31-35% bytes across >128 repos/worktrees, driving 27 MB/run in fleetd-board-walk and gcloop.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gitfiles_caches_hold_more_than_128_repos_without_thrashing() {
+        use super::{answer, How};
+        let base = std::env::temp_dir().join(format!("g5-gitfiles-140repos-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let sha = "b".repeat(40);
+        let mut packed = String::from("# pack-refs with: peeled fully-peeled sorted \n");
+        packed.push_str(&format!("{sha} refs/heads/main\n"));
+        for k in 0..200usize {
+            packed.push_str(&format!("{sha} refs/heads/lane/pad-branch-{k:04}\n"));
+        }
+        let mut cfg = String::from("[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n");
+        for k in 0..60usize {
+            cfg.push_str(&format!("[branch \"lane/pad-{k:04}\"]\n\tremote = origin\n\tmerge = refs/heads/main\n"));
+        }
+        let mut repos = Vec::with_capacity(140);
+        for i in 0..140usize {
+            let repo = base.join(format!("repo-{i:03}"));
+            let git = repo.join(".git");
+            std::fs::create_dir_all(git.join("objects")).unwrap();
+            std::fs::create_dir_all(git.join("refs/heads")).unwrap();
+            std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+            std::fs::write(git.join("config"), &cfg).unwrap();
+            std::fs::write(git.join("packed-refs"), &packed).unwrap();
+            repos.push(repo);
+        }
+        let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
+        let query_all = || {
+            for repo in &repos {
+                let ran = answer(repo, &["rev-parse", "--verify", "-q", "refs/heads/main"], How::default(), 1 << 20)
+                    .expect("gitfiles must answer rev-parse");
+                assert_eq!(ran.code, 0);
+                assert_eq!(ran.out, sha);
+            }
+        };
+        query_all();
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        query_all();
+        let warm_rchar = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+        eprintln!("[METRIC gitfiles_140repos] warm_rchar={warm_rchar}");
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(
+            warm_rchar < 128 * 1024,
+            "warm rev-parse across 140 settled repos must read < 128 KiB, read {warm_rchar} B"
+        );
+    }
+
+    /// danger: stuck: unsettled multi-MB sorted packed-refs after branch deletion causes work.release/work-gc to re-read 6.3 MB per lookup
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unsettled_sorted_packed_refs_uses_binary_search_without_rereading_whole_file() {
+        use super::{answer, How};
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let base = std::env::temp_dir().join(format!("g5-gitfiles-bsearch-{}-{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let git = base.join(".git");
+        std::fs::create_dir_all(git.join("objects")).unwrap();
+        std::fs::create_dir_all(git.join("refs/heads")).unwrap();
+        std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(git.join("config"), "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n").unwrap();
+        let target_sha = "c0ffee00112233445566778899aabbccddeeff00";
+        let mut body = String::from("# pack-refs with: peeled fully-peeled sorted \n");
+        for i in 0..16_000u32 {
+            let sha = if i == 9_500 { target_sha } else { "0123456789abcdef0123456789abcdef01234567" };
+            body.push_str(&format!("{sha} refs/heads/lane/item-{i:05}-padding-for-realistic-ref-length\n"));
+        }
+        assert!(body.len() > 1_200_000);
+        // Intentionally unsettled (just written, inside 2s racy window).
+        std::fs::write(git.join("packed-refs"), body.as_bytes()).unwrap();
+
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        for _ in 0..10 {
+            let ran = answer(
+                &base,
+                &["rev-parse", "--verify", "-q", "refs/heads/lane/item-09500-padding-for-realistic-ref-length"],
+                How::default(),
+                8 << 20,
+            )
+            .expect("gitfiles must answer rev-parse");
+            assert_eq!(ran.code, 0);
+            assert_eq!(ran.out, target_sha);
+        }
+        let d = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(
+            d < 512 * 1024,
+            "10 unsettled rev-parse lookups on >1.2 MiB sorted packed-refs must binary-search (< 512 KiB, got {d} B)"
+        );
     }
 }

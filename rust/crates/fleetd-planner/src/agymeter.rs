@@ -109,7 +109,22 @@ pub fn exec_bounded(argv: &[String], env: &[(String, String)], cwd: &Path, timeo
         .map_err(|e| format!("{said} did not run ({e})"))?;
     match got.status {
         None => Err(format!("{said} passed its {}s bound (autoswitch.agy_usage_timeout_s)", bound.as_secs_f64())),
-        Some(st) if !st.success() => Err(format!("{said} exited {}", st.code().map_or_else(|| "on a signal".into(), |c| c.to_string()))),
+        Some(st) if !st.success() => {
+            let code = st.code().map_or_else(|| "on a signal".into(), |c| c.to_string());
+            let detail = [got.err_text(), got.out_text()]
+                .into_iter()
+                .find_map(|s| {
+                    s.lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty())
+                        .map(fleetd_seats::agy_signin::sanitize_refusal)
+                })
+                .filter(|s| !s.is_empty());
+            match detail {
+                Some(msg) => Err(format!("{said} exited {code}: {msg}")),
+                None => Err(format!("{said} exited {code}")),
+            }
+        }
         Some(_) => Ok(got.out_text()),
     }
 }
@@ -417,7 +432,14 @@ pub fn reread_old(exec: &agy::ExecFn, s: &Settings, kept: Option<(&Value, f64)>,
         }
         let got = match kept_home(kept, a, &home.name, &bucket, now, bound) {
             Some(r) => Ok(r),
-            None => agy::usage_doc(exec, &homes, home, &binary, timeout).and_then(|doc| home_reading(&doc, &bucket, now)),
+            // One failed read does not drop a reading still inside the bound: it stands with its own read time. A refused
+            // sign-in is no missed read, it is said at once.
+            None => agy::usage_doc(exec, &homes, home, &binary, timeout).and_then(|doc| home_reading(&doc, &bucket, now)).or_else(|e| {
+                match fleetd_seats::health::agy_login_refusal_text(&e) {
+                    Some(_) => Err(e),
+                    None => kept_home(kept.map(|(doc, _)| (doc, 0.0)), a, &home.name, &bucket, now, bound).ok_or(e),
+                }
+            }),
         };
         let note = match got {
             Err(e) => RowNote { source: None, why: Some(format!("{why}; its registered home {} did not read ({e})", home.name)) },
@@ -1258,9 +1280,15 @@ pub(crate) fn joint_pace(root: &Path, s: &Settings, now: f64) -> Option<f64> {
     if doc["bucket"].as_str().is_some_and(|b| b != s.text("autoswitch.agy_weekly_bucket")) || !(0.0..=max_age).contains(&(now - doc["at"].as_f64()?)) {
         return None;
     }
+    let digests: BTreeMap<&str, &str> = doc["accounts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| Some((r["name"].as_str()?, r["login_digest"].as_str().filter(|d| !d.is_empty())?)))
+        .collect();
     let mut spent = 0.0;
     for login in logins(s, &doc) {
-        let day = |name: &String| meter_pace(&doc["history"][name], now, s, Some(name), None).as_array()?.iter()
+        let day = |name: &String| meter_pace(&doc["history"][name], now, s, Some(name), digests.get(name.as_str()).copied()).as_array()?.iter()
             .find(|w| w["seconds"].as_f64() == Some(PACE_DAY_S))?["pct_per_h"].as_f64();
         spent += login.iter().find_map(day)? * (PACE_DAY_S / 3600.0) / 100.0;
     }
@@ -1328,23 +1356,30 @@ pub struct Pass {
     orca: Option<Exec>,
     /// Said once per start that agy is not installed.
     told_off: std::sync::atomic::AtomicBool,
+    /// Passes in a row in which a registered home's read failed.
+    missed: std::sync::atomic::AtomicU32,
 }
+
+/// How soon the meter asks again after the first failed home read; a home that fails again waits the whole poll.
+const MISSED_RETRY_S: f64 = 60.0;
 
 /// Both meter and switch obey explicit legacy, even if the configured Orca list was retained for later.
 /// Otherwise return the configured IDs and whether Orca is required rather than discovered opportunistically.
+/// `usage.meters` orca requires it too, over a legacy source.
 pub(crate) fn orca_config(s: &Settings, can_discover: bool) -> Option<(Vec<String>, bool)> {
     let source = s.text("autoswitch.agy_source");
-    if source == "legacy" {
+    let only_orca = s.text("usage.meters") == "orca";
+    if source == "legacy" && !only_orca {
         return None;
     }
     let ids = s.words("autoswitch.agy_orca_accounts");
-    let required = source == "orca" || !ids.is_empty();
+    let required = only_orca || source == "orca" || !ids.is_empty();
     (required || can_discover).then_some((ids, required))
 }
 
 impl Pass {
     pub fn new(root: &Path, exec: Exec) -> Pass {
-        Pass { root: root.to_path_buf(), exec, orca: None, told_off: Default::default() }
+        Pass { root: root.to_path_buf(), exec, orca: None, told_off: Default::default(), missed: Default::default() }
     }
 
     /// Bind an Orca CLI exec seam for automatic Orca account discovery (`autoswitch.agy_source = "auto"`).
@@ -1364,14 +1399,19 @@ impl Pass {
         }).collect())
     }
 
+    /// Seconds from the last pass to the next one, `poll` being `autoswitch.agy_usage_poll_s`.
+    pub fn next_in(&self, poll: f64) -> f64 {
+        if self.missed.load(std::sync::atomic::Ordering::Relaxed) == 1 { poll.min(MISSED_RETRY_S) } else { poll }
+    }
+
     /// One pass at `now`: what it wrote, or why it could not.
     pub fn tick(&self, now: f64) -> Result<Vec<String>, String> {
         let s = Settings::load(&self.root)?;
-        if s.get("autoswitch.agy_enabled").as_bool() == Some(false) {
+        if s.meter_off("autoswitch.agy_enabled").is_some() {
             return Ok(Vec::new());
         }
         let timeout = s.number("autoswitch.agy_usage_timeout_s").unwrap_or(60.0);
-        if let Some((orca_cfg, force_orca)) = orca_config(&s, self.orca.is_some()) {
+        if let Some((orca_cfg, force_orca)) = orca_config(&s, self.orca.is_some() && fleetd_bones::panehost::orca_used(&self.root)) {
             let bucket = s.text("autoswitch.agy_weekly_bucket");
             let orca_exe = s.text("seats.orca_exe");
             let orca_exec = self.orca.as_ref().unwrap_or(&self.exec);
@@ -1379,7 +1419,18 @@ impl Pass {
                 Ok(mut listing) if !listing.accounts.is_empty() => {
                     let kept = load(&self.root, &s).ok().flatten();
                     let next = s.number("autoswitch.agy_usage_poll_s").unwrap_or(900.0);
-                    let notes = reread_old(&*self.exec, &s, kept.as_ref().map(|k| (k, next)), &mut listing, now);
+                    let failed = std::sync::atomic::AtomicBool::new(false);
+                    let exec = |argv: &[String], env: &[(String, String)], cwd: &Path, bound: f64| {
+                        let got = (self.exec)(argv, env, cwd, bound);
+                        failed.fetch_or(got.is_err(), std::sync::atomic::Ordering::Relaxed);
+                        got
+                    };
+                    let notes = reread_old(&exec, &s, kept.as_ref().map(|k| (k, next)), &mut listing, now);
+                    if failed.load(std::sync::atomic::Ordering::Relaxed) {
+                        self.missed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    } else {
+                        self.missed.store(0, std::sync::atomic::Ordering::Relaxed);
+                    }
                     return self.write_and_summarize(&s, orca_record(&s, &listing, &notes, now), now);
                 }
                 Ok(_) if force_orca => return Ok(Vec::new()),
@@ -1417,8 +1468,9 @@ impl Body for Pass {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
         let now = ctx.now.duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
         let poll = Settings::load(&self.root).ok().and_then(|s| s.number("autoswitch.agy_usage_poll_s")).unwrap_or(900.0);
-        ctx.wake_in(safe_duration(poll, 1.0, 86_400.0, 900.0));
-        match self.tick(now) {
+        let got = self.tick(now);
+        ctx.wake_in(safe_duration(self.next_in(poll), 1.0, 86_400.0, 900.0));
+        match got {
             Ok(said) if said.is_empty() => Outcome::Unchanged,
             Ok(said) => {
                 ctx.emit("agy-usage", "antigravity", json!({"said": said}));
@@ -1461,6 +1513,20 @@ mod hardening_w2_tests {
             let res = exec_bounded(&argv, &[], &cwd, bad);
             assert!(res.is_err(), "missing binary must error cleanly without panicking for {bad}");
         }
+    }
+
+    // danger: login: dropping stderr on non-zero agy usage exit hides the sign-in refusal reason from agy-usage.json.
+    #[test]
+    fn exec_bounded_preserves_agy_usage_signin_refusal_stderr() {
+        let argv = vec![
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            "printf 'Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.\\n' >&2; exit 1".to_owned(),
+        ];
+        let err = exec_bounded(&argv, &[], &std::env::temp_dir(), 10.0).expect_err("non-zero exit must error");
+        assert!(err.contains("exited 1: Error: Please sign in to view account usage"), "{err}");
+        let classified = fleetd_seats::health::agy_login_refusal_text(&err).expect("refusal must classify");
+        assert!(classified.contains("Please sign in to view account usage"), "{classified}");
     }
 
     #[test]

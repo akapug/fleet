@@ -14,6 +14,7 @@ pub static PAGE: Page = Page {
     key: "due-truth",
     path: PATH,
     title: "Done when promised",
+    words: "deadline late",
     state: "experimental",
     cli: "fab task close ID NOTE --cause WORD; this page with ?format=json",
     reader: "due_truth.read",

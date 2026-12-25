@@ -409,6 +409,54 @@ func chatMeldTakeBody(t *chatTransport) {
 	t.rest = kept
 }
 
+func chatMeldDashBody(t *chatTransport) {
+	says := len(t.rest) > 0 && (t.rest[0] == "say" || chatMeldStandingSays(t.rest))
+	if !says {
+		return
+	}
+	start := 0
+	skip := 2
+	if slices.Contains(t.rest, "--room") {
+		skip = 1
+	}
+	if chatMeldStandingSays(t.rest) {
+		start = slices.Index(t.rest, "--say") + 1
+		skip = 0
+	}
+	var text []string
+	var at []int
+	counted := 0
+	for i := start; i < len(t.rest); i++ {
+		word := t.rest[i]
+		switch word {
+		case "--marker", "--seat", "--room", "--class", "--hold-class", "--project", "--fabd-repo":
+			if i+1 < len(t.rest) {
+				i++
+			}
+			continue
+		case "--":
+			continue
+		}
+		if counted < skip {
+			counted++
+			continue
+		}
+		text = append(text, word)
+		at = append(at, i)
+	}
+	if len(text) != 1 || text[0] != "-" {
+		return
+	}
+	// The room is a word of the line, so the dash is not the whole line: chatStdinBody reads a line whose only word
+	// is the dash. Cut the dash out, read the pipe for it, and put the body back where the dash was.
+	keep := append([]string{}, t.rest[:at[0]]...)
+	tail := append([]string{}, t.rest[at[0]+1:]...)
+	t.rest = []string{"-"}
+	chatStdinBody(t, "say")
+	body := t.rest
+	t.rest = append(append(keep, body...), tail...)
+}
+
 // chatMeldStandingSays is `standing PEER ... --say`: a say into the pair's room, whose text is on the line after --say or on stdin.
 func chatMeldStandingSays(rest []string) bool {
 	return len(rest) > 0 && rest[0] == "standing" && slices.Contains(rest, "--say")
@@ -503,6 +551,7 @@ func runChatMeld(args []string) {
 		os.Exit(2)
 	}
 	chatMeldTakeBody(&t)
+	chatMeldDashBody(&t)
 	fields := map[string]any{"via": "meld", "args": t.rest, "client": chatClientFacts()}
 	if session := chatSession(); session != "" {
 		fields["session"] = session

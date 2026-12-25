@@ -15,11 +15,15 @@ use fleetd_infra::duty::Roster;
 use serde_json::{json, Map, Value};
 use std::path::Path;
 
-pub(crate) const GOAL_USAGE: &str = "usage: fab goal add TITLE... (--due WHEN | --recheck DUR) [--check CMD --bar '<=N'|'>=N' [--repo DIR] [--input PATH]... [--host NODE]] [--criterion TEXT]... [--ref REF]... [--owner SEAT] [--next TEXT] [--priority P0-P3] [--project NAME]\n       fab goal show|history ID | list [--all] [--json] | round ID | slowed ID TEXT... | done ID EVIDENCE... | abandon ID WHY... | revise ID [--title T] [--next T] [--owner S [--force --reason TEXT [--apply]]] [--due WHEN|--no-due] [--recheck DUR|--no-recheck] [--check CMD] [--bar B] [--repo DIR] [--input PATH]... [--host NODE|--no-host] [--project NAME] [--add-label LABEL]... [--remove-label LABEL]... [--because TEXT] | report [--since WHEN]\n       fab goal observed goal/N --evidence EVIDENCE [--close] (independent check of a legacy goal)\n       --host NODE makes the check host-bound: every round runs pinned hard on that node or records RED there, never another machine's number. It needs a fab runner in goalloop.run_argv and a node `fab nodes` lists.";
-pub(crate) const GOAL_HELP: &str = "usage: fab goal add TITLE... (--due WHEN | --recheck DUR) [--check CMD --bar '<=N'|'>=N' [--repo DIR] [--input PATH]... [--host NODE]] [--criterion TEXT]... [--ref REF]... [--owner SEAT] [--next TEXT] [--priority P0-P3] [--project NAME]\n       fab goal show|history ID | list [--all] [--json] | round ID | slowed ID TEXT... | done ID EVIDENCE... | abandon ID WHY... | revise ID [--title T] [--next T] [--owner S [--force --reason TEXT [--apply]]] [--due WHEN|--no-due] [--recheck DUR|--no-recheck] [--check CMD] [--bar B] [--repo DIR] [--input PATH]... [--host NODE|--no-host] [--project NAME] [--add-label LABEL]... [--remove-label LABEL]... [--because TEXT] | report [--since WHEN]\n       fab goal observed goal/N --evidence EVIDENCE [--close] (independent check of a legacy goal)\n       --host NODE makes the check host-bound: every round runs pinned hard on that node or records RED there, never another machine's number. It needs a fab runner in goalloop.run_argv and a node `fab nodes` lists.\nusage: fab goal add TITLE... --owner SEAT --words-ref REF (--act TEXT (--due WHEN|--recheck DUR) | --from ID) [--why TEXT] [--project NAME] [--priority RANK] [--force-new --because TEXT]\n       fab goal propose ID | revise ID | measure ID KEY --pass VALUE|--fail VALUE --how CMD [--ref REF]\n       fab goal report ID POST | supersede ID --owner-ref REF [--by ID]\n       fab goal show ID [--json] | list --criteria [--all|--done] [--json] | cycle [--since WHEN|--days N] [--json] | sync\n       fab goal reconcile --cursor SHA256 (admitted seats.manage operator; completes only a proved durable intent)\nadd reads WORDS: then CRITERIA: on stdin. Each criterion is '- outcome :: proof'; exactly one '-!' tests his why.\nrevise reads CRITERIA: only. Approval, evidence after that approval, closed children and an actual report are required for done.";
+pub(crate) const GOAL_USAGE: &str = "usage: fab goal add TITLE... (--due WHEN | --recheck DUR) [--check CMD --bar '<=N'|'>=N' [--repo DIR] [--input PATH]... [--host NODE]] [--criterion TEXT]... [--ref REF]... [--owner SEAT] [--next TEXT] [--priority P0-P3] [--project NAME]\n       fab goal show|history ID | list [--all] [--json] | round ID | slowed ID TEXT... | done ID EVIDENCE... | abandon ID WHY... | revise ID [--title T] [--do TEXT --where TEXT --takes TEXT --if-not TEXT] [--next T] [--owner S [--force --reason TEXT [--apply]]] [--due WHEN|--no-due] [--recheck DUR|--no-recheck] [--check CMD] [--bar B] [--repo DIR] [--input PATH]... [--host NODE|--no-host] [--project NAME] [--add-label LABEL]... [--remove-label LABEL]... [--because TEXT] | report [--since WHEN]\n       fab goal observed goal/N --evidence EVIDENCE [--close] (independent check of a legacy goal)\n       --host NODE makes the check host-bound: every round runs pinned hard on that node or records RED there, never another machine's number. It needs a fab runner in goalloop.run_argv and a node `fab nodes` lists.";
+pub(crate) const GOAL_HELP: &str = "usage: fab goal add TITLE... (--due WHEN | --recheck DUR) [--check CMD --bar '<=N'|'>=N' [--repo DIR] [--input PATH]... [--host NODE]] [--criterion TEXT]... [--ref REF]... [--owner SEAT] [--next TEXT] [--priority P0-P3] [--project NAME]\n       fab goal show|history ID | list [--all] [--json] | round ID | slowed ID TEXT... | done ID EVIDENCE... | abandon ID WHY... | revise ID [--title T] [--do TEXT --where TEXT --takes TEXT --if-not TEXT] [--next T] [--owner S [--force --reason TEXT [--apply]]] [--due WHEN|--no-due] [--recheck DUR|--no-recheck] [--check CMD] [--bar B] [--repo DIR] [--input PATH]... [--host NODE|--no-host] [--project NAME] [--add-label LABEL]... [--remove-label LABEL]... [--because TEXT] | report [--since WHEN]\n       fab goal observed goal/N --evidence EVIDENCE [--close] (independent check of a legacy goal)\n       --host NODE makes the check host-bound: every round runs pinned hard on that node or records RED there, never another machine's number. It needs a fab runner in goalloop.run_argv and a node `fab nodes` lists.\nusage: fab goal add TITLE... --owner SEAT --words-ref REF (--act TEXT (--due WHEN|--recheck DUR) | --from ID) [--why TEXT] [--project NAME] [--priority RANK] [--force-new --because TEXT]\n       fab goal propose ID | revise ID | measure ID KEY --pass VALUE|--fail VALUE --how CMD [--ref REF]\n       fab goal report ID POST | supersede ID --owner-ref REF [--by ID]\n       fab goal show ID [--json] | list --criteria [--all|--done] [--json] | cycle [--since WHEN|--days N] [--json] | sync\n       fab goal reconcile --cursor SHA256 (admitted seats.manage operator; completes only a proved durable intent)\nadd reads WORDS: then CRITERIA: on stdin. Each criterion is '- outcome :: proof'; exactly one '-!' tests his why.\nrevise reads CRITERIA: only. Approval, evidence after that approval, closed children and an actual report are required for done.";
 pub(crate) const STEP_USAGE: &str = "usage: fleet step TASK --act TEXT [--owner SEAT [--force --reason TEXT [--apply]]] [--priority P0-P3] (--due WHEN | --recheck DUR) [--dry-run] | fleet step TASK [--done EVIDENCE [--open-children-stay] | --abandon WHY | --clear] [--dry-run] | fleet step --list [--json] | fleet step --import PATH [--dry-run]";
 
-const GOAL_FLAGS: [Flag; 26] = [
+const GOAL_FLAGS: [Flag; 30] = [
+    Flag("--do", "do", Arity::Value),
+    Flag("--where", "where", Arity::Value),
+    Flag("--takes", "takes", Arity::Value),
+    Flag("--if-not", "if_not", Arity::Value),
     Flag("--due", "due", Arity::Value),
     Flag("--recheck", "recheck", Arity::Value),
     Flag("--check", "check", Arity::Value),
@@ -853,7 +857,19 @@ fn revise(
     if dry && force {
         return Err(Stop::No("--dry-run cannot preview a forced move: it writes an override receipt of its own".into()));
     }
-    let new = revised(r, &rec, fields, by, roster, now(), force, notes)?;
+    let mut new = revised(r, &rec, fields, by, roster, now(), force, notes)?;
+    let new_row = fleetd_infra::owner_wait::card_answers_on(&new, fields);
+    let whole = serde_json::Value::from(new_row.clone());
+    if fleetd_infra::owner_wait::asked_for_answers(&rec, &new_row, fields) {
+        let judged = fleetd_infra::owner_wait::judge_card(&whole);
+        if !judged.enters() {
+            return Err(Stop::No(fleetd_infra::owner_wait::card_refusal("fab goal revise", &whole, &judged)));
+        }
+        if let Some(note) = fleetd_infra::owner_wait::card_note("fab goal revise", &judged) {
+            notes.push(note);
+        }
+    }
+    new = new_row;
     if force {
         let to = s(&new, "owner").to_owned();
         let old = s(&rec, "owner").trim().to_owned();

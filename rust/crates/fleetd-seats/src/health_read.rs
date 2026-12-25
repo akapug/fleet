@@ -370,6 +370,11 @@ impl Checkpoint for ApiState {
     }
 }
 
+fn api_row_ts(raw: &[u8]) -> Option<f64> {
+    let row = fleetd_infra::json::decode::<Value>(raw).ok()?;
+    row["ts"].as_f64().or_else(|| row["at"].as_f64()).filter(|t| t.is_finite())
+}
+
 #[derive(Debug)]
 pub struct ApiFold {
     path: PathBuf,
@@ -400,20 +405,22 @@ impl ApiFold {
         self.slot.as_ref().map_or(&self.empty, |(_, s)| s)
     }
 
-    /// [`ApiFold::look`], then save the checkpoint when it is due.
-    pub fn read(&mut self, now: f64) {
-        self.look(now);
-        let Some((cursor, state)) = self.slot.as_ref().filter(|_| self.why.is_none()) else { return };
-        let due = self.saved.is_none_or(|(at, c)| c != *cursor && now - at >= self.save_every_s);
+    /// [`ApiFold::look`], then save the checkpoint when it is due. Returns ledger bytes folded in this call.
+    pub fn read(&mut self, now: f64) -> u64 {
+        let folded = self.look(now);
+        let Some((cursor, state)) = self.slot.as_ref().filter(|_| self.why.is_none()) else { return folded };
+        let due = self.saved.is_none_or(|(at, c)| c != *cursor && (self.save_every_s <= 0.0 || now - at >= self.save_every_s));
         if due && ledger_resume::has_ledger(&self.path) {
             ledger_resume::save(&self.ckpt, cursor, state);
             self.saved = Some((now, *cursor));
         }
+        folded
     }
 
     /// Fold what the ledger gained since the last read (or since the checkpoint, on the first read after a start) and drop
-    /// rows past the window, writing nothing. An absent ledger is no fault and holds what was read.
-    pub fn look(&mut self, now: f64) {
+    /// rows past the window, writing nothing. An absent ledger is no fault and holds what was read. Returns ledger bytes
+    /// folded in this call.
+    pub fn look(&mut self, now: f64) -> u64 {
         let floor = now - self.window_s;
         if !self.loaded {
             self.loaded = true;
@@ -427,25 +434,35 @@ impl ApiFold {
             if let Some((_, s)) = self.slot.as_mut() {
                 s.prune(floor);
             }
-            return;
+            return 0;
         }
         let window_s = self.window_s;
-        match ledger_resume::fold_resumed(&self.path, &mut self.slot, Some(floor), || ApiState::new(window_s), |s, _, line| fold_line(s, line)) {
-            Ok(_) => self.why = None,
+        let folded = match ledger_resume::fold_resumed_since(
+            &self.path,
+            &mut self.slot,
+            ledger_resume::window_start_with(floor, api_row_ts),
+            || ApiState::new(window_s),
+            |s, _, line| fold_line(s, line),
+        ) {
+            Ok(bytes) => {
+                self.why = None;
+                bytes
+            }
             Err(e) => {
                 self.why = Some(format!("the proxy-usage ledger {} did not read: {e}", self.path.display()));
-                return;
+                return 0;
             }
-        }
+        };
         if let Some((_, state)) = self.slot.as_mut() {
             state.prune(floor);
         }
+        folded
     }
 }
 
 pub fn seat_hold(global: &Path, seat: &str, record: &Map<String, Value>, freeze_dir: &str, now: f64) -> Result<Option<String>, String> {
     use crate::wake::rest;
-    let records = crate::wallstate::Records { record: Some(record), freeze_dir: Some(freeze_dir), ..crate::wallstate::Records::global(global) };
+    let records = crate::walldoor::Records { freeze_dir: Some(freeze_dir), ..crate::walldoor::Records::global(global) };
     let (rested, walled) = wall_hold(&records, seat, now)?;
     if rested {
         return Ok(walled);
@@ -464,14 +481,11 @@ pub fn seat_hold(global: &Path, seat: &str, record: &Map<String, Value>, freeze_
 /// The one wall reader's hold ([`crate::wallstate::wall_state`]) in the words [`seat_hold`] and the Tick's cached read
 /// ([`HealthReadCache::seat_hold_cached`]) both say: `(true, why)` for a rest, which answers before the archive and
 /// desired-down; `(false, why)` for a wall park or a freeze, which answer after them; `Err` names a record that does not read.
-fn wall_hold(records: &crate::wallstate::Records<'_>, seat: &str, now: f64) -> Result<(bool, Option<String>), String> {
+fn wall_hold(records: &crate::walldoor::Records<'_>, seat: &str, now: f64) -> Result<(bool, Option<String>), String> {
     use crate::wake::rest;
-    use crate::wallstate::{wall_state, Hold, WallState};
+    use crate::walldoor::{wall_state, Hold, WallState};
     Ok(match wall_state(records, seat, now)? {
         WallState::Open { hold: Hold::Rest(r), .. } => (true, Some(format!("it is {}", rest::phrase_named(&r, &rest::owner_names(records.global))))),
-        WallState::Open { hold: Hold::Park(e), .. } => {
-            (false, Some(format!("it is walled: seat wall park {} is {}; unpark releases only this machine hold", e.id, e.phase)))
-        }
         WallState::Open { hold: Hold::Freeze(f), .. } => (false, Some(format!(
             "it is frozen: a freeze record stands, until {} (actor not recorded)",
             f.until.map_or_else(|| "thawed".to_owned(), rest::epoch_ts)
@@ -829,7 +843,7 @@ impl HealthReadCache {
         now: f64,
     ) -> (Result<Option<String>, String>, bool) {
         use crate::wake::rest;
-        let records = crate::wallstate::Records { record: Some(record), freeze_dir: Some(freeze_dir), rest_dir: Some(rest_dir), ..crate::wallstate::Records::global(global) };
+        let records = crate::walldoor::Records { freeze_dir: Some(freeze_dir), rest_dir: Some(rest_dir), ..crate::walldoor::Records::global(global) };
         let walled = match wall_hold(&records, seat, now) {
             Ok((true, why)) => return (Ok(why), false),
             Ok((false, why)) => why,

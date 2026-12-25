@@ -2,7 +2,7 @@
 //! and HTML weight/budget enforcement (`page_weight` / `over_budget`).
 
 use crate::backing::PageData;
-use crate::registry::{ACTUATOR_ROUTES, CHAT_ROUTES, DECIDE_ROUTES, EXPERT_ROUTES, MODEL_ROUTES};
+use crate::registry::{ACTUATOR_ROUTES, CHAT_ROUTES, DECIDE_ROUTES, EXPERT_ROUTES, LAND_VETO_ROUTES, MODEL_ROUTES};
 use crate::settings::{ConsoleSettings, PageBudgets};
 use fleetd_infra::time::UtcTimestamp;
 use serde::{Deserialize, Serialize};
@@ -561,6 +561,7 @@ impl PageCache {
         if ACTUATOR_ROUTES.contains(&path) { self.forget(&["actuators", "actuators-state", "actuators-digest", "deps-switches", "health"]); }
         if CHAT_ROUTES.contains(&path) { self.forget_chat(); }
         if DECIDE_ROUTES.contains(&path) { self.forget(&["on-you", "home"]); }
+        if LAND_VETO_ROUTES.contains(&path) { self.forget(&["work", "landed", "home"]); }
         // The presses that stand on a held page: the page read after one shows what it changed, not the read before it.
         self.forget(match path {
             "/api/owner/seat" | "/api/owner/seat/rename" | "/api/owner/kudos" | "/api/owner/launch" | "/api/owner/cwd" | "/api/owner/furlough/recall" =>
@@ -1349,11 +1350,7 @@ mod heap_census_tests {
             ..ConsoleSettings::default()
         });
         let memo_bytes = |c: &PageCache| {
-            c.census()
-                .into_iter()
-                .find(|r| r.owner == "console.page_cache.memo")
-                .and_then(|r| r.bytes)
-                .unwrap_or(0)
+            crate::census_row::of("console.page_cache.memo", || c.census()).bytes.unwrap_or(0)
         };
         let make = |text: &str| PageData {
             state: "ok".into(),

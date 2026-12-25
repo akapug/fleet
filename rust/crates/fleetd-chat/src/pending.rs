@@ -322,13 +322,16 @@ fn ack_line(line: &[u8]) -> AckLine {
 }
 
 /// Compact parsed ack line for [`MAP_TAILS`]: extracts `(row_ids, seat/withdrawn token, canonical seat, state, session)`
-/// directly from JSONL without materializing `serde_json::Map<String, Value>` or cloning `note`/`evidence`/`ts`.
+/// plus rare `done`+`evidence.sha` tuples for `reach::reader_answered`, without materializing `serde_json::Map`.
 struct AckLineCompact {
     ids: Vec<String>,
     token: Option<String>,
     who: Option<String>,
+    raw_seat: Option<String>,
     state: Option<String>,
     session: Option<String>,
+    ts_epoch: Option<i64>,
+    evidence_sha: Option<String>,
 }
 
 enum AckMapLine {
@@ -440,6 +443,43 @@ impl<'de> serde::Deserialize<'de> for RawRows {
     }
 }
 
+struct OptEvidenceSha(Option<String>);
+
+impl<'de> serde::Deserialize<'de> for OptEvidenceSha {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = OptEvidenceSha;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("optional evidence object")
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(OptEvidenceSha(None)) }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(OptEvidenceSha(None)) }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(OptEvidenceSha(None)) }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(OptEvidenceSha(None)) }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok(OptEvidenceSha(None)) }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok(OptEvidenceSha(None)) }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok(OptEvidenceSha(None)) }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(OptEvidenceSha(None))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut sha = None;
+                while let Some(k) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    if k == "sha" {
+                        sha = map.next_value::<OptJsonStr>()?.0;
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(OptEvidenceSha(sha))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
 enum AckField {
     Row,
     Rows,
@@ -447,6 +487,8 @@ enum AckField {
     State,
     Session,
     Id,
+    Ts,
+    Evidence,
     Other,
 }
 
@@ -466,6 +508,8 @@ impl<'de> serde::Deserialize<'de> for AckField {
                     "state" => AckField::State,
                     "session" => AckField::Session,
                     "id" => AckField::Id,
+                    "ts" => AckField::Ts,
+                    "evidence" => AckField::Evidence,
                     _ => AckField::Other,
                 })
             }
@@ -482,6 +526,8 @@ struct RawAckObj {
     state: Option<String>,
     session: Option<String>,
     id: Option<String>,
+    ts: Option<String>,
+    evidence_sha: Option<String>,
 }
 
 enum RawAckJson {
@@ -532,6 +578,8 @@ impl<'de> serde::Deserialize<'de> for RawAckJson {
                         AckField::State => obj.state = map.next_value::<OptJsonStr>()?.0,
                         AckField::Session => obj.session = map.next_value::<OptJsonStr>()?.0,
                         AckField::Id => obj.id = map.next_value::<OptJsonStr>()?.0,
+                        AckField::Ts => obj.ts = map.next_value::<OptJsonStr>()?.0,
+                        AckField::Evidence => obj.evidence_sha = map.next_value::<OptEvidenceSha>()?.0,
                         AckField::Other => {
                             let _ = map.next_value::<serde::de::IgnoredAny>()?;
                         }
@@ -591,7 +639,31 @@ fn ack_map_line(line: &[u8]) -> AckMapLine {
         who.clone()
     };
     let session = parsed.session.filter(|s| !s.is_empty());
-    AckMapLine::Fold(AckLineCompact { ids, token, who, state: parsed.state, session })
+    let keep_sha = parsed
+        .state
+        .as_deref()
+        .is_some_and(|st| st.eq_ignore_ascii_case("done"))
+        && parsed.evidence_sha.as_deref().is_some_and(|s| !s.is_empty());
+    let (raw_seat, ts_epoch, evidence_sha) = if keep_sha {
+        let ts_ep = parsed
+            .ts
+            .as_deref()
+            .and_then(fleetd_infra::time::strict_ts_epoch)
+            .map(|e| e as i64);
+        (parsed.seat, ts_ep, parsed.evidence_sha)
+    } else {
+        (None, None, None)
+    };
+    AckMapLine::Fold(AckLineCompact {
+        ids,
+        token,
+        who,
+        raw_seat,
+        state: parsed.state,
+        session,
+        ts_epoch,
+        evidence_sha,
+    })
 }
 
 /// Compact per-room interned token set for [`AckMap`]: avoids allocating a 376-byte `BTreeSet`
@@ -801,15 +873,24 @@ struct CompactAckRec {
     state_id: u32,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct DoneEvidenceSha {
+    ts_epoch: i64,
+    from_id: u32,
+    sha_end: u32,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AckMeta {
     strings: Vec<Arc<str>>,
     string_ids: HashMap<Arc<str>, u32>,
-    row_ids: Vec<Box<str>>,
-    row_id_ids: HashMap<Box<str>, u32>,
+    row_buf: String,
+    row_ends: Vec<u32>,
     records: Vec<CompactAckRec>,
     by_session: HashMap<u32, Vec<u32>>,
     withdrawn: Vec<(u32, u32)>,
+    sha_buf: String,
+    done_shas: Vec<DoneEvidenceSha>,
 }
 
 impl AckMeta {
@@ -825,34 +906,56 @@ impl AckMeta {
         id
     }
 
-    fn intern_row(&mut self, rid: &str) -> u32 {
-        if let Some(&idx) = self.row_id_ids.get(rid) {
-            return idx;
-        }
-        let idx = u32::try_from(self.row_ids.len()).unwrap_or(u32::MAX);
-        let owned = Box::<str>::from(rid);
-        self.row_ids.push(owned.clone());
-        self.row_id_ids.insert(owned, idx);
+    fn push_row(&mut self, rid: &str) -> u32 {
+        let idx = u32::try_from(self.row_ends.len()).unwrap_or(u32::MAX);
+        self.row_buf.push_str(rid);
+        let end = u32::try_from(self.row_buf.len()).unwrap_or(u32::MAX);
+        self.row_ends.push(end);
         idx
+    }
+
+    fn row_id(&self, idx: u32) -> Option<&str> {
+        let i = idx as usize;
+        let end = *self.row_ends.get(i)? as usize;
+        let start = if i == 0 { 0 } else { *self.row_ends.get(i - 1)? as usize };
+        self.row_buf.get(start..end)
     }
 
     fn str_of(&self, id: u32) -> Option<&str> {
         (id > 0).then(|| self.strings.get((id - 1) as usize).map(Arc::as_ref)).flatten()
     }
 
-    fn fold_entry(&mut self, entry: &AckLineCompact) {
-        let is_withdrawn = entry.state.as_deref() == Some("withdrawn");
-        let seat_id = self.intern_str(entry.who.as_deref());
-        let session_id = self.intern_str(entry.session.as_deref());
-        let state_id = self.intern_str(entry.state.as_deref());
-        for rid in &entry.ids {
-            let row_idx = self.intern_row(rid);
-            let rec_idx = u32::try_from(self.records.len()).unwrap_or(u32::MAX);
-            self.records.push(CompactAckRec { row_idx, seat_id, state_id });
-            if is_withdrawn {
-                self.withdrawn.push((row_idx, seat_id));
-            } else if session_id > 0 {
-                self.by_session.entry(session_id).or_default().push(rec_idx);
+    fn fold_entries<'a>(&mut self, entries: &'a [AckLineCompact]) {
+        let mut batch_rows: HashMap<&'a str, u32> = HashMap::new();
+        for entry in entries {
+            let is_withdrawn = entry.state.as_deref() == Some("withdrawn");
+            let seat_id = self.intern_str(entry.who.as_deref());
+            let session_id = self.intern_str(entry.session.as_deref());
+            let state_id = self.intern_str(entry.state.as_deref());
+            if let (Some(ts_epoch), Some(sha)) = (
+                entry.ts_epoch,
+                entry.evidence_sha.as_deref().filter(|s| !s.is_empty()),
+            ) {
+                let from_id = self.intern_str(entry.raw_seat.as_deref());
+                self.sha_buf.push_str(sha);
+                let sha_end = u32::try_from(self.sha_buf.len()).unwrap_or(u32::MAX);
+                self.done_shas.push(DoneEvidenceSha { ts_epoch, from_id, sha_end });
+            }
+            for rid in &entry.ids {
+                let row_idx = if let Some(&idx) = batch_rows.get(rid.as_str()) {
+                    idx
+                } else {
+                    let idx = self.push_row(rid);
+                    batch_rows.insert(rid.as_str(), idx);
+                    idx
+                };
+                let rec_idx = u32::try_from(self.records.len()).unwrap_or(u32::MAX);
+                self.records.push(CompactAckRec { row_idx, seat_id, state_id });
+                if is_withdrawn {
+                    self.withdrawn.push((row_idx, seat_id));
+                } else if session_id > 0 {
+                    self.by_session.entry(session_id).or_default().push(rec_idx);
+                }
             }
         }
     }
@@ -860,14 +963,16 @@ impl AckMeta {
     fn shrink_to_fit(&mut self) {
         self.strings.shrink_to_fit();
         self.string_ids.shrink_to_fit();
-        self.row_ids.shrink_to_fit();
-        self.row_id_ids.shrink_to_fit();
+        self.row_buf.shrink_to_fit();
+        self.row_ends.shrink_to_fit();
         self.records.shrink_to_fit();
         for v in self.by_session.values_mut() {
             v.shrink_to_fit();
         }
         self.by_session.shrink_to_fit();
         self.withdrawn.shrink_to_fit();
+        self.sha_buf.shrink_to_fit();
+        self.done_shas.shrink_to_fit();
     }
 
     fn recorded_for_session(&self, seat: &str, session: &str) -> BTreeSet<String> {
@@ -884,7 +989,7 @@ impl AckMeta {
             .iter()
             .filter_map(|&idx| self.records.get(idx as usize))
             .filter(|rec| rec.seat_id == seat_id)
-            .filter_map(|rec| self.row_ids.get(rec.row_idx as usize).map(|s| s.to_string()))
+            .filter_map(|rec| self.row_id(rec.row_idx).map(str::to_owned))
             .collect()
     }
 
@@ -895,9 +1000,9 @@ impl AckMeta {
     ) -> (BTreeSet<String>, HashMap<String, BTreeSet<String>>) {
         let mut withdrawn: HashMap<String, BTreeSet<String>> = HashMap::new();
         for &(row_idx, seat_id) in &self.withdrawn {
-            if let Some(rid) = self.row_ids.get(row_idx as usize) {
+            if let Some(rid) = self.row_id(row_idx) {
                 let who = self.str_of(seat_id).unwrap_or("").to_owned();
-                withdrawn.entry(rid.to_string()).or_default().insert(who);
+                withdrawn.entry(rid.to_owned()).or_default().insert(who);
             }
         }
         let mine = match (seat.and_then(canonical), session) {
@@ -914,7 +1019,7 @@ impl AckMeta {
                         .flatten()
                         .filter_map(|&idx| self.records.get(idx as usize))
                         .filter(|rec| rec.seat_id == seat_id)
-                        .filter_map(|rec| self.row_ids.get(rec.row_idx as usize).map(|r| r.to_string()))
+                        .filter_map(|rec| self.row_id(rec.row_idx).map(str::to_owned))
                         .collect(),
                     _ => BTreeSet::new(),
                 }
@@ -926,7 +1031,7 @@ impl AckMeta {
                         self.records
                             .iter()
                             .filter(|rec| rec.seat_id == seat_id && (withdrawn_id.is_none() || Some(rec.state_id) != withdrawn_id))
-                            .filter_map(|rec| self.row_ids.get(rec.row_idx as usize).map(|r| r.to_string()))
+                            .filter_map(|rec| self.row_id(rec.row_idx).map(str::to_owned))
                             .collect()
                     }
                     None => BTreeSet::new(),
@@ -941,9 +1046,9 @@ impl AckMeta {
         for rec in &self.records {
             if let Some(who) = self.str_of(rec.seat_id) {
                 if canon_names.contains(who) {
-                    if let Some(rid) = self.row_ids.get(rec.row_idx as usize) {
+                    if let Some(rid) = self.row_id(rec.row_idx) {
                         let state = self.str_of(rec.state_id).unwrap_or("done");
-                        out.insert(rid.to_string(), state.to_owned());
+                        out.insert(rid.to_owned(), state.to_owned());
                     }
                 }
             }
@@ -954,10 +1059,10 @@ impl AckMeta {
     fn states_by_sender(&self) -> BTreeMap<(String, String), String> {
         let mut out = BTreeMap::new();
         for rec in &self.records {
-            if let Some(rid) = self.row_ids.get(rec.row_idx as usize) {
+            if let Some(rid) = self.row_id(rec.row_idx) {
                 let sender = self.str_of(rec.seat_id).unwrap_or("");
                 let state = self.str_of(rec.state_id).unwrap_or("done");
-                out.insert((rid.to_string(), sender.to_owned()), state.to_owned());
+                out.insert((rid.to_owned(), sender.to_owned()), state.to_owned());
             }
         }
         out
@@ -969,13 +1074,31 @@ impl AckMeta {
         for &(row_idx, seat_id) in &self.withdrawn {
             if let Some(who) = self.str_of(seat_id) {
                 if canon.contains(who) {
-                    if let Some(rid) = self.row_ids.get(row_idx as usize) {
-                        out.insert(rid.to_string());
+                    if let Some(rid) = self.row_id(row_idx) {
+                        out.insert(rid.to_owned());
                     }
                 }
             }
         }
         out
+    }
+
+    fn has_done_sha_since(&self, stalled: &str, asked: f64, tip: &str) -> bool {
+        let floor = asked.floor();
+        let mut start = 0usize;
+        for rec in &self.done_shas {
+            let end = rec.sha_end as usize;
+            let sha = self.sha_buf.get(start..end).unwrap_or("");
+            start = end;
+            let from = self.str_of(rec.from_id).unwrap_or("");
+            if (rec.ts_epoch as f64) >= floor
+                && crate::names::recipient_matches(from, stalled)
+                && crate::reach::names_tip(sha, tip)
+            {
+                return true;
+            }
+        }
+        false
     }
 
     fn heap_bytes(&self) -> u64 {
@@ -993,20 +1116,16 @@ impl AckMeta {
             total = total.saturating_add(2 * std::mem::size_of::<usize>() + s.len());
         }
         total = total.saturating_add(hash_table(self.string_ids.capacity(), std::mem::size_of::<(Arc<str>, u32)>()));
-        total = total.saturating_add(self.row_ids.capacity().saturating_mul(std::mem::size_of::<Box<str>>()));
-        for r in &self.row_ids {
-            total = total.saturating_add(r.len());
-        }
-        total = total.saturating_add(hash_table(self.row_id_ids.capacity(), std::mem::size_of::<(Box<str>, u32)>()));
-        for r in self.row_id_ids.keys() {
-            total = total.saturating_add(r.len());
-        }
+        total = total.saturating_add(self.row_buf.capacity());
+        total = total.saturating_add(self.row_ends.capacity().saturating_mul(std::mem::size_of::<u32>()));
         total = total.saturating_add(self.records.capacity().saturating_mul(std::mem::size_of::<CompactAckRec>()));
         total = total.saturating_add(hash_table(self.by_session.capacity(), std::mem::size_of::<(u32, Vec<u32>)>()));
         for v in self.by_session.values() {
             total = total.saturating_add(v.capacity().saturating_mul(std::mem::size_of::<u32>()));
         }
         total = total.saturating_add(self.withdrawn.capacity().saturating_mul(std::mem::size_of::<(u32, u32)>()));
+        total = total.saturating_add(self.sha_buf.capacity());
+        total = total.saturating_add(self.done_shas.capacity().saturating_mul(std::mem::size_of::<DoneEvidenceSha>()));
         total as u64
     }
 }
@@ -2012,8 +2131,8 @@ fn ack_map_state_in(
             let mut ack_meta = resumed.as_ref().map_or_else(AckMeta::default, |s| (*s.meta).clone());
             for entry in &parsed_new {
                 fold_ack_map_entry(&mut by_row, &entry.ids, entry.token.as_deref());
-                ack_meta.fold_entry(entry);
             }
+            ack_meta.fold_entries(&parsed_new);
             by_row.shrink_to_fit();
             ack_meta.shrink_to_fit();
             (Arc::new(by_row), Arc::new(ack_meta), torn)
@@ -2050,7 +2169,7 @@ fn ack_map_state_in(
                 let mut by_row = (*map_arc).clone();
                 let mut ack_meta = (*meta_arc).clone();
                 fold_ack_map_entry(&mut by_row, &entry.ids, entry.token.as_deref());
-                ack_meta.fold_entry(&entry);
+                ack_meta.fold_entries(std::slice::from_ref(&entry));
                 (Arc::new(by_row), Arc::new(ack_meta), None)
             }
             AckMapLine::Skip => (map_arc, meta_arc, None),
@@ -2126,6 +2245,13 @@ pub(crate) fn ack_states_by_sender(
     (meta.states_by_sender(), None)
 }
 
+/// Whether `room` holds a `done` ack from `stalled` at or after `asked.floor()` whose `evidence.sha`
+/// matches `tip`, backed by compact [`MAP_TAILS`] (`reach::reader_answered`) without loading `ack_tails`.
+pub(crate) fn has_done_sha_since(store: &ChatStore, room: &str, stalled: &str, asked: f64, tip: &str) -> bool {
+    let (_, meta, fault) = ack_map_and_meta_shared(store, room);
+    fault.is_none() && meta.has_done_sha_since(stalled, asked, tip)
+}
+
 fn seat_shaped(name: &str) -> bool {
     let n = name.to_lowercase();
     let mut parts_ok = !n.is_empty() && n.chars().next().is_some_and(|c| c.is_ascii_lowercase());
@@ -2170,8 +2296,6 @@ pub struct Shown {
     pub done_hidden: usize,
     pub overflow_unresolved: Vec<usize>,
     pub faults: Vec<Fault>,
-    /// Earliest epoch second at which a non-owed ask becomes owed or a `done-unchecked` row hides.
-    pub refresh_at: f64,
 }
 
 /// Outbound watchdog send-state reader (`pendingview.py _SEND_STATE` / `bind_send_state`).
@@ -2193,114 +2317,6 @@ fn send_note(seat: &str) -> Option<String> {
     let reader = send_state_slot().lock().ok()?.clone()?;
     let key = canonical(seat).unwrap_or_else(|| seat.to_string());
     reader(&key).filter(|s| !s.is_empty())
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct DirSig {
-    entries: Vec<(String, u64, u64, i64, u64)>,
-    dir_meta: Option<(u64, u64, i64)>,
-}
-
-fn dir_signature(path: &std::path::Path) -> DirSig {
-    use std::os::unix::fs::MetadataExt;
-    let dir_meta = std::fs::metadata(path)
-        .ok()
-        .map(|m| (m.dev(), m.ino(), m.mtime() * 1_000_000_000 + m.mtime_nsec()));
-    let mut entries = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(path) {
-        for item in rd.flatten() {
-            let name = item.file_name().to_string_lossy().to_string();
-            if let Ok(m) = item.metadata() {
-                entries.push((
-                    name,
-                    m.dev(),
-                    m.ino(),
-                    m.mtime() * 1_000_000_000 + m.mtime_nsec(),
-                    m.size(),
-                ));
-            }
-        }
-        entries.sort();
-    }
-    DirSig { entries, dir_meta }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ProjectionStamp {
-    chat_dir: std::path::PathBuf,
-    after: i64,
-    seen_after: i64,
-    hide: i64,
-    zone: String,
-    dirs: Vec<DirSig>,
-}
-
-fn projection_stamp(store: &ChatStore, settings: &Settings) -> ProjectionStamp {
-    let inputs = [
-        store.chat_dir.clone(),
-        store.chat_dir.join("dm"),
-        store.chat_dir.join(crate::store::STATE_SUBDIR),
-        store.state_family_dir(crate::store::ACK_FAMILY),
-        store.state_family_dir(crate::store::CURSOR_FAMILY),
-        store.state_family_dir(crate::store::ROSTER_FAMILY),
-        store.state_family_dir("seen"),
-    ];
-    ProjectionStamp {
-        chat_dir: store.chat_dir.clone(),
-        after: settings.int("chat.owed_ask_after_s"),
-        seen_after: settings.int("chat.owed_ask_seen_after_s"),
-        hide: settings.int("chat.pending_done_hide_after_s"),
-        zone: crate::askdue::zone_name(settings),
-        dirs: inputs.iter().map(|p| dir_signature(p)).collect(),
-    }
-}
-
-pub(crate) struct CachedProjection {
-    stamp: ProjectionStamp,
-    cached_at: f64,
-    pub(crate) bytes: usize,
-    shown: Shown,
-}
-
-fleetd_infra::heap_size!(Item; id, room, to, state, ts, why, text, close);
-
-impl CachedProjection {
-    // Count every item and watched directory entry, not a sample: a single long row can fill the budget.
-    fn cost(stamp: &ProjectionStamp, shown: &Shown) -> usize {
-        use fleetd_infra::heap::HeapSize;
-        use std::mem::size_of;
-        let dirs = stamp.dirs.iter().map(|d| {
-            size_of::<DirSig>() + d.entries.iter().map(|e| std::mem::size_of_val(e) + e.0.capacity()).sum::<usize>()
-        }).sum::<usize>();
-        size_of::<Self>() + stamp.chat_dir.heap_bytes() + dirs
-            + shown.items.iter().map(|i| size_of::<Item>() + i.heap_bytes()).sum::<usize>()
-            + shown.overflow_unresolved.heap_bytes() + shown.counts.heap_bytes()
-    }
-}
-
-/// A caller's projection namespace and hit counts. The store's owed index owns the payloads
-/// together with queried lines so the two cannot each spend chat.owed_row_cache_bytes.
-pub struct ProjectionCache {
-    id: u64,
-    stats: std::sync::Mutex<(u64, u64)>,
-}
-
-impl Default for ProjectionCache {
-    fn default() -> Self {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        Self { id: NEXT.fetch_add(1, Ordering::Relaxed), stats: Default::default() }
-    }
-}
-
-impl ProjectionCache {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn stats(&self) -> (u64, u64) {
-        self.stats.lock().map(|s| *s).unwrap_or_default()
-    }
 }
 
 type CursorEntry = Result<Option<crate::cursor::CursorOffsets>, Fault>;
@@ -2609,39 +2625,6 @@ impl Pending<'_> {
         (state, why)
     }
 
-    /// Cached projection (`pendingview.pending` over `row_cache` / `refresh_at`). Reuses only
-    /// while every authority directory & setting stands unchanged and `cached_at <= now < refresh_at`.
-    pub fn pending_cached(&self, cache: &ProjectionCache, seat: &str, cap: Option<usize>, now: Option<f64>) -> Shown {
-        use crate::owedindex::{with_row_cache, CacheKey, Cached};
-        let limit = || self.settings.usize("chat.owed_row_cache_bytes");
-        let now_s = now.unwrap_or_else(|| crate::readop::now_epoch() as f64);
-        let key = CacheKey::Projection(cache.id, canonical(seat).unwrap_or_default(), cap);
-        let cap_bytes = limit();
-        let stamp = (cap_bytes > 0).then(|| projection_stamp(self.store, self.settings));
-        let hit = with_row_cache(self.store, cap_bytes, |rows| {
-            let Cached::Projection(p) = rows.get(&key)? else { return None };
-            (Some(&p.stamp) == stamp.as_ref() && p.cached_at <= now_s && now_s < p.shown.refresh_at)
-                .then(|| p.shown.clone())
-        });
-        if let Ok(mut stats) = cache.stats.lock() {
-            if hit.is_some() { stats.0 += 1; } else { stats.1 += 1; }
-        }
-        if let Some(shown) = hit { return shown; }
-        // pending_at queries this same index; hold no cache lock while computing the projection.
-        let shown = self.pending_at(seat, cap, now_s);
-        if let Some(stamp) = stamp.filter(|s| shown.faults.is_empty() && *s == projection_stamp(self.store, self.settings)) {
-            let bytes = CachedProjection::cost(&stamp, &shown);
-            let current = limit();
-            with_row_cache(self.store, current, |rows| {
-                if bytes <= current {
-                    let entry = CachedProjection { stamp, cached_at: now_s, bytes, shown: shown.clone() };
-                    rows.insert(key, Cached::Projection(Box::new(entry)));
-                }
-            });
-        }
-        shown
-    }
-
     /// pendingview._pending.
     pub fn pending(&self, seat: &str, cap: Option<usize>) -> Shown {
         self.pending_at(seat, cap, crate::readop::now_epoch() as f64)
@@ -2652,9 +2635,27 @@ impl Pending<'_> {
         self.pending_at_authorized(&auth, cap, now_f)
     }
 
+    /// The asks `seat` sent that are owed an answer at `now_f`: the rows [`Pending::pending_at`] marks owed, read from
+    /// the ask rows alone (the owed index marks each one as it folds it), not from every delivery the seat ever sent.
+    pub fn owed_asks(&self, seat: &str, now_f: f64) -> Vec<Item> {
+        let auth = crate::readop::AuthorizedSeat::for_seat(self.store, seat, false);
+        let shown = self.pending_from(&auth, crate::owedindex::Query::AsksFrom, None, now_f);
+        shown.items.into_iter().filter(|it| it.owed).collect()
+    }
+
     pub(crate) fn pending_at_authorized(
         &self,
         auth: &crate::readop::AuthorizedSeat,
+        cap: Option<usize>,
+        now_f: f64,
+    ) -> Shown {
+        self.pending_from(auth, crate::owedindex::Query::From, cap, now_f)
+    }
+
+    fn pending_from<'q>(
+        &self,
+        auth: &crate::readop::AuthorizedSeat,
+        sent: impl FnOnce(BTreeSet<String>) -> crate::owedindex::Query<'q>,
         cap: Option<usize>,
         now_f: f64,
     ) -> Shown {
@@ -2670,7 +2671,7 @@ impl Pending<'_> {
         let mut batch = crate::owedindex::query_batch(
             self.store,
             &[
-                crate::owedindex::Query::From(sender_names.clone()),
+                sent(sender_names.clone()),
                 crate::owedindex::Query::To { names: sender_names.clone(), only_from_fold: Some(ASK_CLOSE) },
             ],
             &mut faults,
@@ -2786,7 +2787,6 @@ impl Pending<'_> {
         let zone = crate::askdue::zone(self.settings);
         // Each recipient's newest hook edge, read once per page: the seat-activity half of "engaged".
         let mut work_edges: HashMap<String, Option<f64>> = HashMap::new();
-        let mut refresh_at = f64::INFINITY;
         for (it, asked) in items.iter_mut().zip(asked_of) {
             let at = epoch(it.ts.as_ref());
             let is_asked = asked && at.is_some();
@@ -2801,9 +2801,6 @@ impl Pending<'_> {
                 crate::askdue::owed_from_engaged(&it.text, a, after, seen_after, &zone, engaged) as f64
             });
             it.owed = from.is_some_and(|f| now_f >= f);
-            if let Some(f) = from.filter(|f| now_f < *f) {
-                refresh_at = refresh_at.min(f);
-            }
         }
         items.sort_by(|a, b| {
             let ka = (a.ts.is_none() || a.ts.as_ref().is_some_and(Value::is_null), a.ts.as_ref().map(crate::render::py_str).unwrap_or_default());
@@ -2817,11 +2814,6 @@ impl Pending<'_> {
             let at = epoch(it.ts.as_ref());
             if hide > 0 && at.is_some_and(|a| now_f - (a as f64) >= hide as f64) {
                 continue;
-            }
-            if hide > 0 {
-                if let Some(a) = at {
-                    refresh_at = refresh_at.min((a + hide) as f64);
-                }
             }
             fresh_done.push(it);
         }
@@ -2856,7 +2848,7 @@ impl Pending<'_> {
                 dedup.push(f);
             }
         }
-        Shown { items: all, total, counts, owed, prose, done_hidden, overflow_unresolved, faults: dedup, refresh_at }
+        Shown { items: all, total, counts, owed, prose, done_hidden, overflow_unresolved, faults: dedup }
     }
 
     /// pendingview.render_pending.
@@ -2865,12 +2857,68 @@ impl Pending<'_> {
         self.render_authorized(&auth)
     }
 
+    /// The rows `seat` owes an answer to, from the one batch pass Layer 7 counts (`Pending::comms_owed`), so the
+    /// count this verb names and the one the `comms` layer names are the same number and never two.
+    fn owed_half(&self, seat: &str) -> Result<(i64, Vec<crate::inbox::OwedRow>), String> {
+        self.comms_owed_rows(seat)
+    }
+
+    /// The INBOUND half of `fleet chat pending`: how many rows the seat owes, the oldest one's age, then one line per
+    /// row — the id `fleet chat ack` ends it by, the room it stands in, its age, its sender and its first line.
+    /// One line naming the INBOUND half: the count, the oldest age, and how many rows are listed under it. The head of
+    /// `fleet chat pending` carries it beside the OUTBOUND count, so one reading names both directions.
+    fn owed_head(&self, inbound: &Result<(i64, Vec<crate::inbox::OwedRow>), String>) -> String {
+        match inbound {
+            Err(why) => format!("INBOUND — what YOU owe: did not read ({why})."),
+            Ok((0, _)) => "INBOUND — what YOU owe: nothing ✓.".into(),
+            Ok((n, rows)) => {
+                let now = crate::readop::now_epoch();
+                let listed = rows.len().min(self.settings.usize("chat.inbox_rows"));
+                let oldest = rows
+                    .first()
+                    .map(|r| r.at.map(|at| fmt_age(now - at)).unwrap_or_else(|| "?".into()))
+                    .unwrap_or_else(|| "?".into());
+                let noun = if *n == 1 { "row" } else { "rows" };
+                let more = if rows.len() > listed { format!("; {} more not listed", rows.len() - listed) } else { String::new() };
+                format!("INBOUND — what YOU owe: {n} addressed {noun} unanswered, oldest {oldest}{more}; ack several at once by id: `fleet chat ack ID [ID ...] done`.")
+            }
+        }
+    }
+
+    fn owed_lines(&self, inbound: &Result<(i64, Vec<crate::inbox::OwedRow>), String>) -> Vec<String> {
+        let mut out = vec![self.owed_head(inbound)];
+        if let Ok((_, rows)) = inbound {
+            let now = crate::readop::now_epoch();
+            let listed: Vec<&crate::inbox::OwedRow> = rows.iter().take(self.settings.usize("chat.inbox_rows")).collect();
+            for r in &listed {
+                    let where_of = if r.room.starts_with(crate::store::DM_PREFIX) {
+                        "dm".to_string()
+                    } else {
+                        format!("#{}", r.room)
+                    };
+                    let age = r.at.map(|at| fmt_age(now - at)).unwrap_or_else(|| "?".into());
+                    let line = r.text.as_deref().map(|t| clip(&launder(t), 60)).unwrap_or_else(|| "(text not loaded)".to_string());
+                    let short: String = r.id.chars().take(8).collect();
+                    out.push(format!(
+                        "  ○ OWES {short:<8} ← {:<14} {:<7} {:>4}  {}",
+                        seat_label(&r.from),
+                        where_of,
+                        age,
+                        line
+                    ));
+            }
+        }
+        out
+    }
+
     pub(crate) fn render_authorized(&self, auth: &crate::readop::AuthorizedSeat) -> Vec<String> {
         let seat = auth.seat.as_str();
         let shown = self.pending_at_authorized(auth, Some(50), crate::readop::now_epoch() as f64);
         let Shown { items, total, counts, owed, prose, done_hidden, overflow_unresolved, faults, .. } = shown;
-        if items.is_empty() && faults.is_empty() {
-            return vec!["fleet chat: nothing outbound is waiting — every addressed message you sent was answered or acked ✓".into()];
+        let inbound = self.owed_half(seat);
+        let inbound_any = matches!(&inbound, Ok((n, _)) if *n > 0);
+        if items.is_empty() && faults.is_empty() && !inbound_any {
+            return vec!["fleet chat: nothing is waiting — every addressed message you sent was answered or acked, and no row addressed to you owes an answer ✓".into()];
         }
         let now = crate::readop::now_epoch();
         let c = |k: &str| counts.get(k).copied().unwrap_or(0);
@@ -2902,9 +2950,10 @@ impl Pending<'_> {
             String::new()
         };
         let mut out = vec![format!(
-            "fleet chat pending (as {}) — OUTBOUND: {total} addressed {} YOU SENT awaiting consume by the recipient ({head}){shown_note}. This is NOT your inbox: \u{60}fleet chat read --dm\u{60} is, your DM lane and every row addressed to you in a room. \u{60}fleet chat read --room ROOM\u{60} reads one room.",
+            "fleet chat pending (as {}) — OUTBOUND: {total} addressed {} YOU SENT awaiting consume by the recipient ({head}){shown_note}. {}. \u{60}fleet chat read --dm\u{60} is your whole inbox, your DM lane and every row addressed to you in a room; \u{60}fleet chat read --room ROOM\u{60} reads one room.",
             seat_label(seat),
-            if total == 1 { "delivery" } else { "deliveries" }
+            if total == 1 { "delivery" } else { "deliveries" },
+            self.owed_head(&inbound)
         )];
         let where_of = |it: &Item| if it.dm { "dm".to_string() } else if it.room == "main" { "main".to_string() } else { format!("#{}", it.room) };
         let age_of = |it: &Item| epoch(it.ts.as_ref()).map(|s| fmt_age(now - s)).unwrap_or_else(|| "?".into());
@@ -2949,6 +2998,7 @@ impl Pending<'_> {
                 out.push(format!("    … and {} more rows to names with no roster row", overflow_unresolved.len() - 50));
             }
         }
+        out.extend(self.owed_lines(&inbound));
         out.extend(fault_lines(&faults));
         let mut states: BTreeSet<&str> = BTreeSet::new();
         for it in &listed {
@@ -3327,7 +3377,7 @@ impl Pending<'_> {
             return (Vec::new(), vec!["fleet chat: --withdraw needs a message id (fleet chat pending shows ids)".into()], 2);
         }
         let fail = |e: String| (Vec::new(), vec![format!("fleet chat: {e} — nothing was withdrawn")], 1);
-        let (rid, room) = match crate::locate::locate_rows(self.store, &[tid.to_string()], "withdraw").into_iter().next() {
+        let (rid, room) = match crate::locate::locate_rows_for_seat(self.store, &[tid.to_string()], "withdraw", seat).into_iter().next() {
             Some(Ok(found)) => found,
             Some(Err(e)) => return fail(e),
             None => return fail("--withdraw needs a message id (fleet chat pending shows ids)".into()),
@@ -3909,68 +3959,6 @@ mod tests {
         (root, store, settings)
     }
 
-    /// The owed reader the outbound remedy binds (fleetd-front `outbound`) must not re-run the owed
-    /// index's catch-up (room listing + per-room metadata + alias map + changed-room re-read) while
-    /// the authority stands unchanged: N owed reads with one [`ProjectionCache`] catch up once, and
-    /// the uncached reader catches up on every read.
-    #[test]
-    fn owed_pairs_cached_catches_up_the_owed_index_once_while_the_authority_stands_unchanged() {
-        let (root, store, settings) = pending_fixture("owed-once");
-        let view = Pending { store: &store, settings: &settings };
-
-        // One room, one sender row: an `[ACT]` ask from `sender` to `recipient-seat`, stamped 2 h
-        // ago, so it reads owed (`chat.owed_ask_after_s` default 1800) and never nears `refresh_at`.
-        let ts = crate::store::format_unix_ts(
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() - 7200,
-        );
-        let row = json!({"id": "123456abcdef", "from": "sender", "ts": ts, "text": "@recipient-seat [ACT] answer me"});
-        let path = store.room_path("room");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, format!("{row}\n")).unwrap();
-        std::fs::write(
-            store.chat_dir.join(".roster.json"),
-            r#"{"sender": {}, "recipient-seat": {}}"#,
-        )
-        .unwrap();
-
-        // Settle the room file's mtime/ctime past the 2 s racy window (settled stamps gate the
-        // cached projection) by shifting the test clock forward.
-        let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
-
-        let catch_ups = || crate::owedindex::CATCH_UP_CALLS.with(std::cell::Cell::get);
-        let n = 8usize;
-
-        // (1) The cached reader: one cold call catches up once; every further read is a hit.
-        let cache = ProjectionCache::new();
-        let first = owed_pairs_of(&view.pending_cached(&cache, "sender", None, None));
-        let after_first = catch_ups();
-        let cached = (0..n).map(|_| owed_pairs_of(&view.pending_cached(&cache, "sender", None, None))).collect::<Vec<_>>();
-        assert_eq!(catch_ups(), after_first, "cached owed reads re-ran catch_up while the authority stood unchanged");
-        assert_eq!(after_first, 1, "the first cached owed read must catch up the owed index once");
-        assert!(cached.iter().all(|p| *p == first), "cached owed reads must return the same pairs");
-        assert_eq!(first.1, None, "the fixture must read without faults");
-        assert_eq!(first.0.len(), 1, "one owed pair expected, got {:?}", first.0);
-        assert_eq!(first.0.keys().next().map(|k| k.0.clone()), Some("123456abcdef".to_string()));
-
-        // (2) A write past the authority changes the stamp: the next read recomputes (catches up).
-        let row2 = json!({"id": "abcdef123456", "from": "sender", "ts": ts, "text": "@recipient-seat [ACT] second"});
-        std::fs::write(&path, format!("{row}\n{row2}\n")).unwrap();
-        let after_append = catch_ups();
-        let grown = owed_pairs_of(&view.pending_cached(&cache, "sender", None, None));
-        assert!(catch_ups() > after_append, "an authority change must recompute the cached projection");
-        assert_eq!(grown.0.len(), 2, "the appended row must show, got {:?}", grown.0);
-        assert_eq!(grown.1, None);
-
-        // (3) The uncached reader catches up on every read: it is the cost the cache exists to
-        // remove (the outbound remedy's `owed` reader used it per clock tick).
-        let before = catch_ups();
-        let fresh = owed_pairs_of(&view.pending("sender", None));
-        assert!(catch_ups() > before, "the uncached owed reader must re-run catch_up per read");
-        assert_eq!(fresh, grown, "both readers must agree on the same pairs");
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
     #[test]
     fn an_ask_naming_its_due_is_owed_from_the_due_not_30_minutes_after_send() {
         let (root, store, settings) = pending_fixture("askdue");
@@ -3996,8 +3984,6 @@ mod tests {
         assert_eq!(owed_of(&shown, "bbbbbbbbbbbb"), Some((true, "sent".into())),
             "a due-less ask must still owe past 1800 s");
         assert_eq!(shown.owed, 1, "only the due-less ask counts owed at the page instant");
-        let due_at = fleetd_infra::time::strict_ts_epoch("2026-12-25T02:00:00Z").unwrap();
-        assert_eq!(shown.refresh_at, due_at, "the view must wake at the due instant, got {}", shown.refresh_at);
 
         let past = fleetd_infra::time::strict_ts_epoch("2026-12-25T02:30:00Z").unwrap();
         let shown = view.pending_at("sender", None, past);
@@ -4039,9 +4025,6 @@ mod tests {
         assert_eq!(owed_of(&shown, "111111111111"), Some(true),
             "an unseen ask stays owed after 30 min");
         assert_eq!(shown.owed, 2);
-        // The engaged ask's instant is ts + 2 h; the view wakes there.
-        assert_eq!(shown.refresh_at, fleetd_infra::time::strict_ts_epoch("2026-12-24T10:33:27Z").unwrap() as f64,
-            "refresh_at must name the seen span's instant, got {}", shown.refresh_at);
         // +2 h 10 m: even the engaged ask owes now.
         let later = fleetd_infra::time::strict_ts_epoch("2026-12-24T10:43:27Z").unwrap();
         let shown = view.pending_at("sender", None, later);
@@ -4173,14 +4156,15 @@ mod tests {
     fn ack_map_shared_avoids_vec_row_thrashing_across_many_rooms_under_hold_budget() {
         use std::time::Duration;
 
+        let map_tails = AckMapTails::default();
         let rand = fleetd_infra::crypto::hex_encode(
             &fleetd_infra::crypto::random_bytes::<6>().unwrap_or([0u8; 6]),
         );
         let root = std::env::temp_dir().join(format!("pending-ack-map-budget-{rand}"));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("state/ack")).unwrap();
-        // Budget fits all 48 compact AckMaps (~1 MiB) with headroom, but cannot hold 48 full Vec<Row>
-        // snapshots (~12 MiB) when ack_map_shared routes through TAILS.
+        // Budget fits all 48 compact AckMap+AckMeta snapshots (~1.1 MiB) with headroom, but cannot
+        // hold 48 full Vec<Row> snapshots (~12 MiB) when ack_map_shared routes through TAILS.
         std::fs::write(
             root.join("settings.json"),
             json!({"chat.ack_tails_max": 512, "chat.ack_tails_hold_bytes": 2_500_000}).to_string(),
@@ -4210,17 +4194,28 @@ mod tests {
 
         let _clk = fleetd_infra::time::advance_test_clock(Duration::from_secs(3));
 
-        // Warm pass across all 48 rooms.
+        // Warm pass across all 48 rooms into an isolated AckMapTails (avoiding process-global
+        // MAP_TAILS cross-test contention and global ACK_TAILS_HOLD_BYTES mutation).
         for room in &rooms {
-            let (map, fault) = ack_map_shared(&store, room);
+            let (map, _, fault) = ack_map_state_in(&map_tails, &store, room, false);
             assert!(fault.is_none(), "warm fault on {room}: {fault:?}");
             assert_eq!(map.len(), 120);
         }
 
+        let census = map_census_in(&map_tails, 512, 2_500_000);
+        assert_eq!(
+            census.entries, 48,
+            "all 48 compact rooms must stay resident under 2.5 MiB budget: {census:?}"
+        );
+        assert!(
+            census.bytes.unwrap_or(u64::MAX) <= 1_600_000,
+            "48 compact rooms should stay compact (<= 1.6 MiB) with headroom under 2.5 MiB budget: {census:?}"
+        );
+
         // Steady-state second pass across all 48 rooms must not thrash or re-read disk.
         let mark = fleetd_infra::proc::thread_read_mark();
         for room in &rooms {
-            let (map, fault) = ack_map_shared(&store, room);
+            let (map, _, fault) = ack_map_state_in(&map_tails, &store, room, false);
             assert!(fault.is_none(), "steady fault on {room}: {fault:?}");
             assert_eq!(map.len(), 120);
         }

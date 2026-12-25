@@ -8,9 +8,8 @@
 //! # MAP cut (a finding, for the coordinator — budget is too small)
 //!
 //! Every reader in this module that can fail returns a named-unknown answer:
-//! `Known(w)` vs `Unknown(why)` for a value, [`Trust`] (`Trusted`/`Untrusted`/`Absent`/`Unreadable`)
-//! for a provenance, [`Hold`] (`Held`/`NotHeld`/`Unreadable`) for a hold. An unreadable source is
-//! `Unknown`/`Unreadable`, never an empty or benign default, and the two never compare equal.
+//! `Known(w)` vs `Unknown(why)` for a value, and [`Hold`] (`Held`/`NotHeld`/`Unreadable`) for a hold.
+//! An unreadable source is `Unknown`/`Unreadable`, never an empty or benign default, and the two never compare equal.
 
 use crate::pytext::truthy;
 use crate::Error;
@@ -357,16 +356,6 @@ impl<T> Known<T> {
             Known::Unknown(why) => Some(why),
         }
     }
-}
-
-/// Provenance of a read: read and trusted, read and untrusted, absent, or unreadable. The four are
-/// distinct; `Unreadable` is never `Absent`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Trust<T> {
-    Trusted(T),
-    Untrusted(T),
-    Absent,
-    Unreadable(String),
 }
 
 /// A hold decision: held, not held, or the hold could not be read.

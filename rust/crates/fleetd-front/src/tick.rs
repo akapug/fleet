@@ -28,7 +28,7 @@ pub const TICKS: &[Tick] = &[
     Tick { name: "offpeak", timers: &["offpeak"], body: offpeak },
     Tick { name: "owner_words", timers: &["owner_words"], body: owner_words },
     Tick { name: "registry_publish", timers: &["registry_publish"], body: registry_publish },
-    Tick { name: "release", timers: &["export_follow", "release_daily", "release_gc"], body: release },
+    Tick { name: "release", timers: &["release_proofs", "release_daily", "release_gc"], body: release },
     Tick { name: "scoreboard", timers: &["scoreboard"], body: scoreboard },
     Tick { name: "seat_keys", timers: &["seat_keys"], body: seat_keys },
     Tick { name: "stale", timers: &["stale"], body: stale },
@@ -234,7 +234,7 @@ fn release(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         return 1;
     };
     if args.first().map(String::as_str) == Some("follow")
-        && (args.get(1).is_some_and(|a| a == "lag") || args.windows(2).any(|w| w[0] == "--channel" && w[1] == "current"))
+        && (args.get(1).is_some_and(|a| a == "lag") || args.iter().any(|a| a == "--break-glass") || args.windows(2).any(|w| w[0] == "--channel" && w[1] == "current"))
     {
         return run_release_follower(&global, args, now, out, err);
     }
@@ -243,9 +243,8 @@ fn release(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     );
     settings.door.fleet_settings_path = global.join("settings.json").display().to_string();
     settings.global_root = Some(global.clone());
-    // The timer's own process starts a live release's HARM-1 run (export::follow::start_harm1); a pass served by the front
-    // starts none.
-    settings.harm1_launch = Some(fleetd_release::export::follow::Harm1Launch::systemd());
+    // Only a pass's own unit starts the proofs a release is owed: one served by the front or typed by hand starts none.
+    settings.launch = fleetd_release::proofs::Launch::of_unit(args, fleetd_release::release_follow_watch::self_unit().as_deref());
     let mut words = vec!["release".to_string()];
     words.extend(args.iter().cloned());
     let reply = fleetd_release::duty::serve_release_argv(&settings, &words, now);
@@ -364,7 +363,8 @@ fn parse_release_follow_args(args: &[String]) -> Result<ReleaseFollowSubcmd, Str
         ["flip-units"] => Err("flip-units takes no --timer or --break-glass".to_owned()),
         ["lag"] if args == ["follow", "lag", "--channel", "current", "--timer"] => Ok(ReleaseFollowSubcmd::Lag),
         ["lag"] => Err("lag requires exactly --channel current --timer".to_owned()),
-        [] | ["run"] => Ok(ReleaseFollowSubcmd::Run),
+        [] | ["run"] if saw_timer || saw_breakglass => Ok(ReleaseFollowSubcmd::Run),
+        [] | ["run"] => Err(format!("the pass runs in its unit, whose journal is the record of what went live: systemctl --user start {}.service", fleetd_release::release_follower::UNIT_BASE)),
         ["install"] if !saw_timer && !saw_breakglass => Ok(ReleaseFollowSubcmd::Install),
         ["status"] if !saw_timer && !saw_breakglass_word => Ok(ReleaseFollowSubcmd::Status),
         ["status"] => Err("status takes no --timer or --break-glass".to_owned()),
@@ -405,7 +405,7 @@ pub(crate) fn follower_settings(global: &Path, now: u64) -> fleetd_release::rele
     let mut lag = release_follower::lag_page(fab_home().as_deref(), global);
     // The land service's own answer to who leads this land. Both settings that name a seat ship empty, so a page that read
     // them alone reached nobody on an install that set neither.
-    let lead = global.parent().zip(fab_home()).and_then(|(fleet, fab)| fleetd_gates::land::lander::land_lead(fleet, &fab, &repo, now as f64));
+    let lead = global.parent().zip(fab_home()).and_then(|(fleet, fab)| fleetd_gates::land::lead::land_lead(fleet, &fab, &repo, now as f64));
     let page_seat = lead.map_or_else(|| lag.seat.clone(), |(seat, _)| seat);
     if lag.seat.is_empty() { lag.seat = page_seat.clone(); }
     // The seat that holds the release takes both pages while it can answer.
@@ -418,12 +418,13 @@ pub(crate) fn follower_settings(global: &Path, now: u64) -> fleetd_release::rele
     let land_settings = match text("release.follow.land_settings", "").trim() {
         "" => {
             let folder = global.join(fleetd_land::lands::FOLDER);
-            fleetd_land::lands::settings_of(&folder, &fleetd_gates::land::lander::project_identity(&repo)).unwrap_or(folder)
+            fleetd_land::lands::settings_of(&folder, &fleetd_gates::land::shared::project_identity(&repo)).unwrap_or(folder)
         }
         named => expand(named, global),
     };
     release_follower::ReleaseFollowerSettings {
-        enabled: setting(global, "release.follow.enabled").as_bool().unwrap_or(true),
+        enabled: setting(global, "release.follow.enabled").as_bool().unwrap_or(true)
+            && fleetd_infra::parts::watch_releases(setting(global, fleetd_infra::parts::RELEASE).as_str()),
         estate_root: release_follower::estate_root(global),
         repo,
         front_unit: text("release.follow.front_unit", "fleet-fleetd-current.service"),
@@ -490,10 +491,14 @@ pub(crate) fn follower_settings(global: &Path, now: u64) -> fleetd_release::rele
             unit_map: Some(global.join(fleetd_release::units::UnitsSettings::DEFAULT_IDENTITY_STORE_FILE)),
         },
         prebuild_during_watch: setting(global, "release.follow.prebuild_during_watch").as_bool().unwrap_or(true),
-        listed_reach_s: num("release.follow.listed_reach_s", 1200),
+        listed_reach_s: num("release.follow.listed_reach_s", 0),
+        stop_reds: num("release.follow.stop_reds", 5),
+        stop_new_reds: num("release.follow.stop_new_reds", 1),
+        stop_reds_heads: num("release.follow.stop_reds_heads", 40),
         build_min_cores: num("release.follow.build_min_cores", release_follower::BUILD_MIN_CORES_DEFAULT),
         build_strict: text("release.follow.build_strict", release_follower::BUILD_STRICT_DEFAULT),
         build_priority: text("release.follow.build_priority", release_follower::BUILD_PRIORITY_DEFAULT),
+        build_avoid_hosts: text("release.follow.build_avoid_hosts", ""),
         build_min_core_speed: release_follower::build_min_core_speed(fab_home().as_deref(), global),
         lag,
         hook_homes: Some(global.to_path_buf()),
@@ -583,39 +588,44 @@ fn run_release_follower(global: &Path, args: &[String], now: u64, out: &mut dyn 
             install_release_follower(&s, &release, &mut host(120), out, err)
         }
         ReleaseFollowSubcmd::Run => {
-            // `--break-glass SHA --actor NAME --reason TEXT [--ttl SECS]`: record the intent (follow's grammar, its ledger row
-            // shape), then run a tick at once; a tick that holds follow.lock leaves it to the next, which deploys it past both waits.
-            let mut breakglass = None;
+            // An ask by name is the verb's: a row for the follower, whose own unit deploys it, never this process.
             if args.iter().any(|a| a == "--break-glass") {
-                let words: Vec<String> = args.iter().enumerate()
-                    .filter(|(i, a)| !(*a == "--channel" || (*i > 0 && args[i - 1] == "--channel")))
-                    .map(|(_, a)| a.clone()).collect();
-                let req = match fleetd_release::argv::parse_release_argv(&words) {
-                    Ok(fleetd_release::argv::ParsedReleaseCommand::FollowBreakGlass(req)) => req,
-                    Ok(_) => { let _ = writeln!(err, "fab release follow --channel current: --break-glass SHA --actor NAME --reason TEXT [--ttl SECS]"); return 2; }
-                    Err(e) => { let _ = writeln!(err, "fab release follow --channel current: {e}"); return 2; }
+                return match fleetd_release::argv::parse_release_argv(args) {
+                    Ok(cmd) => {
+                        let said = crate::break_glass::words(global, &cmd, None, now);
+                        for line in &said.lines { let _ = writeln!(out, "{line}"); }
+                        for note in &said.notes { let _ = writeln!(err, "{note}"); }
+                        said.rc
+                    }
+                    Err(e) => { let _ = writeln!(err, "fab release follow: {e}"); 2 }
                 };
-                if let Some(why) = fleetd_release::follow::typed_owner(global, &req.actor) { let _ = writeln!(err, "fab release follow: {why}"); return 1; }
-                match release_follower::record_break_glass(&s, &req, now) {
-                    Ok(i) => breakglass = Some(format!("break-glass intent for {} recorded by {} (owed until {}); ", &i.sha[..12], i.actor, i.expires_at)),
-                    Err(e) => { let _ = writeln!(err, "fab release follow --break-glass: {e}"); return 1; }
-                }
             }
-            let breakglass = breakglass.unwrap_or_default();
-            if let Err(e) = std::fs::create_dir_all(&s.scratch) {
-                let _ = writeln!(err, "fab release follow: {}: {e}", s.scratch.display());
-                return 1;
-            }
-            match release_follower::run_tick(&s, &mut host(5400), now) {
-                Ok(line) => {
-                    let _ = writeln!(out, "fab release follow: {breakglass}{line}");
-                    0
-                }
-                Err(e) => {
-                    let _ = writeln!(err, "fab release follow: {breakglass}{e}");
-                    1
-                }
-            }
+            follow_pass(&s, &mut host(5400), now, out, err)
+        }
+    }
+}
+
+/// The pass that may put a release live, in the follower's own unit alone: `--timer` is only a word, and a pass run with it by
+/// hand deployed with nothing of it in the unit's journal, the record of what was live.
+fn follow_pass(s: &fleetd_release::release_follower::ReleaseFollowerSettings, host: &mut dyn fleetd_release::release_follower::Host, now: u64, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let unit = format!("{}.service", fleetd_release::release_follower::UNIT_BASE);
+    if s.watch.own_unit.as_deref() != Some(unit.as_str()) {
+        let here = s.watch.own_unit.as_deref().unwrap_or("no unit");
+        let _ = writeln!(err, "fab release follow: this process is in {here}, and the pass runs in its unit, whose journal is the record of what went live: systemctl --user start {unit}. Nothing was looked at. To ask for one release by name: fab release follow --break-glass SHA --actor NAME --reason TEXT");
+        return 2;
+    }
+    if let Err(e) = std::fs::create_dir_all(&s.scratch) {
+        let _ = writeln!(err, "fab release follow: {}: {e}", s.scratch.display());
+        return 1;
+    }
+    match fleetd_release::release_follower::run_tick(s, host, now) {
+        Ok(line) => {
+            let _ = writeln!(out, "fab release follow: {line}");
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "fab release follow: {e}");
+            1
         }
     }
 }
@@ -706,11 +716,13 @@ fn corpus(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     };
     let environ = |k: &str| std::env::var(k).ok();
     let rc = fleetd_seats::corpus::main(args, &environ, fleet_home(), &settings, None, now_f64(), out, err);
-    // The nightly pass also checks the day's compactions; what it finds never changes the backup's own answer.
+    // The nightly pass also checks the day's compactions, unit identities, and keyed chat posts;
+    // what they find never changes the backup's own answer.
     if rc != 2 && !args.iter().any(|a| matches!(a.as_str(), "--dry" | "-h" | "--help")) {
         if let Some(global) = global_dir(args) {
             compaction_check(&global, now_f64(), out, err);
             unit_identity_check(&global, now_f64(), out, err);
+            chat_key_audit(&global, now_f64(), out, err);
         }
     }
     rc
@@ -822,6 +834,18 @@ fn unit_identity_check(global: &Path, now: f64, out: &mut dyn Write, err: &mut d
     // Write the cursor so the next pass names only what changed; a row that did not send stays owed.
     let _ = std::fs::write(&cursor, serde_json::to_string(&kept).unwrap_or_default());
     let _ = writeln!(out, "unit identity check: named {posted} unit(s) with no bound key.");
+}
+
+fn chat_key_audit(global: &Path, now: f64, out: &mut dyn Write, err: &mut dyn Write) {
+    let store = fleetd_chat::store::resolve_chat_store(global, None);
+    match fleetd_chat::keyaudit::run_and_save(&store, now, fleetd_chat::keyaudit::DEFAULT_WINDOW_S) {
+        Ok(rep) => {
+            let _ = writeln!(out, "chat key audit: {}", rep.line);
+        }
+        Err(e) => {
+            let _ = writeln!(err, "chat key audit: failed ({e})");
+        }
+    }
 }
 
 /// `ownerwords.py backfill ...` (duty 6, fleetd_hooks::ownerbackfill): the pass the `owner_words` timer runs.
@@ -1271,11 +1295,11 @@ pub(crate) fn main_verdicts(global: &Path) -> Result<Vec<serde_json::Value>, Str
 
 /// Where the records of what a landed change costs are: fabd's state and the folder of the landing logs.
 fn cost_sources(global: &Path, fab_home: &Path) -> fleetd_actuators::work_cost::Sources {
-    let fabd_state = fleetd_gates::land::lander::Settings::read(fab_home).fabd_root.unwrap_or_else(|| {
+    let fabd_state = fleetd_gates::land::shared::fabd_state_root(fab_home).unwrap_or_else(|| {
         let root = setting(global, "fabd_node.root");
         PathBuf::from(fleetd_fab::fabd_node::expand_fleet_path(root.as_str().unwrap_or("{global}/fabd"), global)).join("state")
     });
-    fleetd_actuators::work_cost::Sources { fabd_state, record_key: crate::landfab::FAB_SPEC_KEY, logs: global.join("land") }
+    fleetd_actuators::work_cost::Sources { fabd_state, record_key: crate::fab_share::record_spec_key(), logs: global.join("land") }
 }
 
 /// The score board's task rows, for its timer and for `fab score`: the routed union and the native record laid together (`Tasks::task_rows`).
@@ -1922,10 +1946,32 @@ mod tests {
         );
     }
 
+    // danger: false-green: a pass by hand puts a release live, and the unit's journal, which the public release reads as the record
+    // of what was live, still names the one before.
+    #[test]
+    fn only_the_followers_own_unit_runs_the_pass_that_deploys() {
+        let own = format!("{}.service", fleetd_release::release_follower::UNIT_BASE);
+        for (unit, runs) in [(None, false), (Some(own.replace("follow", "lag")), false), (Some(own.clone()), true)] {
+            let global = temp_dir("follow-unit").join("_global");
+            fs::create_dir_all(&global).unwrap();
+            let mut s = super::follower_settings(&global, 1_700_000_000);
+            s.enabled = false;
+            s.watch.own_unit = unit.clone();
+            let page = |_: &str, _: &str, _: &str| Err::<(), String>("no page here".into());
+            let mut host = fleetd_release::release_follower::RealHost { timeout_s: 1, lag_page: &page };
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let rc = super::follow_pass(&s, &mut host, 1_700_000_000, &mut out, &mut err);
+            let said = String::from_utf8_lossy(&err);
+            assert_eq!(s.scratch.exists(), runs, "{unit:?}: {said}");
+            assert_eq!((rc == 2, said.contains(&format!("systemctl --user start {own}"))), (!runs, !runs), "{unit:?}: {said}");
+        }
+    }
+
     #[test]
     fn release_follow_current_refuses_unknown_subcommands_and_flags() {
-        assert_eq!(parse_release_follow_args(&words(&["follow", "--channel", "current"])), Ok(ReleaseFollowSubcmd::Run));
-        assert_eq!(parse_release_follow_args(&words(&["follow", "run", "--channel", "current"])), Ok(ReleaseFollowSubcmd::Run));
+        for by_hand in [&["follow", "--channel", "current"][..], &["follow", "run", "--channel", "current"]] {
+            assert!(parse_release_follow_args(&words(by_hand)).unwrap_err().contains("runs in its unit"), "{by_hand:?}");
+        }
         assert_eq!(
             parse_release_follow_args(&words(&["follow", "run", "--channel", "current", "--timer"])),
             Ok(ReleaseFollowSubcmd::Run)
@@ -2174,10 +2220,11 @@ mod tests {
             front_state_root: t.join("front-state"),
             watch: fleetd_release::release_follow_watch::WatchSettings::off(),
             prebuild_during_watch: true,
-            listed_reach_s: 0,
+            listed_reach_s: 0, stop_reds: 0, stop_new_reds: 0, stop_reds_heads: 0,
             build_min_cores: fleetd_release::release_follower::BUILD_MIN_CORES_DEFAULT,
             build_strict: fleetd_release::release_follower::BUILD_STRICT_DEFAULT.to_owned(),
             build_priority: fleetd_release::release_follower::BUILD_PRIORITY_DEFAULT.to_owned(),
+            build_avoid_hosts: String::new(),
             build_min_core_speed: fleetd_release::release_follower::BUILD_MIN_CORE_SPEED_DEFAULT,
             lag: fleetd_release::release_follower::LagPage::default(),
             hook_homes: None,
@@ -2315,5 +2362,50 @@ mod running_image_tests {
                 "{flag} must skip compaction_check and write nothing under fleetd-front (out={stdout:?})"
             );
         }
+    }
+
+    /// danger: lost-data: nightly corpus tick must persist the daily keyed-post audit so lost posts surface on /health
+    #[test]
+    fn chat_key_audit_writes_state_file_and_reads_zero_for_live_keyed_post() {
+        let global = std::env::temp_dir().join(format!(
+            "tick-chat-key-audit-{}-{}",
+            std::process::id(),
+            fleetd_infra::time::unix_now_ns().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&global);
+        let state_root = global.join(crate::listen::DEFAULT_ROOT_DIR);
+        let live_chat = state_root.join("chat");
+        std::fs::create_dir_all(&live_chat).unwrap();
+        let now = 1_798_156_800.0;
+        let row = serde_json::json!({"id": "ab0000000001", "ts": "2026-12-24T23:00:00Z", "from": "alice", "text": "present"});
+        std::fs::write(live_chat.join("ops.jsonl"), format!("{row}\n")).unwrap();
+        let key_dir = state_root.join("chat-post-keys");
+        std::fs::create_dir_all(&key_dir).unwrap();
+        std::fs::write(
+            key_dir.join("owner-ab0000000001.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "v": 1,
+                "key_hash": "a".repeat(64),
+                "request_hash": "b".repeat(64),
+                "prepared": {"room": "ops", "row": row, "sign_hex": ""},
+                "committed": {"room": "ops", "row": row},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        super::chat_key_audit(&global, now, &mut out, &mut err);
+        let stdout = String::from_utf8_lossy(&out);
+        let stderr = String::from_utf8_lossy(&err);
+        assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+        assert!(stdout.contains("0 new keyed posts missing"), "stdout={stdout}");
+        let saved: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(state_root.join(fleetd_chat::keyaudit::STATE_REL)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved["missing_recent"], 0, "{saved}");
+        assert_eq!(saved["checked_recent"], 1, "{saved}");
+        let _ = std::fs::remove_dir_all(&global);
     }
 }

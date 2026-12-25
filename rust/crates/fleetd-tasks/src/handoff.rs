@@ -179,7 +179,7 @@ pub fn handoff(
         record.refresh()?;
         let mut rids: Vec<String> = Vec::new();
         for token in tokens {
-            let rid = match crate::verbs::resolve_task_id(token, record) {
+            let rid = match crate::verbs::resolve_task_id(token, record, t.root(), None) {
                 Ok(rid) => rid,
                 Err(why) => return Ok((Err(why), Vec::new())),
             };
@@ -511,6 +511,21 @@ fn move_native(
     note: String,
     now: f64,
 ) -> Result<Option<Row>, String> {
+    move_native_with_lander(t, st, rec, to, by, authority, note, None, now)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn move_native_with_lander(
+    t: &Tasks,
+    st: &Settings,
+    rec: &Row,
+    to: &str,
+    by: &str,
+    authority: Authority,
+    note: String,
+    lander: Option<&str>,
+    now: f64,
+) -> Result<Option<Row>, String> {
     let rid = s(rec, "id");
     if closed(rec) {
         return Err(format!("{rid} is {} — add it again to reopen", s(rec, "state")));
@@ -547,6 +562,10 @@ fn move_native(
             });
         }
         revise_owner(&mut new, to, by, note, now)?;
+        match lander.map(str::trim).filter(|l| !l.is_empty()) {
+            Some(lead) => { new.insert("lander".into(), Value::from(lead)); }
+            None => { new.remove("lander"); }
+        }
         new.insert("custody_updated".into(), Value::from(now));
         // Only a real handoff starts a fresh reminder clock, not a seat rename or its undo.
         for key in ["told", "led", "paged"] {
@@ -786,6 +805,28 @@ pub fn hand_on(t: &Tasks, roster: &dyn Roster, measured: Option<&Path>, seen: &V
     if let Some(why) = recipient_refusal(t, &to) {
         return Err(why);
     }
+    let row_project_raw = seen.get("project").and_then(Value::as_str)
+        .or_else(|| seen.get("about").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|p| !p.is_empty());
+    let row_project = row_project_raw.map(|p| crate::custodyserve::project_key(t.root(), Some(p)).unwrap_or_else(|| p.to_owned()));
+    let lending_facts = fleetd_seats::keycheck::recorded_lending_facts(t.root(), &t.seat_domain().state_root, &to)?;
+    let to_project = lending_facts.as_ref().and_then(|(proj, _)| proj.as_deref())
+        .map(|p| crate::custodyserve::project_key(t.root(), Some(p)).unwrap_or_else(|| p.to_owned()));
+    let cross_project = match (&row_project, &to_project) {
+        (Some(rp), Some(tp)) => rp != tp,
+        _ => false,
+    };
+    let lander = if cross_project {
+        if let Some(why) = lending_facts.as_ref().and_then(|(_, training)| training.as_deref()) {
+            let proj = row_project_raw.unwrap_or("another project");
+            return Err(format!("{to} cannot take {rid} of {proj}: {why} (record marks chats_to_training)"));
+        }
+        let proj = row_project_raw.unwrap_or_default();
+        Some(t.project_lead(proj)?)
+    } else {
+        None
+    };
     let cutoff = crate::resident::rowclock::began_cutoff(&crate::resident::values(t.root()), seen["priority"].as_str(), crate::clock::now());
     let because = match crate::resident::rowclock::started(t.root(), measured, seen.as_object().ok_or("the row did not read")?, cutoff)? {
         crate::resident::rowclock::Began::Stands(why) => return Err(format!("it was started: {why}")),
@@ -806,7 +847,7 @@ pub fn hand_on(t: &Tasks, roster: &dyn Roster, measured: Option<&Path>, seen: &V
         return Err("it changed since the tick read it".to_owned());
     }
     let note = format!("{} to {to}: {because}", if from.is_empty() { "nobody" } else { from });
-    let row = move_native(t, &st, &rec, &to, SWEEP_BY, Authority::Sweep, note, crate::clock::now())?.ok_or("it is that seat's already")?;
+    let row = move_native_with_lander(t, &st, &rec, &to, SWEEP_BY, Authority::Sweep, note, lander.as_deref(), crate::clock::now())?.ok_or("it is that seat's already")?;
     let _ = crate::automeld::after_native(t, &st, rid, "handoff", SWEEP_BY);
     tell(t, &row, SWEEP_BY, Some(because));
     // A row nobody held has nobody to tell.

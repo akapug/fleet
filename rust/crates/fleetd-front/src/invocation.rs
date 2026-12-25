@@ -37,7 +37,7 @@ pub const USAGE: &str = "usage: fleetd                          serve the front:
                                        manifest's home_repo); an operator registry-bindings.json stays
                                        authoritative for every pair it names
        fleetd tick NAME [ARGS...]      run one timer pass
-       fleetd land-door ARGS...        what git asks of a land: merge-file, push-hook, report-fab-home
+       fleetd land-door ARGS...        what git asks of a land: merge-file, push-hook
        fleetd commit-guard VERB ARGS...
                                        the commit doors' native leak guard: its rungs and its installer
        fleetd release-manifest DIR     write into DIR's artifact-manifest.json the digest of every file of that release (what
@@ -55,8 +55,9 @@ pub const USAGE: &str = "usage: fleetd                          serve the front:
                                        one pass of the fab queue alarm (fab-queue-alarm-native timer)
        fleetd fab-share-check [--json] [--state PATH] [--post] [--room ROOM] [--owner SEAT]
                                        one spot check of every fab node and fabd's queue (fab-share-check timer)
-       fleetd twice WORDS FILE         what the changed lines of FILE hold that stands elsewhere in its checkout already
-                                       (a line per copy, for the after-edit check)
+       fleetd twice WORDS FILE | [--whole [MIN]] [--calls [THRESH]] FILE
+                                       what the changed lines or functions of FILE hold that stands elsewhere in its
+                                       checkout already (a line per copy, for the after-edit check)
        fleetd fire --global DIR stop|lift ARGS...
                                        a person's stop on Fire's steps, or its lift, in the caller's terminal (exec'd by
                                        fleet fire stop|lift)

@@ -50,13 +50,18 @@ struct Followed {
     seen: Mutex<Seen>,
 }
 
+/// Snapshot schema version: bumped whenever `Lands` gains fields or folds new event kinds
+/// (v3: `words::No` inside `Event::Beat`) that old snapshots would have skipped, so the next
+/// start reads the log cold once and backfills them.
+const SNAP_VERSION: u8 = 3;
+
 impl Followed {
-    /// The state a snapshot left for this log, or a cold one: a missing, torn or foreign snapshot is no state and the next look reads the log whole, as before.
+    /// The state a snapshot left for this log, or a cold one: a missing, torn, older-version or foreign snapshot is no state and the next look reads the log whole, as before.
     fn load(path: &Path) -> Followed {
         let snap = follow_snapshot(path).and_then(|at| {
             // fail-open-allow: a snapshot is a cache; none or a torn one reads the log cold, as before.
             let text = std::fs::read_to_string(&at).ok()?; // fail-open-allow: no snapshot is no state
-            serde_json::from_str::<Snap>(&text).ok() // fail-open-allow: a torn snapshot is no state
+            serde_json::from_str::<Snap>(&text).ok().filter(|s| s.v == SNAP_VERSION) // fail-open-allow: a torn or older snapshot is no state
         });
         let (work, said) = match snap {
             Some(s) => {
@@ -72,6 +77,7 @@ impl Followed {
 /// What [`follow_snapshot`] writes: the tail's cursor and the lands it folded, as one document.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Snap {
+    v: u8,
     tail: Tail,
     lands: Lands,
 }
@@ -88,10 +94,11 @@ fn follow_snapshot(log: &Path) -> Option<PathBuf> {
 fn save_snapshot(path: &Path, tail: &Tail, lands: &Lands) -> Result<(), String> {
     #[derive(serde::Serialize)]
     struct Ref<'a> {
+        v: u8,
         tail: &'a Tail,
         lands: &'a Lands,
     }
-    let text = serde_json::to_string(&Ref { tail, lands }).map_err(|e| e.to_string())?;
+    let text = serde_json::to_string(&Ref { v: SNAP_VERSION, tail, lands }).map_err(|e| e.to_string())?;
     fleetd_infra::fs::replace_atomic(path, text.as_bytes(), fleetd_infra::fs::ReplaceOptions { mode: 0o600 })
         .map_err(|e| e.to_string())
 }
@@ -136,7 +143,18 @@ fn follow(log: &Followed, path: &Path) {
     let w = &mut *work;
     let mut delta = Vec::new();
     let read = w.tail.fold(path, |e| {
-        if matches!(e.event, Event::Asked(_) | Event::Through { .. } | Event::Landed(_) | Event::Refused { .. } | Event::TakenOut { .. }) {
+        let keep = match &e.event {
+            Event::Asked(_)
+            | Event::Through { .. }
+            | Event::Landed(_)
+            | Event::Refused { .. }
+            | Event::TakenOut { .. }
+            | Event::Read { .. }
+            | Event::ReadAfter { .. } => true,
+            Event::Beat { did, .. } => fleetd_land::words::no(did).is_some(),
+            _ => false,
+        };
+        if keep {
             delta.push(e);
         }
     });
@@ -318,12 +336,24 @@ mod tests {
         follow(&second, &log);
         assert_eq!(landed_of(&second), ["lane/a", "lane/b"], "the resumed fold took only the appended bytes: {:?}", held(&second.seen).why);
 
-        // A torn snapshot is no state: the next look reads the log whole and faults on the
-        // corrupt prefix, as a cold read must.
+        // A torn or unversioned (v1) snapshot is no state: the next look reads the log whole and
+        // faults on the corrupt prefix, as a cold read must.
         fs::write(&snap, "{not json").unwrap();
         let cold = Followed::load(&log);
         follow(&cold, &log);
         assert!(held(&cold.seen).why.is_some(), "a cold read of the corrupt log faults");
+
+        let mut v1: serde_json::Value = serde_json::to_value(&saved).unwrap();
+        v1.as_object_mut().unwrap().remove("v");
+        fs::write(&snap, v1.to_string()).unwrap();
+        let cold_v1 = Followed::load(&log);
+        assert!(landed_of(&cold_v1).is_empty(), "an unversioned v1 snapshot must be ignored so new fields backfill on cold read");
+
+        let mut v2: serde_json::Value = serde_json::to_value(&saved).unwrap();
+        v2["v"] = json!(2);
+        fs::write(&snap, v2.to_string()).unwrap();
+        let cold_v2 = Followed::load(&log);
+        assert!(landed_of(&cold_v2).is_empty(), "a v2 snapshot must be ignored so words::No findings backfill on cold read");
 
         let _ = fs::remove_file(&snap);
         let _ = fs::remove_dir_all(&dir);

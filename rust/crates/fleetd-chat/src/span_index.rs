@@ -2,7 +2,7 @@
 //!
 //! Eliminates repeated full-file `read_room_all` / oversized `rows::read_checked` scans on
 //! hot write/lookup/poll paths (`post::commit_row`, `post::reply`, `ackop::tell_asker`,
-//! `delivery::consume`, `duty_ops::op_rows`, `relay::write`, `relay::written`,
+//! `delivery::consume`, `duty_ops::op_rows`,
 //! `read::list_rooms`, and `postop::Poster::{commit, echo}`).
 //!
 //! - Zero disk writes: all state lives in a strictly bounded LRU (`MAX_HELD_ROOMS` rooms and

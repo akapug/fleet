@@ -68,12 +68,6 @@ pub(crate) fn declared_gate(root: &Path, rev: &str, bound: Duration) -> Result<O
     }
 }
 
-/// Whether the tree `rev`'s `gate.json` declares named shards (the list form of `shards`, gate_shards.rs): such a tree may
-/// stand on its shards' receipts with no receipt naming it, so the lander's pre-rung index check leaves it to the rung.
-pub(crate) fn declares_named_shards(root: &Path, rev: &str, bound: Duration) -> bool {
-    matches!(declared_bytes(root, rev, bound), Ok(Some(raw)) if serde_json::from_slice::<Value>(&raw).is_ok_and(|d| d.get("shards").is_some_and(Value::is_array)))
-}
-
 pub(crate) const PINNED_GIT: [(&str, &str); 2] = [("GIT_NO_REPLACE_OBJECTS", "1"), ("GIT_NO_LAZY_FETCH", "1")];
 const MAX_DECLARATION_BYTES: usize = 64 * 1024;
 

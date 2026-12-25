@@ -9,9 +9,10 @@ use crate::git::{Git, How, Ran};
 use fleetd_infra::wait::{Signal, Waiter};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// What one answer rests on: a directory (any entry of it changing), one entry of a directory, or the
@@ -48,23 +49,59 @@ pub struct Bounds {
 
 type Key = (PathBuf, Vec<String>, Option<Vec<u8>>);
 
+/// Which part of a claimed directory an answer rests on.
+#[derive(Clone, Debug, PartialEq)]
+enum Part {
+    Whole,
+    Name(Arc<OsStr>),
+    ConfigCore,
+}
+
+/// One dependency of a kept answer, and the generations it was read at. A room's status rests on some 1,500 of
+/// these, so the directory's name is the claim's own, never a copy: with five copies a folder these held 250 MB of
+/// the front. Sorted by directory within one answer.
+#[derive(Clone, Debug)]
+struct Rest {
+    dir: Arc<Path>,
+    part: Part,
+    own: u64,
+    me: u64,
+}
+
+/// The directories `rests` rest on, each once.
+fn folders(rests: &[Rest]) -> impl Iterator<Item = &Arc<Path>> {
+    rests.chunk_by(|a, b| a.dir == b.dir).map(|same| &same[0].dir)
+}
+
 struct Held {
     ran: Ran,
-    deps: Vec<(Dep, u64, u64)>,
-    /// The directories this answer claims (`Kept::claims`), given back when it goes.
-    dirs: Vec<PathBuf>,
+    /// What it rests on. Each of the directories is claimed (`Kept::claims`), and given back when it goes.
+    rests: Vec<Rest>,
     /// The answer's top directories (none under another it rests on) and the inode each was watched at: a rename above
     /// them makes no event here, so a hit checks them.
-    anchors: Vec<(PathBuf, (u64, u64))>,
+    anchors: Vec<(Arc<Path>, (u64, u64))>,
     epoch: u64,
     at: Instant,
     size: usize,
 }
 
-/// The last armed inode at a path, and how many answers (including the read in flight) claim the path.
+/// The last armed inode at a path, and how many answers (including the read in flight) claim the path. The generations
+/// live and go with the claim: an event nobody rests on is not counted.
 struct Claim {
     id: (u64, u64),
     users: usize,
+    /// Any event in it.
+    any: u64,
+    /// It went, or moved.
+    me: u64,
+    /// An event naming one of these entries, for the entries an answer named.
+    names: Vec<(Arc<OsStr>, u64)>,
+}
+
+impl Claim {
+    fn name(&self, name: &OsStr) -> u64 {
+        self.names.iter().find(|(n, _)| **n == *name).map_or(0, |(_, moved)| *moved)
+    }
 }
 
 enum Refuse {
@@ -194,16 +231,14 @@ pub struct Kept {
     swept: Instant,
     waiter: Option<Waiter>,
     bounds: Bounds,
-    /// A generation per watched directory (any event in it), per entry (an event naming it), and per directory itself
-    /// (it went, or moved); an overflow moves `epoch`.
-    dirs: HashMap<PathBuf, u64>,
-    entries: HashMap<(PathBuf, OsString), u64>,
-    selves: HashMap<PathBuf, u64>,
     /// Bounded by `claims` (removed when `common` has 0 remaining claims and cleared on `forget()`).
     config_core: HashMap<PathBuf, ConfigCore>,
+    /// Moves when events were lost.
     epoch: u64,
+    /// A watched directory went or moved since the answers were last looked over for it.
+    gone: bool,
     /// Answer references, not live occupancy: `IN_IGNORED` can end a watch before its last answer is dropped.
-    claims: HashMap<PathBuf, Claim>,
+    claims: HashMap<Arc<Path>, Claim>,
     refused: HashMap<Key, Refusal>,
     held: HashMap<Key, Held>,
     order: VecDeque<Key>,
@@ -216,8 +251,8 @@ pub struct Kept {
 /// runs without holding the board's shared resident mutex.
 pub(crate) struct PendingRun {
     key: Key,
-    claim: Option<(Vec<Dep>, Vec<PathBuf>)>,
-    before: Vec<(Dep, u64, u64)>,
+    /// What it rests on, claimed, at the generations before it was read.
+    before: Option<Vec<Rest>>,
     epoch: u64,
     pub(crate) file_bytes: usize,
 }
@@ -250,11 +285,9 @@ impl Kept {
             swept: Instant::now(),
             waiter,
             bounds,
-            dirs: HashMap::new(),
-            entries: HashMap::new(),
-            selves: HashMap::new(),
             config_core: HashMap::new(),
             epoch: 0,
+            gone: false,
             claims: HashMap::new(),
             refused: HashMap::new(),
             held: HashMap::new(),
@@ -288,13 +321,20 @@ impl Kept {
                 // IN_IGNORED has already removed the watch from the waiter's count. Invalidate the answers on it,
                 // but leave their claim counts intact until they are dropped.
                 match signal {
-                    Signal::Dir { dir, name: Some(name), .. } => {
-                        *self.dirs.entry(dir.clone()).or_default() += 1;
-                        *self.entries.entry((dir, name)).or_default() += 1;
-                    }
-                    Signal::Dir { dir, name: None, .. } => {
-                        *self.dirs.entry(dir.clone()).or_default() += 1;
-                        *self.selves.entry(dir).or_default() += 1;
+                    Signal::Dir { dir, name, .. } => {
+                        let Some(claim) = self.claims.get_mut(dir.as_path()) else { continue };
+                        claim.any += 1;
+                        match name {
+                            Some(name) => {
+                                if let Some((_, moved)) = claim.names.iter_mut().find(|(n, _)| **n == *name) {
+                                    *moved += 1;
+                                }
+                            }
+                            None => {
+                                claim.me += 1;
+                                self.gone = true;
+                            }
+                        }
                     }
                     Signal::Overflow => self.forget(),
                     _ => {}
@@ -308,11 +348,7 @@ impl Kept {
     fn refresh_config_core(&mut self) {
         let cap = self.bounds.file_bytes;
         for (common, state) in &mut self.config_core {
-            let cur = self
-                .entries
-                .get(&(common.clone(), OsString::from("config")))
-                .copied()
-                .unwrap_or(0);
+            let cur = self.claims.get(common.as_path()).map_or(0, |c| c.name(OsStr::new("config")));
             if cur == state.entry_gen {
                 continue;
             }
@@ -330,11 +366,7 @@ impl Kept {
         let cap = self.bounds.file_bytes;
         for dep in deps {
             let Dep::ConfigNonBranchRemote(common) = dep else { continue };
-            let cur = self
-                .entries
-                .get(&(common.clone(), OsString::from("config")))
-                .copied()
-                .unwrap_or(0);
+            let cur = self.claims.get(common.as_path()).map_or(0, |c| c.name(OsStr::new("config")));
             self.config_core.entry(common.clone()).or_insert_with(|| ConfigCore {
                 entry_gen: cur,
                 digest: config_non_branch_remote_digest(common, cap),
@@ -360,63 +392,92 @@ impl Kept {
         self.bytes = 0;
     }
 
-    fn gens(&self, dep: &Dep) -> (u64, u64) {
-        let own = match dep {
-            Dep::Dir(d) => self.dirs.get(d).copied().unwrap_or(0),
-            Dep::Entry(d, n) => self.entries.get(&(d.clone(), n.clone())).copied().unwrap_or(0),
-            Dep::ConfigNonBranchRemote(d) => self.config_core.get(d).map_or(0, |c| c.core_gen),
+    /// The generations `rest` stands at now, None when its directory is no longer claimed.
+    fn gens(&self, rest: &Rest) -> Option<(u64, u64)> {
+        let claim = self.claims.get(&rest.dir)?;
+        let own = match &rest.part {
+            Part::Whole => claim.any,
+            Part::Name(n) => claim.name(n),
+            Part::ConfigCore => self.config_core.get(&*rest.dir).map_or(0, |c| c.core_gen),
         };
-        (own, self.selves.get(dep.dir()).copied().unwrap_or(0))
+        Some((own, claim.me))
     }
 
     /// Watch every dependency's directory and claim it. A refused read gives back its partial claims.
-    fn claim(&mut self, deps: &[Dep]) -> Result<Vec<PathBuf>, Refuse> {
-        let mut dirs: Vec<PathBuf> = deps.iter().map(|d| d.dir().to_path_buf()).collect();
-        dirs.sort();
-        dirs.dedup();
-        for (at, dir) in dirs.iter().enumerate() {
-            if let Err(reason) = self.arm(dir) {
-                self.release(&dirs[..at]);
-                return Err(reason);
+    fn claim(&mut self, deps: &[Dep]) -> Result<Vec<Rest>, Refuse> {
+        let mut sorted: Vec<&Dep> = deps.iter().collect();
+        sorted.sort_by_key(|d| d.dir());
+        let mut rests: Vec<Rest> = Vec::with_capacity(sorted.len());
+        for same in sorted.chunk_by(|a, b| a.dir() == b.dir()) {
+            let dir = match self.arm(same[0].dir()) {
+                Ok(dir) => dir,
+                Err(reason) => {
+                    self.release(&rests);
+                    return Err(reason);
+                }
+            };
+            for dep in same {
+                let part = match dep {
+                    Dep::Dir(_) => Part::Whole,
+                    Dep::Entry(_, name) => Part::Name(self.named(&dir, name)),
+                    Dep::ConfigNonBranchRemote(_) => {
+                        self.named(&dir, OsStr::new("config"));
+                        Part::ConfigCore
+                    }
+                };
+                rests.push(Rest { dir: dir.clone(), part, own: 0, me: 0 });
             }
         }
-        Ok(dirs)
+        Ok(rests)
+    }
+
+    /// Count the events naming `name` in the claimed `dir` from now on.
+    fn named(&mut self, dir: &Path, name: &OsStr) -> Arc<OsStr> {
+        let Some(claim) = self.claims.get_mut(dir) else { return Arc::from(name) };
+        if let Some((held, _)) = claim.names.iter().find(|(n, _)| **n == *name) {
+            return held.clone();
+        }
+        let held: Arc<OsStr> = Arc::from(name);
+        claim.names.push((held.clone(), 0));
+        held
     }
 
     /// Rest one more answer on `dir`, watched at the inode it names now.
-    fn arm(&mut self, dir: &Path) -> Result<(), Refuse> {
+    fn arm(&mut self, dir: &Path) -> Result<Arc<Path>, Refuse> {
         let waiter = self.waiter.as_mut().ok_or(Refuse::Unwatchable)?;
         let id = identity(dir).ok_or(Refuse::Gone)?;
+        let held = self.claims.get_key_value(dir).map(|(held, _)| held.clone());
         if let Some(claim) = self.claims.get_mut(dir) {
             if claim.id == id && waiter.watching(dir) {
                 claim.users += 1;
-                return Ok(());
+                return held.ok_or(Refuse::Gone);
             }
             // A different inode or a gap in coverage: old claims can still be released, but never served.
             waiter.unwatch_dir(dir);
-            *self.selves.entry(dir.to_path_buf()).or_default() += 1;
+            claim.me += 1;
         }
         if waiter.watch_count() >= self.bounds.watch_max {
             return Err(Refuse::Capacity);
         }
-        waiter.watch_dir(dir).map_err(|e| match e.kind() {
+        let held = held.unwrap_or_else(|| Arc::from(dir));
+        waiter.watch_shared(&held).map_err(|e| match e.kind() {
             std::io::ErrorKind::StorageFull => Refuse::Capacity,
             _ => Refuse::Unwatchable,
         })?;
-        let claim = self.claims.entry(dir.to_path_buf()).or_insert(Claim { id, users: 0 });
+        let claim = self.claims.entry(held.clone()).or_insert(Claim { id, users: 0, any: 0, me: 0, names: Vec::new() });
         claim.id = id;
         claim.users += 1;
-        Ok(())
+        Ok(held)
     }
 
-    /// One answer no longer rests on `dirs`: a directory nothing rests on any more is unwatched.
-    fn release(&mut self, dirs: &[PathBuf]) {
-        for dir in dirs {
+    /// One answer no longer rests on `rests`: a directory nothing rests on any more is unwatched.
+    fn release(&mut self, rests: &[Rest]) {
+        for dir in folders(rests) {
             let Some(claim) = self.claims.get_mut(dir) else { continue };
             claim.users -= 1;
             if claim.users == 0 {
                 self.claims.remove(dir);
-                self.config_core.remove(dir);
+                self.config_core.remove(&**dir);
                 if let Some(waiter) = self.waiter.as_mut() {
                     waiter.unwatch_dir(dir);
                 }
@@ -428,12 +489,32 @@ impl Kept {
     fn drop_held(&mut self, key: &Key) {
         if let Some(gone) = self.held.remove(key) {
             self.bytes -= gone.size;
-            self.release(&gone.dirs);
+            self.release(&gone.rests);
+        }
+    }
+
+    /// The answer to one question is no longer asked for here: it goes, and its watches with it.
+    pub(crate) fn let_go(&mut self, cwd: &Path, args: &[&str], how: How) {
+        let key = key(cwd, args, how);
+        if self.held.contains_key(&key) {
+            self.drop_held(&key);
+            self.order.retain(|k| k != &key);
         }
     }
 
     /// Answers past `work.git_kept_s` go, oldest first (`order` is the order they were kept in), and so do refusals.
+    /// An answer whose own directory went (a closed room's) can never be served again: it goes as soon as the kernel says so.
     fn expire(&mut self) {
+        if std::mem::take(&mut self.gone) {
+            let stands = |h: &Held| h.anchors.iter().all(|(dir, id)| identity(dir).as_ref() == Some(id));
+            let ended: Vec<Key> = self.held.iter().filter(|(_, h)| !stands(h)).map(|(k, _)| k.clone()).collect();
+            for key in &ended {
+                self.drop_held(key);
+            }
+            if !ended.is_empty() {
+                self.order.retain(|k| self.held.contains_key(k));
+            }
+        }
         let kept_for = self.bounds.kept_for;
         while let Some(old) = self.order.front().cloned() {
             if self.held.get(&old).is_some_and(|h| h.at.elapsed() < kept_for) {
@@ -449,16 +530,20 @@ impl Kept {
         Some(self.bounds.watch_max.saturating_sub(self.waiter.as_ref()?.watch_count()))
     }
 
-    fn prepare(&mut self, key: &Key, deps: impl FnOnce() -> Vec<Dep>) -> Option<(Vec<Dep>, Vec<PathBuf>)> {
+    fn prepare(&mut self, key: &Key, deps: impl FnOnce() -> Vec<Dep>) -> Option<Vec<Rest>> {
         let free = self.watch_space()?;
         if self.refused.get(key).is_some_and(|r| r.retry_above.is_none_or(|then| free <= then)) {
             return None;
         }
         let deps = deps();
         let retry_above = match if deps.is_empty() { Err(Refuse::Unwatchable) } else { self.claim(&deps) } {
-            Ok(dirs) => {
+            Ok(mut rests) => {
                 self.refused.remove(key);
-                return Some((deps, dirs));
+                self.prime_config_core(&deps);
+                for rest in &mut rests {
+                    (rest.own, rest.me) = self.gens(rest).unwrap_or_default();
+                }
+                return Some(rests);
             }
             Err(Refuse::Gone) => {
                 self.refused.remove(key);
@@ -478,7 +563,7 @@ impl Kept {
         held.epoch == self.epoch
             && held.at.elapsed() < self.bounds.kept_for
             && held.anchors.iter().all(|(dir, id)| identity(dir).as_ref() == Some(id))
-            && held.deps.iter().all(|(dep, own, me)| waiter.watching(dep.dir()) && self.gens(dep) == (*own, *me))
+            && held.rests.iter().all(|r| waiter.watching(&r.dir) && self.gens(r) == Some((r.own, r.me)))
     }
 
     /// The generation `common`'s fixed answers stand on now, None when nothing about it may be kept (no kept time or
@@ -625,11 +710,7 @@ impl Kept {
     pub fn run_fixed(&mut self, git: &Git, common: &Path, cwd: &Path, args: &[&str], how: How) -> Ran {
         self.sweep();
         let generation = self.ground(common);
-        let key: Key = (
-            cwd.to_path_buf(),
-            args.iter().map(|a| a.to_string()).chain([format!("raw={}", how.raw)]).collect(),
-            how.stdin.map(<[u8]>::to_vec),
-        );
+        let key = key(cwd, args, how);
         if let Some(held) = self.fixed.get_mut(common).and_then(|f| f.held.get_mut(&key)) {
             held.asked = Instant::now();
             return held.ran.clone();
@@ -675,29 +756,15 @@ impl Kept {
     pub(crate) fn begin(&mut self, cwd: &Path, args: &[&str], deps: impl FnOnce() -> Vec<Dep>, how: How) -> Begin {
         self.drain();
         self.expire();
-        let key: Key = (
-            cwd.to_path_buf(),
-            args.iter().map(|a| a.to_string()).chain([format!("raw={}", how.raw)]).collect(),
-            how.stdin.map(<[u8]>::to_vec),
-        );
+        let key = key(cwd, args, how);
         if let Some(held) = self.held.get(&key) {
             if self.fresh(held) {
                 return Begin::Hit(held.ran.clone());
             }
         }
-        let claim = self.prepare(&key, deps);
-        if let Some((deps, _)) = &claim {
-            self.prime_config_core(deps);
-        }
-        let before = claim.as_ref().map_or_else(Vec::new, |(deps, _)| {
-            deps.iter().map(|d| {
-                let (own, me) = self.gens(d);
-                (d.clone(), own, me)
-            }).collect()
-        });
+        let before = self.prepare(&key, deps);
         Begin::Miss(PendingRun {
             key,
-            claim,
             before,
             epoch: self.epoch,
             file_bytes: self.bounds.file_bytes,
@@ -719,19 +786,18 @@ impl Kept {
             self.drop_held(&pending.key);
             self.order.retain(|k| k != &pending.key);
         }
-        let Some((deps, dirs)) = pending.claim else { return ran };
-        let anchors = anchors(&deps).into_iter().filter_map(|d| self.claims.get(&d).map(|claim| (d, claim.id))).collect();
+        let Some(rests) = pending.before else { return ran };
+        let anchors = anchors(&rests).into_iter().filter_map(|d| self.claims.get(&d).map(|claim| (d, claim.id))).collect();
         let held = Held {
             ran: ran.clone(),
-            deps: pending.before,
-            dirs,
+            rests,
             anchors,
             epoch: pending.epoch,
             at: Instant::now(),
             size: ran.out.len() + ran.err.len(),
         };
         if !self.fresh(&held) {
-            self.release(&held.dirs);
+            self.release(&held.rests);
             return ran;
         }
         self.bytes += held.size;
@@ -747,8 +813,8 @@ impl Kept {
     /// Release watches claimed by `begin` when the lock-free read aborts before `finish`.
     pub(crate) fn abort(&mut self, pending: PendingRun) {
         if pending.epoch == self.epoch {
-            if let Some((_, dirs)) = pending.claim {
-                self.release(&dirs);
+            if let Some(rests) = pending.before {
+                self.release(&rests);
             }
         }
     }
@@ -783,6 +849,14 @@ pub(crate) fn answered(args: &[&str], ran: &Ran) -> bool {
     }
 }
 
+fn key(cwd: &Path, args: &[&str], how: How) -> Key {
+    (
+        cwd.to_path_buf(),
+        args.iter().map(|a| a.to_string()).chain([format!("raw={}", how.raw)]).collect(),
+        how.stdin.map(<[u8]>::to_vec),
+    )
+}
+
 fn fact_key(kind: &str, name: &str) -> Key {
     (PathBuf::new(), vec![kind.to_owned(), name.to_owned()], None)
 }
@@ -795,23 +869,9 @@ fn identity(dir: &Path) -> Option<(u64, u64)> {
 /// The dependency directories whose own parent is not watched whole for this answer: a rename or replacement of any
 /// other one is an event in its parent, which the answer rests on; these are checked by inode on every hit. A parent
 /// watched only for named entries (the common dir, for its config and packed-refs) covers nothing below it.
-fn anchors(deps: &[Dep]) -> Vec<PathBuf> {
-    let whole: std::collections::HashSet<&Path> = deps
-        .iter()
-        .filter_map(|d| match d {
-            Dep::Dir(p) => Some(p.as_path()),
-            Dep::Entry(..) | Dep::ConfigNonBranchRemote(..) => None,
-        })
-        .collect();
-    let mut out: Vec<PathBuf> = deps
-        .iter()
-        .map(Dep::dir)
-        .filter(|d| d.parent().is_none_or(|p| !whole.contains(p)))
-        .map(Path::to_path_buf)
-        .collect();
-    out.sort();
-    out.dedup();
-    out
+fn anchors(rests: &[Rest]) -> Vec<Arc<Path>> {
+    let whole: std::collections::HashSet<&Path> = rests.iter().filter(|r| r.part == Part::Whole).map(|r| &*r.dir).collect();
+    folders(rests).filter(|d| d.parent().is_none_or(|p| !whole.contains(p))).cloned().collect()
 }
 
 /// SHA-256 of `<common>/config` entries outside `[branch ...]` and `[remote ...]`.
@@ -1498,8 +1558,8 @@ mod tests {
         assert!(read(&mut kept, &b).contains("a/b.txt"));
         let started = kept.started;
         assert!(read(&mut kept, &b).contains("a/b.txt"));
-        assert_eq!(kept.started, started, "the new room should be kept even with the old answer still held");
-        assert_eq!(kept.held.len(), 2);
+        assert_eq!(kept.started, started, "the new room is kept in the freed slot");
+        assert_eq!(kept.held.len(), 1, "the old answer went with its folder");
 
         std::fs::create_dir(a.join("a")).unwrap();
         std::fs::write(a.join("a/new.txt"), "new\n").unwrap();
@@ -1603,6 +1663,51 @@ mod tests {
         assert_eq!(rerun(&mut kept, &rooms[2]), 0, "the last room's answer is kept: the evicted ones let go of their watches");
     }
 
+    /// danger: stuck: what the front keeps for rooms that ended only grows.
+    #[test]
+    fn a_room_that_was_closed_lets_go_of_its_folders_at_once() {
+        let t = scratch("closed-room");
+        let (closed, open) = (t.join("closed"), t.join("open"));
+        room(&closed, 5, true);
+        room(&open, 0, true);
+        let mut kept = kept_with(10_000, 1 << 20);
+        // A first status may write the index of a room this young, and then its answer is not kept and nothing is watched.
+        crate::testwait::until("the open room's answer is kept", || {
+            status(&mut kept, &open);
+            !kept.held.is_empty()
+        });
+        let one = kept.waiter.as_ref().unwrap().watch_count();
+        status(&mut kept, &closed);
+        std::fs::remove_dir_all(&closed).unwrap();
+        // The kernel may tell of the removal a little later (an_ignored_watch_frees_a_slot...).
+        crate::testwait::until("the closed room's watches end", || {
+            status(&mut kept, &open);
+            kept.waiter.as_ref().unwrap().watch_count() == one
+        });
+        assert_eq!((kept.held.len(), kept.claims.len(), kept.waiter.as_ref().unwrap().watch_count()), (1, one, one), "nothing is held of the closed room");
+    }
+
+    #[test]
+    fn a_room_nobody_works_in_any_more_lets_go_of_its_folders_and_each_name_is_held_once() {
+        let t = scratch("left-room");
+        let r = t.join("left");
+        room(&r, 5, true);
+        let mut kept = kept_with(10_000, 1 << 20);
+        // An answer the room moved under is not kept, and a first status may write the index of a room this young.
+        crate::testwait::until("the room's answer is kept", || {
+            status(&mut kept, &r);
+            !kept.held.is_empty()
+        });
+        let held = kept.held.values().next().unwrap();
+        for dir in folders(&held.rests) {
+            assert!(Arc::ptr_eq(dir, kept.claims.get_key_value(dir).unwrap().0), "{dir:?} is a copy");
+        }
+        kept.let_go(&r, &STATUS, RAW);
+        assert_eq!((kept.held.len(), kept.order.len(), kept.claims.len(), kept.waiter.as_ref().unwrap().watch_count()), (0, 0, 0, 0));
+        assert!(status(&mut kept, &r).contains("u.txt"), "asked again it is read again");
+        crate::testwait::until("it is kept again", || rerun(&mut kept, &r) == 0);
+    }
+
     #[test]
     fn a_replaced_answer_gives_back_its_bytes() {
         // A re-read answer replaced its old one without subtracting the old one's bytes: over a day the count passed
@@ -1615,7 +1720,9 @@ mod tests {
         room(&r, 0, true);
         let mut kept = kept_with(10_000, 100);
         for _ in 0..30 {
-            *kept.dirs.entry(r.clone()).or_default() += 1;
+            if let Some(claim) = kept.claims.get_mut(r.as_path()) {
+                claim.any += 1;
+            }
             assert!(status(&mut kept, &r).contains("u.txt"));
         }
         assert_eq!(rerun(&mut kept, &r), 0, "a small answer re-read thirty times is still kept");

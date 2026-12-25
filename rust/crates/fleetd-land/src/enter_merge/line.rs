@@ -2,7 +2,7 @@
 //! main. Whoever stands there while nobody pushes does it, for everybody. A push takes longer than a merge, so those that
 //! come meanwhile stand on what is on its way and go with the next one.
 
-use super::{held, Merger, Said};
+use super::{held, Called, Merger, Said};
 use crate::kinds::Oid;
 use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
@@ -163,6 +163,26 @@ impl Merger {
         drop(line);
         self.lines.moved.notify_all();
         sent
+    }
+
+    /// Another hand makes one change main, and nobody pushes meanwhile. The line ends at main itself. Whoever comes to stand
+    /// there during the call stands on what main was, and merges again.
+    pub(super) fn called<'a>(&'a self, mut line: MutexGuard<'a, Line>, call: impl FnOnce() -> Said<Called>) -> (MutexGuard<'a, Line>, Said<Called>) {
+        if line.pushing {
+            line = self.lines.moved.wait_while(line, |l| l.pushing).unwrap_or_else(PoisonError::into_inner);
+            return (line, Ok(Called::Again));
+        }
+        line.pushing = true;
+        drop(line);
+        let said = call();
+        let mut line = held(&self.lines.line);
+        line.pushing = false;
+        self.once_more(&mut line, Sent::Again);
+        if let Ok(Called::In(merged)) = &said {
+            line.main = Some(merged.place.commit.clone());
+        }
+        self.lines.moved.notify_all();
+        (line, said)
     }
 
     /// Those that came during a push stand on commits that are not main. All of them go together once more.

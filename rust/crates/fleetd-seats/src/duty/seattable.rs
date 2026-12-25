@@ -35,7 +35,7 @@ pub(super) static TABLE: [(&str, &[SeatVerb]); 6] = [
         verb("state", "<seat> [--json]", Answer(|d, _, r| Ok(seat_state(d, r)))),
         verb("who", "<seat> [--json]", Answer(|d, c, r| Ok(crate::who::seat_serve(d, c, r)))),
         verb("availability", "<seat> [--json]", Answer(|d, _, r| Ok(seatreads::availability(d, r)))),
-        verb("check", "<seat> [--json]", Answer(|d, _, r| Ok(seatreads::check(d, r)))),
+        verb("check", "[<seat>] [--json]", Answer(|d, _, r| Ok(seatreads::check(d, r)))),
         // The console's seat land share (the seat card's `lands`), bound by the front like `check`, in
         // one line. Always exit 0: a nudge with a measure, never a block.
         verb("land-rate", "<seat> [--json]", Answer(|d, _, r| Ok(seatreads::land_rate(d, r)))),

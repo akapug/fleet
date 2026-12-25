@@ -497,15 +497,6 @@ pub fn fold_resumed_since<S: Checkpoint>(
     ledger_fold(path, slot, cold_start, fresh, each)
 }
 
-/// Follow any receipted trim and fold the newly appended bytes into `slot` (a cold fold starts at `since`'s window),
-/// saving nothing: a caller that saves on its own interval calls [`save`] itself. Returns the ledger bytes folded.
-pub fn fold_resumed<S: Checkpoint>(
-    path: &Path, slot: &mut Option<(LedgerCursor, S)>, since: Option<f64>,
-    fresh: impl FnOnce() -> S, each: impl FnMut(&mut S, u64, &str),
-) -> io::Result<u64> {
-    fold_resumed_since(path, slot, window_start(since), fresh, each)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

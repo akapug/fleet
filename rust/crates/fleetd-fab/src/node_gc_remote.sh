@@ -1292,7 +1292,8 @@ if [ "${28:-0}" = 1 ] && [ -d "$R/open-home" ] && [ ! -L "$R/open-home" ]; then
 fi
 MR_SEEN="$R/state/mirror-refs-counted"; MR_N=0; MR_M=0; MR_ON=0
 [ ! -e "$MR_SEEN" ] || MR_ON=1
-push_waits(){ local I; I=$(stat -c %i -- "$1") && awk -v i="$I" '$2 == "->" { n = split($7, a, ":"); if (a[n] == i) w = 1 } END { exit !w }' /proc/locks 2>/dev/null; }
+# Three reads: one can miss a row that stands (fleetd_infra::fs::lock_table_reads).
+push_waits(){ local I; I=$(stat -c %i -- "$1") && awk -v i="$I" '$2 == "->" { n = split($7, a, ":"); if (a[n] == i) w = 1 } END { exit !w }' /proc/locks /proc/locks /proc/locks 2>/dev/null; }
 mirror_refs(){ # key
   local M="$MD/$1.git" FD TS REF OID K PT NEWEST=1 N=0 RC=0 T B
   local -x GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1

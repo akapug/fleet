@@ -1,9 +1,9 @@
 use super::{now_ms, FabConfig, FabError, FabStore, JobEngine};
-use crate::store::{BookingEndRecord, BookingState, StoreSnapshot};
+use crate::store::{BookingEndRecord, BookingState, JobState, StoreSnapshot};
 use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{json, Value};
 use super::unplaced::provider;
-use crate::placement_health::{BOOKED_BY_KEY, CI_BACKLOG_ASK_KEY, IDLE_WARNED_KEY, YIELDED_KEY};
+use crate::placement_health::{BOOKED_BY_KEY, CI_BACKLOG_ASK_KEY, IDLE_WARNED_KEY, SLOW_TOLD_KEY, YIELDED_KEY};
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
 use std::time::Duration;
 
@@ -96,14 +96,17 @@ impl Policy {
         if any { Ok(()) } else { Err(why.join("; ")) }
     }
 
+    /// To the seat itself, never the shared page.
+    fn deliver_own(&self, holder: &str, text: &str) -> Result<(), String> {
+        if self.dm.is_empty() || !crate::route_read::is_fabd_atom(holder) {
+            return Err("the holder is no seat name or node.book_end_notice_argv is empty".to_owned());
+        }
+        let argv: Vec<_> = self.dm.iter().map(|word| word.replace("{holder}", holder)).collect();
+        provider(&argv, text, self.timeout)
+    }
+
     fn deliver(&self, holder: &str, text: &str) -> Result<(), String> {
-        let dm = if !self.dm.is_empty() && crate::route_read::is_fabd_atom(holder) {
-            let argv: Vec<_> = self.dm.iter().map(|word| word.replace("{holder}", holder)).collect();
-            provider(&argv, text, self.timeout)
-        } else {
-            Err("the holder is no seat name or node.book_end_notice_argv is empty".to_owned())
-        };
-        let Err(why) = dm else { return Ok(()) };
+        let Err(why) = self.deliver_own(holder, text) else { return Ok(()) };
         provider(&self.page, &format!("@{holder} {text} (its own notice: {why})"), self.timeout)
             .map_err(|err| format!("{why}; page: {err}"))
     }
@@ -114,9 +117,24 @@ fn said(t: u64) -> String {
     format!("{day} {:02}:{:02}Z", t / 3600 % 24, t / 60 % 60)
 }
 
-/// A booking notice not yet delivered (a hold_without_work warning, or a ci_backlog_yield yield): the booking it rides, the
-/// record (`key`) that carries its delivery state, and the names it goes to.
-struct Warning { host: String, book_id: String, key: &'static str, to: Vec<String>, text: String }
+/// What a notice rides: a booking, or a running job.
+enum Rides { Booking { host: String, book_id: String }, Job(String) }
+
+/// A notice not yet delivered (a hold_without_work warning, a ci_backlog_yield yield, a job past its family's time): what
+/// it rides, the record (`key`) there that carries its delivery state, and the names it goes to.
+struct Warning { on: Rides, key: &'static str, to: Vec<String>, text: String }
+
+/// The running jobs whose submitter has not yet been told they are far past their family's time.
+fn slow_notices(snap: &StoreSnapshot, policy: &Policy, now: u64) -> Vec<Warning> {
+    if policy.dm.is_empty() { return Vec::new(); }
+    snap.jobs.values().filter(|j| j.state == JobState::Running).filter_map(|j| {
+        let told = j.extra.get(SLOW_TOLD_KEY)?;
+        let tried = told.get("notice_at").and_then(Value::as_u64);
+        if told.get("notice").and_then(Value::as_str) != Some("pending") || tried.is_some_and(|at| now.saturating_sub(at) < policy.retry) { return None; }
+        let to = told.get("to")?.as_array()?.iter().filter_map(Value::as_str).map(str::to_owned).collect();
+        Some(Warning { on: Rides::Job(j.job_id.clone()), key: SLOW_TOLD_KEY, to, text: told.get("text")?.as_str()?.to_owned() })
+    }).collect()
+}
 
 fn idle_warnings(snap: &StoreSnapshot, policy: &Policy, now: u64) -> Vec<Warning> {
     if policy.dm.is_empty() && policy.page.is_empty() { return Vec::new(); }
@@ -135,7 +153,7 @@ fn idle_warnings(snap: &StoreSnapshot, policy: &Policy, now: u64) -> Vec<Warning
         let book_id = b.key();
         let text = format!("fab booking {book_id} of {} (holder {holder}{by}) shows no work on {}: fab releases it at its first placement-health sweep from {}. Work outside fab keeps it while it loads {}, and a card booking keeps it when its purpose names its cards (cards=CARD)",
             b.host, b.host, said(release), b.host);
-        (!to.is_empty()).then(|| Warning { host: b.host.clone(), book_id, key: IDLE_WARNED_KEY, to, text })
+        (!to.is_empty()).then(|| Warning { on: Rides::Booking { host: b.host.clone(), book_id }, key: IDLE_WARNED_KEY, to, text })
     }));
     out
 }
@@ -165,21 +183,28 @@ fn yield_notices(snap: &StoreSnapshot, policy: &Policy, now: u64) -> Vec<Warning
             format!("fab booking {book_id} of {} (holder {holder}) YIELDED {gave} to queued fab work at {}: {why}. The booking stays on record without them; work it still needs takes them back through fab book {} --prio N.",
                 b.host, said(at), b.host)
         };
-        (!to.is_empty()).then(|| Warning { host: b.host.clone(), book_id, key, to, text })
+        (!to.is_empty()).then(|| Warning { on: Rides::Booking { host: b.host.clone(), book_id }, key, to, text })
     }).collect()
 }
 
 fn deliver_warning(store: &Mutex<Box<dyn FabStore>>, policy: &Policy, w: &Warning) -> Result<(), FabError> {
     let now = now_ms() / 1000;
-    let sent = policy.deliver_each(&w.to, &w.text);
+    let sent = match w.on {
+        Rides::Booking { .. } => policy.deliver_each(&w.to, &w.text),
+        Rides::Job(_) => w.to.iter().try_for_each(|who| policy.deliver_own(who, &w.text)),
+    };
     let mut guard = store.lock().map_err(|_| FabError::internal("booking notice store lock poisoned"))?;
-    let Some(mark) = guard.snapshot_mut().bookings.find_mut(&w.host, &w.book_id)
-        .and_then(|b| b.extra.get_mut(w.key)).and_then(Value::as_object_mut) else { return Ok(()) };
+    let snap = guard.snapshot_mut();
+    let extra = match &w.on {
+        Rides::Booking { host, book_id } => snap.bookings.find_mut(host, book_id).map(|b| &mut b.extra),
+        Rides::Job(id) => snap.jobs.get_mut(id).map(|j| &mut j.extra),
+    };
+    let Some(mark) = extra.and_then(|x| x.get_mut(w.key)).and_then(Value::as_object_mut) else { return Ok(()) };
     let at = mark.get("at").and_then(Value::as_u64).unwrap_or(now);
     let (state, note) = match sent {
         Ok(()) => ("sent", None),
         Err(err) if now.saturating_sub(at) >= policy.give_up => {
-            eprintln!("fabd: booking notice ({}) UNDELIVERED ({err}): {}", w.key, w.text);
+            eprintln!("fabd: notice ({}) UNDELIVERED ({err}): {}", w.key, w.text);
             ("undelivered", Some(err.chars().take(200).collect::<String>()))
         }
         Err(err) => ("pending", Some(format!("tried: {}", err.chars().take(190).collect::<String>()))),
@@ -229,7 +254,7 @@ impl JobEngine {
             let Ok(store) = self.lock_store() else { return };
             let snap = store.snapshot();
             let ends: Vec<_> = (0..snap.booking_ends.len()).filter(|&i| policy.due(snap, i, now)).collect();
-            (ends, policy.expiries(snap, now), idle_warnings(snap, &policy, now))
+            (ends, policy.expiries(snap, now), idle_warnings(snap, &policy, now).into_iter().chain(slow_notices(snap, &policy, now)).collect::<Vec<_>>())
         };
         let attempts = Arc::clone(&self.expiry_notices);
         {
@@ -244,7 +269,7 @@ impl JobEngine {
             let _busy = busy;
             for w in &warnings {
                 if draining.load(Ordering::Acquire) { return; }
-                if let Err(err) = deliver_warning(&store, &policy, w) { eprintln!("fabd: cannot record hold_without_work warning: {err}"); }
+                if let Err(err) = deliver_warning(&store, &policy, w) { eprintln!("fabd: cannot record a notice's delivery ({}): {err}", w.key); }
             }
             for key in windows {
                 if draining.load(Ordering::Acquire) { return; }

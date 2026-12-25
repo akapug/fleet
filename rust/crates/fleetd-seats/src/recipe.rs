@@ -148,7 +148,7 @@ pub struct Family {
     pub comms: &'static [&'static str],
     /// The turn source.
     pub turn: &'static str,
-    /// Where its hook config is written (claude-settings, gemini-hooks, devin-config or cursor-hooks); None: a hookless CLI.
+    /// Where its hook config is written (claude-settings, gemini-hooks, codex-hooks, devin-config, cursor-hooks or opencode-plugin); None: a hookless CLI.
     pub hooks: Option<&'static str>,
     /// Whether it speaks ACP.
     pub acp: bool,
@@ -294,6 +294,14 @@ static AGY_MCP: McpSource = McpSource {
     files: &["~/.gemini/config/mcp_config.json", "~/.gemini/config/plugins/*/mcp_config.json"], argv: &[], none: None,
 };
 
+static CODEX_PORT: FoldPort = FoldPort {
+    cv: Some("codex"),
+    session_path: Some(r"/rollout-[^/]+-([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\.jsonl$"),
+    resume_argv: Some("resume {session}"),
+    ..FOLD_PORT_BASE
+};
+static CODEX_MCP: McpSource = McpSource { files: &[], argv: &["codex", "mcp", "list"], none: None };
+
 static DEVIN_METERS: &[Meter] = &[
     Meter { id: "paid", kind: "monthly", counts: "usd", window_mins: None, source: None, limit: None },
     Meter { id: "free-model", kind: "other", counts: "opaque", window_mins: None, source: None, limit: None },
@@ -345,13 +353,19 @@ pub static FAMILIES: &[Family] = &[
         first_turn_argv: Some("--prompt-interactive {prompt}"), print_argv: Some("-p {prompt}"), ..FAMILY_BASE
     },
     Family {
+        name: "codex", cli: Some("codex"), hooks: Some("codex-hooks"), port: Some(CODEX_PORT),
+        wakes_itself: Some(false), mid_turn_input: true, home_env: "CODEX_HOME", exit_text: Some("/exit"),
+        mcp: Some(CODEX_MCP), first_turn_argv: Some("{prompt}"), print_argv: Some("exec {prompt}"),
+        turn_end: Some(r"^\s*Worked for [0-9hms. ]+"), ..FAMILY_BASE
+    },
+    Family {
         name: "devin", cli: Some("devin"), hooks: Some("devin-config"), acp: true, meters: DEVIN_METERS,
         port: Some(DEVIN_PORT), wakes_itself: Some(false), mid_turn_input: true, exit_text: Some("/exit"),
         lost_regex: Some(r"Agent connection lost|Devin crashed\. Send a message to attempt recovery"),
         mcp: Some(DEVIN_MCP), context: Some("devin"), first_turn_argv: Some("-- {prompt}"), print_argv: Some("-p -- {prompt}"), ..FAMILY_BASE
     },
     Family {
-        name: "opencode", cli: Some("opencode"), comms: &["opencode", "opencode2"], port: Some(OPENCODE_PORT), wakes_itself: Some(false),
+        name: "opencode", cli: Some("opencode"), comms: &["opencode", "opencode2"], hooks: Some("opencode-plugin"), port: Some(OPENCODE_PORT), wakes_itself: Some(false),
         first_turn_argv: Some("--prompt {prompt}"), wall_dialog: Some("Free limit reached"),
         turn_end: Some(OPENCODE_TURN_END), no_turn: Some(OPENCODE_NO_TURN), ..FAMILY_BASE
     },
@@ -1145,8 +1159,8 @@ pub fn which_on_path(name: &str) -> Option<String> {
     executable_on_path(name, &path, &std::env::current_dir().ok()?).map(|p| p.to_string_lossy().into_owned())
 }
 
-/// Search at the command's cwd, not the front's. A slash in argv[0] names a path, even if it is relative.
-fn executable_on_path(name: &str, path: &std::ffi::OsStr, cwd: &std::path::Path) -> Option<std::path::PathBuf> {
+/// Search at the command's cwd, not the front's.
+pub fn executable_on_path(name: &str, path: &std::ffi::OsStr, cwd: &std::path::Path) -> Option<std::path::PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     let executable = |p: &std::path::Path| {
         std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
@@ -1767,7 +1781,6 @@ pub const PROXY_EXTRA_MODELS_KEY: &str = "proxy.config_extra_models";
 pub const SEAT_WINDOWS_KEY: &str = "compaction.seat_windows";
 pub const WINDOW_CAP_KEY: &str = "seat.window_cap";
 pub const MIN_WINDOW_TOKENS: i64 = 100_000;
-pub const DEFAULT_WINDOW_CAP: i64 = 4_000_000;
 
 /// The one env name a per-seat window writes (`window.py` `WINDOW_ENV`); never `CLAUDE_CODE_MAX_CONTEXT_TOKENS`.
 pub const WINDOW_ENV: &str = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";

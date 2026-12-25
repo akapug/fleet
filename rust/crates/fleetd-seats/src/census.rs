@@ -1400,6 +1400,21 @@ fn walk_inner(proc: &dyn ProcFs, options: &WalkOptions, cache: Option<&mut WalkP
                     }
                 }
             }
+            (Kind::Vendor | Kind::Codex, _, _) => {
+                use crate::sessions::SessionLookup;
+                let start = stat.starttime.to_string();
+                let hook = options.state_dir.as_deref().map(|dir| {
+                    crate::sessions::hook_session(dir, pid.unsigned_abs(), &start, &session_config)
+                });
+                match hook {
+                    Some(SessionLookup::Found(info)) => Some(info.session_id),
+                    Some(SessionLookup::Unreadable(why)) => {
+                        census.fail(Source::HookSession, format!("pid {pid} hook session would not read: {why}"));
+                        None
+                    }
+                    None | Some(SessionLookup::Absent | SessionLookup::Empty) => None,
+                }
+            }
             _ => None,
         };
         rows.push(Row {

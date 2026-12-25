@@ -93,6 +93,25 @@ pub fn recorded_role(global_dir: &Path, state_root: &Path, seat: &str) -> Result
     Ok(record.as_ref().and_then(role_word))
 }
 
+/// What a seat's record says of its lending: its project, and why its chats may go to training.
+pub type LendingFacts = (Option<String>, Option<String>);
+
+pub fn recorded_lending_facts(global_dir: &Path, state_root: &Path, seat: &str) -> Result<Option<LendingFacts>, String> {
+    let mut record = crate::duty::register_at(global_dir, state_root)
+        .peek_map(seat)
+        .map_err(|e| format!("{seat}'s record does not read: {e}"))?;
+    if record.is_none() && state_root != global_dir {
+        record = crate::duty::register_at(global_dir, global_dir)
+            .peek_map(seat)
+            .map_err(|e| format!("{seat}'s record does not read: {e}"))?;
+    }
+    Ok(record.map(|rec| {
+        let project = rec.get("project").and_then(Value::as_str).map(str::trim).filter(|p| !p.is_empty()).map(str::to_owned);
+        let training = crate::record::chats_to_training_why_map(&rec);
+        (project, training)
+    }))
+}
+
 /// What ends the wait of a seat whose key is made on another node: the command that enrols that key's public half here.
 /// The setting holding the seat-key check's command line, the words routes.json's timers `seat_keys` row renders into
 /// fleet-seat-keys.service's ExecStart (fleetd-release route_units).

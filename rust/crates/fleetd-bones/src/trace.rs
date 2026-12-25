@@ -143,18 +143,12 @@ fn parse_since(word: &str, now: f64) -> Option<f64> {
     word.parse::<f64>().ok().or_else(|| epoch(word))
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-struct Req {
-    mid: Box<str>,
-    model: Box<str>,
-    n: [u64; 5],
-}
-
 fn count(v: &Value) -> u64 {
     v.as_f64().filter(|f| *f > 0.0).map_or(0, |f| f as u64)
 }
 
-fn request_of(rec: &Value) -> Option<Req> {
+/// One request extracted from an assistant transcript record: (mid, model, [uncached, cached_read, w5, w1, output]).
+fn request_of_parts(rec: &Value) -> Option<(&str, &str, [u64; 5])> {
     if rec["type"] != "assistant" {
         return None;
     }
@@ -166,41 +160,18 @@ fn request_of(rec: &Value) -> Option<Req> {
     let write = count(&usage.get("cache_creation_input_tokens").cloned().unwrap_or_default());
     let w1 = usage.get("cache_creation").and_then(Value::as_object).map_or(0, |s| write.min(count(&s.get("ephemeral_1h_input_tokens").cloned().unwrap_or_default())));
     let num = |k: &str| count(usage.get(k).unwrap_or(&Value::Null));
-    Some(Req { mid: mid.into(), model: model.into(), n: [num("input_tokens"), num("cache_read_input_tokens"), write - w1, w1, num("output_tokens")] })
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-struct Shape {
-    at: f64,
-    kind: Kind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    request: Option<Box<Req>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    extra: Option<Box<Extra>>,
-}
-
-fn slice_empty<T>(s: &[T]) -> bool {
-    s.is_empty()
-}
-
-#[derive(Clone, Default, Serialize, Deserialize)]
-struct Extra {
-    #[serde(default, skip_serializing_if = "slice_empty")]
-    tools: Box<[(Box<str>, Box<str>)]>,
-    #[serde(default, skip_serializing_if = "slice_empty")]
-    results: Box<[(Box<str>, bool)]>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    rare: Option<Box<Rare>>,
+    Some((mid, model, [num("input_tokens"), num("cache_read_input_tokens"), write - w1, w1, num("output_tokens")]))
 }
 
 /// The record types a line is drawn from.
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Kind {
-    User,
-    Attachment,
-    System,
-    Queue,
-    Other,
+    User = 0,
+    Attachment = 1,
+    System = 2,
+    Queue = 3,
+    Other = 4,
 }
 
 impl Kind {
@@ -214,51 +185,480 @@ impl Kind {
         }
     }
 
+    fn from_u8(v: u8) -> Kind {
+        match v {
+            0 => Kind::User,
+            1 => Kind::Attachment,
+            2 => Kind::System,
+            3 => Kind::Queue,
+            _ => Kind::Other,
+        }
+    }
+
     /// What a request answers: the newest one before it is where its slice starts.
     fn is_input(self) -> bool {
         matches!(self, Kind::User | Kind::Attachment | Kind::System)
     }
 }
 
-#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
-struct Rare {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    agent: Option<Box<str>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    turn_ms: Option<f64>,
-    /// A user record's origin, an attachment's hook event or a queue record's operation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    note: Option<Box<str>>,
+/// Sentinel for an absent interned string inside the 28-bit `CompactOp` payload fields.
+const NO_SYM: u32 = (1 << 28) - 1;
+const PAYLOAD_MASK: u64 = (1 << 28) - 1;
+const TAG_BARE: u8 = 0;
+const TAG_NOTE: u8 = 1;
+const TAG_TURN_MS: u8 = 2;
+const TAG_REQ: u8 = 3;
+const TAG_TOOL: u8 = 4;
+const TAG_RESULT: u8 = 5;
+const FLAG_IS_ERROR: u8 = 1 << 3;
+
+/// One deduplicated assistant request stored once per unique `mid` in [`ShapeStore::reqs`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct CompactReq {
+    mid: u32,
+    model: u32,
+    n: [u64; 5],
 }
 
-impl Shape {
-    /// Nothing but a time.
-    fn is_bare(&self) -> bool {
-        self.request.is_none() && self.extra.is_none()
+/// One atomic trace event at timestamp `at` — 16 bytes inline, zero per-event heap allocations.
+/// `packed`: `[63..60: tag (4b)] [59..56: flags (4b)] [55..28: a (28b)] [27..0: b (28b)]`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+struct CompactOp {
+    at: f64,
+    packed: u64,
+}
+
+const _: () = assert!(std::mem::size_of::<CompactOp>() == 16);
+
+impl CompactOp {
+    #[inline]
+    fn new(at: f64, tag: u8, flags: u8, a: u32, b: u32) -> Self {
+        let packed = ((u64::from(tag) & 0xF) << 60)
+            | ((u64::from(flags) & 0xF) << 56)
+            | ((u64::from(a) & PAYLOAD_MASK) << 28)
+            | (u64::from(b) & PAYLOAD_MASK);
+        Self { at, packed }
     }
 
-    fn tools(&self) -> &[(Box<str>, Box<str>)] {
-        self.extra.as_deref().map_or(&[], |e| &e.tools)
+    #[inline]
+    fn tag(self) -> u8 {
+        (self.packed >> 60) as u8
     }
 
-    fn results(&self) -> &[(Box<str>, bool)] {
-        self.extra.as_deref().map_or(&[], |e| &e.results)
+    #[inline]
+    fn flags(self) -> u8 {
+        ((self.packed >> 56) as u8) & 0xF
     }
 
-    fn rare(&self) -> Option<&Rare> {
-        self.extra.as_deref().and_then(|e| e.rare.as_deref())
+    #[inline]
+    fn kind(self) -> Kind {
+        Kind::from_u8(self.flags() & 0x7)
+    }
+
+    #[inline]
+    fn is_error(self) -> bool {
+        (self.flags() & FLAG_IS_ERROR) != 0
+    }
+
+    #[inline]
+    fn a(self) -> u32 {
+        ((self.packed >> 28) & PAYLOAD_MASK) as u32
+    }
+
+    #[inline]
+    fn b(self) -> u32 {
+        (self.packed & PAYLOAD_MASK) as u32
     }
 }
 
-/// Hold `s` unless no line draws it: a bare record that is no input, and a bare input another input follows (a request
-/// starts at the newest one), are most of a transcript's records.
-fn push_shape(out: &mut Vec<Shape>, s: Shape) {
-    if s.is_bare() && !s.kind.is_input() {
-        return;
+/// Compact, contiguous shape storage for one transcript (never message text or tool input/output).
+/// Interns repeated `mid`s, models, `tool_use_id`s, tool names, and notes into flat buffers so a 24h
+/// fleet working set fits well inside `trace.cache_max_bytes` without pointer-heavy per-record boxes.
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct ShapeStore {
+    #[serde(default)]
+    str_data: String,
+    #[serde(default)]
+    str_ends: Vec<u32>,
+    #[serde(default)]
+    reqs: Vec<CompactReq>,
+    #[serde(default)]
+    turn_ms: Vec<f64>,
+    #[serde(default)]
+    ops: Vec<CompactOp>,
+}
+
+impl ShapeStore {
+    #[inline]
+    fn str_at(&self, sym: u32) -> &str {
+        let i = sym as usize;
+        let Some(&end) = self.str_ends.get(i) else { return "" };
+        let start = if i == 0 { 0 } else { self.str_ends[i - 1] } as usize;
+        self.str_data.get(start..end as usize).unwrap_or("")
     }
-    match out.last_mut() {
-        Some(last) if s.kind.is_input() && last.is_bare() => *last = s,
-        _ => out.push(s),
+
+    fn heap_bytes(&self) -> usize {
+        self.str_data
+            .capacity()
+            .saturating_add(self.str_ends.capacity().saturating_mul(std::mem::size_of::<u32>()))
+            .saturating_add(self.reqs.capacity().saturating_mul(std::mem::size_of::<CompactReq>()))
+            .saturating_add(self.turn_ms.capacity().saturating_mul(std::mem::size_of::<f64>()))
+            .saturating_add(self.ops.capacity().saturating_mul(std::mem::size_of::<CompactOp>()))
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.str_data.shrink_to_fit();
+        self.str_ends.shrink_to_fit();
+        self.reqs.shrink_to_fit();
+        self.turn_ms.shrink_to_fit();
+        self.ops.shrink_to_fit();
+    }
+
+    fn over_allocated(&self, tight: bool) -> bool {
+        if tight {
+            return self.ops.capacity() > self.ops.len()
+                || self.str_data.capacity() > self.str_data.len()
+                || self.str_ends.capacity() > self.str_ends.len()
+                || self.reqs.capacity() > self.reqs.len()
+                || self.turn_ms.capacity() > self.turn_ms.len();
+        }
+        self.ops.capacity()
+            > self
+                .ops
+                .len()
+                .saturating_mul(TRACE_CACHE_SHRINK_FACTOR)
+                .max(TRACE_CACHE_SHRINK_MIN_CAP)
+    }
+
+    /// Validate all indices in a deserialized checkpoint store (fail-closed against corrupted checkpoints).
+    fn is_valid(&self) -> bool {
+        let mut prev = 0u32;
+        for &end in &self.str_ends {
+            if end < prev || (end as usize) > self.str_data.len() || !self.str_data.is_char_boundary(end as usize) {
+                return false;
+            }
+            prev = end;
+        }
+        let n_str = self.str_ends.len() as u32;
+        let n_req = self.reqs.len() as u32;
+        let n_turn = self.turn_ms.len() as u32;
+        for r in &self.reqs {
+            if r.mid >= n_str || r.model >= n_str {
+                return false;
+            }
+        }
+        for &op in &self.ops {
+            let ok = match op.tag() {
+                TAG_BARE => true,
+                TAG_NOTE => op.a() < n_str,
+                TAG_TURN_MS => op.a() < n_turn,
+                TAG_REQ => op.a() < n_req,
+                TAG_TOOL => op.a() < n_str && op.b() < n_str,
+                TAG_RESULT => op.a() < n_str && (op.b() == NO_SYM || op.b() < n_str),
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Extract a compact sub-store containing only ops matching `keep`, re-interning referenced strings/reqs
+    /// so pruned entries free memory and short-window queries copy only the window slice.
+    fn compact_filtered(&self, keep: impl Fn(CompactOp) -> bool) -> ShapeStore {
+        let mut b = ShapeBuilder::default();
+        b.copy_filtered_from(self, keep);
+        b.finish()
+    }
+
+    /// Fast O(|other|) append of a scanned delta store onto an existing cached store.
+    fn append_store(&mut self, other: &ShapeStore) {
+        if other.ops.is_empty() {
+            return;
+        }
+        if self.ops.last().is_some_and(|op| op.tag() == TAG_BARE) {
+            let first = other.ops[0];
+            if first.tag() != TAG_REQ && first.kind().is_input() {
+                self.ops.pop();
+            }
+        }
+        if self.str_ends.len().saturating_add(other.str_ends.len()) >= NO_SYM as usize
+            || self.str_data.len().saturating_add(other.str_data.len()) > u32::MAX as usize
+            || self.reqs.len().saturating_add(other.reqs.len()) >= NO_SYM as usize
+            || self.turn_ms.len().saturating_add(other.turn_ms.len()) >= NO_SYM as usize
+        {
+            let mut b = ShapeBuilder::default();
+            b.copy_filtered_from(self, |_| true);
+            b.copy_filtered_from(other, |_| true);
+            *self = b.finish();
+            return;
+        }
+        let str_base = self.str_ends.len() as u32;
+        let data_base = self.str_data.len() as u32;
+        let turn_base = self.turn_ms.len() as u32;
+        self.str_data.push_str(&other.str_data);
+        self.str_ends.reserve(other.str_ends.len());
+        for &end in &other.str_ends {
+            self.str_ends.push(data_base + end);
+        }
+        self.turn_ms.extend_from_slice(&other.turn_ms);
+        let mut req_map = Vec::with_capacity(other.reqs.len());
+        for r in &other.reqs {
+            let mid_sym = str_base + r.mid;
+            let model_sym = str_base + r.model;
+            let mid_s = self.str_at(mid_sym);
+            let tail_start = self.reqs.len().saturating_sub(16);
+            let found = self.reqs[tail_start..]
+                .iter()
+                .enumerate()
+                .find(|(_, prev)| self.str_at(prev.mid) == mid_s)
+                .map(|(i, _)| (tail_start + i) as u32);
+            if let Some(idx) = found {
+                req_map.push(idx);
+            } else {
+                let idx = self.reqs.len() as u32;
+                self.reqs.push(CompactReq { mid: mid_sym, model: model_sym, n: r.n });
+                req_map.push(idx);
+            }
+        }
+        self.ops.reserve(other.ops.len());
+        for &op in &other.ops {
+            let mapped = match op.tag() {
+                TAG_BARE => op,
+                TAG_NOTE => CompactOp::new(op.at, TAG_NOTE, op.flags(), str_base + op.a(), 0),
+                TAG_TURN_MS => CompactOp::new(op.at, TAG_TURN_MS, op.flags(), turn_base + op.a(), 0),
+                TAG_REQ => CompactOp::new(op.at, TAG_REQ, op.flags(), req_map[op.a() as usize], 0),
+                TAG_TOOL => CompactOp::new(op.at, TAG_TOOL, op.flags(), str_base + op.a(), str_base + op.b()),
+                TAG_RESULT => {
+                    let agent = if op.b() == NO_SYM { NO_SYM } else { str_base + op.b() };
+                    CompactOp::new(op.at, TAG_RESULT, op.flags(), str_base + op.a(), agent)
+                }
+                _ => continue,
+            };
+            self.ops.push(mapped);
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.ops.len()
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.ops.is_empty()
+    }
+
+    #[cfg(test)]
+    fn req_mids(&self) -> Vec<&str> {
+        self.ops
+            .iter()
+            .filter(|op| op.tag() == TAG_REQ)
+            .map(|op| self.str_at(self.reqs[op.a() as usize].mid))
+            .collect()
+    }
+}
+
+/// Transient builder with deduplicating intern tables dropped as soon as scanning/compaction finishes.
+#[derive(Default)]
+struct ShapeBuilder {
+    store: ShapeStore,
+    str_index: HashMap<String, u32>,
+    mid_index: HashMap<u32, u32>,
+}
+
+impl ShapeBuilder {
+    fn intern(&mut self, s: &str) -> Option<u32> {
+        if let Some(&sym) = self.str_index.get(s) {
+            return Some(sym);
+        }
+        let sym = self.store.str_ends.len();
+        let next_end = self.store.str_data.len().checked_add(s.len())?;
+        if sym >= NO_SYM as usize || next_end > u32::MAX as usize {
+            return None;
+        }
+        self.store.str_data.push_str(s);
+        self.store.str_ends.push(next_end as u32);
+        let sym = sym as u32;
+        self.str_index.insert(s.to_owned(), sym);
+        Some(sym)
+    }
+
+    fn intern_req(&mut self, mid: &str, model: &str, n: [u64; 5]) -> Option<u32> {
+        let mid_sym = self.intern(mid)?;
+        if let Some(&idx) = self.mid_index.get(&mid_sym) {
+            return Some(idx);
+        }
+        let model_sym = self.intern(model)?;
+        let idx = self.store.reqs.len();
+        if idx >= NO_SYM as usize {
+            return None;
+        }
+        let idx = idx as u32;
+        self.store.reqs.push(CompactReq { mid: mid_sym, model: model_sym, n });
+        self.mid_index.insert(mid_sym, idx);
+        Some(idx)
+    }
+
+    fn push_op(&mut self, op: CompactOp) {
+        if op.tag() == TAG_REQ
+            && self
+                .store
+                .ops
+                .last()
+                .is_some_and(|prev| prev.tag() == TAG_REQ && prev.a() == op.a() && prev.at == op.at)
+        {
+            return;
+        }
+        self.store.ops.push(op);
+    }
+
+    fn copy_filtered_from(&mut self, src: &ShapeStore, keep: impl Fn(CompactOp) -> bool) {
+        for &op in &src.ops {
+            if !keep(op) {
+                continue;
+            }
+            if op.tag() != TAG_REQ
+                && op.kind().is_input()
+                && self.store.ops.last().is_some_and(|p| p.tag() == TAG_BARE)
+            {
+                self.store.ops.pop();
+            }
+            let mapped = match op.tag() {
+                TAG_BARE => op,
+                TAG_NOTE => {
+                    let Some(sym) = self.intern(src.str_at(op.a())) else { continue };
+                    CompactOp::new(op.at, TAG_NOTE, op.flags(), sym, 0)
+                }
+                TAG_TURN_MS => {
+                    let idx = self.store.turn_ms.len();
+                    if idx >= NO_SYM as usize {
+                        continue;
+                    }
+                    self.store.turn_ms.push(src.turn_ms[op.a() as usize]);
+                    CompactOp::new(op.at, TAG_TURN_MS, op.flags(), idx as u32, 0)
+                }
+                TAG_REQ => {
+                    let r = src.reqs[op.a() as usize];
+                    let Some(idx) = self.intern_req(src.str_at(r.mid), src.str_at(r.model), r.n) else { continue };
+                    CompactOp::new(op.at, TAG_REQ, op.flags(), idx, 0)
+                }
+                TAG_TOOL => {
+                    let (Some(id), Some(name)) = (self.intern(src.str_at(op.a())), self.intern(src.str_at(op.b()))) else {
+                        continue;
+                    };
+                    CompactOp::new(op.at, TAG_TOOL, op.flags(), id, name)
+                }
+                TAG_RESULT => {
+                    let Some(id) = self.intern(src.str_at(op.a())) else { continue };
+                    let agent = if op.b() == NO_SYM {
+                        NO_SYM
+                    } else {
+                        self.intern(src.str_at(op.b())).unwrap_or(NO_SYM)
+                    };
+                    CompactOp::new(op.at, TAG_RESULT, op.flags(), id, agent)
+                }
+                _ => continue,
+            };
+            self.push_op(mapped);
+        }
+    }
+
+    /// Parse one JSON transcript record into atomic ops (returns `Some(true)` if stamped >= `keep_from`,
+    /// `Some(false)` if stamped < `keep_from`, `None` if unstamped).
+    fn push_record(&mut self, rec: &Value, keep_from: f64) -> Option<bool> {
+        let at = epoch(rec.get("timestamp")?.as_str()?)?;
+        if at < keep_from {
+            return Some(false);
+        }
+        let kind = Kind::of(rec["type"].as_str().unwrap_or_default());
+        let req = request_of_parts(rec);
+        let mut tools: Vec<(&str, String)> = Vec::new();
+        let mut results: Vec<(&str, bool)> = Vec::new();
+        for block in rec["message"]["content"].as_array().into_iter().flatten() {
+            match (block["type"].as_str(), block["id"].as_str(), block["tool_use_id"].as_str()) {
+                (Some("tool_use"), Some(id), _) => tools.push((
+                    id,
+                    cut(block["name"].as_str().filter(|n| !n.is_empty()).unwrap_or("?"), 64),
+                )),
+                (Some("tool_result"), _, Some(id)) => {
+                    results.push((id, block["is_error"].as_bool().unwrap_or(false)));
+                }
+                _ => {}
+            }
+        }
+        let agent = rec["toolUseResult"]["agentId"].as_str();
+        let turn_ms = rec["durationMs"]
+            .as_f64()
+            .filter(|_| kind == Kind::System && rec["subtype"] == "turn_duration");
+        let note = match kind {
+            Kind::User => rec["origin"]["kind"].as_str().map(|k| cut(k, 32)),
+            Kind::Attachment if rec["attachment"]["type"] == "hook_additional_context" => {
+                Some(cut(rec["attachment"]["hookEvent"].as_str().filter(|h| !h.is_empty()).unwrap_or("?"), 32))
+            }
+            Kind::Queue => rec["operation"].as_str().map(|o| cut(o, 16)),
+            _ => None,
+        };
+        let is_bare = req.is_none()
+            && tools.is_empty()
+            && results.is_empty()
+            && agent.is_none()
+            && turn_ms.is_none()
+            && note.is_none();
+        if is_bare && !kind.is_input() {
+            return Some(true);
+        }
+        if kind.is_input() && self.store.ops.last().is_some_and(|op| op.tag() == TAG_BARE) {
+            self.store.ops.pop();
+        }
+        let kflag = kind as u8;
+        let mut emitted = false;
+        if let Some((mid, model, n)) = req {
+            if let Some(req_idx) = self.intern_req(mid, model, n) {
+                self.push_op(CompactOp::new(at, TAG_REQ, kflag, req_idx, 0));
+                emitted = true;
+            }
+        }
+        for (id, name) in tools {
+            if let (Some(id_sym), Some(name_sym)) = (self.intern(id), self.intern(&name)) {
+                self.push_op(CompactOp::new(at, TAG_TOOL, kflag, id_sym, name_sym));
+                emitted = true;
+            }
+        }
+        if !results.is_empty() {
+            let agent_sym = agent.and_then(|a| self.intern(a)).unwrap_or(NO_SYM);
+            for (id, is_error) in results {
+                if let Some(id_sym) = self.intern(id) {
+                    let flags = kflag | if is_error { FLAG_IS_ERROR } else { 0 };
+                    self.push_op(CompactOp::new(at, TAG_RESULT, flags, id_sym, agent_sym));
+                    emitted = true;
+                }
+            }
+        }
+        if let Some(ms) = turn_ms {
+            let idx = self.store.turn_ms.len();
+            if idx < NO_SYM as usize {
+                self.store.turn_ms.push(ms);
+                self.push_op(CompactOp::new(at, TAG_TURN_MS, kflag, idx as u32, 0));
+                emitted = true;
+            }
+        }
+        if let Some(ref text) = note {
+            if let Some(sym) = self.intern(text) {
+                self.push_op(CompactOp::new(at, TAG_NOTE, kflag, sym, 0));
+                emitted = true;
+            }
+        }
+        if !emitted && kind.is_input() {
+            self.push_op(CompactOp::new(at, TAG_BARE, kflag, 0, 0));
+        }
+        Some(true)
+    }
+
+    fn finish(mut self) -> ShapeStore {
+        self.store.shrink_to_fit();
+        self.store
     }
 }
 
@@ -274,7 +674,7 @@ struct TraceShapeEntry {
     prefix_end: Option<u64>,
     offset: u64,
     tail_sha256: [u8; 32],
-    shapes: Vec<Shape>,
+    shapes: ShapeStore,
     bytes: usize,
 }
 
@@ -363,11 +763,61 @@ impl TraceShapeCache {
         self.bytes = kept_bytes;
     }
 
+    /// Shed stale historical shapes older than `keep_floor` from cached entries (coldest first)
+    /// when `self.bytes + reserve_bytes > max_bytes`, so a byte-capped cache holding 24h history
+    /// trims old tails before refusing admission to active files or evicting whole entries.
+    fn trim_for_budget(&mut self, reserve_bytes: usize, keep_floor: f64, t1: f64, max_bytes: usize) {
+        if self.bytes.saturating_add(reserve_bytes) <= max_bytes
+            || !keep_floor.is_finite()
+            || !t1.is_finite()
+        {
+            return;
+        }
+        let cutoffs = [
+            (t1 - 6.0 * HOUR).min(keep_floor),
+            (t1 - 2.0 * HOUR).min(keep_floor),
+            keep_floor,
+        ];
+        let mut order: Vec<(u64, PathBuf)> = self
+            .entries
+            .iter()
+            .map(|(path, entry)| (entry.tick, path.clone()))
+            .collect();
+        order.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        for cutoff in cutoffs {
+            if self.bytes.saturating_add(reserve_bytes) <= max_bytes {
+                break;
+            }
+            for (_, path) in &order {
+                if self.bytes.saturating_add(reserve_bytes) <= max_bytes {
+                    break;
+                }
+                if let Some(entry) = self.entries.get_mut(path) {
+                    let old_bytes = entry.bytes;
+                    if prune_entry_mode(path, entry, cutoff, true) {
+                        self.bytes = self.bytes.saturating_sub(old_bytes).saturating_add(entry.bytes);
+                    }
+                }
+            }
+        }
+    }
+
     fn insert_with_limits(
+        &mut self,
+        path: PathBuf,
+        entry: TraceShapeEntry,
+        limits: TraceCacheLimits,
+    ) {
+        self.insert_with_budget(path, entry, limits, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    }
+
+    fn insert_with_budget(
         &mut self,
         path: PathBuf,
         mut entry: TraceShapeEntry,
         limits: TraceCacheLimits,
+        keep_floor: f64,
+        t1: f64,
     ) {
         self.limits = limits;
         self.remove(&path);
@@ -376,9 +826,11 @@ impl TraceShapeCache {
             return;
         }
         if entry.bytes > limits.max_bytes {
+            self.trim_for_budget(0, keep_floor, t1, limits.max_bytes);
             self.evict_to_limits(limits.max_files, limits.max_bytes);
             return;
         }
+        self.trim_for_budget(entry.bytes, keep_floor, t1, limits.max_bytes);
         // A pass over more than the cache holds keeps what it read first and leaves the rest out. To drop its own earlier
         // files for the later ones held none of them by the next pass, which then read every transcript cold again.
         if let Some(pass) = self.pass {
@@ -426,7 +878,7 @@ struct KeptDoc<S> {
     v: u32,
     held: Vec<Kept<S>>,
 }
-const KEPT_VERSION: u32 = 2;
+const KEPT_VERSION: u32 = 3;
 
 /// Put the shapes an earlier process held back in the cache, once a process: a restart then reads what was appended since,
 /// not every transcript's last hours again. No checkpoint, one that does not
@@ -442,14 +894,18 @@ fn load_shapes(at: &Path, limits: TraceCacheLimits) {
     cache.loaded = Some(at.to_path_buf());
     // fail-open-allow: the checkpoint is a copy of what the transcripts say; without it they are read again.
     let Some(doc) = fleetd_infra::checkpoint::load(at).ok()
-        .and_then(|c| serde_json::from_slice::<KeptDoc<Vec<Shape>>>(&c.payload).ok())
+        .and_then(|c| serde_json::from_slice::<KeptDoc<ShapeStore>>(&c.payload).ok())
         .filter(|doc| doc.v == KEPT_VERSION) else { return };
-    for k in doc.held {
+    for mut k in doc.held {
+        if !k.shapes.is_valid() {
+            continue;
+        }
+        k.shapes.shrink_to_fit();
         cache.scanned.insert((k.dev, k.ino), (k.prefix_end.unwrap_or(k.offset), k.offset));
         if cache.entries.contains_key(&k.path) {
             continue;
         }
-        let bytes = entry_heap_bytes(&k.path, &k.shapes, k.shapes.capacity());
+        let bytes = entry_heap_bytes(&k.path, &k.shapes);
         cache.insert_with_limits(k.path, TraceShapeEntry {
             tick: 0, dev: k.dev, ino: k.ino, len: 0, mtime_ns: 0, ctime_ns: 0,
             covered_from: k.covered_from.unwrap_or(f64::NEG_INFINITY), prefix_end: k.prefix_end,
@@ -467,10 +923,10 @@ fn keep_shapes(at: &Path, limits: TraceCacheLimits, every: u64) {
             return;
         }
         cache.unkept = 0;
-        let kept: Vec<Kept<&[Shape]>> = cache.entries.iter().map(|(path, e)| Kept {
+        let kept: Vec<Kept<&ShapeStore>> = cache.entries.iter().map(|(path, e)| Kept {
             path: path.clone(), dev: e.dev, ino: e.ino,
             covered_from: e.covered_from.is_finite().then_some(e.covered_from), prefix_end: e.prefix_end,
-            offset: e.offset, tail: e.tail_sha256, shapes: e.shapes.as_slice(),
+            offset: e.offset, tail: e.tail_sha256, shapes: &e.shapes,
         }).collect();
         serde_json::to_vec(&KeptDoc { v: KEPT_VERSION, held: kept })
     };
@@ -540,43 +996,10 @@ fn file_dev_ino(_meta: &std::fs::Metadata) -> (u64, u64) {
     (0, 0)
 }
 
-fn req_heap_bytes(req: &Req) -> usize {
-    req.mid.len().saturating_add(req.model.len())
-}
-
-fn shape_heap_bytes(s: &Shape) -> usize {
-    let mut n = 0usize;
-    if let Some(req) = &s.request {
-        n = n.saturating_add(std::mem::size_of::<Req>()).saturating_add(req_heap_bytes(req));
-    }
-    if let Some(extra) = &s.extra {
-        n = n.saturating_add(std::mem::size_of::<Extra>());
-        n = n.saturating_add(extra.tools.len().saturating_mul(std::mem::size_of::<(Box<str>, Box<str>)>()));
-        for (id, name) in extra.tools.iter() {
-            n = n.saturating_add(id.len()).saturating_add(name.len());
-        }
-        n = n.saturating_add(extra.results.len().saturating_mul(std::mem::size_of::<(Box<str>, bool)>()));
-        for (id, _) in extra.results.iter() {
-            n = n.saturating_add(id.len());
-        }
-        if let Some(rare) = &extra.rare {
-            n = n.saturating_add(std::mem::size_of::<Rare>());
-            for v in [&rare.agent, &rare.note].into_iter().flatten() {
-                n = n.saturating_add(v.len());
-            }
-        }
-    }
-    n
-}
-
-fn entry_heap_bytes(path: &Path, shapes: &[Shape], shapes_cap: usize) -> usize {
-    let mut n = std::mem::size_of::<(PathBuf, TraceShapeEntry)>()
+fn entry_heap_bytes(path: &Path, shapes: &ShapeStore) -> usize {
+    std::mem::size_of::<(PathBuf, TraceShapeEntry)>()
         .saturating_add(path.as_os_str().len())
-        .saturating_add(shapes_cap.saturating_mul(std::mem::size_of::<Shape>()));
-    for s in shapes {
-        n = n.saturating_add(shape_heap_bytes(s));
-    }
-    n
+        .saturating_add(shapes.heap_bytes())
 }
 
 fn read_tail_sha256(file: &mut File, end_offset: u64) -> std::io::Result<[u8; 32]> {
@@ -593,63 +1016,33 @@ fn read_tail_sha256(file: &mut File, end_offset: u64) -> std::io::Result<[u8; 32
 }
 
 fn prune_entry(path: &Path, entry: &mut TraceShapeEntry, prune_before: f64) -> bool {
-    if prune_before <= entry.covered_from || !entry.shapes.iter().any(|s| s.at < prune_before) {
+    prune_entry_mode(path, entry, prune_before, false)
+}
+
+fn prune_entry_mode(path: &Path, entry: &mut TraceShapeEntry, prune_before: f64, shrink_tight: bool) -> bool {
+    let pruned = prune_before > entry.covered_from && entry.shapes.ops.iter().any(|op| op.at < prune_before);
+    if pruned {
+        entry.shapes = entry.shapes.compact_filtered(|op| op.at >= prune_before);
+        entry.covered_from = entry.covered_from.max(prune_before);
+        entry.prefix_end = None;
+    }
+    let shrink = !pruned && entry.shapes.over_allocated(shrink_tight);
+    if !pruned && !shrink {
         return false;
     }
-    entry.shapes.retain(|s| s.at >= prune_before);
-    entry.covered_from = entry.covered_from.max(prune_before);
-    entry.prefix_end = None;
-    if entry.shapes.capacity() > entry.shapes.len().saturating_mul(TRACE_CACHE_SHRINK_FACTOR).max(TRACE_CACHE_SHRINK_MIN_CAP) {
+    if shrink {
         entry.shapes.shrink_to_fit();
     }
-    entry.bytes = entry_heap_bytes(path, &entry.shapes, entry.shapes.capacity());
+    entry.bytes = entry_heap_bytes(path, &entry.shapes);
     true
 }
 
-fn collect_window(shapes: &[Shape], lo: f64, hi: f64) -> Vec<Shape> {
-    shapes.iter().filter(|s| (lo..=hi).contains(&s.at)).cloned().collect()
+fn collect_window(shapes: &ShapeStore, lo: f64, hi: f64) -> ShapeStore {
+    shapes.compact_filtered(|op| (lo..=hi).contains(&op.at))
 }
 
 fn cut(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
-}
-
-fn shape_of(rec: &Value) -> Option<Shape> {
-    let at = epoch(rec.get("timestamp")?.as_str()?)?;
-    let kind = Kind::of(rec["type"].as_str().unwrap_or_default());
-    let mut tools: Vec<(Box<str>, Box<str>)> = Vec::new();
-    let mut results: Vec<(Box<str>, bool)> = Vec::new();
-    for block in rec["message"]["content"].as_array().into_iter().flatten() {
-        match (block["type"].as_str(), block["id"].as_str(), block["tool_use_id"].as_str()) {
-            (Some("tool_use"), Some(id), _) => tools.push((
-                id.into(),
-                cut(block["name"].as_str().filter(|n| !n.is_empty()).unwrap_or("?"), 64).into_boxed_str(),
-            )),
-            (Some("tool_result"), _, Some(id)) => results.push((id.into(), block["is_error"].as_bool().unwrap_or(false))),
-            _ => {}
-        }
-    }
-    let rare = Rare {
-        agent: rec["toolUseResult"]["agentId"].as_str().map(Into::into),
-        turn_ms: rec["durationMs"].as_f64().filter(|_| kind == Kind::System && rec["subtype"] == "turn_duration"),
-        note: match kind {
-            Kind::User => rec["origin"]["kind"].as_str().map(|k| cut(k, 32).into_boxed_str()),
-            Kind::Attachment if rec["attachment"]["type"] == "hook_additional_context" => {
-                Some(cut(rec["attachment"]["hookEvent"].as_str().filter(|h| !h.is_empty()).unwrap_or("?"), 32).into_boxed_str())
-            }
-            Kind::Queue => rec["operation"].as_str().map(|o| cut(o, 16).into_boxed_str()),
-            _ => None,
-        },
-    };
-    let rare = (rare != Rare::default()).then(|| Box::new(rare));
-    let extra = (!tools.is_empty() || !results.is_empty() || rare.is_some()).then(|| {
-        Box::new(Extra {
-            tools: tools.into_boxed_slice(),
-            results: results.into_boxed_slice(),
-            rare,
-        })
-    });
-    Some(Shape { at, kind, request: request_of(rec).map(Box::new), extra })
 }
 
 /// Find the first unescaped `"timestamp": "<ISO-8601>"` inside `buf` without allocating or parsing JSON.
@@ -721,6 +1114,7 @@ fn is_ignored_record_type(raw: &[u8]) -> bool {
             | b"api-request-blob"
             | b"api-request"
             | b"api-request-route"
+            | b"api-request-shape"
             | b"progress"
             | b"last-prompt"
             | b"call-started"
@@ -857,7 +1251,7 @@ fn seek(fh: &mut BufReader<File>, limit: u64, since: f64) -> u64 {
 }
 
 struct ScanResult {
-    shapes: Vec<Shape>,
+    shapes: ShapeStore,
     end_pos: u64,
     reached_eof: bool,
     first_kept_offset: Option<u64>,
@@ -872,10 +1266,10 @@ fn scan_shapes_range(
     keep_from: f64,
     hi: f64,
 ) -> ScanResult {
-    let mut shapes = Vec::new();
+    let mut builder = ShapeBuilder::default();
     if fh.seek(SeekFrom::Start(start_off)).is_err() {
         return ScanResult {
-            shapes,
+            shapes: builder.finish(),
             end_pos: start_off,
             reached_eof: false,
             first_kept_offset: None,
@@ -929,17 +1323,13 @@ fn scan_shapes_range(
             continue;
         }
         let Ok(rec) = serde_json::from_slice::<Value>(&raw) else { continue };
-        if let Some(shape) = shape_of(&rec) {
-            if shape.at >= keep_from {
-                push_shape(&mut shapes, shape);
-            } else {
-                skipped_earlier = true;
-                out_of_order_skip = true;
-            }
+        if builder.push_record(&rec, keep_from) == Some(false) {
+            skipped_earlier = true;
+            out_of_order_skip = true;
         }
     }
     ScanResult {
-        shapes,
+        shapes: builder.finish(),
         end_pos: pos,
         reached_eof,
         first_kept_offset,
@@ -952,7 +1342,7 @@ fn scan_shapes_from(fh: &mut BufReader<File>, start_off: u64, keep_from: f64, hi
     scan_shapes_range(fh, start_off, None, keep_from, hi)
 }
 
-fn shapes(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits, failures: &mut Vec<String>) -> Vec<Shape> {
+fn shapes(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits, failures: &mut Vec<String>) -> ShapeStore {
     let (lo, hi) = (t0 - HOUR, t1 + HOUR);
     let prune_before = lo.min(t1 - TRACE_SHAPE_RETAIN_S) - HOUR;
     // A transcript packed in part or whole opens as a scratch copy of all its rows.
@@ -966,7 +1356,7 @@ fn shapes(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits, failures: &mu
             Ok(f) => f,
             Err(e) => {
                 failures.push(format!("{}: {e}", path.display()));
-                return Vec::new();
+                return ShapeStore::default();
             }
         };
         let file_len = file.metadata().ok().map_or(0, |m| m.len());
@@ -986,7 +1376,7 @@ fn shapes(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits, failures: &mu
             let (sdev, sino, slen, smtime_ns, sctime_ns, settled) = chat_meta_stamp(&smeta);
             if slen == 0 && !transcript::partly_packed(path) {
                 trace_shape_cache().lock().unwrap_or_else(|p| p.into_inner()).remove(path);
-                return Vec::new();
+                return ShapeStore::default();
             }
             if settled {
                 let mut cache = trace_shape_cache().lock().unwrap_or_else(|p| p.into_inner());
@@ -1013,6 +1403,7 @@ fn shapes(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits, failures: &mu
                         }
                         hit = Some(collect_window(&entry.shapes, lo, hi));
                     }
+                    st.trim_for_budget(0, lo, t1, limits.max_bytes);
                     st.evict_to_limits(limits.max_files, limits.max_bytes);
                     if let Some(out) = hit {
                         return out;
@@ -1033,7 +1424,7 @@ fn shapes(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits, failures: &mu
         Err(e) => {
             trace_shape_cache().lock().unwrap_or_else(|p| p.into_inner()).remove(path);
             failures.push(format!("{}: {e}", path.display()));
-            return Vec::new();
+            return ShapeStore::default();
         }
     };
     let copied = file.metadata().ok();
@@ -1102,6 +1493,7 @@ fn shapes(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits, failures: &mu
                             hit = Some(collect_window(&entry.shapes, lo, hi));
                         }
                     }
+                    st.trim_for_budget(0, lo, t1, limits.max_bytes);
                     st.evict_to_limits(limits.max_files, limits.max_bytes);
                     if let Some(out) = hit {
                         return out;
@@ -1145,8 +1537,7 @@ fn shapes(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits, failures: &mu
                                     if delta.skipped_earlier || delta.out_of_order_skip {
                                         entry.prefix_end = None;
                                     }
-                                    entry.shapes.reserve_exact(delta.shapes.len());
-                                    entry.shapes.extend(delta.shapes);
+                                    entry.shapes.append_store(&delta.shapes);
                                     prune_entry(path, entry, prune_before);
                                     entry.offset = delta.end_pos;
                                     entry.tail_sha256 = tail_sha256;
@@ -1159,9 +1550,9 @@ fn shapes(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits, failures: &mu
                                         entry.mtime_ns = 0;
                                         entry.ctime_ns = 0;
                                     }
-                                    entry.bytes = entry_heap_bytes(path, &entry.shapes, entry.shapes.capacity());
+                                    entry.bytes = entry_heap_bytes(path, &entry.shapes);
                                     if entry.bytes > limits.max_bytes {
-                                        prune_entry(path, entry, lo - HOUR);
+                                        prune_entry_mode(path, entry, lo, true);
                                     }
                                     let new_bytes = entry.bytes;
                                     st.bytes = st.bytes.saturating_sub(old_bytes).saturating_add(new_bytes);
@@ -1173,15 +1564,17 @@ fn shapes(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits, failures: &mu
                                     evict_oversize = true;
                                 }
                             } else {
-                                let mut out = collect_window(&entry.shapes, lo, hi);
-                                out.extend(delta.shapes.into_iter().filter(|s| (lo..=hi).contains(&s.at)));
-                                hit = Some(out);
+                                let mut b = ShapeBuilder::default();
+                                b.copy_filtered_from(&entry.shapes, |op| (lo..=hi).contains(&op.at));
+                                b.copy_filtered_from(&delta.shapes, |op| (lo..=hi).contains(&op.at));
+                                hit = Some(b.finish());
                             }
                         }
                     }
                     if evict_oversize {
                         st.remove(path);
                     }
+                    st.trim_for_budget(0, lo, t1, limits.max_bytes);
                     st.evict_to_limits(limits.max_files, limits.max_bytes);
                     if let Some(out) = hit {
                         return out;
@@ -1235,18 +1628,18 @@ fn shapes(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits, failures: &mu
                                 match (delta, new_tail) {
                                     (delta_opt, Ok(tail_sha256)) => {
                                         let old_bytes = entry.bytes;
-                                        let mut merged = prefix.shapes;
-                                        merged.append(&mut entry.shapes);
+                                        let mut b = ShapeBuilder::default();
+                                        b.copy_filtered_from(&prefix.shapes, |_| true);
+                                        b.copy_filtered_from(&entry.shapes, |_| true);
                                         let mut delta_bad_order = false;
                                         let new_offset = if let Some(d) = delta_opt {
                                             delta_bad_order = d.skipped_earlier || d.out_of_order_skip;
-                                            merged.extend(d.shapes);
-                                            merged.shrink_to_fit();
+                                            b.copy_filtered_from(&d.shapes, |_| true);
                                             d.end_pos
                                         } else {
                                             cached_offset
                                         };
-                                        entry.shapes = merged;
+                                        entry.shapes = b.finish();
                                         entry.covered_from = if new_start == 0 && !prefix.skipped_earlier && !delta_bad_order {
                                             f64::NEG_INFINITY
                                         } else {
@@ -1269,9 +1662,9 @@ fn shapes(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits, failures: &mu
                                             entry.ctime_ns = 0;
                                         }
                                         prune_entry(path, entry, prune_before);
-                                        entry.bytes = entry_heap_bytes(path, &entry.shapes, entry.shapes.capacity());
+                                        entry.bytes = entry_heap_bytes(path, &entry.shapes);
                                         if entry.bytes > limits.max_bytes {
-                                            prune_entry(path, entry, lo - HOUR);
+                                            prune_entry_mode(path, entry, lo, true);
                                         }
                                         let new_bytes = entry.bytes;
                                         st.bytes = st.bytes.saturating_sub(old_bytes).saturating_add(new_bytes);
@@ -1281,10 +1674,11 @@ fn shapes(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits, failures: &mu
                                         }
                                     }
                                     (Some(d), Err(_)) => {
-                                        let mut out = collect_window(&prefix.shapes, lo, hi);
-                                        out.extend(collect_window(&entry.shapes, lo, hi));
-                                        out.extend(collect_window(&d.shapes, lo, hi));
-                                        hit = Some(out);
+                                        let mut b = ShapeBuilder::default();
+                                        b.copy_filtered_from(&prefix.shapes, |op| (lo..=hi).contains(&op.at));
+                                        b.copy_filtered_from(&entry.shapes, |op| (lo..=hi).contains(&op.at));
+                                        b.copy_filtered_from(&d.shapes, |op| (lo..=hi).contains(&op.at));
+                                        hit = Some(b.finish());
                                     }
                                     (None, Err(_)) => {
                                         evict_oversize = true;
@@ -1295,6 +1689,7 @@ fn shapes(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits, failures: &mu
                         if evict_oversize {
                             st.remove(path);
                         }
+                        st.trim_for_budget(0, lo, t1, limits.max_bytes);
                         st.evict_to_limits(limits.max_files, limits.max_bytes);
                         if let Some(out) = hit {
                             return out;
@@ -1336,7 +1731,7 @@ fn shapes(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits, failures: &mu
         };
         let mut cached_shapes = scan.shapes;
         cached_shapes.shrink_to_fit();
-        let bytes = entry_heap_bytes(path, &cached_shapes, cached_shapes.capacity());
+        let bytes = entry_heap_bytes(path, &cached_shapes);
         let covered_from = if start_off == 0 && !scan.skipped_earlier {
             f64::NEG_INFINITY
         } else {
@@ -1350,7 +1745,7 @@ fn shapes(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits, failures: &mu
         trace_shape_cache()
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .insert_with_limits(
+            .insert_with_budget(
                 path.to_path_buf(),
                 TraceShapeEntry {
                     tick: 0,
@@ -1367,6 +1762,8 @@ fn shapes(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits, failures: &mu
                     bytes,
                 },
                 limits,
+                lo,
+                t1,
             );
     }
     out
@@ -1502,64 +1899,98 @@ struct Line {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_line(tr: &mut Trace, seat: &str, session: &str, agent: &str, kind: Option<&str>, shapes: &[Shape], (t0, t1): (f64, f64),
+fn draw_line(tr: &mut Trace, seat: &str, session: &str, agent: &str, kind: Option<&str>, store: &ShapeStore, (t0, t1): (f64, f64),
              seen: &mut (BTreeSet<String>, BTreeSet<String>)) -> Line {
     let label = if agent == LEAD { format!("lead {}", cut(session, 8)) } else { format!("agent {} {}", cut(agent, 8), kind.unwrap_or("-")) };
     let line = format!("{session}\u{0}{agent}");
     let (pid, tid) = tr.tid(seat, &line, &label);
     let (_, turns) = tr.tid(seat, &format!("{line}\u{0}turns"), &format!("{label} turns"));
     let mut out = Line { pid, tid, requests: vec![], spawns: vec![] };
-    let (mut open, mut last_input, mut msgs) = (HashMap::new(), None::<f64>, Vec::<(f64, f64, Req)>::new());
-    for sh in shapes {
-        let at = sh.at;
-        if let Some(req) = &sh.request {
-            match msgs.iter_mut().find(|m| m.2.mid == req.mid) {
-                Some(held) => held.1 = held.1.max(at),
-                None => msgs.push((last_input.unwrap_or(at), at, Req::clone(req))),
-            }
-        } else if sh.kind.is_input() {
-            last_input = Some(at);
-        }
-        for (id, name) in sh.tools() {
-            open.entry(id.as_ref()).or_insert((at, name.as_ref()));
-        }
-        for (id, is_error) in sh.results() {
-            let Some((began, name)) = open.remove(id.as_ref()) else { continue };
-            if !seen.1.insert(id.to_string()) {
-                continue;
-            }
-            if began <= t1 && at >= t0 {
-                tr.add("tool call", json!({"ph": "b", "name": name, "cat": "tool", "id": id.as_ref(), "pid": pid, "tid": tid, "ts": us(began),
-                                           "args": {"tool_use_id": id.as_ref(), "error": is_error}}));
-                tr.events.push(json!({"ph": "e", "name": name, "cat": "tool", "id": id.as_ref(), "pid": pid, "tid": tid, "ts": us(at).max(us(began) + 1)}));
-            }
-            if let Some(agent) = sh.rare().and_then(|r| r.agent.as_deref()) {
-                out.spawns.push((agent.to_owned(), if SPAWN_TOOLS.contains(&name) { "spawn" } else { "message" }, began));
-            }
-        }
-        let Some(rare) = sh.rare() else { continue };
-        if let Some(ms) = rare.turn_ms.filter(|ms| at >= t0 && at - ms / 1000.0 <= t1) {
-            tr.add("turn", json!({"ph": "X", "name": "turn", "cat": "turn", "pid": pid, "tid": turns, "ts": us(at - ms / 1000.0),
-                                  "dur": ((ms * 1000.0) as i64).max(1)}));
-        }
-        if (t0..=t1).contains(&at) {
-            let drawn = match sh.kind {
-                Kind::Attachment => Some(("hook", "hook", "hook context ")),
-                Kind::Queue => Some(("queue", "queue", "queue ")),
-                Kind::User => Some(("turn origin", "turn", "input ")),
-                Kind::System | Kind::Other => None,
-            };
-            if let Some((kind, cat, word)) = drawn {
-                if let Some(what) = rare.note.as_deref() {
-                    tr.add(kind, json!({"ph": "i", "s": "t", "name": format!("{word}{what}"), "cat": cat, "pid": pid, "tid": turns, "ts": us(at)}));
+    let (mut open, mut last_input) = (HashMap::new(), None::<f64>);
+    let mut msgs: Vec<(f64, f64, CompactReq)> = Vec::new();
+    let mut msg_pos: HashMap<&str, usize> = HashMap::new();
+    for &op in &store.ops {
+        let at = op.at;
+        let op_kind = op.kind();
+        match op.tag() {
+            TAG_REQ => {
+                let req = store.reqs[op.a() as usize];
+                let mid = store.str_at(req.mid);
+                if let Some(&idx) = msg_pos.get(mid) {
+                    msgs[idx].1 = msgs[idx].1.max(at);
+                } else {
+                    let idx = msgs.len();
+                    msg_pos.insert(mid, idx);
+                    msgs.push((last_input.unwrap_or(at), at, req));
                 }
             }
+            TAG_BARE => {
+                if op_kind.is_input() {
+                    last_input = Some(at);
+                }
+            }
+            TAG_TOOL => {
+                if op_kind.is_input() {
+                    last_input = Some(at);
+                }
+                let id = store.str_at(op.a());
+                let name = store.str_at(op.b());
+                open.entry(id).or_insert((at, name));
+            }
+            TAG_RESULT => {
+                if op_kind.is_input() {
+                    last_input = Some(at);
+                }
+                let id = store.str_at(op.a());
+                let Some((began, name)) = open.remove(id) else { continue };
+                if !seen.1.insert(id.to_string()) {
+                    continue;
+                }
+                if began <= t1 && at >= t0 {
+                    tr.add("tool call", json!({"ph": "b", "name": name, "cat": "tool", "id": id, "pid": pid, "tid": tid, "ts": us(began),
+                                               "args": {"tool_use_id": id, "error": op.is_error()}}));
+                    tr.events.push(json!({"ph": "e", "name": name, "cat": "tool", "id": id, "pid": pid, "tid": tid, "ts": us(at).max(us(began) + 1)}));
+                }
+                if op.b() != NO_SYM {
+                    let ag = store.str_at(op.b());
+                    out.spawns.push((ag.to_owned(), if SPAWN_TOOLS.contains(&name) { "spawn" } else { "message" }, began));
+                }
+            }
+            TAG_TURN_MS => {
+                if op_kind.is_input() {
+                    last_input = Some(at);
+                }
+                let ms = store.turn_ms[op.a() as usize];
+                if at >= t0 && at - ms / 1000.0 <= t1 {
+                    tr.add("turn", json!({"ph": "X", "name": "turn", "cat": "turn", "pid": pid, "tid": turns, "ts": us(at - ms / 1000.0),
+                                          "dur": ((ms * 1000.0) as i64).max(1)}));
+                }
+            }
+            TAG_NOTE => {
+                if op_kind.is_input() {
+                    last_input = Some(at);
+                }
+                if (t0..=t1).contains(&at) {
+                    let drawn = match op_kind {
+                        Kind::Attachment => Some(("hook", "hook", "hook context ")),
+                        Kind::Queue => Some(("queue", "queue", "queue ")),
+                        Kind::User => Some(("turn origin", "turn", "input ")),
+                        Kind::System | Kind::Other => None,
+                    };
+                    if let Some((kind, cat, word)) = drawn {
+                        let what = store.str_at(op.a());
+                        tr.add(kind, json!({"ph": "i", "s": "t", "name": format!("{word}{what}"), "cat": cat, "pid": pid, "tid": turns, "ts": us(at)}));
+                    }
+                }
+            }
+            _ => {}
         }
     }
     msgs.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut prior: Option<f64> = None;
     for (mut start, end, req) in msgs {
-        if end < t0 || start > t1 || !seen.0.insert(req.mid.to_string()) {
+        let mid = store.str_at(req.mid);
+        if end < t0 || start > t1 || !seen.0.insert(mid.to_string()) {
             continue;
         }
         if let Some(p) = prior.filter(|p| start < *p) {
@@ -1568,9 +1999,10 @@ fn draw_line(tr: &mut Trace, seat: &str, session: &str, agent: &str, kind: Optio
         prior = Some(end);
         let [unc, read, w5, w1, outp] = req.n;
         let ctx = unc + read + w5 + w1;
-        tr.add("request", json!({"ph": "X", "name": format!("request {}", req.model), "cat": "request", "pid": pid, "tid": tid,
+        let model = store.str_at(req.model);
+        tr.add("request", json!({"ph": "X", "name": format!("request {model}"), "cat": "request", "pid": pid, "tid": tid,
             "ts": us(start), "dur": (us(end) - us(start)).max(1),
-            "args": {"model": req.model.as_ref(), "uncached": unc, "cached_read": read, "cache_write_5m": w5, "cache_write_1h": w1, "output": outp, "context": ctx}}));
+            "args": {"model": model, "uncached": unc, "cached_read": read, "cache_write_5m": w5, "cache_write_1h": w1, "output": outp, "context": ctx}}));
         tr.add("context", json!({"ph": "C", "name": format!("context {label}"), "pid": pid, "tid": tid, "ts": us(end),
                                  "args": {"context": ctx, "cached_read": read}}));
         out.requests.push((start, end));
@@ -2387,6 +2819,12 @@ fn build_until(
     let by_session: HashMap<&str, &str> = seats.iter().flat_map(|(seat, ids)| ids.iter().map(move |s| (s.as_str(), seat.as_str()))).collect();
     let mut files = session_files(homes, &by_session.keys().copied().collect::<BTreeSet<&str>>(), t0 - HOUR);
     files.sort_by(|a, b| (a.2 != LEAD, &a.0).cmp(&(b.2 != LEAD, &b.0)));
+    struct PassGuard;
+    impl Drop for PassGuard {
+        fn drop(&mut self) {
+            trace_shape_cache().lock().unwrap_or_else(|p| p.into_inner()).pass = None;
+        }
+    }
     {
         let mut cache = trace_shape_cache().lock().unwrap_or_else(|p| p.into_inner());
         cache.apply_limits(limits);
@@ -2398,6 +2836,7 @@ fn build_until(
         }
         cache.pass = Some(cache.tick);
     }
+    let pass_guard = PassGuard;
     trace_chat_tail_cache().lock().unwrap_or_else(|p| p.into_inner()).apply_limits(limits);
     let (mut seen, mut failures) = ((BTreeSet::new(), BTreeSet::new()), Vec::new());
     let mut lines: BTreeMap<(String, String), Line> = BTreeMap::new();
@@ -2412,7 +2851,7 @@ fn build_until(
         let line = draw_line(&mut tr, by_session[session.as_str()], session, agent, kind.as_deref(), &got, (t0, t1), &mut seen);
         lines.insert((session.clone(), agent.clone()), line);
     }
-    trace_shape_cache().lock().unwrap_or_else(|p| p.into_inner()).pass = None;
+    drop(pass_guard);
     // The edges between lines: an agent's spawn (its parent's call to its first request) and its stop.
     for ((session, agent), got) in &lines {
         let Some(parent) = lines.get(&(session.clone(), LEAD.to_owned())).filter(|_| agent != LEAD) else { continue };
@@ -2889,7 +3328,7 @@ mod tests {
         let wide = shapes(&path, now_ts - 15_000.0, now_ts, limits, &mut failures);
         assert!(failures.is_empty());
         assert_eq!(wide.len(), 3, "earlier window must fall back to cold scan and return early record");
-        assert_eq!(wide[0].request.as_ref().unwrap().mid.as_ref(), "msg_early_01");
+        assert_eq!(wide.req_mids()[0], "msg_early_01");
 
         // (a) 1-byte tamper inside 4 KiB tail preserving exact file length & mtime must invalidate cache.
         let orig_meta = std::fs::metadata(&path).unwrap();
@@ -2908,7 +3347,7 @@ mod tests {
         }
         let after_tamper = shapes(&path, now_ts - 15_000.0, now_ts, limits, &mut failures);
         assert_eq!(
-            after_tamper.last().and_then(|s| s.request.as_ref()).map(|r| r.mid.as_ref()),
+            after_tamper.req_mids().last().copied(),
             Some("msg_last_09"),
             "1-byte tail tamper preserving len & mtime must invalidate cache"
         );
@@ -2917,7 +3356,7 @@ mod tests {
         std::fs::write(&path, &early_line).unwrap();
         let after_trunc = shapes(&path, now_ts - 15_000.0, now_ts, limits, &mut failures);
         assert_eq!(after_trunc.len(), 1, "truncation must drop removed lines");
-        assert_eq!(after_trunc[0].request.as_ref().unwrap().mid.as_ref(), "msg_early_01");
+        assert_eq!(after_trunc.req_mids()[0], "msg_early_01");
 
         // (b2) Unlink + recreate at same path (larger size) must invalidate cache.
         let _ = std::fs::remove_file(&path);
@@ -2928,11 +3367,7 @@ mod tests {
         );
         std::fs::write(&path, recreated).unwrap();
         let after_recreate = shapes(&path, now_ts - 15_000.0, now_ts, limits, &mut failures);
-        let mids: Vec<&str> = after_recreate
-            .iter()
-            .filter_map(|s| s.request.as_ref().map(|r| r.mid.as_ref()))
-            .collect();
-        assert_eq!(mids, vec!["msg_recreate_01", "msg_recreate_02"]);
+        assert_eq!(after_recreate.req_mids(), vec!["msg_recreate_01", "msg_recreate_02"]);
     }
 
     #[test]
@@ -2965,11 +3400,7 @@ mod tests {
         let mut failures = Vec::new();
         let orig_shapes = shapes(&path, t0, t1, limits, &mut failures);
         assert!(failures.is_empty());
-        let orig_mids: Vec<&str> = orig_shapes
-            .iter()
-            .filter_map(|s| s.request.as_ref().map(|r| r.mid.as_ref()))
-            .collect();
-        assert_eq!(orig_mids, vec!["msg_inode_orig_head", "msg_inode_tail"]);
+        assert_eq!(orig_shapes.req_mids(), vec!["msg_inode_orig_head", "msg_inode_tail"]);
 
         // Keep the original file descriptor open so the OS cannot recycle its inode number across rename.
         let mut pinned_old = File::open(&path).unwrap();
@@ -3003,12 +3434,8 @@ mod tests {
         // Fail-closed re-parse via shapes() must read the new inode's head record, never the stale cached one.
         let after_swap = shapes(&path, t0, t1, limits, &mut failures);
         assert!(failures.is_empty());
-        let swap_mids: Vec<&str> = after_swap
-            .iter()
-            .filter_map(|s| s.request.as_ref().map(|r| r.mid.as_ref()))
-            .collect();
         assert_eq!(
-            swap_mids,
+            after_swap.req_mids(),
             vec!["msg_inode_swap_head", "msg_inode_tail"],
             "inode swap at same path must force fail-closed full re-parse"
         );
@@ -3041,7 +3468,7 @@ mod tests {
         let mut failures = Vec::new();
         let got1 = shapes(&path, now_ts - 1800.0, now_ts, limits, &mut failures);
         assert_eq!(got1.len(), 1, "incomplete trailing line must wait for newline");
-        assert_eq!(got1[0].request.as_ref().unwrap().mid.as_ref(), "msg_p1");
+        assert_eq!(got1.req_mids()[0], "msg_p1");
 
         // Finish writing the newline and append a future line > hi of the first query.
         let l3_future = padded_assistant_line(now_ts + 7200.0, "msg_p3_future", "claude-opus-5-5", 64);
@@ -3054,13 +3481,11 @@ mod tests {
 
         // First query breaks early on l3_future (> t1 + HOUR) so it must NOT advance cached offset past l3_future.
         let got2 = shapes(&path, now_ts - 1800.0, now_ts, limits, &mut failures);
-        let mids2: Vec<&str> = got2.iter().filter_map(|s| s.request.as_ref().map(|r| r.mid.as_ref())).collect();
-        assert_eq!(mids2, vec!["msg_p1", "msg_p2"]);
+        assert_eq!(got2.req_mids(), vec!["msg_p1", "msg_p2"]);
 
         // Wider query up to now + 3h must see all three records including msg_p3_future.
         let got3 = shapes(&path, now_ts - 1800.0, now_ts + 10_800.0, limits, &mut failures);
-        let mids3: Vec<&str> = got3.iter().filter_map(|s| s.request.as_ref().map(|r| r.mid.as_ref())).collect();
-        assert_eq!(mids3, vec!["msg_p1", "msg_p2", "msg_p3_future"]);
+        assert_eq!(got3.req_mids(), vec!["msg_p1", "msg_p2", "msg_p3_future"]);
     }
 
     #[test]
@@ -3120,7 +3545,7 @@ mod tests {
             prefix_end: None,
             offset: 0,
             tail_sha256: [0; 32],
-            shapes: Vec::new(),
+            shapes: ShapeStore::default(),
             bytes,
         };
         let mut local = TraceShapeCache::default();
@@ -3527,10 +3952,7 @@ mod tests {
         let oracle_scan = scan_shapes_from(&mut oracle_file, 0, t0 - HOUR, t1 + HOUR);
         let oracle_shapes = collect_window(&oracle_scan.shapes, t0 - HOUR, t1 + HOUR);
         let cached_shapes = shapes(&path, t0, t1, limits, &mut Vec::new());
-        let mids = |v: &[Shape]| -> Vec<String> {
-            v.iter().filter_map(|s| s.request.as_ref().map(|r| r.mid.to_string())).collect()
-        };
-        assert_eq!(mids(&cached_shapes), mids(&oracle_shapes), "seek must match linear byte-0 scan");
+        assert_eq!(cached_shapes.req_mids(), oracle_shapes.req_mids(), "seek must match linear byte-0 scan");
 
         assert!(
             cold_rchar < 4 * 1024 * 1024,
@@ -3691,6 +4113,10 @@ mod tests {
         let why = late.unwrap_err();
         assert!(why.contains("stopped after 0 of 24 transcripts") && why.contains("shorter --since"), "{why}");
         assert!(read < whole / 100, "a late ask read {read} of {whole} bytes");
+        assert!(
+            trace_shape_cache().lock().unwrap_or_else(|p| p.into_inner()).pass.is_none(),
+            "timeout error must clear cache.pass via RAII guard"
+        );
     }
 
     /// Half the cap's bytes a record hold it.
@@ -3780,7 +4206,7 @@ mod tests {
         keep_shapes(&kept, limits, 1);
         let mut doc: Value = serde_json::from_slice(&fleetd_infra::checkpoint::load(&kept).unwrap().payload).unwrap();
         for held in doc["held"].as_array_mut().unwrap() {
-            held["shapes"] = json!([]);
+            held["shapes"] = json!({});
         }
         let mut drawn_as = |v: Value| {
             doc["v"] = v;
@@ -3930,10 +4356,10 @@ mod tests {
             build(t0, t1, (&seats, &explicit), std::slice::from_ref(&home), None, &[], limits)
         });
         eprintln!(
-            "310-file 6h warm trace rchar: {} bytes ({:.2} KiB), size_of::<Shape>() = {} B",
+            "310-file 6h warm trace rchar: {} bytes ({:.2} KiB), size_of::<CompactOp>() = {} B",
             warm_rchar,
             warm_rchar as f64 / 1024.0,
-            std::mem::size_of::<Shape>()
+            std::mem::size_of::<CompactOp>()
         );
 
         // Parity oracle: uncached cold build must match warm build byte-for-byte.
@@ -3953,9 +4379,9 @@ mod tests {
             warm_rchar as f64 / 1_048_576.0
         );
         assert!(
-            std::mem::size_of::<Shape>() <= 40,
-            "Shape inline size {} B must be <= 40 B so 1000+ transcripts fit inside trace.cache_max_bytes",
-            std::mem::size_of::<Shape>()
+            std::mem::size_of::<CompactOp>() <= 16,
+            "CompactOp inline size {} B must be <= 16 B so 1000+ transcripts fit inside trace.cache_max_bytes",
+            std::mem::size_of::<CompactOp>()
         );
 
         // 3. Re-warm cache, then verify truncation & atomic-rename rotation on an overflow subagent (#270).
@@ -4037,5 +4463,62 @@ mod tests {
         assert_eq!(data.len(), shown);
         assert_eq!(meta.len(), 2, "only metadata for kept newer-seat pid/tid should be retained: {meta:?}");
         assert_eq!(data.last().unwrap()["ts"], json!(1_700_000_000_000_000i64 + 399 * 1_000));
+    }
+
+    /// danger: stuck: live 24h /trace mix (queues + dup-mid streaming + tool calls/results + attachments) overflowed
+    /// the 64 MiB byte cap at 137 B/shape and re-read uncached subagents cold (518 MiB/build) on every refresh.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_mix_24h_shapes_fit_in_budget_without_overflow_rescan() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let scratch = ScratchDir::new("live-mix-compact");
+        let now_ts = fleetd_infra::time::UtcTimestamp::now().unwrap().as_unix_f64().floor();
+        let home = scratch.path().join("home");
+        let project = home.join("projects/-work");
+        std::fs::create_dir_all(&project).unwrap();
+        let pad = "p".repeat(1200);
+        let mut seats = BTreeMap::new();
+        // 6 transcripts x 400 rounds x 7 records (~16,800 records) matching live trace-shapes.ckpt mix.
+        for f in 0..6usize {
+            let sid = format!("90000000-0000-4000-8000-{f:012}");
+            let mut body = String::with_capacity(600_000);
+            for r in 0..400usize {
+                let at = now_ts - 80_000.0 + (r as f64) * 180.0;
+                let mid = format!("msg_{f}_{r:04}");
+                let tid = format!("toolu_{f}_{r:04}");
+                body.push_str(&format!("{}\n", json!({"type":"queue-operation","timestamp":iso(at),"operation":"enqueue"})));
+                body.push_str(&format!("{}\n", json!({"type":"queue-operation","timestamp":iso(at + 1.0),"operation":"dequeue"})));
+                body.push_str(&format!("{}\n", json!({"type":"assistant","timestamp":iso(at + 2.0),"message":{"id":&mid,"model":"claude-opus-5-6","content":[{"type":"text","text":&pad}],"usage":{"input_tokens":10,"cache_read_input_tokens":200,"output_tokens":15}}})));
+                body.push_str(&format!("{}\n", json!({"type":"assistant","timestamp":iso(at + 3.0),"message":{"id":&mid,"model":"claude-opus-5-6","content":[{"type":"tool_use","id":&tid,"name":"Bash","input":{"cmd":"ls"}}],"usage":{"input_tokens":10,"cache_read_input_tokens":200,"output_tokens":20}}})));
+                body.push_str(&format!("{}\n", json!({"type":"attachment","timestamp":iso(at + 4.0),"attachment":{"type":"hook_additional_context","hookEvent":"PostToolUse"}})));
+                body.push_str(&format!("{}\n", json!({"type":"user","timestamp":iso(at + 5.0),"message":{"content":[{"type":"tool_result","tool_use_id":&tid,"content":"ok"}]}})));
+            }
+            std::fs::write(project.join(format!("{sid}.jsonl")), &body).unwrap();
+            seats.insert(format!("seat-{f}"), vec![sid]);
+        }
+        let _settled = fleetd_infra::time::advance_test_clock(Duration::from_secs(10));
+        // Proportional cap: ~65 B/shape (64 MiB for ~1M live shapes); old 137 B/shape overflows and rescans cold.
+        let limits = TraceCacheLimits { max_files: 64, max_bytes: 1_024 * 1024 };
+        *trace_shape_cache().lock().unwrap_or_else(|p| p.into_inner()) = TraceShapeCache::default();
+        let explicit = BTreeSet::new();
+        let first = build(now_ts - 86_400.0, now_ts, (&seats, &explicit), std::slice::from_ref(&home), None, &[], limits);
+        let (second, warm_rchar) = read_by(|| {
+            build(now_ts - 86_400.0, now_ts, (&seats, &explicit), std::slice::from_ref(&home), None, &[], limits)
+        });
+        let oracle = build(
+            now_ts - 86_400.0,
+            now_ts,
+            (&seats, &explicit),
+            std::slice::from_ref(&home),
+            None,
+            &[],
+            TraceCacheLimits { max_files: 0, max_bytes: 0 },
+        );
+        assert_eq!(second, oracle, "compact shape cache must match uncached cold oracle byte-for-byte");
+        assert_eq!(first, oracle);
+        assert!(
+            warm_rchar < 64 * 1024,
+            "warm 24h refresh under 1 MiB budget read {warm_rchar} B (expected < 64 KiB)"
+        );
     }
 }

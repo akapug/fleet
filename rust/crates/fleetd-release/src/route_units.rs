@@ -9,8 +9,6 @@ use crate::{release_follower::LIVE_LINK, units, ReleaseError};
 
 const SCHEDULER_ARGV: &str = "fabd_node.argv";
 const SCHEDULER_EVERY: &str = "fabd_node.every";
-const EXPORT_FOLLOW_ARGV: &str = "exportfollow.argv";
-const EXPORT_FOLLOW_EVERY: &str = "exportfollow.every";
 const CALIBRATE_ENABLED: &str = "calibrate.enabled";
 
 /// Canonical built-in timer setting keys (matches `go/kept-client/routes.json` `timers`).
@@ -107,9 +105,6 @@ pub fn render_route_units(
         }
         let scheduler_row =
             row.argv == SCHEDULER_ARGV || id == "fabd_node" || row.unit == "fleet-fabd-node";
-        let export_follow_row = row.argv == EXPORT_FOLLOW_ARGV
-            || id == "export_follow"
-            || row.unit == "fab-export-follow";
         let mut settings = |key: &str| lookup(release, key);
         let setting = |value: Option<Value>, key: &str| {
             value.ok_or_else(|| row.bad(format!("missing setting {key}")))
@@ -184,16 +179,6 @@ pub fn render_route_units(
         if scheduler_row && argv[0] != format!("{run_root}/bin/fleetd") {
             return Err(row.bad("scheduler ExecStart must use the chosen artifact's native fleetd"));
         }
-        if export_follow_row
-            && (argv[0] != format!("{run_root}/bin/fleetd")
-                || argv
-                    .get(1..5)
-                    .is_none_or(|s| !s.iter().map(String::as_str).eq(["tick", "release", "export", "follow"])))
-        {
-            return Err(row.bad(
-                "export_follow ExecStart must run native fleetd tick release export follow",
-            ));
-        }
         if (live.is_none() || explicit_pin)
             && argv
                 .iter()
@@ -232,8 +217,6 @@ pub fn render_route_units(
         );
         let cadence_key = if scheduler_row && row.cadence.key().is_empty() {
             SCHEDULER_EVERY
-        } else if export_follow_row && row.cadence.key().is_empty() {
-            EXPORT_FOLLOW_EVERY
         } else {
             row.cadence.key()
         };
@@ -919,7 +902,7 @@ mod tests {
     }
 
     #[test]
-    fn fabd_node_and_export_follow_settings_drive_rendered_units() {
+    fn fabd_node_settings_drive_rendered_units() {
         let routes = json!({
             "timers": {
                 "fabd_node": {
@@ -927,12 +910,6 @@ mod tests {
                     "argv": SCHEDULER_ARGV,
                     "every": SCHEDULER_EVERY,
                     "timeout_s": "fabd_node.timeout_s"
-                },
-                "export_follow": {
-                    "unit": "fab-export-follow",
-                    "argv": EXPORT_FOLLOW_ARGV,
-                    "every": EXPORT_FOLLOW_EVERY,
-                    "timeout_s": "exportfollow.timeout_s"
                 }
             }
         });
@@ -942,18 +919,11 @@ mod tests {
             &json!({
                 "fabd_node.argv": ["{release}/bin/fleetd", "tick", "fabd_node", "follow", "--fleet-home", "{fleet_home}"],
                 "fabd_node.every": "7min",
-                "fabd_node.timeout_s": 600,
-                "exportfollow.argv": ["{release}/bin/fleetd", "tick", "release", "export", "follow", "run", "--timer", "--force"],
-                "exportfollow.every": "450s",
-                "exportfollow.timeout_s": 1800
+                "fabd_node.timeout_s": 600
             }),
         )
         .unwrap();
         assert!(text(&plan, "fleet-fabd-node.timer").contains("\nOnUnitActiveSec=7min\n"));
-        assert!(text(&plan, "fab-export-follow.timer").contains("\nOnUnitActiveSec=450s\n"));
-        assert!(text(&plan, "fab-export-follow.service").contains(&format!(
-            "\nExecStart={ESTATE}/live/bin/fleetd tick release export follow run --timer --force\n"
-        )));
     }
 
     #[test]

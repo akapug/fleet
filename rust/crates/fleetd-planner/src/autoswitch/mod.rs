@@ -38,12 +38,18 @@ pub const NOT_BOUND: &str = "not bound on this front";
 /// What a front that binds no seat doors at all answers: the pass would read no seat and move none.
 pub const UNBOUND_FRONT: &str = "duty 2's seat doors are not bound to this front (board::Sources.autoswitch), so a pass could read no seat and move none";
 
+pub use fleetd_seats::host::ratelimits::MeterReading;
+
 /// One account the pane host manages.
 #[derive(Clone, Debug, Default)]
 pub struct HostAccount {
     pub id: String,
     pub email: String,
     pub home: String,
+    /// What the pane host's own rate-limit snapshot says for this managed id.
+    pub reading: MeterReading,
+    /// True when the pane host lists this managed id as `claude.activeAccountId`.
+    pub active: bool,
 }
 
 /// One live harness process from duty 2's census.
@@ -901,6 +907,7 @@ pub struct Pass<'a> {
     pass_census: std::cell::RefCell<Option<PassCensus>>,
     pass_records: std::cell::RefCell<Option<PassRecords>>,
     pass_modes: std::cell::RefCell<Option<PassModes>>,
+    pass_inputs: std::cell::RefCell<Option<std::sync::Arc<crate::capacity::Inputs>>>,
 }
 
 const HEADROOM_PAGED: &str = "headroom_paged";
@@ -923,6 +930,7 @@ impl<'a> Pass<'a> {
             pass_census: std::cell::RefCell::new(None),
             pass_records: std::cell::RefCell::new(None),
             pass_modes: std::cell::RefCell::new(None),
+            pass_inputs: std::cell::RefCell::new(None),
         };
         // Switching still treats unreadable state as empty; only deduplicated delivery needs to tell them apart.
         match p.read_state(&p.state_path()) {
@@ -1018,10 +1026,21 @@ impl<'a> Pass<'a> {
         fresh
     }
 
+    pub(super) fn pass_inputs(&self) -> std::sync::Arc<crate::capacity::Inputs> {
+        let mut slot = self.pass_inputs.borrow_mut();
+        if let Some(cached) = slot.as_ref() {
+            return std::sync::Arc::clone(cached);
+        }
+        let fresh = std::sync::Arc::new(crate::capacity::Inputs::load(&self.root, self.now));
+        *slot = Some(std::sync::Arc::clone(&fresh));
+        fresh
+    }
+
     pub(super) fn invalidate_pass_reads(&self) {
         self.pass_census.borrow_mut().take();
         self.pass_records.borrow_mut().take();
         self.pass_modes.borrow_mut().take();
+        self.pass_inputs.borrow_mut().take();
         self.seams.invalidate_pass();
     }
 
@@ -1441,7 +1460,7 @@ impl Pass<'_> {
             .collect()
     }
 
-    /// A session's transcripts under one config home: projects/*/<session>.jsonl and its subagents'.
+    /// A session's transcripts under one config home: projects/*/<session>.jsonl (or packed `.jsonl.zst`) and its subagents'.
     fn session_files(home: &Path, session: &str, subagents: bool) -> Vec<PathBuf> {
         if session.is_empty() || session == "." || session == ".." || session.contains(['/', '\\', '\0']) {
             return Vec::new();
@@ -1449,13 +1468,24 @@ impl Pass<'_> {
         let mut out = Vec::new();
         for dir in std::fs::read_dir(home.join("projects")).into_iter().flatten().flatten() {
             let p = dir.path();
-            out.push(p.join(format!("{session}.jsonl")));
+            if let Some((main, _)) = fleetd_infra::transcript::in_folder(&p, session) {
+                out.push(main);
+            }
             if subagents {
-                out.extend(std::fs::read_dir(p.join(session).join("subagents")).into_iter().flatten().flatten().map(|f| f.path())
-                    .filter(|f| f.extension().is_some_and(|x| x == "jsonl")));
+                let sub_dir = p.join(session).join("subagents");
+                let mut stems = BTreeSet::new();
+                for f in std::fs::read_dir(&sub_dir).into_iter().flatten().flatten() {
+                    if let Some(stem) = f.file_name().to_str().and_then(fleetd_infra::transcript::stem) {
+                        stems.insert(stem.to_owned());
+                    }
+                }
+                for stem in stems {
+                    if let Some((sub, _)) = fleetd_infra::transcript::in_folder(&sub_dir, &stem) {
+                        out.push(sub);
+                    }
+                }
             }
         }
-        out.retain(|p| p.is_file());
         out.sort();
         out
     }
@@ -1468,15 +1498,27 @@ impl Pass<'_> {
     /// itself is past the line bound, skips it. A skipped row is named once in the third answer, never silently dropped.
     fn tail_rows(path: &Path, max: u64, needle: &str, cursor: Option<&Value>) -> Result<(Vec<Value>, Value, Option<String>), String> {
         let kind = |e: std::io::Error| format!("{:?}", e.kind());
-        let mut f = fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true).map_err(kind)?;
-        let m = f.metadata().map_err(kind)?;
-        if !m.is_file() {
-            return Err("InvalidInput".into());
-        }
+        let packed = fleetd_infra::transcript::is_packed(path) || fleetd_infra::transcript::partly_packed(path);
+        let (mut f, m, dev, ino) = if packed {
+            let disk = std::fs::symlink_metadata(path).map_err(kind)?;
+            if !disk.file_type().is_file() {
+                return Err("InvalidInput".into());
+            }
+            let f = fleetd_infra::transcript::open_own(path).map_err(kind)?;
+            let m = f.metadata().map_err(kind)?;
+            (f, m, disk.dev(), disk.ino())
+        } else {
+            let f = fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true).map_err(kind)?;
+            let m = f.metadata().map_err(kind)?;
+            if !m.is_file() {
+                return Err("InvalidInput".into());
+            }
+            let (dev, ino) = (m.dev(), m.ino());
+            (f, m, dev, ino)
+        };
         let line_max = fleetd_infra::lines::line_max() as u64;
-        let held = cursor.filter(|c| c["dev"].as_u64() == Some(m.dev()) && c["ino"].as_u64() == Some(m.ino()))
+        let held = cursor.filter(|c| c["dev"].as_u64() == Some(dev) && c["ino"].as_u64() == Some(ino))
             .and_then(|c| c["offset"].as_u64()).filter(|o| *o <= m.len() && m.len() - *o <= line_max);
-        let (dev, ino) = (m.dev(), m.ino());
         if let Some(from) = held {
             if from == m.len() {
                 return Ok((Vec::new(), json!({"dev": dev, "ino": ino, "offset": from}), None));
@@ -1787,21 +1829,50 @@ impl Pass<'_> {
                 chains.entry(key).or_default().insert(home);
             }
         }
+        // Group managed ids by email so duplicate entries of one address take only a copy that reads ok.
+        let any_host_reading = accounts.iter().any(|a| !a.reading.is_unread());
+        let mut by_email: BTreeMap<String, Vec<&HostAccount>> = BTreeMap::new();
+        for a in accounts {
+            if !a.email.is_empty() {
+                by_email.entry(a.email.to_lowercase()).or_default().push(a);
+            }
+        }
         let mut rows = Vec::new();
         for a in accounts {
-            let mut row = Row { id: a.id.clone(), email: a.email.clone(), home: a.home.clone(), pool: true, ..Row::default() };
+            let mut row = Row {
+                id: a.id.clone(),
+                email: a.email.clone(),
+                home: a.home.clone(),
+                pool: true,
+                reading_at: a.reading.updated_at(),
+                host_active: a.active,
+                ..Row::default()
+            };
             let home = Path::new(&a.home);
             let l = (!a.home.is_empty() && home.is_dir()).then(|| login(home, self.now, margin, max)).flatten();
+            let peers = by_email.get(&a.email.to_lowercase()).map(Vec::as_slice).unwrap_or(&[]);
+            let host_why = host_reading_why(a, peers, any_host_reading);
             row.why = Some(if a.email == retiring && (real(home) == on || leaving.is_none_or(|l| !l.alone)) {
                 RETIRING.into()
             } else if self.rule.excluded(&a.email) {
                 row.excluded = true;
                 "project-homed team account (excluded by owner)".into()
-            } else if a.home.is_empty() || !home.is_dir() {
-                "the host names no home for it".into()
             } else if let Some(l) = l.as_ref().filter(|l| !l.plan.starts_with(&self.rule.pool_plan)) {
                 row.pool = false;
                 format!("not a {} account ({})", self.rule.pool_plan, l.plan)
+            } else if let Some(why) = host_why {
+                if !peers.iter().any(|p| p.reading.is_ok()) && l.is_some() && !a.email.is_empty() {
+                    let mut probe = Row { pool: true, switchable: true, ..Row::default() };
+                    let reading = self.usage(&a.email).0.ok().or_else(|| {
+                        self.remembered(&a.email, self.rule.blind)
+                            .map(|h| rule::held_reading(&self.rule, &h, &mut probe, self.now))
+                    });
+                    probe.w = reading.filter(|r| r.percent.is_some());
+                    row.login_blocks_room = probe.w.is_some() && self.rule.verdict(&probe, false).0;
+                }
+                why
+            } else if a.home.is_empty() || !home.is_dir() {
+                "the host names no home for it".into()
             } else if l.as_ref().is_none_or(|l| l.refresh_digest.is_none() || l.refresh_until <= floor) {
                 // This observation is for the owner alert only. It never makes a login-blocked row eligible.
                 // An absent/unreadable login cannot establish the pool plan: do not guess which account to fix.
@@ -2637,67 +2708,6 @@ relaunch carries the transcript.", from.display());
         format!("off home {seat}: {why}; nothing moved; {page}")
     }
 
-    /// End every live wall park the alias moved out from under: bound to the alias, parked before it last moved.
-    fn lift_parks(&mut self, moved: Option<f64>) -> Vec<String> {
-        use fleetd_seats::lifecycle::{PARK_FIELD, PARK_TERMINAL};
-        let Some(alias) = self.alias() else { return vec![] };
-        let moved = moved.or_else(|| alias.symlink_metadata().ok().map(|m| m.mtime() as f64 + m.mtime_nsec() as f64 / 1e9));
-        let Some(moved) = moved else { return vec![] };
-        let records = match self.pass_records() {
-            Ok(r) => r,
-            Err(e) => return vec![format!("wall parks UNKNOWN: the seat register did not read ({e})")],
-        };
-        let why = format!("the fleet home moved off the account it was walled on (the alias moved {})", &crate::clock::utc_stamp(moved)[11..16]);
-        let mut paged = self.get("lift_paged").as_object().cloned().unwrap_or_default();
-        let (mut lines, mut told): (Vec<String>, BTreeMap<String, Vec<String>>) = (Vec::new(), BTreeMap::new());
-        for (seat, rec) in records.iter().filter(|(_, r)| r.get("error").is_none()) {
-            let Some(ep) = rec.get(PARK_FIELD) else { continue };
-            let (Some(id), Some(phase)) = (ep["id"].as_str(), ep["phase"].as_str()) else {
-                lines.push(format!("wall park {seat}: UNKNOWN (its episode does not read); not lifted"));
-                continue;
-            };
-            let since = ep["parked_at"].as_f64().or(ep["observed_at"].as_f64());
-            if PARK_TERMINAL.contains(&phase) || ep["binding"]["config_home"].as_str() != Some(&alias.display().to_string()) || since.is_none_or(|t| t >= moved) {
-                continue;
-            }
-            let short_id = fleetd_seats::lifecycle::short_id(id);
-            if self.dry {
-                lines.push(format!("wall park {seat}: WOULD lift episode {short_id} ({phase})"));
-                continue;
-            }
-            let said = match self.seams.lift(seat, id, &why) {
-                Ok(how) => {
-                    self.invalidate_pass_reads();
-                    format!("{seat}'s wall park is lifted after the switch: {how}")
-                }
-                Err(e) if paged.contains_key(id) => {
-                    lines.push(format!("wall park {seat}'s wall park was NOT lifted after the switch ({e}) (paged already)"));
-                    continue;
-                }
-                Err(e) => {
-                    paged.insert(id.into(), json!(self.now));
-                    format!("{seat}'s wall park was NOT lifted after the switch ({e}); it needs `fleet seat unpark {seat} --episode {id}`")
-                }
-            };
-            lines.push(format!("wall park {said}"));
-            let integrator = self.s.text("seats.integrator_seat");
-            let lead = self.seams.lead(seat).ok().flatten();
-            for l in [Some(integrator).filter(|i| !i.trim().is_empty()), lead].into_iter().flatten().collect::<BTreeSet<_>>() {
-                told.entry(l).or_default().push(said.clone());
-            }
-        }
-        for (lead, said) in told {
-            let body = format!("fleet-autoswitch: {}", said.join(" "));
-            lines.push(if resting(&self.root, &lead, self.now) {
-                format!("lead {lead} rests or is archived, so it is not paged by name; {}", self.say(&body))
-            } else {
-                self.seams.say(&self.s.text("autoswitch.chat_room"), &body, Some(&lead), None).map_or_else(|e| format!("page to lead {lead} failed ({e})"), |()| format!("page: lead {lead}"))
-            });
-        }
-        self.set("lift_paged", Value::Object(paged));
-        lines
-    }
-
     /// The subagents whose latest task notification in these transcripts is a failure on a limit refusal, and that do not run
     /// again (`helpers::ended`).
     fn walled_agents(&self, paths: &[PathBuf]) -> Vec<(String, Option<String>)> {
@@ -2900,7 +2910,10 @@ relaunch carries the transcript.", from.display());
                         self.forget_unknown(&seat, &mut asked);
                         lines.push(format!("account question {seat}: its screen asks {:?}, which does not read as the account question; pressed nothing", prompt.text));
                     }
-                    _ if self.unknown_page(&seat, target.as_deref(), &pane, &cli_questions, &mut asked, &mut lines) => {
+                    _ if self.unknown_page(
+                        &account_question::UnknownPageSeat { seat: &seat, rec: &rec, home: target.as_deref() },
+                        &pane, &cli_questions, &mut asked, &mut lines,
+                    ) => {
                         complete = false;
                         continue;
                     }
@@ -3417,7 +3430,6 @@ a seat showing the limit dialog needs Enter on option 1 by hand", unbound.len(),
         if fire.is_empty() {
             // An unavailable gauge can also leave `fire` empty; that is not evidence of recovery.
             if reading.is_some() { self.clear_headroom_page(); }
-            lines.extend(self.lift_parks(None));
             // Room read and no refusal standing against it: the helpers an ended wall left dead are named to their parents.
             if reading.is_some() && !refusing { lines.extend(helpers::tell(self, None)); }
             return lines;
@@ -3459,14 +3471,12 @@ a seat showing the limit dialog needs Enter on option 1 by hand", unbound.len(),
         let Some(t) = target.map(|i| rows[i].clone()) else {
             if let Some(l) = leaving.as_ref().filter(|l| l.alone) {
                 self.nowhere_to_go(&account, l, &rows, &mut lines);
-                lines.extend(self.lift_parks(None));
                 lines.extend(blind_lines);
                 return lines;
             }
             if only_computed {
                 // The last account with room is used to its end: nobody is told of a wall that is not there yet.
                 lines.push("no other account has room, so this one is used to its end: nothing switched".into());
-                lines.extend(self.lift_parks(None));
                 lines.extend(blind_lines);
                 return lines;
             }
@@ -3499,7 +3509,6 @@ a seat showing the limit dialog needs Enter on option 1 by hand", unbound.len(),
                            else { format!("WOULD switch despite the host's exposure (seats.orca_switch_guard warn): {why}") });
             }
             lines.push(format!("WOULD retarget the fleet home onto {} ({plan})", t.home));
-            lines.extend(self.lift_parks(Some(self.now)));
             lines.extend(self.dialogs(&now_on, Ok(accounts), false).0);
             lines.extend(blind_lines);
             return lines;
@@ -3564,7 +3573,6 @@ seats.orca_switch_guard is warn; set it to refuse once the host keeps running pa
         if verified {
             self.rearm_login_end();
             self.say(&format!("fleet-autoswitch: switched the fleet from {account} ({fire}) to {pick}; the fleet home follows it.{resort}"));
-            lines.extend(self.lift_parks(None));
             let to = after.unwrap_or_default();
             lines.extend(self.after_move(&now_on, &to, Ok(accounts)));
             lines.extend(helpers::tell(self, Some(&now_on)));
@@ -3576,6 +3584,40 @@ seats.orca_switch_guard is warn; set it to refuse once the host keeps running pa
             }
         }
         lines
+    }
+}
+
+fn host_reading_why(a: &HostAccount, peers: &[&HostAccount], any_host_reading: bool) -> Option<String> {
+    let duplicate = peers.len() > 1;
+    let any_peer_ok = peers.iter().any(|p| p.reading.is_ok());
+    let any_peer_reading = peers.iter().any(|p| !p.reading.is_unread());
+    match &a.reading {
+        MeterReading::Ok { .. } => None,
+        MeterReading::Failed { why, .. } => {
+            // A read that failed for another reason (no network, a 429, still fetching) says nothing about the sign-in: it
+            // puts this copy behind one that reads ok, and never leaves a walled fleet with no account to go to.
+            if !any_peer_ok && !crate::orcaread::sign_in_ended(why) {
+                return None;
+            }
+            Some(format!("pane host did not read ok ({why})"))
+        }
+        MeterReading::Unread => {
+            if !(duplicate && (any_peer_ok || any_peer_reading || any_host_reading)) {
+                return None;
+            }
+            if any_peer_ok {
+                return Some("pane host has no reading for this copy (another copy reads ok)".into());
+            }
+            let reasons: Vec<String> = peers
+                .iter()
+                .filter_map(|p| p.reading.failed_why().map(|w| format!("{}: {w}", p.id)))
+                .collect();
+            if reasons.is_empty() {
+                Some("pane host did not read ok (none of its managed copies has a rate-limit reading)".into())
+            } else {
+                Some(format!("pane host did not read ok (no reading for this copy; {})", reasons.join("; ")))
+            }
+        }
     }
 }
 
@@ -3602,16 +3644,8 @@ fn agent_name(text: &str) -> Option<String> {
 const TRANSCRIPT_CACHE_MAX_ENTRIES: usize = 64;
 const TRANSCRIPT_CACHE_MAX_NOTIFS_PER_FILE: usize = 2048;
 const TRANSCRIPT_PROBE_BYTES: usize = 4096;
-const TRANSCRIPT_RACY_NS: i64 = 2_000_000_000;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct TranscriptStamp {
-    dev: u64,
-    ino: u64,
-    len: u64,
-    mtime_ns: i64,
-    ctime_ns: i64,
-}
+type TranscriptStamp = fleetd_infra::filecache::FileStamp;
 
 #[derive(Clone, Debug)]
 struct CachedLastWord {
@@ -3712,26 +3746,8 @@ fn transcript_tail_cache() -> &'static Mutex<TranscriptTailCache> {
 }
 
 fn transcript_stamp(meta: &std::fs::Metadata) -> (TranscriptStamp, bool) {
-    let mtime_ns = meta.mtime().saturating_mul(1_000_000_000).saturating_add(meta.mtime_nsec());
-    let ctime_ns = meta.ctime().saturating_mul(1_000_000_000).saturating_add(meta.ctime_nsec());
-    let now_ns = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()
-        .and_then(|d| i64::try_from(d.as_nanos()).ok())
-        .unwrap_or(0);
-    let settled = now_ns > 0
-        && now_ns.saturating_sub(mtime_ns) >= TRANSCRIPT_RACY_NS
-        && now_ns.saturating_sub(ctime_ns) >= TRANSCRIPT_RACY_NS;
-    (
-        TranscriptStamp {
-            dev: meta.dev(),
-            ino: meta.ino(),
-            len: meta.len(),
-            mtime_ns,
-            ctime_ns,
-        },
-        settled,
-    )
+    let stamp = fleetd_infra::filecache::FileStamp::from_meta(meta);
+    (stamp, stamp.settled())
 }
 
 fn read_probe_at(file: &std::fs::File, at: u64, len: usize) -> Option<Vec<u8>> {
@@ -4001,6 +4017,16 @@ fn parse_walled_notifs(rows: Vec<(u64, Value)>, words: &[String]) -> Vec<CachedN
 
 fn cached_walled_notifs(path: &Path, max: u64, words: &[String]) -> Result<Vec<CachedNotif>, String> {
     let kind = |e: std::io::Error| format!("{:?}", e.kind());
+    if fleetd_infra::transcript::is_packed(path) || fleetd_infra::transcript::partly_packed(path) {
+        let disk = std::fs::symlink_metadata(path).map_err(kind)?;
+        if !disk.file_type().is_file() {
+            return Err("InvalidInput".into());
+        }
+        let file = fleetd_infra::transcript::open_own(path).map_err(kind)?;
+        let len = file.metadata().map_err(kind)?.len();
+        let scan = full_tail_scan(file, len, max, "<task-notification>")?;
+        return Ok(parse_walled_notifs(scan.rows, words));
+    }
     let file = fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true).map_err(kind)?;
     let meta = file.metadata().map_err(kind)?;
     if !meta.is_file() {
@@ -4658,7 +4684,7 @@ mod unreadable_state_warning_tests {
                 ("seat-a".into(), json!({"harness":"claude-native","config_home":alias.display().to_string()})),
                 ("seat-b".into(), json!({"harness":"claude-native","config_home":rb.display().to_string()})),
             ],
-            a: vec![HostAccount { id: "a".into(), email: "a@example.invalid".into(), home: ra.display().to_string() }],
+            a: vec![HostAccount { id: "a".into(), email: "a@example.invalid".into(), home: ra.display().to_string(), ..HostAccount::default() }],
         };
 
         let mut pass = Pass::new(&root, Settings::load(&root).unwrap(), &seams, now, false);
@@ -4737,5 +4763,47 @@ mod unreadable_state_warning_tests {
         let after: Value = serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
         assert_eq!(after["target"], json!("acct-b"), "changed Pass::set must persist new value");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_packed_transcript_and_subagent_are_read_by_autoswitch() {
+        let root = std::env::temp_dir().join(format!("g5-asw-packed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let subs = root.join("projects/-w/sess-1/subagents");
+        std::fs::create_dir_all(&subs).unwrap();
+        let parent_packed = root.join("projects/-w/sess-1.jsonl.zst");
+        let sub_packed = subs.join("agent-h1.jsonl.zst");
+        let parent_plain = format!(
+            "{}\n{}\n",
+            json!({"type": "user", "timestamp": "2026-12-20T10:00:00Z", "message": {"role": "user", "content": "<task-notification><task-id>h1</task-id><status>failed</status><summary>You've hit your 5-hour limit · resets 5pm (UTC)</summary></task-notification>"}}),
+            json!({"type": "assistant", "isApiErrorMessage": true, "timestamp": "2026-12-20T10:00:05Z", "message": {"content": [{"type": "text", "text": "You've hit your 5-hour limit"}]}})
+        );
+        let sub_plain = format!("{}\n", json!({"type": "assistant", "timestamp": "2026-12-20T10:05:00Z", "isApiErrorMessage": false, "message": {"role": "assistant", "content": [{"type": "text", "text": "back online"}]}}));
+        std::fs::write(&parent_packed, fleetd_infra::transcript::stored_frame(parent_plain.as_bytes())).unwrap();
+        std::fs::write(&sub_packed, fleetd_infra::transcript::stored_frame(sub_plain.as_bytes())).unwrap();
+
+        let files = Pass::session_files(&root, "sess-1", true);
+        assert!(files.contains(&parent_packed) && files.contains(&sub_packed), "missed packed: {files:?}");
+        let (rows, cursor, _) = Pass::tail_rows(&parent_packed, 65_536, "\"isApiErrorMessage\"", None).unwrap();
+        assert_eq!((rows.len(), cursor["offset"].as_u64()), (1, Some(parent_plain.len() as u64)));
+        assert!(Pass::tail_rows(&parent_packed, 65_536, "\"isApiErrorMessage\"", Some(&cursor)).unwrap().0.is_empty());
+
+        let words = vec!["5-hour limit".to_owned()];
+        let notifs = cached_walled_notifs(&parent_packed, 65_536, &words).unwrap();
+        assert_eq!(notifs.len(), 1);
+        assert!(notifs[0].walled && notifs[0].id == "h1");
+
+        let now = fleetd_infra::time::UtcTimestamp::parse_iso_utc("2026-12-20T10:10:00Z").unwrap().as_unix_f64();
+        let s = Settings::empty();
+        assert!(helpers::ended(&s, now, std::slice::from_ref(&parent_packed), &|_, _| false).is_empty());
+        std::fs::remove_file(&sub_packed).unwrap();
+        let ended = helpers::ended(&s, now, std::slice::from_ref(&parent_packed), &|_, _| false);
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].id, "h1");
+
+        std::fs::write(&parent_packed, b"not-zstd").unwrap();
+        assert!(Pass::tail_rows(&parent_packed, 65_536, "\"isApiErrorMessage\"", None).is_err());
+        assert!(cached_walled_notifs(&parent_packed, 65_536, &words).is_err());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

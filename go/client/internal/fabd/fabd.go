@@ -55,6 +55,15 @@ func SetRetryDelays(d []time.Duration) (restore func()) {
 	return func() { retryDelays = old }
 }
 
+// SetRestartWait swaps the closed-door/drain restart wait and initial redial window for tests in other packages
+// (cmd/fabc's unreachable exit) and returns the restore. Production never calls it.
+func SetRestartWait(wait, redial time.Duration) (restore func()) {
+	oldWait, oldRedial := restartWait, drainRedial
+	restartWait = func(*Door) time.Duration { return wait }
+	drainRedial = redial
+	return func() { restartWait, drainRedial = oldWait, oldRedial }
+}
+
 // Refused is a fabd ok:false answer. Code is the machine reason, Detail the
 // human tail; Error() is client.py Refused's "%s: %s" shape.
 type Refused struct {

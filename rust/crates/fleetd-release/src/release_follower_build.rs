@@ -7,7 +7,7 @@ use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-const BUILD: &str = "cd rust && cargo build --release --locked $(cat ships.args) || exit; T=; for d in \"${CARGO_TARGET_DIR:-}\" target /tmp/fab-sccache/target; do [ -n \"$d\" ] && [ -x \"$d/release/fleetd\" ] && T=$d && break; done; [ -n \"$T\" ] && mkdir -p ../out && cp \"$T/release/fleetd\" \"$T/release/fabd\" \"$T/release/fab-gate-mint\" ../out/";
+const BUILD: &str = "cd rust && cargo build --release --locked $(cat ships.args) || exit; T=; for d in \"${CARGO_TARGET_DIR:-}\" target /tmp/fab-sccache/target; do [ -n \"$d\" ] && [ -x \"$d/release/fleetd\" ] && T=$d && break; done; [ -n \"$T\" ] && mkdir -p ../out && cp \"$T/release/fleetd\" \"$T/release/fabd\" \"$T/release/fab-gate-mint\" \"$T/release/fleet-land\" ../out/";
 pub(super) const ARTIFACT_BASE: &str = ".fab-artifacts";
 /// The `Confirmed` state of a build that SUCCEEDED and whose files fab says it no longer holds.
 pub(super) const ARTIFACTS_GONE: &str = "SUCCEEDED, and fab no longer holds its artifacts";
@@ -70,10 +70,13 @@ pub(super) struct BuildAsk<'a> {
     pub strict: &'a str,
     /// Fab's class for the job (`release.follow.build_priority`), bound into the replay key with the rest.
     pub priority: &'a str,
+    /// The nodes it would rather not run on (`release.follow.build_avoid_hosts`, comma-separated; empty wishes nothing): fab's
+    /// FAB_AVOID_HOSTS, which yields after node.pin_patience_s. Where it runs changes no byte, so it is not in the key.
+    pub avoid: &'a str,
 }
 
 fn build_key(sha: &str, ask: BuildAsk<'_>, generation: u64) -> String {
-    let BuildAsk { min_core_speed, min_cores, strict, priority } = ask;
+    let BuildAsk { min_core_speed, min_cores, strict, priority, avoid: _ } = ask;
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     // A strict ask is a different submit: its own key, so a non-strict build is never replayed for it (and back).
     // No --strict hashes as before it was asked, so a build submitted then still replays with the setting off.
@@ -209,7 +212,7 @@ fn fetch(
             return Err(format!("not a real artifact directory: {}", dir.display()));
         }
     }
-    for name in ["fleetd", "fabd", "fab-gate-mint"] {
+    for name in ["fleetd", "fabd", "fab-gate-mint", "fleet-land"] {
         let path = out.join(name);
         if !fs::symlink_metadata(&path).is_ok_and(|meta| {
             meta.is_file() && meta.len() > 0 && meta.permissions().mode() & 0o111 != 0
@@ -254,13 +257,13 @@ pub(super) fn job_line(mut run: impl FnMut(&[String], &Path) -> (i32, String), s
 /// submitted while the post-flip watch is open is the very job the flip after it replays (fab keys a submit; the same key
 /// answers with the same job, never a second build).
 fn plan(repo: &Path, sha: &str, ask: BuildAsk<'_>, generation: u64) -> Result<(String, Vec<String>), BuildFailure> {
-    let BuildAsk { min_core_speed, min_cores, strict, priority } = ask;
+    let BuildAsk { min_core_speed, min_cores, strict, priority, avoid } = ask;
     let strict = strict.trim();
     // Fab accepts thousandths. Use the same effective floor for the replay key and the submit;
     // all values that omit the flag (including negative zero) share the existing zero-floor key.
     let speed = (min_core_speed * 1000.0).round() / 1000.0;
     let speed = if speed == 0.0 { 0.0 } else { speed };
-    let key = build_key(sha, BuildAsk { min_core_speed: speed, min_cores, strict, priority }, generation);
+    let key = build_key(sha, BuildAsk { min_core_speed: speed, min_cores, strict, priority, avoid }, generation);
     let refused = |detail: &str| BuildFailure::Retryable { key: key.clone(), job: None, detail: detail.to_owned() };
     if sha.len() != 40 || !sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return Err(refused("release build needs a full commit SHA"));
@@ -313,7 +316,8 @@ fn plan(repo: &Path, sha: &str, ask: BuildAsk<'_>, generation: u64) -> Result<(S
         submit.extend(["--strict", strict]);
     }
     submit.extend(["--", "bash", "-c", BUILD]);
-    let submit = submit.into_iter().map(str::to_owned).collect();
+    let wish = (!avoid.trim().is_empty()).then(|| ["env".to_owned(), format!("FAB_AVOID_HOSTS={}", avoid.trim())]);
+    let submit = wish.into_iter().flatten().chain(submit.into_iter().map(str::to_owned)).collect();
     Ok((key, submit))
 }
 
@@ -462,7 +466,7 @@ mod tests {
         let rows = fleetd_infra::tree_text!(include_str!("../../fleetd-store/src/settings/shipped_fleet.json"));
         assert!(rows.contains("cargo check --offline --locked $(cat ships.args) "), "the door's type check reads rust/ships.args");
         assert!(super::BUILD.contains("cargo build --release --locked $(cat ships.args) "), "so does the release");
-        for name in ["fleetd", "fabd", "fab-gate-mint"] {
+        for name in ["fleetd", "fabd", "fab-gate-mint", "fleet-land"] {
             assert!(ships.contains(&format!("--bin {name}")) && super::BUILD.contains(&format!("\"$T/release/{name}\"")), "{name}");
         }
     }
@@ -502,7 +506,7 @@ mod tests {
 
     /// A default follower's ask: release.follow.build_strict at its shipped default.
     fn ask(min_core_speed: f64, min_cores: u64) -> BuildAsk<'static> {
-        BuildAsk { min_core_speed, min_cores, strict: STRICT, priority: "normal" }
+        BuildAsk { min_core_speed, min_cores, strict: STRICT, priority: "normal", avoid: "" }
     }
     static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -608,7 +612,7 @@ mod tests {
         fn put_artifacts(&self) {
             let out = self.output_dir();
             fs::create_dir_all(&out).unwrap();
-            for name in ["fleetd", "fabd", "fab-gate-mint"] {
+            for name in ["fleetd", "fabd", "fab-gate-mint", "fleet-land"] {
                 let path = out.join(name);
                 fs::write(&path, b"fixture").unwrap();
                 fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();

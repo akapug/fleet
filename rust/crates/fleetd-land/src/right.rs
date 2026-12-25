@@ -84,6 +84,8 @@ pub enum To {
     Land,
     /// Whoever the project lets read it: with [Readers::Team] only who may land.
     Read(Readers),
+    /// The owner (`identity.add`, no seat) taking out a landing in any registered project.
+    OwnerUndo,
 }
 
 pub fn may_enter(who: &Caller, folder: &Path, facts: &Facts) -> Result<Entry, String> {
@@ -112,7 +114,8 @@ pub fn may(to: To, who: &Caller, folder: &Path, facts: &Facts) -> Result<Entry, 
     // The key's own checkout is its own only while the list gives this repository to no other folder.
     let elsewhere = own.is_some();
     let is_own = own.filter(|root| repository(root).as_ref() == Some(&common) && claim.as_ref().is_none_or(|(_, p)| p == root));
-    if is_own.is_none() && !who.teams {
+    let owner_undo = to == To::OwnerUndo;
+    if is_own.is_none() && !who.teams && !owner_undo {
         return Err(no("this key was issued for its own repository only. Next: hand the change to a seat of that project".into()));
     }
     let own_one = is_own.is_some();
@@ -121,7 +124,7 @@ pub fn may(to: To, who: &Caller, folder: &Path, facts: &Facts) -> Result<Entry, 
         (None, None) => return Err(no("no registered project has it. Next: fleet projects add CHECKOUT --apply".into())),
         (None, Some((keys, root))) => {
             // A list or a team that does not read names nobody.
-            let reads = to == To::Read(Readers::Fleet);
+            let reads = to == To::Read(Readers::Fleet) || owner_undo;
             let member = scoped::memberships(Some(&registry), who.name, &|k| scoped::lookup_from_product(&settings, k));
             // Every name of the claim must name the seat: a name one writes for oneself lets into nothing.
             if let Some(key) = keys.iter().find(|key| !reads && !member.contains(*key)) {

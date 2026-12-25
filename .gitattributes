@@ -34,3 +34,5 @@ rust/vendor/windows-sys/src/Windows/Wdk/System/SystemServices/mod.rs fleet-bulk=
 rust/vendor/** linguist-vendored
 rust/patched/** linguist-vendored
 go/client/** linguist-vendored
+# The classify census holds whole settings documents: git grep must say "Binary file ... matches" instead of printing 12 MB on one line.
+ledger/classify/*.v -diff

@@ -159,6 +159,10 @@ pub struct Row {
     pub proven: bool,
     pub proof: Option<String>,
     pub proof_why: Option<String>,
+    /// The host's rate-limit `updatedAt` (epoch seconds) for this managed id, used to break ties between ok copies.
+    pub reading_at: Option<f64>,
+    /// True when the host lists this managed id as active, secondary tie-breaker between ok copies.
+    pub host_active: bool,
 }
 
 /// The next weekly reset after `now` of a window that reset at `at`, rolled by whole weeks (every account resets on the
@@ -182,7 +186,12 @@ fn cmp_key(a: &(u8, f64, usize, f64), b: &(u8, f64, usize, f64)) -> std::cmp::Or
 /// two frontiers merged by fallback rank (known wins a tie). A missing date never mints eligibility nor sinks a fallback.
 pub fn reset_order(idx: &[usize], rows: &[Row], now: f64, order: &[String]) -> Vec<usize> {
     let mut ranked: Vec<(usize, (u8, f64, usize, f64))> = idx.iter().map(|&i| (i, rank_key(&rows[i], now, order))).collect();
-    ranked.sort_by(|a, b| cmp_key(&a.1, &b.1).then(rows[a.0].email.cmp(&rows[b.0].email)));
+    ranked.sort_by(|a, b| {
+        cmp_key(&a.1, &b.1)
+            .then(rows[a.0].email.cmp(&rows[b.0].email))
+            .then_with(|| rows[b.0].reading_at.unwrap_or(f64::NEG_INFINITY).total_cmp(&rows[a.0].reading_at.unwrap_or(f64::NEG_INFINITY)))
+            .then(rows[b.0].host_active.cmp(&rows[a.0].host_active))
+    });
     let (known, unknown): (Vec<_>, Vec<_>) = ranked.into_iter().partition(|r| r.1 .0 == 0);
     let (mut i, mut j, mut out) = (0, 0, Vec::with_capacity(known.len() + unknown.len()));
     while i < known.len() && j < unknown.len() {

@@ -722,6 +722,7 @@ fn devin_canonical(spoken: &str) -> Option<Event> {
         "devin:PreToolUse" => Some(Event::PreToolUse),
         "devin:PostToolUse" => Some(Event::PostToolUse),
         "devin:Stop" => Some(Event::Stop),
+        "devin:SubagentStart" => Some(Event::SubagentStart),
         "devin:SubagentStop" => Some(Event::SubagentStop),
         "devin:PreCompact" => Some(Event::PreCompact),
         "devin:PostCompact" => Some(Event::PostCompact),
@@ -833,7 +834,7 @@ fn devin_answer(
         };
     }
     let said = out.trim();
-    if matches!(event, Event::SessionStart | Event::UserPromptSubmit) && code == 0 && !said.is_empty() && !said.starts_with('{') {
+    if matches!(event, Event::SessionStart | Event::UserPromptSubmit | Event::SubagentStart) && code == 0 && !said.is_empty() && !said.starts_with('{') {
         let inner = py_json_obj(&[
             ("hookEventName", Value::String(event.as_str().to_string())),
             ("additionalContext", Value::String(said.to_string())),

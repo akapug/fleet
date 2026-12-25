@@ -1,13 +1,13 @@
 use super::*;
 use super::relaunch::start_release;
 
-const START_USAGE: &str = "usage: fleet seat start <seat> [--model M] [--cwd DIR] [--room R] [--print] [--dry-run] [-- claude args]";
-const LAUNCH_USAGE: &str = "usage: fleet seat launch <seat> [-i N] [--model M] [--cwd DIR] [--room R] [--print] [--dry-run] [-- claude args]\n  Runs the seat in THIS shell: its process takes the caller's place. `fleet seat resume <seat>` or `fleet seat start <seat>` opens it in a pane of its own.";
+const START_USAGE: &str = "usage: fleet seat start <seat> [--model M] [--effort LEVEL] [--cwd DIR] [--room R] [--test [--test-until T] [--test-for TEXT]] [--print] [--dry-run] [-- claude args]";
+const LAUNCH_USAGE: &str = "usage: fleet seat launch <seat> [-i N] [--model M] [--effort LEVEL] [--cwd DIR] [--room R] [--print] [--dry-run] [-- claude args]\n  Runs the seat in THIS shell: its process takes the caller's place. `fleet seat resume <seat>` or `fleet seat start <seat>` opens it in a pane of its own.";
 /// What every refused `fleet seat launch` adds.
 const LAUNCH_PANE_NOTE: &str = "fleet seat launch runs the seat in this shell; `fleet seat resume <seat>` or `fleet seat start <seat>` opens it in a pane";
-const LAUNCH_SPEC_USAGE: &str = "usage: fleet launch --seat S [--cwd DIR] [--model M] [--room R] [--print] [--dry-run] [--] [claude args]";
-const SPAWN_USAGE: &str = "usage: fleet seat spawn <seat> [--model M] [--cwd DIR] [--room R] [--first-turn TEXT | --no-first-turn] [--print] [--dry-run] [-- claude args]";
-const RESUME_USAGE: &str = "usage: fleet seat resume <seat> [--model M] [--cwd DIR] [--room R] [--first-turn TEXT | --no-first-turn] [--print] [--dry-run] [-- claude args]";
+const LAUNCH_SPEC_USAGE: &str = "usage: fleet launch --seat S [--cwd DIR] [--model M] [--effort LEVEL] [--room R] [--print] [--dry-run] [--] [claude args]";
+const SPAWN_USAGE: &str = "usage: fleet seat spawn <seat> [--model M] [--effort LEVEL] [--cwd DIR] [--room R] [--first-turn TEXT | --no-first-turn] [--print] [--dry-run] [-- claude args]";
+const RESUME_USAGE: &str = "usage: fleet seat resume <seat> [--model M] [--effort LEVEL] [--cwd DIR] [--room R] [--first-turn TEXT | --no-first-turn] [--print] [--dry-run] [-- claude args]";
 pub const SPAWN_FIRST_TURN_DEFAULT: &str = "You are starting fresh as seat {seat}. {beacon} Then run `fleet seat boot-brief --rearm` (your brief; it says whether the beacon is armed) and `fleet chat read`. {purpose} Run `git fetch origin` and say your tree as <sha> @ <time> versus origin/main. A stale home is saved on a branch and set on fresh main before you start: a line below says so, or says why it stayed. `fleet seat refresh` does the same at any quiet moment. `fab task list --mine` names any rows your seat holds: take them up, or say you hold none.";
 pub const RESTART_FIRST_TURN_DEFAULT: &str = "Back after a restart of your process. {beacon} Then run `fleet seat boot-brief --rearm` (your brief; it says whether the beacon is armed) and `fleet chat read`. {purpose} Run `git fetch origin` and say your tree as <sha> @ <time> versus origin/main. A stale home is saved on a branch and set on fresh main before you start: a line below says so, or says why it stayed. `fleet seat refresh` does the same at any quiet moment. You hold {held} open rows at width {width}: reopen them (`fab task list --mine`), or say you hold none.";
 /// The settings that name a start's first turn, each with the default above (`first_turn_of` composes from them): fleet's
@@ -83,17 +83,26 @@ pub(super) fn start_role(duty: &SeatsDuty, seat: &str, record: &Map<String, Valu
 }
 
 pub(super) fn confirm_start(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, launch: &crate::wake::rebind::Launch<'_>) -> Option<crate::wake::rebind::Proven> {
-    let claude = matches!(record.get("harness").and_then(Value::as_str), None | Some("claude" | crate::recipe::CLAUDE_NATIVE | crate::recipe::CLAUDE_PROXY))
-        || crate::recipe::program_row(record).is_some_and(|f| f.own_session.is_some());
+    // A vendor seat whose launcher keeps its own session (a pi seat) or whose CLI reports its session via
+    // hooks/open-rollout (codex) is held to the claude confirmation bar so a fresh spawn binds its session id.
+    let confirms = matches!(record.get("harness").and_then(Value::as_str), None | Some("claude" | crate::recipe::CLAUDE_NATIVE | crate::recipe::CLAUDE_PROXY))
+        || crate::recipe::program_row(record).is_some_and(|f| f.own_session.is_some() || f.name == "codex");
     let local = crate::census::remote_node(&Value::Object(record.clone())).is_none();
     let settings = start_settings_map(&duty.global_dir).unwrap_or_default();
     let number = |k: &str| settings.get(k).and_then(Value::as_f64).filter(|n| n.is_finite() && *n >= 0.0);
-    let window = if claude && local { number("seats.start_confirm_s").unwrap_or_else(|| super::settings::shipped_num("seats.start_confirm_s")) } else { 0.0 };
+    let window = if confirms && local { number("seats.start_confirm_s").unwrap_or_else(|| super::settings::shipped_num("seats.start_confirm_s")) } else { 0.0 };
     let poll = number("seats.start_confirm_poll_s").filter(|p| *p > 0.0).unwrap_or_else(|| super::settings::shipped_num("seats.start_confirm_poll_s"));
     let began = std::time::Instant::now();
     loop {
         let census = duty.walk_census();
-        let proven = crate::wake::rebind::harness_in_pane(&census, &duty.proc_root, seat, launch.session, launch.handle);
+        let mut proven = crate::wake::rebind::harness_in_pane(&census, &duty.proc_root, seat, launch.session, launch.handle);
+        if let Some(p) = proven.as_mut().filter(|p| p.session.is_none()) {
+            if record.get("harness").and_then(Value::as_str) == Some(crate::recipe::VENDOR_CLI) {
+                p.session = crate::wake::boot::held_sessions(record, &duty.proc_root, p.pid)
+                    .filter(|held| held.len() == 1)
+                    .and_then(|mut held| held.pop());
+            }
+        }
         if proven.as_ref().is_some_and(|p| launch.session.is_some() || p.session.is_some()) { return proven; }
         if began.elapsed().as_secs_f64() + poll > window { return proven; }
         std::thread::sleep(fleetd_infra::time::safe_duration_secs(poll));
@@ -101,6 +110,18 @@ pub(super) fn confirm_start(duty: &SeatsDuty, seat: &str, record: &Map<String, V
 }
 
 fn purpose_line(settings: &Map<String, Value>, seat: &str, record: &Map<String, Value>) -> String {
+    let line = role_line(settings, seat, record);
+    match crate::record::test_mark(record) {
+        Some(mark) => {
+            let until = crate::record::epoch_ts(mark.until).unwrap_or_else(|| mark.until.to_string());
+            let for_what = mark.for_what.as_deref().unwrap_or("a test");
+            format!("You are a TEST seat for {for_what}, ending {until}. At {until} run `fleet seat stop {seat}`; a test seat stops itself at its end. {line}")
+        }
+        None => line,
+    }
+}
+
+fn role_line(settings: &Map<String, Value>, seat: &str, record: &Map<String, Value>) -> String {
     // The role it behaves by (seats.role_traits): its record's, unless its own row there borrows another.
     let traits = fleetd_infra::role_traits::Traits::new(&setting_words(settings, fleetd_infra::role_traits::KEY), seat, crate::keycheck::role_word(record).as_deref());
     let mut role = traits.role.unwrap_or_default();
@@ -209,6 +230,22 @@ pub(crate) fn project_key_from_global(global: &Path, label: &str) -> Result<Opti
     Ok(registered_projects(global)?.and_then(|p| project_key(label, &p)))
 }
 
+pub fn project_repo_from_global(global: &Path, project: &str) -> Result<Option<PathBuf>, String> {
+    let trimmed = project.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let Some(projects) = registered_projects(global)? else { return Ok(None) };
+    let key = project_key(trimmed, &projects).unwrap_or_else(|| trimmed.to_owned());
+    let rec = projects.get(&key).or_else(|| {
+        projects.iter().find_map(|(k, v)| {
+            let name = v.get("name").and_then(Value::as_str).unwrap_or(k);
+            (k.eq_ignore_ascii_case(trimmed) || name.eq_ignore_ascii_case(trimmed)).then_some(v)
+        })
+    });
+    Ok(rec.and_then(|v| v.get("path")).and_then(Value::as_str).map(str::trim).filter(|p| !p.is_empty()).map(PathBuf::from))
+}
+
 pub(super) fn start_folder(global: &Path, seat: &str, record: &Map<String, Value>, settings: &Map<String, Value>) -> Result<Option<String>, String> {
     let key = crate::identity::PANE_PROJECT_FOLDERS;
     let words = setting_words(settings, key);
@@ -314,7 +351,7 @@ impl SeatsDuty {
             if others.is_empty() { continue; }
             let Ok(Some(record)) = self.register().get_map(seat) else { continue };
             let settings = read_settings_map(&self.global_dir).unwrap_or_default();
-            let titles = own_titles(self, seat, &record, pane_title(seat, &self.global_dir, &settings));
+            let titles = own_titles(self, seat, &record, pane_title(seat, &record, &self.global_dir, &settings));
             if !titles.iter().any(|t| others.contains(t.as_str())) { continue; }
             if host.is_none() {
                 host = crate::host::detect(&DutyHostSettings { global: &self.global_dir, state_root: &self.state_root }).ok().flatten().map(|(_, h)| h);
@@ -410,8 +447,8 @@ const PROGRESS_SUMMARIES_ENV: &str = "CLAUDE_CODE_DISABLE_AGENT_PROGRESS_SUMMARI
 const PROGRESS_SUMMARIES_KEY: &str = "seat.agent_progress_summaries_by_endpoint";
 
 /// The harness of a Claude seat whose record names no config home of its own, else None: the one test the start's home
-/// refusal (`prepare_home`) and `fleet seat add`'s (duty/enrolment.rs) both ask, so an add never records a seat its start
-/// refuses. Only a record that NAMES claude-native or claude-proxy is judged, as the start always has.
+/// refusal (`prepare_home`) and `fleet seat add`'s home default (duty/enrolment.rs) both ask, so an add never records a
+/// seat its start refuses. Only a record that NAMES claude-native or claude-proxy is judged, as the start always has.
 pub(super) fn homeless_claude(record: &Map<String, Value>) -> Option<&str> {
     let harness = record.get("harness").and_then(Value::as_str).filter(|h| matches!(*h, crate::recipe::CLAUDE_NATIVE | crate::recipe::CLAUDE_PROXY))?;
     (!record.get("config_home").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())).then_some(harness)
@@ -548,11 +585,76 @@ fn note_account(duty: &SeatsDuty, seat: &str, record: &mut Map<String, Value>, l
     if let Err(err) = duty.register().update_map(seat, |map| { put(map); true }) { eprintln!("fleet: {seat}: its record did not take {START_ACCOUNT}: {err}"); }
 }
 
+fn note_test(duty: &SeatsDuty, seat: &str, mark: Option<&Value>, said: &mut Vec<String>) {
+    let Some(mark) = mark else { return };
+    if let Err(err) = duty.register().update_map(seat, |m| { m.insert("test".into(), mark.clone()); true }) {
+        said.push(format!("{seat}: its record did not take the test mark: {err}"));
+    }
+}
+
 /// What the pane host of `record`'s seat answers for a status plugin. A host that does not resolve answers none: the start
 /// itself says what is wrong with it.
 fn status_plugin(duty: &SeatsDuty, record: &Map<String, Value>) -> Option<&'static str> {
     let user_home = duty.global_dir.parent()?.parent()?;
     resolve_host(duty, record.get("pane_host").and_then(Value::as_str), "start").ok()?.status_plugin(user_home)
+}
+
+fn start_effort(
+    duty: &SeatsDuty,
+    seat: &str,
+    record: &Map<String, Value>,
+    settings_map: &Map<String, Value>,
+    caller: Option<&str>,
+    adopted: &[String],
+    tail: &[String],
+) -> Result<(Option<String>, bool), String> {
+    let tail_level = start_args::effort_word(tail);
+    if let Some(raw) = caller {
+        let level = raw.trim().to_lowercase();
+        if !fleetd_infra::role_traits::valid_effort(&level) {
+            return Err(format!(
+                "{seat}: --effort {} is none of {}",
+                crate::pytext::py_repr(raw),
+                fleetd_infra::role_traits::EFFORT_LEVELS.join(", ")
+            ));
+        }
+        if let Some(other) = tail_level {
+            if !other.eq_ignore_ascii_case(&level) {
+                return Err(format!("{seat}: --effort {level} disagrees with passthrough --effort {other}; pass one"));
+            }
+            return Ok((None, false));
+        }
+        return Ok((Some(level), true));
+    }
+    if tail_level.is_some() {
+        return Ok((None, false));
+    }
+    if start_args::effort_word(adopted).is_some() {
+        return Ok((None, false));
+    }
+    if let Some(rec_level) = record.get("effort").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok((Some(rec_level.to_lowercase()), false));
+    }
+    let harness = record.get("harness").and_then(Value::as_str).unwrap_or(crate::recipe::CLAUDE_NATIVE);
+    let native_family = matches!(harness, "claude" | "claude-native")
+        .then(|| settings_map.get("seats.native_family").and_then(Value::as_str))
+        .flatten();
+    let family = record.get("family").and_then(Value::as_str).or(native_family).filter(|s| !s.is_empty());
+    let env_effort = crate::recipe::adopted_env(record)
+        .get("CLAUDE_CODE_EFFORT_LEVEL")
+        .is_some_and(|v| !v.trim().is_empty())
+        || crate::recipe::family_env(&setting_words(settings_map, crate::recipe::SEAT_ENV_KEY), family, Some(seat))
+            .get("CLAUDE_CODE_EFFORT_LEVEL")
+            .is_some_and(|v| !v.trim().is_empty());
+    if env_effort {
+        return Ok((None, false));
+    }
+    let rows = setting_words(settings_map, fleetd_infra::role_traits::KEY);
+    let role = crate::keycheck::role_word(record).or_else(|| start_role(duty, seat, record));
+    let level = fleetd_infra::role_traits::Traits::new(&rows, seat, role.as_deref())
+        .get(fleetd_infra::role_traits::EFFORT)
+        .value;
+    Ok(((!level.is_empty()).then_some(level), false))
 }
 
 pub(super) fn build_start(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, cwd: &Path, req: StartReq<'_>) -> Result<(crate::recipe::Start, bool), String> {
@@ -562,7 +664,12 @@ pub(super) fn build_start(duty: &SeatsDuty, seat: &str, record: &Map<String, Val
     }
     let harness = record.get("harness").and_then(Value::as_str).unwrap_or(crate::recipe::CLAUDE_NATIVE);
     let is_claude = claude_harness(record);
-    let filled = catalog_record(duty, seat, record, flags.get("--model").copied())?;
+    // A vendor line's {repo} with none recorded is the folder this start runs in, at every start (bash 5.3 ends `cd ''`).
+    let mut placed = record.clone();
+    if !is_claude && !placed.get("repo").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
+        placed.insert("repo".into(), json!(cwd.to_string_lossy()));
+    }
+    let filled = catalog_record(duty, seat, &placed, flags.get("--model").copied())?;
     // The release this start runs is resolved now, from the record's own program (start_release), never pinned by it.
     let (filled, _) = start_release(duty, &filled);
     let record = &filled;
@@ -596,16 +703,24 @@ pub(super) fn build_start(duty: &SeatsDuty, seat: &str, record: &Map<String, Val
     let profile_window = profile.as_ref().and_then(|(_, window)| *window);
     settings_map.extend(profile.into_iter().flat_map(|(over, _)| over));
     let settings_map = settings_map;
+    let seat_dir = crate::record::seat_dir(&duty.global_dir.join("seats"), seat).map_err(|e| e.to_string())?;
+    let launch = launch_flags::resolve(&settings_map, seat, &seat_dir.display().to_string())?;
+    let launch_words: Vec<String> = launch.iter().map(|f| f.word.clone()).collect();
+    // A flag whose value is a shell line splices its words quoted, as the resume words are.
+    let launch_shell = launch_words.iter().map(|w| crate::recipe::quote(w)).collect::<Vec<_>>().join(" ");
     let folder = start_folder(&duty.global_dir, seat, record, &settings_map)?;
     // A vendor line that runs as `sh -c LINE` takes every later word inside LINE: one after it is the shell's $0.
     let shell_line = !is_claude && record.get("agent_cmd").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty());
     // One name for the pane and for the session in it.
-    let title = pane_title(seat, &duty.global_dir, &settings_map);
+    let title = pane_title(seat, record, &duty.global_dir, &settings_map);
     let mut argv = if is_claude {
         let exe = record.get("claude_exe").and_then(Value::as_str).filter(|s| !s.is_empty()).or_else(|| settings_map.get("seats.claude_exe").and_then(Value::as_str).filter(|s| !s.is_empty())).unwrap_or("claude").to_owned();
-        let adopted = record.get("launch_args").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default();
+        let adopted: Vec<String> = record.get("launch_args").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default();
         let permission = settings_map.get(start_args::PERMISSION_KEY).and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("bypassPermissions").to_owned();
         let chosen = start_args::chosen_model(flags.get("--model").copied(), record, &settings_map);
+        // The seat's launch_flags ride ahead of the caller's own words, which still come last.
+        let extra: Vec<String> = launch_words.iter().cloned().chain(tail.iter().cloned()).collect();
+        let (effort, replace_effort) = start_effort(duty, seat, record, &settings_map, flags.get("--effort").copied(), &adopted, &extra)?;
         let resume = passthrough_resume(seat, session.as_deref(), tail, false)?;
         // `claude --resume` finds a session by its plain transcript alone, so one a cold-file cleaner packed is put back
         // first; the packed copy stays, so nothing is lost when the start then fails.
@@ -613,14 +728,21 @@ pub(super) fn build_start(duty: &SeatsDuty, seat: &str, record: &Map<String, Val
             fleetd_infra::transcript::restore(home, sess)
                 .map_err(|why| format!("{seat}: the packed transcript of session {sess} could not be put back ({why}), and Claude Code cannot resume it packed. No session was started"))?;
         }
-        start_args::claude_args(start_args::Args { exe, adopted, permission, chosen, name: title.clone(), resume, extra: tail.to_vec() })
+        start_args::claude_args(start_args::Args { exe, adopted, permission, chosen, effort, replace_effort, name: title.clone(), resume, extra })
     } else if let Some(cmd) = record.get("agent_cmd").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
-        let line = match &vendor_resume { Some(words) => with_resume(cmd, record.get("cli").and_then(Value::as_str), words), None => cmd.to_owned() };
+        // A `sh -c LINE` takes every later word inside LINE: the resume words and the seat's
+        // launch_flags splice in after the program word, each flag shell-quoted.
+        let mut spliced = vendor_resume.clone().unwrap_or_default();
+        if !launch_shell.is_empty() {
+            if !spliced.is_empty() { spliced.push(' '); }
+            spliced.push_str(&launch_shell);
+        }
+        let line = if spliced.is_empty() { cmd.to_owned() } else { with_resume(cmd, record.get("cli").and_then(Value::as_str), &spliced) };
         vec!["/bin/sh".to_owned(), "-c".to_owned(), line]
     } else {
         let cli = record.get("cli").and_then(Value::as_str).unwrap_or("claude");
         let resume_words = match &vendor_resume { Some(words) => crate::recipe::split_words(words)?, None => Vec::new() };
-        std::iter::once(cli.to_owned()).chain(resume_words).chain(tail.iter().cloned()).collect()
+        std::iter::once(cli.to_owned()).chain(resume_words).chain(launch_words.iter().cloned()).chain(tail.iter().cloned()).collect()
     };
     if is_claude {
         let rsettings = DutyRecipeSettings { global: &duty.global_dir };
@@ -633,11 +755,13 @@ pub(super) fn build_start(duty: &SeatsDuty, seat: &str, record: &Map<String, Val
     // never "back after a restart".
     let turn_mode = if mode == StartMode::Relaunch && !launcher_owned && !reopened && (!is_claude || session.is_none()) { StartMode::Spawn } else { mode };
     let open_rows = duty.open_rows.get().cloned();
-    // A relaunch of a Claude Code seat names the session timers its exit stops (duty/relaunch.rs `stopped_timers`).
-    let timers = if req.timers && turn_mode == StartMode::Relaunch && is_claude { session.as_deref().and_then(|s| super::relaunch::stopped_timers(record, s, &settings_map)) } else { None };
+    // A start of a Claude Code seat that resumes a session names the timers and watches its last process held
+    // (duty/relaunch.rs `stopped_timers`).
+    let resumes = mode == StartMode::Relaunch || (session.is_some() && minted.is_none());
+    let timers = if req.timers && resumes && is_claude { session.as_deref().and_then(|s| super::relaunch::stopped_timers(record, s, &settings_map)) } else { None };
     // A start that resumes a session names the helpers its last process cut, with the calls that continue each
     // (crate::helperdoor); a `--fresh` relaunch opens another conversation, so its list is that of the session it leaves.
-    let helpers = if req.timers && (mode == StartMode::Relaunch || (session.is_some() && minted.is_none())) { super::relaunch::cut_helpers(duty, seat, record, session.as_deref()) } else { None };
+    let helpers = if req.timers && resumes { super::relaunch::cut_helpers(duty, seat, record, session.as_deref()) } else { None };
     let timers = match (timers, &helpers) { (Some(t), Some(h)) => Some(format!("{h}\n\n{t}")), (t, h) => h.clone().or(t) };
     let (first_turn, ride) = first_turn_of(seat, harness, record, flags, turn_mode, &settings_map, &|s| standing_card(duty.grants_card.as_ref(), &duty.global_dir, &settings_map, s), open_rows.as_ref(), timers.as_deref())?;
     let ride = match ride {
@@ -713,7 +837,7 @@ pub(super) fn build_start(duty: &SeatsDuty, seat: &str, record: &Map<String, Val
         // with no plugin folder loading them. Take it out of the adopted words and MERGE it — the decided folders lead,
         // the saved ones ride behind. Settled here, before the carry env below reads the list that was delivered.
         if let Some(saved) = adopted.remove(start_env::PLUGIN_DIRS_ENV) {
-            let merged = start_env::merge_saved_plugin_dirs(&loads.dirs, &loads.without_left_out(&saved));
+            let merged = start_env::merge_saved_plugin_dirs(&loads.dirs, &start_env::without_carry(&settings_map, &loads.without_left_out(&saved)));
             env.remove(start_env::PLUGIN_DIRS_ENV);
             if merged.is_empty() { shed_names.push(start_env::PLUGIN_DIRS_ENV.into()); } else { env.insert(start_env::PLUGIN_DIRS_ENV.into(), merged); }
         }
@@ -816,7 +940,7 @@ pub(super) fn build_start(duty: &SeatsDuty, seat: &str, record: &Map<String, Val
     if let Some(room) = flags.get("--room").copied().or_else(|| record.get("room").and_then(Value::as_str)).filter(|s| !s.is_empty()) { env.insert("FLEET_CHAT_ROOM".into(), room.to_owned()); }
     let mut order_second = false;
     if is_claude {
-        let cap = settings_map.get(crate::recipe::WINDOW_CAP_KEY).and_then(Value::as_i64).unwrap_or(crate::recipe::DEFAULT_WINDOW_CAP);
+        let cap = settings_map.get(crate::recipe::WINDOW_CAP_KEY).and_then(Value::as_i64).unwrap_or_else(|| super::settings::shipped_num(crate::recipe::WINDOW_CAP_KEY) as i64);
         let window = crate::recipe::seat_window_override(&setting_words(&settings_map, crate::recipe::SEAT_WINDOWS_KEY), seat, cap)
             .or(profile_window.filter(|n| *n <= cap && !env.contains_key(crate::recipe::WINDOW_ENV)));
         order_second = req.helper && window.is_some_and(|w| w >= crate::recipe::SUMMARY_AHEAD_WINDOW)
@@ -854,12 +978,17 @@ pub(super) fn build_start(duty: &SeatsDuty, seat: &str, record: &Map<String, Val
             return Err(format!("refused - {seat}'s store holds no conversation {sid}, and its CLI opens a fresh one instead; `fleet seat spawn {seat}` starts a fresh one. No session was started"));
         }
     }
+    if !req.dry {
+        let keep_days = settings_map.get(fleetd_infra::launchflags::KEEP_DAYS_KEY).and_then(Value::as_i64).unwrap_or(14);
+        launch_flags::sweep(seat, &seat_dir, &launch, keep_days);
+    }
     Ok((crate::recipe::Start { argv, env, cwd: cwd.to_string_lossy().into_owned(), title, unset, folder, prepend, first_turn, typed_turn, helpers, session: session.filter(|_| is_claude || launcher_owned || vendor_resume.is_some()), minted, order_second, ..Default::default() }, is_claude))
 }
 
-fn pane_title(seat: &str, global_dir: &Path, settings_map: &Map<String, Value>) -> String {
+fn pane_title(seat: &str, record: &Map<String, Value>, global_dir: &Path, settings_map: &Map<String, Value>) -> String {
     let settings = crate::identity::MapSettings::from_map(settings_map);
-    crate::identity::with_face(seat, seat, global_dir, &settings)
+    let name = if crate::record::test_mark(record).is_some() { format!("TEST {seat}") } else { seat.to_owned() };
+    crate::identity::with_face(&name, seat, global_dir, &settings)
 }
 
 pub(super) fn session_title(global_dir: &Path, seat: &str, record: &Map<String, Value>) -> Result<Option<String>, String> {
@@ -868,7 +997,7 @@ pub(super) fn session_title(global_dir: &Path, seat: &str, record: &Map<String, 
     if settings.get("seats.session_rename").and_then(Value::as_bool) == Some(false) { return Ok(None); }
     let adopted: Vec<String> = record.get("launch_args").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
     let own = start_args::named(&adopted).filter(|name| !name.is_empty()).map(str::to_owned);
-    Ok(Some(own.unwrap_or_else(|| pane_title(seat, global_dir, &settings))).filter(|title| !title.chars().any(char::is_control)))
+    Ok(Some(own.unwrap_or_else(|| pane_title(seat, record, global_dir, &settings))).filter(|title| !title.chars().any(char::is_control)))
 }
 
 /// `seat` is asked only for those two, and may itself be the former name the process's environ froze: it is read under its
@@ -1085,11 +1214,39 @@ pub(super) fn seat_recipe(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) ->
 /// The start flag of a helper with no terminal: the first turn rides `Family::print_argv`. No caller's words name it.
 const PRINT_TURN: &str = "--print-turn";
 
-pub fn launch_headless_helper(duty: &SeatsDuty, seat: &str, row: &str) -> Result<String, String> {
-    launch_headless_helper_with_fab(duty, seat, row, std::ffi::OsStr::new("fab"))
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HelperTarget {
+    /// The borrowed row's project (when different from the seat's own project).
+    pub project: Option<String>,
+    /// The borrowed project's lead who lands the finished work.
+    pub lead: Option<String>,
+    /// Optional explicit checkout path for the borrowed project; resolved from `<global>/registry.json` when `None`.
+    pub repo: Option<PathBuf>,
 }
 
-fn launch_headless_helper_with_fab(duty: &SeatsDuty, seat: &str, row: &str, fab_bin: &std::ffi::OsStr) -> Result<String, String> {
+pub fn launch_headless_helper(
+    duty: &SeatsDuty,
+    seat: &str,
+    row: &str,
+    note: Option<&str>,
+    target: Option<&HelperTarget>,
+) -> Result<String, String> {
+    launch_headless_helper_with_fab_for(duty, seat, row, note, target, std::ffi::OsStr::new("fab"))
+}
+
+#[cfg(test)]
+fn launch_headless_helper_with_fab(duty: &SeatsDuty, seat: &str, row: &str, note: Option<&str>, fab_bin: &std::ffi::OsStr) -> Result<String, String> {
+    launch_headless_helper_with_fab_for(duty, seat, row, note, None, fab_bin)
+}
+
+fn launch_headless_helper_with_fab_for(
+    duty: &SeatsDuty,
+    seat: &str,
+    row: &str,
+    note: Option<&str>,
+    target: Option<&HelperTarget>,
+    fab_bin: &std::ffi::OsStr,
+) -> Result<String, String> {
     let mut record = match duty.register().get_map(seat) {
         Ok(Some(rec)) => rec,
         Ok(None) => return Err(format!("unknown seat {seat}: no record")),
@@ -1098,18 +1255,57 @@ fn launch_headless_helper_with_fab(duty: &SeatsDuty, seat: &str, row: &str, fab_
     let seat_wt = record.get("worktree").and_then(Value::as_str).filter(|s| !s.is_empty()).map(PathBuf::from)
         .or_else(|| record.get("directory").and_then(Value::as_str).filter(|s| !s.is_empty()).map(PathBuf::from))
         .ok_or_else(|| format!("{seat}'s record names no worktree or directory"))?;
-    if let Some(why) = folder_gone(seat, &seat_wt) { return Err(why); }
+    let canon_proj = |raw: &str| -> String {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        project_key_from_global(&duty.global_dir, trimmed).ok().flatten().unwrap_or_else(|| trimmed.to_owned())
+    };
+    let seat_project = record.get("project").and_then(Value::as_str).unwrap_or("").trim().to_owned();
+    let seat_proj_canon = canon_proj(&seat_project);
+    let borrowed = target
+        .and_then(|t| t.project.as_deref().map(str::trim).filter(|p| !p.is_empty()).map(|p| (p, t)))
+        .filter(|(p, _)| {
+            let target_canon = canon_proj(p);
+            !target_canon.is_empty() && target_canon != seat_proj_canon
+        });
+    let (room_base, borrowed_land) = if let Some((b_proj, tgt)) = borrowed {
+        if let Some(why) = crate::record::chats_to_training_why_map(&record) {
+            return Err(format!("{seat} cannot take {row} of {b_proj}: {why} (record marks chats_to_training)"));
+        }
+        let b_lead = tgt.lead.as_deref().map(str::trim).filter(|l| !l.is_empty())
+            .ok_or_else(|| format!("project {b_proj} names no lead to land {row}"))?;
+        let b_repo = match tgt.repo.clone() {
+            Some(path) => path,
+            None => project_repo_from_global(&duty.global_dir, b_proj)?
+                .ok_or_else(|| format!("project {b_proj} has no registered repository checkout for {row}"))?,
+        };
+        if let Some(why) = folder_gone(seat, &b_repo) { return Err(why); }
+        let land_note = format!(
+            "This row belongs to project {b_proj}; {b_lead} (lead of {b_proj}) lands it. Push your own lane and hand the committed tip (full SHA and lane name) to {b_lead} to land; never push to main yourself."
+        );
+        (b_repo, Some(land_note))
+    } else {
+        if let Some(why) = folder_gone(seat, &seat_wt) { return Err(why); }
+        (seat_wt, None)
+    };
     paid_start_refusal(duty, &record, "fleet seat helper")?;
     account_at_start(duty, seat, &mut record, "fleet seat helper", StartAsker::Fresh, false)?;
     let smap = start_settings_map(&duty.global_dir)?;
     let claim_env = helper_claim_env(duty, seat, &smap)?;
-    let room = helper_room(fab_bin, &seat_wt, seat, row, &claim_env)?;
-    let mut origin = std::process::Command::new("git");
-    origin.arg("-C").arg(&room).args(fleetd_infra::child::QUIET_GIT).args(["config", "--get", "remote.origin.url"]).stdin(std::process::Stdio::null());
-    let origin = fleetd_infra::child::bounded(&mut origin, None, std::time::Duration::from_secs(60)).ok().filter(|got| got.ok()).map(|got| got.out_text());
-    let project = record.get("project").and_then(Value::as_str).unwrap_or("").trim();
-    let land = crate::roles::land_words(&smap, origin.as_deref(), project);
-    let prompt = format!("You are a headless helper for seat {seat}. Work row {row} now: read it (`fab task show {row}`), do it to done, and report or close it. {land}");
+    let room = helper_room(fab_bin, &room_base, seat, row, &claim_env)?;
+    let land = match borrowed_land {
+        Some(text) => text,
+        None => {
+            let mut origin = std::process::Command::new("git");
+            origin.arg("-C").arg(&room).args(fleetd_infra::child::QUIET_GIT).args(["config", "--get", "remote.origin.url"]).stdin(std::process::Stdio::null());
+            let origin = fleetd_infra::child::bounded(&mut origin, None, std::time::Duration::from_secs(60)).ok().filter(|got| got.ok()).map(|got| got.out_text());
+            crate::roles::land_words(&smap, origin.as_deref(), &seat_project)
+        }
+    };
+    let extra = note.map(str::trim).filter(|n| !n.is_empty()).map_or_else(String::new, |n| format!(" {n}"));
+    let prompt = format!("You are a headless helper for seat {seat}. Work row {row} now: read it (`fab task show {row}`), do it to done, and report or close it.{extra} {land}");
     let mut flags = BTreeMap::new();
     flags.insert("--first-turn", prompt.as_str());
     flags.insert(PRINT_TURN, "");
@@ -1125,7 +1321,10 @@ fn launch_headless_helper_with_fab(duty: &SeatsDuty, seat: &str, row: &str, fab_
     let host = crate::host::host_of(&hs, "headless").map_err(|e| format!("headless pane host: {e}"))?;
     let line = if start.order_second { start.order_second(&crate::fold::uuid4()) } else { start.line() };
     let host_start = crate::host::Start { cwd: start.cwd.clone(), place: None, title: start.title.clone(), line, folder: start.folder.clone(), seat: seat.to_owned(), had: None };
-    host.start_saying(&host_start, start.first_turn.as_deref()).map_err(|e| format!("headless start: {e}"))
+    let mut said = Vec::new();
+    if start.order_second { said.push(crate::recipe::BEFORE_ORDER); }
+    if let Some(turn) = start.first_turn.as_deref() { said.push(turn); }
+    host.start_saying_all(&host_start, &said).map_err(|e| format!("headless start: {e}"))
 }
 
 /// The seat's own proved key and socket env for claiming a helper room before [`build_start`] runs.
@@ -1175,13 +1374,14 @@ fn helper_lane(seat: &str, row: &str) -> Option<String> {
 /// The jobs of a checkout's project, newest first: those before the row id given, or the newest.
 pub type JobsPage<'a> = &'a dyn Fn(&Path, Option<i64>) -> Result<Vec<Value>, String>;
 
-/// Whether the helper started for `(seat, row)` at `since` left work of its own: a commit made since on its lane (its branch's
-/// own log, so what main brought in is none; or a commit by the seat that names the row, wherever it was made), or a job
-/// the seat submitted since from that lane or one that names the row. Err: what did not read, never a guessed no.
-pub fn helper_worked(duty: &SeatsDuty, seat: &str, row: &str, since: f64, jobs: JobsPage<'_>) -> Result<bool, String> {
+/// Whether the helper started for `(seat, row)` at `since` left work of its own: a commit made since on its lane (its branch's own log, so what main brought in is none; or a commit by the seat that names the row, wherever it was made), or a job the seat submitted since from that lane or one that names the row.
+pub fn helper_worked(duty: &SeatsDuty, seat: &str, row: &str, since: f64, repo: Option<&Path>, jobs: JobsPage<'_>) -> Result<bool, String> {
     /// fab answers 200 jobs a page: some hours of a busy project.
     const PAGES: usize = 20;
-    let checkout = seat_checkout(duty, seat)?;
+    let checkout = match repo {
+        Some(path) => path.to_path_buf(),
+        None => seat_checkout(duty, seat)?,
+    };
     let lane = helper_lane(seat, row).ok_or_else(|| format!("seat {seat:?} or row {row:?} names no safe lane"))?;
     let git = |args: &[&str]| git_at(&checkout, args);
     // The lane, or one named after it (`<lane>-rebase`), never another row's whose number begins the same.
@@ -1222,10 +1422,11 @@ pub fn helper_worked(duty: &SeatsDuty, seat: &str, row: &str, since: f64, jobs: 
     Err(format!("the newest {PAGES} pages of fab's jobs do not reach back to its start"))
 }
 
-/// Whether a commit naming `row`, or the landing of the helper's own lane, reached main since `since`, read in the seat's
-/// checkout.
-pub fn helper_brought(duty: &SeatsDuty, seat: &str, row: &str, since: f64) -> Result<bool, String> {
-    let checkout = seat_checkout(duty, seat)?;
+pub fn helper_brought(duty: &SeatsDuty, seat: &str, row: &str, since: f64, repo: Option<&Path>) -> Result<bool, String> {
+    let checkout = match repo {
+        Some(path) => path.to_path_buf(),
+        None => seat_checkout(duty, seat)?,
+    };
     let lane = helper_lane(seat, row).ok_or_else(|| format!("seat {seat:?} or row {row:?} names no safe lane"))?;
     let (since, on_lane) = (format!("--since=@{}", since.floor()), format!("lane/{lane}"));
     let log = |main: &str| git_at(&checkout, &["log", main, &since, "--fixed-strings", &format!("--grep={row}"), &format!("--grep={on_lane}"), "--format=%B%x00"]);
@@ -1325,12 +1526,50 @@ pub fn headless_helper_alive(duty: &SeatsDuty, handle: &str) -> bool {
     crate::host::host_of(&hs, "headless").ok().and_then(|h| h.list(None).ok()).is_some_and(|panes| panes.iter().any(|p| p.handle == handle && p.alive))
 }
 
+fn proc_cmdline_text(pid: i64) -> Option<String> {
+    use std::io::Read as _;
+    if pid <= 0 {
+        return None;
+    }
+    let path = format!("/proc/{pid}/cmdline");
+    // fail-open-allow: procfs cmdline is additive enrichment over pane title/cwd; a vanished pid has no live brief
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    // fail-open-allow: procfs cmdline is additive enrichment over pane title/cwd; a vanished pid has no live brief
+    file.take(64 * 1024).read_to_end(&mut buf).ok()?;
+    if buf.is_empty() {
+        return None;
+    }
+    for b in &mut buf {
+        if *b == 0 {
+            *b = b' ';
+        }
+    }
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
 pub fn headless_helper_rows(duty: &SeatsDuty, seat: &str) -> Result<BTreeSet<String>, String> {
     let own = helper_title(seat, "");
-    Ok(seat_helper_panes(duty, seat)?.into_iter()
-        .filter_map(|p| p.title)
-        .filter_map(|title| title.get(own.len()..).map(str::trim).filter(|row| !row.is_empty()).map(str::to_owned))
-        .collect())
+    let mut rows = BTreeSet::new();
+    for p in seat_helper_panes(duty, seat)? {
+        if let Some(title) = p.title.as_deref() {
+            if let Some(tail) = title.get(own.len()..).map(str::trim).filter(|row| !row.is_empty()) {
+                rows.insert(tail.to_owned());
+                rows.extend(fleetd_infra::taskid::extract_task_ids(tail, true));
+            }
+        }
+        if let Some(cwd) = p.cwd.as_deref() {
+            if let Some(base) = Path::new(cwd).file_name().and_then(|n| n.to_str()) {
+                rows.extend(fleetd_infra::taskid::extract_task_ids(base, true));
+            }
+        }
+        if let Some(pid) = p.leader {
+            if let Some(cmdline) = proc_cmdline_text(pid) {
+                rows.extend(fleetd_infra::taskid::explicit_task_ids(&cmdline));
+            }
+        }
+    }
+    Ok(rows)
 }
 
 pub(super) fn seat_start_verb(duty: &SeatsDuty, call: &Call<'_>, full_words: &[String], rest: &[String], mode: StartMode) -> Value {
@@ -1345,7 +1584,9 @@ pub(super) fn seat_start_verb(duty: &SeatsDuty, call: &Call<'_>, full_words: &[S
     while i < head.len() {
         match head[i].as_str() {
             f @ ("-i" | "--instance") if mode == StartMode::Launch => { let Some(v) = head.get(i + 1) else { return reply(CliAnswer::refuse(2, usage.into())); }; flags.insert(f, v.as_str()); i += 2; }
-            f @ ("--model" | "--cwd" | "--room" | "--resume" | "--first-turn") => { let Some(v) = head.get(i + 1) else { return reply(CliAnswer::refuse(2, usage.into())); }; flags.insert(f, v.as_str()); i += 2; }
+            f @ ("--model" | "--effort" | "--cwd" | "--room" | "--resume" | "--first-turn") => { let Some(v) = head.get(i + 1) else { return reply(CliAnswer::refuse(2, usage.into())); }; flags.insert(f, v.as_str()); i += 2; }
+            "--test" if mode == StartMode::Start => { flags.insert("--test", ""); i += 1; }
+            f @ ("--test-until" | "--test-for") if mode == StartMode::Start => { let Some(v) = head.get(i + 1) else { return reply(CliAnswer::refuse(2, usage.into())); }; flags.insert(f, v.as_str()); i += 2; }
             "--print" | "--dry-run" => { dry = true; i += 1; }
             "--no-first-turn" => { flags.insert("--no-first-turn", ""); i += 1; }
             o if o.starts_with("--") => return reply(CliAnswer::refuse(2, format!("fleet seat {verb}: {o} is not a flag it takes"))),
@@ -1583,6 +1824,26 @@ fn start_seat(duty: &SeatsDuty, call: &Call<'_>, full_words: &[String], spec: St
         Ok(None) => return reply(CliAnswer::refuse(1, format!("{label}: unknown seat '{seat}': `fleet seat add` records one"))),
         Err(err) => return reply(CliAnswer::refuse(1, format!("{label}: the register did not read: {err}"))),
     };
+    let mut test_value = None;
+    if (flags.contains_key("--test-until") || flags.contains_key("--test-for")) && !flags.contains_key("--test") {
+        return reply(CliAnswer::refuse(2, format!("{label}: --test-until and --test-for ride --test")));
+    }
+    if flags.contains_key("--test") {
+        let Some(until_word) = flags.get("--test-until").copied() else {
+            return reply(CliAnswer::refuse(2, format!("{label}: --test wants --test-until T (an ISO-8601 UTC instant or NNs/NNm/NNh/NNd)")));
+        };
+        let (until, why) = crate::lifecycle::parse_until(until_word, crate::record::now_epoch());
+        let Some(until) = until else { return reply(CliAnswer::refuse(2, format!("{label}: {}", why.unwrap_or_default()))); };
+        let mark = crate::record::test_mark_value(flags.get("--test-for").copied(), until);
+        record.insert("test".into(), mark.clone());
+        test_value = Some(mark);
+    }
+    if let Some(mark) = crate::record::test_mark(&record) {
+        if mark.until <= crate::record::now_epoch() {
+            let ended = crate::record::epoch_ts(mark.until).unwrap_or_else(|| mark.until.to_string());
+            return reply(CliAnswer::refuse(1, format!("{label}: REFUSED - {seat}'s test ended at {ended}; a test seat does not start past its end. `fleet seat start {seat} --test --test-until T` runs it as a test again. No session was started")));
+        }
+    }
     if mode == StartMode::Start {
         if let Err(why) = crate::seathooks::require_prompt_hook(&seat, &record) {
             return reply(CliAnswer::refuse(1, format!("{label}: REFUSED - {why}; no session was started")));
@@ -1723,7 +1984,7 @@ fn start_seat(duty: &SeatsDuty, call: &Call<'_>, full_words: &[String], spec: St
         let inherited_path = call.request.get("env").and_then(|e| e.get("PATH")).and_then(Value::as_str);
         // A launch execs in the caller's shell, so the warning rides the answer's notes: the client prints them before it
         // execs (go/client/cmd/fleet/seat.go cliFinishEnd), and a trusted folder still prints nothing.
-        let notes: Vec<String> = duty.start_trust_warning(&seat, &record, &cwd).into_iter().chain(desk).chain(account.clone()).collect();
+        let notes: Vec<String> = duty.start_trust_warning(&seat, &record, &cwd).into_iter().chain(crate::team::join_line(&duty.global_dir, &seat, &record)).chain(desk).chain(account.clone()).collect();
         return json!({"lines": [], "notes": notes, "rc": 0, "exec": {"argv": start.argv, "env": start.exec_env(inherited_path), "cwd": start.cwd, "unset": start.exec_unset()}});
     }
     let host = match resolve_host(duty, record.get("pane_host").and_then(Value::as_str), verb) { Ok(h) => h, Err(e) => return reply(CliAnswer::refuse(1, e)) };
@@ -1758,10 +2019,12 @@ fn start_seat(duty: &SeatsDuty, call: &Call<'_>, full_words: &[String], spec: St
             // the boot pass, the wall door and `fleet fleet wake` count any other rc as a failed start and ask again.
             let waits = waits_at_page(duty, host.as_ref(), &seat, &handle);
             let mut lines = vec![format!("fleet seat {verb} {seat}: {}", waits.unwrap_or_else(|| format!("started handle={handle}")))];
+            note_test(duty, &seat, test_value.as_ref(), &mut lines);
             lines.extend(moved.into_iter().chain(desk).map(|line| format!("  {line}")));
             lines.extend(helpers.map(|line| format!("  {line}")));
             lines.extend(landed.said.into_iter().chain(grouped).map(|words| format!("  {words}")));
             lines.extend(trust_warning.map(|words| format!("  {words}")));
+            lines.extend(crate::team::join_line(&duty.global_dir, &seat, &record).map(|words| format!("  {words}")));
             if let Some(turn) = start.typed_turn.as_deref() { lines.push(format!("  {}", arm_typed_turn(duty, &seat, &handle, turn))); }
             if let Some(watch) = arm_prompt_answer(duty, &seat, &handle, &record) { lines.push(format!("  {watch}")); }
             // A resume brings a closed seat back, so the rest `fleet seat close` wrote (it carries `rest::CLOSED`) ends here,
@@ -1858,7 +2121,7 @@ impl SeatsDuty {
         let usage = || CliAnswer::refuse(2, LAUNCH_SPEC_USAGE.into()).as_help(words).to_value();
         let args = words.get(1..).unwrap_or_default();
         let (head, tail) = match args.iter().position(|w| w == "--") { Some(at) => (&args[..at], &args[at + 1..]), None => (args, &[][..]) };
-        let valued = ["--seat", "--cwd", "--model", "--room", "--role", "--resume"];
+        let valued = ["--seat", "--cwd", "--model", "--effort", "--room", "--role", "--resume"];
         let switches = ["--print", "--dry-run", "--no-install", "--from-launcher"];
         let flags = match fleetd_infra::argv::verb_parse(head, &valued, &switches) {
             Ok((positionals, flags)) if positionals.is_empty() => flags,
@@ -1866,7 +2129,7 @@ impl SeatsDuty {
             Err(fleetd_infra::argv::VerbStop::NotServed(word)) => return Ok(not_served_flag(&word).to_value()),
         };
         let Some(Some(seat)) = flags.get("--seat") else { return Ok(usage()) };
-        let start_flags: BTreeMap<&str, &str> = ["--cwd", "--model", "--room", "--resume"].into_iter()
+        let start_flags: BTreeMap<&str, &str> = ["--cwd", "--model", "--effort", "--room", "--resume"].into_iter()
             .filter_map(|k| flags.get(k).and_then(Option::as_deref).map(|v| (k, v))).collect();
         let dry = flags.contains_key("--print") || flags.contains_key("--dry-run");
         let spec = StartSpec { label: LAUNCH_LABEL, verb: "launch", seat: seat.clone(), flags: &start_flags, dry, no_install: flags.contains_key("--no-install"), allow_standing_rest: false, tail, mode: StartMode::Launch, restores: false };
@@ -1914,7 +2177,7 @@ impl SeatsDuty {
             eprintln!("{seat}: its home has no precompute flags and did not take them ({why}); it waits for the whole summary at a compaction");
         }
         let named = crate::profiles::Named::of(&self.global_dir, seat, &record, settings.get("seats.native_family").and_then(Value::as_str));
-        let arm = crate::profiles::arm(|k| settings.get(k), named.who()).map(|(f, _)| f);
+        let arm = crate::profiles::arms(|k| settings.get(k), named.who());
         if let Some((false, why)) = fleetd_bones::precompute::apply_arm(&self.global_dir, home, arm) {
             eprintln!("{seat}: its home did not take precompute.arm_fractions ({why})");
         }
@@ -1959,6 +2222,24 @@ mod purpose_tests {
         assert_eq!(line("seat-a", "lead"), "You are the door of p.");
         assert_eq!(line("seat-b", "front-door"), "You are the door of p.");
         assert_eq!(line("seat-b", "lead"), "You lead p.");
+    }
+
+    #[test]
+    fn a_test_seat_says_so_in_its_first_turn_and_pane_title() {
+        let settings = json!({"seats.purpose_lines": ["worker=You work."]}).as_object().unwrap().clone();
+        let until = 1767225600.0f64;
+        let record = json!({"role": "worker", "test": {"for": "stand-in for task/24738", "until": until}}).as_object().unwrap().clone();
+        let line = purpose_line(&settings, "seat-a", &record);
+        assert!(line.starts_with("You are a TEST seat for stand-in for task/24738, ending 2026-01-01T00:00:00Z."), "{line}");
+        assert!(line.contains("run `fleet seat stop seat-a`"), "{line}");
+        assert!(line.contains("You work."), "the role line still follows: {line}");
+
+        let dir = std::env::temp_dir().join(format!("g5-test-title-{}", std::process::id()));
+        let title = pane_title("seat-a", &record, &dir, &settings);
+        assert!(title.starts_with("TEST seat-a"), "{title}");
+        let plain = json!({"role": "worker"}).as_object().unwrap().clone();
+        assert_eq!(pane_title("seat-a", &plain, &dir, &settings), "seat-a");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -2058,7 +2339,7 @@ mod headless_helper_tests {
             assert!(st.success(), "git {args:?} failed");
         };
         let job = |rid: i64, seat: &str, lane: &str, at: i64| json!({"rid": rid, "created_ms": at * 1000, "serves": {"seat": seat, "lane": lane}});
-        let asked = |row: &str, pages: Vec<Vec<Value>>| helper_worked(&duty, "seat-w", row, START as f64, &|_, before| {
+        let asked = |row: &str, pages: Vec<Vec<Value>>| helper_worked(&duty, "seat-w", row, START as f64, None, &|_, before| {
             Ok(pages.get(before.map_or(0, |rid| pages.iter().position(|p| p.last().is_some_and(|j| j["rid"] == rid)).unwrap() + 1)).cloned().unwrap_or_default())
         });
         let none = || vec![vec![job(9, "seat-x", "lane/helper-seat-w-task-1", START + 5), job(8, "seat-w", "lane/helper-seat-w-task-11", START + 4)],
@@ -2072,9 +2353,9 @@ mod headless_helper_tests {
         assert_eq!(asked("task/1", none()), Ok(false), "a comment, a merge of main and others' work");
         assert_eq!(asked("task/1", vec![none()[0].clone(), vec![job(7, "Seat-W", "lane/helper-seat-w-task-1", START + 1)]]), Ok(true), "its job, a page back");
         assert_eq!(asked("task/11", none()), Ok(true), "the seat's commit names it");
-        let endless = helper_worked(&duty, "seat-w", "task/1", START as f64, &|_, before| Ok(vec![job(before.unwrap_or(99) - 1, "seat-x", "lane/x", START + 9)]));
+        let endless = helper_worked(&duty, "seat-w", "task/1", START as f64, None, &|_, before| Ok(vec![job(before.unwrap_or(99) - 1, "seat-x", "lane/x", START + 9)]));
         assert!(endless.is_err_and(|why| why.contains("do not reach back")), "unread is no no");
-        assert_eq!(helper_worked(&duty, "seat-w", "task/1", START as f64, &|_, _| Err("fab is down".into())), Err("fab is down".into()));
+        assert_eq!(helper_worked(&duty, "seat-w", "task/1", START as f64, None, &|_, _| Err("fab is down".into())), Err("fab is down".into()));
         git(&wt, START + 30, &["commit", "-q", "--allow-empty", "-m", "its own work"]);
         assert_eq!(asked("task/1", none()), Ok(true), "its commit on its lane");
         let _ = std::fs::remove_dir_all(&root);
@@ -2113,7 +2394,7 @@ mod headless_helper_tests {
             "fab-claim",
             &format!("printf '%s\\tlane/{lane}\\tdeadbeef\\t43200\\n' '{}'", wt.display()),
         );
-        let handle = launch_headless_helper_with_fab(&duty, "seat-v", "task/9", fab.as_os_str()).expect("launch succeeds");
+        let handle = launch_headless_helper_with_fab(&duty, "seat-v", "task/9", None, fab.as_os_str()).expect("launch succeeds");
         let log_path = state.join("panes").join(format!("{handle}.log"));
         // `seen`, not `until`: a helper that never says HELPER= fails on the assert below, which shows its log.
         let log = crate::testwait::seen(|| {
@@ -2169,7 +2450,7 @@ mod headless_helper_tests {
         };
         assert!(line(&rec).contains(crate::host::orca::STATUS_PLUGIN), "the seat itself loads it: {}", line(&rec));
         let fab = write_stub_fab(&user, "fab-claim", &format!("printf '%s\\tlane/{lane}\\tdeadbeef\\t43200\\n' '{}'", wt.display()));
-        let handle = launch_headless_helper_with_fab(&duty, "seat-s", "task/9", fab.as_os_str()).expect("launch succeeds");
+        let handle = launch_headless_helper_with_fab(&duty, "seat-s", "task/9", None, fab.as_os_str()).expect("launch succeeds");
         let log = crate::testwait::until("the helper's plugin list in its pane log", || {
             std::fs::read_to_string(state.join("panes").join(format!("{handle}.log"))).ok().filter(|log| log.contains("PLUGINS="))
         });
@@ -2199,7 +2480,7 @@ mod headless_helper_tests {
             let rec_path = duty.register().own_path("seat-g");
             std::fs::create_dir_all(rec_path.parent().unwrap()).unwrap();
             std::fs::write(&rec_path, rec.to_string()).unwrap();
-            let handle = launch_headless_helper_with_fab(&duty, "seat-g", "task/9", fab.as_os_str()).expect("launch succeeds");
+            let handle = launch_headless_helper_with_fab(&duty, "seat-g", "task/9", None, fab.as_os_str()).expect("launch succeeds");
             let log = crate::testwait::until("the helper's headers in its pane log", || {
                 std::fs::read_to_string(state.join("panes").join(format!("{handle}.log"))).ok().filter(|log| log.contains("]END"))
             });
@@ -2251,7 +2532,7 @@ mod headless_helper_tests {
         std::fs::create_dir_all(rec_path.parent().unwrap()).unwrap();
         std::fs::write(&rec_path, rec.to_string()).unwrap();
         let fab = write_stub_fab(&root, "fab-claim", &format!("printf '%s\\tlane/{lane}\\tdeadbeef\\t43200\\n' '{}'", wt.display()));
-        let handle = launch_headless_helper_with_fab(&duty, "seat-d", "task/9", fab.as_os_str()).expect("launch succeeds");
+        let handle = launch_headless_helper_with_fab(&duty, "seat-d", "task/9", None, fab.as_os_str()).expect("launch succeeds");
         let log_path = state.join("panes").join(format!("{handle}.log"));
         let log = crate::testwait::until("the helper's first words in its pane log", || {
             std::fs::read_to_string(&log_path).ok().filter(|log| log.contains("You are a headless helper"))
@@ -2302,7 +2583,7 @@ mod headless_helper_tests {
             assert_eq!(seat_start.env.get(key).map(String::as_str), Some("1"), "the seat's own start carries {key}=1");
         }
         let fab = write_stub_fab(&user, "fab-claim", &format!("printf '%s\\tlane/{lane}\\tdeadbeef\\t43200\\n' '{}'", wt.display()));
-        let handle = launch_headless_helper_with_fab(&duty, "seat-p", "task/9", fab.as_os_str()).expect("launch succeeds");
+        let handle = launch_headless_helper_with_fab(&duty, "seat-p", "task/9", None, fab.as_os_str()).expect("launch succeeds");
         let log_path = state.join("panes").join(format!("{handle}.log"));
         let log = crate::testwait::until("the helper's words in its pane log", || {
             std::fs::read_to_string(&log_path).ok().filter(|log| log.contains("TELEM="))
@@ -2335,7 +2616,7 @@ mod headless_helper_tests {
             let rec_path = duty.register().own_path("seat-t");
             std::fs::create_dir_all(rec_path.parent().unwrap()).unwrap();
             std::fs::write(&rec_path, rec.to_string()).unwrap();
-            let handle = launch_headless_helper_with_fab(&duty, "seat-t", "task/9", fab.as_os_str()).expect("launch succeeds");
+            let handle = launch_headless_helper_with_fab(&duty, "seat-t", "task/9", None, fab.as_os_str()).expect("launch succeeds");
             let log = crate::testwait::until("the helper's last run in its pane log", || {
                 std::fs::read_to_string(state.join("panes").join(format!("{handle}.log"))).ok().filter(|log| log.contains("OVER"))
             }).replace('\r', "");
@@ -2356,6 +2637,157 @@ mod headless_helper_tests {
         let alone = runs("exit 1");
         assert_eq!(alone.len(), 2, "{alone:?}");
         assert!(!alone[1].iter().any(|w| w == "--resume") && alone[1].last().unwrap().starts_with("You are a headless helper"), "the order alone: {alone:?}");
+        let typed = std::fs::read_to_string(fleetd_infra::panetyped::path(&global)).unwrap_or_default();
+        assert!(
+            typed.contains(&fleetd_infra::panetyped::digest(crate::recipe::BEFORE_ORDER)),
+            "order_second must record BEFORE_ORDER in panetyped.jsonl before starting: {typed}"
+        );
+        assert!(
+            typed.contains(&fleetd_infra::panetyped::digest(&second[2])),
+            "order_second must also record the helper order in panetyped.jsonl: {typed}"
+        );
+        let _ = std::fs::remove_dir_all(&user);
+    }
+
+    #[test]
+    fn launch_headless_helper_with_note_includes_landed_sha_in_first_turn() {
+        let root = std::env::temp_dir().join(format!("g5-helper-note-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let lane = "helper-seat-n-task-14771";
+        let (repo, wt) = init_repo_with_standing_helper_wt(&root, lane);
+        let global = root.join("fleet/_global");
+        let state = global.join("fleetd-front");
+        std::fs::create_dir_all(global.join("seats")).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(global.join("settings.json"), json!({"seats.headless_state_root": state.to_string_lossy()}).to_string()).unwrap();
+        let duty = SeatsDuty::new(&global, &state, None);
+        let rec = json!({"seat": "seat-n", "harness": crate::recipe::VENDOR_CLI, "cli": "agy", "family": "gemini-agy",
+            "model": "gemini-4-neon-high", "agent_cmd": "printf 'ARG=%s\\n' agy", "worktree": repo.to_string_lossy()});
+        let rec_path = duty.register().own_path("seat-n");
+        std::fs::create_dir_all(rec_path.parent().unwrap()).unwrap();
+        std::fs::write(&rec_path, rec.to_string()).unwrap();
+        let fab = write_stub_fab(&root, "fab-claim", &format!("printf '%s\\tlane/{lane}\\tdeadbeef\\t43200\\n' '{}'", wt.display()));
+        let note = "Prior lane work for task/24771 already landed on main at 0dc72c7e2478 (lane old-lane): inspect the landed commit against task/24771's done criterion and either propose the close or do what is left.";
+        let handle = launch_headless_helper_with_fab(&duty, "seat-n", "task/24771", Some(note), fab.as_os_str()).expect("launch succeeds");
+        let log_path = state.join("panes").join(format!("{handle}.log"));
+        let log = crate::testwait::until("the helper's prompt in its pane log", || {
+            std::fs::read_to_string(&log_path).ok().filter(|log| log.contains("0dc72c7e2478"))
+        });
+        assert!(log.contains("0dc72c7e2478") && log.contains("propose the close") && log.contains("what is left"), "{log}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn headless_helper_rows_matches_shorthand_title_cwd_and_running_brief() {
+        let root = std::env::temp_dir().join(format!("g5-helper-rows-match-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let global = root.join("fleet/_global");
+        let state = global.join("fleetd-front");
+        std::fs::create_dir_all(state.join("panes")).unwrap();
+        std::fs::write(global.join("settings.json"), json!({"seats.headless_state_root": state.to_string_lossy()}).to_string()).unwrap();
+
+        let me = std::process::id();
+        let my_born = fleetd_infra::proc::process_starttime(me).unwrap();
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "sleep 60", "helper", "Work t14773 and task/24774 now; ignore 1224 and t12"])
+            .spawn()
+            .unwrap();
+        let child_pid = child.id();
+        let child_born = fleetd_infra::proc::process_starttime(child_pid).unwrap();
+
+        std::fs::write(
+            state.join("panes/pane_a.json"),
+            json!({"handle": "pane_a", "title": "seat-m helper t14771-slice", "cwd": "/tmp/clean", "pid": me, "start": my_born, "log": "/dev/null"}).to_string(),
+        ).unwrap();
+        std::fs::write(
+            state.join("panes/pane_b.json"),
+            json!({"handle": "pane_b", "title": "seat-m helper slice2", "cwd": "/tmp/repo-wt/t14772-follow", "pid": child_pid, "start": child_born, "log": "/dev/null"}).to_string(),
+        ).unwrap();
+
+        let duty = SeatsDuty::new(&global, &state, None);
+        let got = headless_helper_rows(&duty, "seat-m").unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&root);
+
+        for want in ["task/24771", "task/24772", "task/24773", "task/24774"] {
+            assert!(got.contains(want), "missing {want} in {got:?}");
+        }
+        assert!(!got.contains("task/1224") && !got.contains("task/12"), "spurious match in {got:?}");
+    }
+
+    #[test]
+    fn cross_project_helper_uses_target_repo_names_target_lead_and_refuses_training_seat() {
+        let user = std::env::temp_dir().join(format!("helper-xproj-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&user);
+        let lane = "helper-seat-g-task-99";
+        let (repo_a, _) = init_repo_with_standing_helper_wt(&user.join("proj-a"), "unused-a");
+        let (repo_b, wt_b) = init_repo_with_standing_helper_wt(&user.join("proj-b"), lane);
+        let global = user.join("fleet/_global");
+        let state = global.join("fleetd-front");
+        for dir in [&global.join("seats"), &state] { std::fs::create_dir_all(dir).unwrap(); }
+        std::fs::write(
+            global.join("registry.json"),
+            json!({
+                "version": 1,
+                "projects": {
+                    "alpha": {"name": "alpha", "path": repo_a},
+                    "beta": {"name": "beta", "path": repo_b},
+                }
+            }).to_string(),
+        ).unwrap();
+        std::fs::write(
+            global.join("settings.json"),
+            json!({"seats.headless_state_root": state}).to_string(),
+        ).unwrap();
+        let duty = SeatsDuty::new(&global, &state, None);
+        let agent = write_stub_fab(&user, "fake-agent", "printf 'CWD=%s\\n' \"$PWD\"; printf 'ARGV=<%s>\\n' \"$@\"");
+        let rec = json!({
+            "seat": "seat-g",
+            "harness": crate::recipe::VENDOR_CLI,
+            "cli": "agy",
+            "family": "gemini-agy",
+            "model": "gemini-4-neon-high",
+            "project": "alpha",
+            "worktree": repo_a,
+            "agent_cmd": format!("{} --model test", agent.display()),
+        });
+        let rec_path = duty.register().own_path("seat-g");
+        std::fs::create_dir_all(rec_path.parent().unwrap()).unwrap();
+        std::fs::write(&rec_path, rec.to_string()).unwrap();
+
+        let fab_cwd_file = user.join("fab-claim-cwd.txt");
+        let fab = write_stub_fab(
+            &user,
+            "fab-claim-xproj",
+            &format!(
+                "printf '%s' \"$PWD\" > '{}'; printf '%s\\tlane/{lane}\\tdeadbeef\\t43200\\n' '{}'",
+                fab_cwd_file.display(),
+                wt_b.display()
+            ),
+        );
+        let target = HelperTarget { project: Some("beta".into()), lead: Some("beta-lead".into()), repo: None };
+        let handle = launch_headless_helper_with_fab_for(&duty, "seat-g", "task/99", None, Some(&target), fab.as_os_str())
+            .expect("cross-project launch succeeds");
+        let claimed_from = std::fs::read_to_string(&fab_cwd_file).unwrap();
+        assert_eq!(PathBuf::from(&claimed_from), repo_b, "helper room must be claimed in beta's repo, not alpha's");
+        let log_path = state.join("panes").join(format!("{handle}.log"));
+        let log = crate::testwait::until("cross-project helper prompt", || {
+            std::fs::read_to_string(&log_path).ok().filter(|l| l.contains("beta-lead"))
+        });
+        assert!(log.contains(&format!("CWD={}", wt_b.display())), "helper cwd must be beta's claimed room: {log}");
+        assert!(log.contains("beta-lead") && log.contains("never push to main"), "prompt must name beta-lead as lander: {log}");
+
+        // Seat marked chats_to_training is refused with the reason.
+        let mut train_rec = rec.clone();
+        train_rec["seat"] = json!("seat-q");
+        train_rec["chats_to_training"] = json!("Colab training");
+        let train_path = duty.register().own_path("seat-q");
+        std::fs::write(&train_path, train_rec.to_string()).unwrap();
+        let err = launch_headless_helper_with_fab_for(&duty, "seat-q", "task/99", None, Some(&target), fab.as_os_str())
+            .unwrap_err();
+        assert!(err.contains("Colab training") && err.contains("chats_to_training"), "training seat refusal: {err}");
+
         let _ = std::fs::remove_dir_all(&user);
     }
 }

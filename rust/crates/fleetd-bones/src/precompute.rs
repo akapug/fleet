@@ -18,6 +18,7 @@ use serde_json::{Map, Value};
 type JsonMap = Map<String, Value>;
 
 use fleetd_infra::time::now_epoch as now_epoch_s;
+use fleetd_infra::filecache::FileStamp;
 use fleetd_infra::transcript;
 
 pub const CONFIG: &str = ".claude.json";
@@ -74,8 +75,8 @@ pub fn no_timer_line(arg: &str) -> String {
 pub type SettingsFn = Arc<dyn Fn(&str) -> Option<Value> + Send + Sync>;
 pub type SeatNamesFn = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 pub type SeatRecordFn = Arc<dyn Fn(&str) -> Option<JsonMap> + Send + Sync>;
-/// The head start a seat's memory profile and words give it (fleetd_seats::profiles::arm), from its name and its record.
-pub type ArmFn = Arc<dyn Fn(&str, &JsonMap) -> Option<f64> + Send + Sync>;
+/// The head starts a seat's memory profile and words give it and its runners (fleetd_seats::profiles::arms), from its name and its record.
+pub type ArmFn = Arc<dyn Fn(&str, &JsonMap) -> Option<(f64, f64)> + Send + Sync>;
 pub type PostFn = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 /// How many helpers of the seat run now (fleetd_seats `SeatsDuty::helpers_running`, by its register record); None is UNKNOWN.
 pub type HelpersFn = Arc<dyn Fn(&str) -> Option<usize> + Send + Sync>;
@@ -243,10 +244,10 @@ fn without_arm(flags: &JsonMap, held: Option<&Value>) -> Option<JsonMap> {
     Some(out)
 }
 
-/// Give `home` the head start `want` (`precompute.arm_fractions`), or with None put back the one it had before we
-/// wrote. Claude Code reads a table by window size, its `default` row last; a bare number under this name counts
-/// for nothing. None when there is nothing to write.
-pub fn apply_arm(global_dir: &Path, home: &Path, want: Option<f64>) -> Option<(bool, String)> {
+/// Give `home` the head starts `want` (its seat's from `precompute.arm_fractions` or its profile, then its
+/// runners'), or with None put back the one it had before we wrote. Claude Code reads a table by window size, its
+/// `default` row last; a bare number under this name counts for nothing. None when there is nothing to write.
+pub fn apply_arm(global_dir: &Path, home: &Path, want: Option<(f64, f64)>) -> Option<(bool, String)> {
     let home = realpath_lossy(home);
     let key = home.to_string_lossy().into_owned();
     let cfg = config_path(&home);
@@ -263,7 +264,7 @@ pub fn apply_arm(global_dir: &Path, home: &Path, want: Option<f64>) -> Option<(b
             };
         });
     };
-    let Some(want) = want.map(|f| serde_json::json!({"repl": f, "sdk": f})) else {
+    let Some(want) = want.map(|(seat, runners)| serde_json::json!({"repl": seat, "sdk": runners})) else {
         held.as_ref()?;
         let wrote = own.map(|own| write_features(&cfg, &own));
         if wrote.as_ref().is_none_or(|(ok, _)| *ok) {
@@ -462,8 +463,8 @@ fn fraction_val(v: Option<&Value>) -> Option<f64> {
 /// `precompute.py` `arm_fraction(feats, window)`. The table's `repl`/`sdk` rows are per session kind, not per
 /// process mode: a helper's session reads `repl` of its main chat, a print (`-p`) session reads `sdk` — and a print
 /// session DOES precompute. This reads `repl`, the row of the seat's main chat every caller here prices;
-/// `apply_arm` writes both rows the same value. Claude Code 2.1.358 re-reads the row while the session runs, so a
-/// changed word needs no new start.
+/// `apply_arm` writes the `sdk` row its own value where a profile sets precompute.runner_arm_fraction, else the
+/// same. Claude Code 2.1.358 re-reads the row while the session runs, so a changed word needs no new start.
 pub fn arm_fraction(feats: &JsonMap, window: i64) -> f64 {
     if let Some(Value::Object(table)) = feats.get(ARM_TABLE) {
         if !table.is_empty() {
@@ -1618,7 +1619,6 @@ fn default_run_headless(
 // Refresher inner state & watch marks
 // ---------------------------------------------------------------------------
 
-type FileStamp = (u64, u64, u64, i64, i64, i64, i64);
 type FlagsRead = (Option<JsonMap>, Option<f64>, Option<String>);
 
 /// Hard cap on stat-keyed `.claude.json` flag cache entries held by `RefresherState`.
@@ -1626,15 +1626,7 @@ const FLAG_CACHE_MAX: usize = 512;
 
 fn file_stamp(path: &Path) -> Option<FileStamp> {
     let st = fs::metadata(path).ok()?;
-    st.is_file().then_some((
-        st.dev(),
-        st.ino(),
-        st.size(),
-        st.mtime(),
-        st.mtime_nsec(),
-        st.ctime(),
-        st.ctime_nsec(),
-    ))
+    st.is_file().then(|| FileStamp::from_meta(&st))
 }
 
 /// What `read` says of the file at `path`, held by its stamp in `cache`: an unchanged file is not read again, and one
@@ -2179,7 +2171,7 @@ impl PrecomputeRefresher {
     }
 
     /// Each seat home's head start by `precompute.arm_fractions` and the seats' memory profiles; a home no word names is not in it.
-    fn arms(&self) -> BTreeMap<String, f64> {
+    fn arms(&self) -> BTreeMap<String, (f64, f64)> {
         let words = self.words("precompute.arm_fractions");
         let profiled = self.arm.as_ref().filter(|_| !self.words("compaction.profile_of").is_empty());
         let mut out = BTreeMap::new();
@@ -2197,7 +2189,7 @@ impl PrecomputeRefresher {
             let who = fleetd_infra::scoped_words::Who { seat: Some(&seat), family: family.as_deref(), tier: None };
             let arm = match profiled {
                 Some(ask) => ask(&seat, &rec),
-                None => fleetd_infra::scoped_words::pick(words.iter().map(String::as_str), who, fleetd_infra::scoped_words::fraction),
+                None => fleetd_infra::scoped_words::pick(words.iter().map(String::as_str), who, fleetd_infra::scoped_words::fraction).map(|f| (f, f)),
             };
             if let Some(arm) = arm {
                 let home = realpath_lossy(&expand_tilde(home, &self.user_home));
@@ -2866,7 +2858,7 @@ impl PrecomputeRefresher {
             }
             if let Some((ok, note)) = apply_arm(&self.global_dir, Path::new(home), want) {
                 state.homes.invalidate_flags(&config_path(Path::new(home)));
-                armed.push(serde_json::json!({"home": home, "arm": want, "ok": ok, "write": note}));
+                armed.push(serde_json::json!({"home": home, "arm": want.map(|w| w.0), "runners": want.map(|w| w.1), "ok": ok, "write": note}));
             }
         }
 

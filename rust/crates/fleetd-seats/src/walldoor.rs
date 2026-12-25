@@ -20,11 +20,280 @@
 //! reading seconds apart, or none, moves nothing.
 
 use crate::health::ApiReading;
+use crate::recipe::{Lookup, Settings};
 use crate::wake::{read, rest, Reader};
 use fleetd_infra::fs::{create_private_dirs, LockGuard};
 use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+pub const LINE_KEY: &str = "seats.wall_continue_line";
+pub const RETRY_KEY: &str = "seats.wall_continue_retry_s";
+pub const MAX_MISSES_KEY: &str = "seats.wall_continue_max_misses";
+pub const SKEW_KEY: &str = "seats.wall_continue_skew_s";
+pub const TOLERANCE_KEY: &str = "evenpace.reset_tolerance_s";
+/// How long after a wall rest a non-Claude seat's write still counts as the walled turn's own, not progress past the wall.
+pub const RAN_PAST_GRACE_KEY: &str = "seats.wall_ran_past_grace_s";
+/// Shipped value of [`RAN_PAST_GRACE_KEY`].
+pub const RAN_PAST_GRACE_DEFAULT_S: f64 = 120.0;
+pub const LINE_DEFAULT: &str = "[fleet wall-wake] your wall reset at {reset} and nothing ran after it. Please continue the work you were doing, and re-arm your beacon if it is down.";
+/// The waker's answers that END a wall's continue.
+pub const CONTINUED: [&str; 4] = ["sent", "queued", "already", "running"];
+/// The waker's answers no later look can change (`blind` / `stuck`): stop looking and page the lead once.
+pub const FINAL: [&str; 2] = ["blind", "stuck"];
+/// Machine sender a missed turn's page is written from.
+pub const SENDER: &str = "wall-wake";
+/// Shared typed-row key prefix: `wall-turn/<seat>@<int stated reset>`.
+const TURN_LEAD: &str = "wall-turn/";
+
+/// Wall-turn thresholds, each with its shipped default when its setting does not read.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Knobs {
+    pub line: String,
+    pub retry_s: i64,
+    pub max_misses: i64,
+    pub skew_s: i64,
+    pub tolerance_s: i64,
+}
+
+impl Knobs {
+    pub fn read(settings: &dyn Settings) -> Knobs {
+        let int = |key: &str, fallback: i64| match settings.setting(key) {
+            Lookup::Value(Value::Number(n)) => n.as_f64().map_or(fallback, |f| f.trunc() as i64),
+            _ => fallback,
+        };
+        let line = match settings.setting(LINE_KEY) {
+            Lookup::Value(Value::String(line)) => line,
+            _ => LINE_DEFAULT.to_owned(),
+        };
+        Knobs { line, retry_s: int(RETRY_KEY, 120), max_misses: int(MAX_MISSES_KEY, 5), skew_s: int(SKEW_KEY, 30), tolerance_s: int(TOLERANCE_KEY, 300) }
+    }
+
+    /// Continue line with `{reset}` replaced by the stated reset's `HH:MMZ`, whitespace collapsed. Empty is off.
+    pub fn line_for(&self, reset_at: f64) -> String {
+        let at = if reset_at != 0.0 { crate::health::clock_hm(reset_at) } else { "its stated reset".to_owned() };
+        self.line.replace("{reset}", &at).split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+}
+
+/// The ONE typed-row key for a seat's turn at one stated reset.
+pub fn turn_key(seat: &str, reset_at: f64) -> String {
+    format!("{TURN_LEAD}{seat}@{}", reset_at.trunc() as i64)
+}
+
+/// Key of a turn already typed into `seat` for a stated reset within `slack` seconds of `reset_at`, else None.
+pub fn typed_near(rows: &BTreeMap<String, Value>, seat: &str, reset_at: f64, slack: i64) -> Option<String> {
+    let lead = format!("{TURN_LEAD}{seat}@");
+    rows.keys().find(|key| {
+        key.strip_prefix(&lead).and_then(|at| at.trim().parse::<i64>().ok()).is_some_and(|at| (at as f64 - reset_at).abs() <= slack as f64)
+    }).cloned()
+}
+
+/// The pane waker a wall's continue types through (`panewake.resume` and its typed-row ledger).
+pub trait Waker {
+    /// Restore a pane watcher's original banner digest and reset on a door wake after restart.
+    fn restore_told(&self, _seat: &str, _told: &str) {}
+    /// `(status, detail)` of one guarded continue into `seat` under `key`; `Ok(None)` when it found no record or pane.
+    fn resume(&self, seat: &str, line: &str, key: &str) -> Result<Option<(String, String)>, String>;
+    /// [`Waker::resume`] through the wall rest that began at `rest_at`, and through no other hold.
+    fn ask(&self, seat: &str, line: &str, key: &str, _rest_at: f64) -> Result<Option<(String, String)>, String> { self.resume(seat, line, key) }
+    /// The seat's typed-row ledger (an unreadable ledger is empty).
+    fn typed_rows(&self, seat: &str) -> BTreeMap<String, Value>;
+}
+
+/// One guarded continue look: `unbound` when no waker is bound, `off` for the rollback's empty line, `already` when a
+/// turn for this stated reset is on the ledger; every other word is the waker's own.
+pub fn type_continue(waker: Option<&dyn Waker>, seat: &str, line: &str, key: &str, reset_at: f64, slack: i64) -> (String, String) {
+    let Some(waker) = waker else { return ("unbound".into(), "no pane waker is bound here".into()) };
+    if line.is_empty() {
+        return ("off".into(), format!("{LINE_KEY} is empty: no turn is typed (the rollback)"));
+    }
+    if let Some(typed) = typed_near(&waker.typed_rows(seat), seat, reset_at, slack) {
+        return ("already".into(), format!("this wall's turn was already typed into its pane ({typed})"));
+    }
+    match waker.resume(seat, line, key) {
+        Ok(Some(got)) => got,
+        Ok(None) => ("skipped".into(), "the waker found no record or pane to type into".into()),
+        Err(err) => ("skipped".into(), err),
+    }
+}
+
+/// The lead a missed turn pages and the door it goes through: `deliver(to, text, key)`.
+pub struct Pager<'a> {
+    pub lead: &'a dyn Fn(&Map<String, Value>) -> Option<String>,
+    pub deliver: &'a dyn Fn(&str, &str, &str) -> Result<(), String>,
+}
+
+/// Tell the seat's lead once that its wall ended and fleet could not type its turn -> the lead told, else None.
+/// `off` and `unbound` page nobody.
+#[allow(clippy::too_many_arguments)]
+pub fn page_missed_turn(pager: Option<&Pager<'_>>, record: &Map<String, Value>, seat: &str, reset_at: f64, misses: i64, status: &str, detail: &str, key: &str) -> Option<String> {
+    if matches!(status, "off" | "unbound") {
+        return None;
+    }
+    let pager = pager?;
+    let lead = (pager.lead)(record)?;
+    let detail: String = detail.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect();
+    let text = format!(
+        "[fleet wall-wake] @{seat}'s wall reset at {}, but fleet could not type its continue turn ({misses} look(s); last: {status}: {detail}). It may sit idle: type into its pane or `fleet seat doctor {seat}`.",
+        crate::health::clock_hm(reset_at)
+    );
+    (pager.deliver)(&lead, &text, key).ok().map(|()| lead)
+}
+
+/// One stated wall's owed turn (used by `wallfront` and short non-rested walls).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Owed {
+    pub key: String,
+    pub reset_at: f64,
+    pub next_at: f64,
+    pub misses: i64,
+    pub done: bool,
+}
+
+impl Owed {
+    pub fn due(&self, now: f64) -> bool {
+        !self.done && now >= self.next_at && now >= self.reset_at
+    }
+}
+
+/// Whether two told keys (`<window>|<reset epoch>[|<digest>]`) name one wall within `slack` seconds.
+pub fn same_wall(told: &str, key: &str, slack: i64) -> bool {
+    let (old, new): (Vec<&str>, Vec<&str>) = (told.split('|').collect(), key.split('|').collect());
+    if old.len() < 2 || new.len() < 2 || old[0] != new[0] {
+        return false;
+    }
+    matches!((old[1].trim().parse::<i64>(), new[1].trim().parse::<i64>()), (Ok(a), Ok(b)) if slack >= 0 && a.abs_diff(b) <= slack as u64)
+}
+
+/// The turns stated walls owe, by seat.
+#[derive(Debug, Clone, Default)]
+pub struct Owing {
+    pub owed: BTreeMap<String, Owed>,
+}
+
+impl Owing {
+    pub fn owe(&mut self, seat: &str, key: &str, reset_at: f64, slack: i64, now: f64, knobs: &Knobs) {
+        if !reset_at.is_finite() || reset_at <= now {
+            return;
+        }
+        if self.owed.get(seat).is_some_and(|prior| prior.key == key || same_wall(&prior.key, key, slack)) {
+            return;
+        }
+        self.owed.insert(seat.to_owned(), Owed { key: key.to_owned(), reset_at, next_at: reset_at + knobs.skew_s as f64, misses: 0, done: false });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore(&mut self, seat: &str, key: &str, reset_at: f64, next_at: f64, misses: i64, now: f64, knobs: &Knobs) -> bool {
+        let bound = reset_at + knobs.skew_s as f64 + knobs.retry_s as f64 * knobs.max_misses as f64;
+        let sane = reset_at.is_finite() && reset_at > 0.0 && next_at.is_finite() && next_at >= reset_at && now.is_finite();
+        if !sane || !(0..knobs.max_misses).contains(&misses) || now > bound {
+            return false;
+        }
+        self.owed.insert(seat.to_owned(), Owed { key: key.to_owned(), reset_at, next_at, misses, done: false });
+        true
+    }
+
+    pub fn continue_owed(&mut self, seat: &str, record: &Map<String, Value>, now: f64, knobs: &Knobs, waker: Option<&dyn Waker>, pager: Option<&Pager<'_>>) -> Option<(String, String, Option<String>)> {
+        let owed = self.owed.get_mut(seat).filter(|o| o.due(now))?;
+        let key = turn_key(seat, owed.reset_at);
+        let (status, detail) = type_continue(waker, seat, &knobs.line_for(owed.reset_at), &key, owed.reset_at, knobs.tolerance_s);
+        if CONTINUED.contains(&status.as_str()) {
+            owed.done = true;
+            return Some((status, detail, None));
+        }
+        owed.misses += 1;
+        let quiet = matches!(status.as_str(), "unbound" | "off");
+        if !quiet && !FINAL.contains(&status.as_str()) && owed.misses < knobs.max_misses {
+            owed.next_at = now + knobs.retry_s as f64;
+            return Some((status, detail, None));
+        }
+        owed.done = true;
+        let lead = page_missed_turn(pager, record, seat, owed.reset_at, owed.misses, &status, &detail, &format!("wall-turn-missed:{key}"));
+        Some((status, detail, lead))
+    }
+}
+
+/// What holds a seat now (the one wall reader, reading `seat-rest`, `wall-door.json`, and freeze records).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Hold {
+    /// Its rest record, not ended and not past its `until` (an owner's pause, a hand's or the wall door's wall rest).
+    Rest(rest::RestRecord),
+    /// Its freeze record, not past its `until`.
+    Freeze(crate::lifecycle::FreezeRecord),
+}
+
+/// A seat's wall at one instant.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WallState {
+    /// Held now, until `resume_at` (None: open-ended or UNKNOWN).
+    Open { resume_at: Option<f64>, hold: Hold },
+    /// Its rest's date has passed and no hand ended it: the wall's close is owed.
+    Due { confirmed: bool, rest: rest::RestRecord },
+    /// No rest or freeze stands.
+    Closed,
+}
+
+/// The records [`wall_state`] reads: `seat-rest`, `wall-door.json`, and optional freeze records.
+#[derive(Clone, Copy)]
+pub struct Records<'a> {
+    pub global: &'a Path,
+    pub freeze_dir: Option<&'a str>,
+    pub rest_dir: Option<&'a Path>,
+    pub passes: Option<&'a dyn Fn(&rest::RestRecord) -> bool>,
+}
+
+impl<'a> Records<'a> {
+    pub fn global(global: &'a Path) -> Records<'a> {
+        Records { global, freeze_dir: Some(crate::lifecycle::FREEZE_RECORD_DIR), rest_dir: None, passes: None }
+    }
+}
+
+/// THE ONE WALL READER: `seat`'s wall at `now`, from its rest record, `wall-door.json` and its freeze record.
+pub fn wall_state(at: &Records<'_>, seat: &str, now: f64) -> Result<WallState, String> {
+    let mut due = None;
+    let rested = match at.rest_dir {
+        Some(dir) => read::rest_record_in(dir, seat),
+        None => read::rest_record(at.global, seat),
+    };
+    match rested {
+        Reader::Unknown(why) => return Err(format!("its rest record does not read: {why}")),
+        Reader::Read(r) if r.ended.is_none() && at.passes.is_none_or(|passes| !passes(&r)) => {
+            if !rest::over(&r, now) {
+                return Ok(WallState::Open { resume_at: r.until, hold: Hold::Rest(r) });
+            }
+            due = Some(r);
+        }
+        _ => {}
+    }
+    if let Some(dir) = at.freeze_dir {
+        match crate::lifecycle::read_freeze(at.global, dir, seat) {
+            (_, Some(why)) => return Err(format!("its freeze record does not read: {why}")),
+            (Some(f), None) if !f.until.is_some_and(|u| u <= now) => {
+                return Ok(WallState::Open { resume_at: f.until, hold: Hold::Freeze(f) });
+            }
+            _ => {}
+        }
+    }
+    Ok(match due {
+        Some(rest) => WallState::Due { confirmed: dated_by_door(at.global, seat, &rest), rest },
+        None => WallState::Closed,
+    })
+}
+
+fn dated_by_door(global: &Path, seat: &str, rested: &rest::RestRecord) -> bool {
+    Door::new(global).held().and_then(|held| held.get(seat).and_then(Value::as_object).cloned()).is_some_and(|entry| {
+        open(&entry) && num(&entry, "rest_at") == Some(rested.at)
+    })
+}
+
+/// Outcome of [`Door::unpark`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum Unparked {
+    Released { id: String, until: f64 },
+    Unchanged { state: String },
+}
 
 pub const RECORD: &str = "wall-door.json";
 /// Who the rest record names, and the role a derived rest writes.
@@ -176,7 +445,7 @@ pub struct Seams<'a> {
     pub tickets: &'a TicketsFn<'a>,
     pub stop: Option<&'a VerbFn<'a>>,
     pub resume: Option<&'a VerbFn<'a>>,
-    pub waker: Option<&'a dyn crate::wallturn::Waker>,
+    pub waker: Option<&'a dyn Waker>,
     pub quiet: Option<&'a QuietFn<'a>>,
     pub tell: &'a dyn Fn(&str, &str, &str),
     pub hands: Option<&'a HandFn<'a>>,
@@ -213,6 +482,45 @@ fn open(entry: &Map<String, Value>) -> bool {
     entry.get("resumed").is_none_or(Value::is_null) && entry.get("released").is_none_or(Value::is_null)
 }
 
+/// Live claimsbook leases held by `seat` at `now`, sorted (`fleetd_infra::claimsbook`), or why the book did not read.
+pub(crate) fn held_leases(global: &Path, seat: &str, now: f64) -> Result<Vec<String>, String> {
+    let path = fleetd_infra::claimsbook::path(global)?;
+    let raw = match fleetd_infra::fs::read_regular(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let Value::Object(book) = fleetd_infra::json::decode_strict(&raw).map_err(|e| format!("{}: {e}", path.display()))? else {
+        return Err(format!("{}: claims book is not a JSON object", path.display()));
+    };
+    let mut held = Vec::new();
+    for (resource, grant) in book.iter().filter(|(k, _)| k.as_str() != "_fence") {
+        let Some(row) = grant.as_object() else { return Err(format!("{}: malformed grant for {resource}", path.display())); };
+        if row.get("exp_wall").is_some_and(|w| w.as_f64().is_none_or(|f| !f.is_finite())) {
+            return Err(format!("{}: non-finite exp_wall for {resource}", path.display()));
+        }
+        if row.get("holder").and_then(Value::as_str) == Some(seat) && fleetd_infra::claimsbook::live(grant, now) {
+            held.push(resource.clone());
+        }
+    }
+    held.sort();
+    Ok(held)
+}
+
+/// Concise clause naming live claimsbook leases held by `seat`, or `UNKNOWN` if unreadable; `None` when none are held.
+pub(crate) fn lease_note(global: &Path, seat: &str, now: f64) -> Option<String> {
+    match held_leases(global, seat, now) {
+        Ok(list) if list.is_empty() => None,
+        Ok(list) => Some(format!("holds live lease(s): {}", list.join(", "))),
+        Err(why) => Some(format!("live leases UNKNOWN ({why})")),
+    }
+}
+
+/// Whether the entry's seat keeps its process and is only watched ([`Door::enter_watch`], [`Door::enter_pane`]).
+pub(crate) fn watch_only(entry: &Map<String, Value>) -> bool {
+    entry.get("watch_only").and_then(Value::as_bool) == Some(true)
+}
+
 /// The hand whose wall rest the entry holds ([`Door::adopt`]), None for the door's own.
 fn hand(entry: &Map<String, Value>) -> Option<&str> {
     entry.get("hand").and_then(Value::as_str)
@@ -229,9 +537,9 @@ fn wall_end(entry: &Map<String, Value>) -> f64 {
 }
 
 /// An entry's kept owed turn ([`OWED_FIELD`]); one that does not read whole is none (a half-read debt types nothing).
-fn owed_of(doc: &Value) -> Option<crate::wallturn::Owed> {
+fn owed_of(doc: &Value) -> Option<Owed> {
     let field = |k: &str| doc.get(k).and_then(Value::as_f64).filter(|v| v.is_finite());
-    Some(crate::wallturn::Owed {
+    Some(Owed {
         key: doc.get("key").and_then(Value::as_str).filter(|k| !k.is_empty())?.to_owned(),
         reset_at: field("reset_at").filter(|at| *at > 0.0)?,
         next_at: field("next_at")?,
@@ -388,6 +696,7 @@ impl Door {
     fn stop_owed(&self, seat: &str, entry: &Map<String, Value>, now: f64, sight: Option<&Sight<'_>>) -> bool {
         let (end, since) = (wall_end(entry), num(entry, "since").unwrap_or(f64::MAX));
         open(entry) && hand(entry).is_none() && tries(entry) == 0
+            && entry.get("watch_only").and_then(Value::as_bool) != Some(true)
             && entry.get("stopped").and_then(Value::as_bool) != Some(true)
             && entry.get("frozen").and_then(Value::as_bool) != Some(true)
             && end - since >= self.number(STOP_MIN_KEY, STOP_MIN_DEFAULT_S) && end - now >= self.number(MIN_KEY, 1800.0)
@@ -539,6 +848,211 @@ impl Door {
         }
     }
 
+    /// Canonical episode identifier for a `wall-door.json` entry (`walldoor:<seat>@<since>`).
+    pub fn episode_id_of(seat: &str, entry: &Map<String, Value>) -> String {
+        let since = num(entry, "since").or_else(|| num(entry, "rest_at")).unwrap_or(0.0) as i64;
+        format!("walldoor:{seat}@{since}")
+    }
+
+    fn matches_episode(seat: &str, entry: &Map<String, Value>, expected: &str) -> bool {
+        let id = Self::episode_id_of(seat, entry);
+        let prefix_match = |full: &str| full == expected || (expected.chars().count() >= crate::lifecycle::SHORT_ID && full.starts_with(expected));
+        prefix_match(&id)
+            || entry.get("migrated_from_wall_park").and_then(Value::as_str).is_some_and(prefix_match)
+    }
+
+    /// Open `wall-door.json` entry for `seat`, if any (`resumed` null and `released` null).
+    pub fn open_entry<'a>(held: &'a Map<String, Value>, seat: &str) -> Option<&'a Map<String, Value>> {
+        held.get(seat).and_then(Value::as_object).filter(|e| open(e))
+    }
+
+    /// `(wall_end, hold_kind, episode_id)` if `seat` currently holds an open wall-door entry past `now`.
+    pub fn open_wall_at(&self, seat: &str, now: f64) -> Result<Option<(f64, String, String)>, String> {
+        let held = self.held().ok_or("wall-door: its record does not read")?;
+        let Some(entry) = Self::open_entry(&held, seat) else { return Ok(None) };
+        let end = wall_end(entry);
+        if !end.is_finite() || end <= now {
+            return Ok(None);
+        }
+        let hold = entry.get("hold").and_then(Value::as_str)
+            .unwrap_or_else(|| if entry.get("frozen").and_then(Value::as_bool) == Some(true) { "freeze" } else if entry.get("stopped").and_then(Value::as_bool) == Some(true) { "stop" } else { "watch" })
+            .to_owned();
+        Ok(Some((end, hold, Self::episode_id_of(seat, entry))))
+    }
+
+    /// Launch/fold admission gate over `wall-door.json`: `Ok(None)` admits; `Ok(Some(why))` holds while an open wall
+    /// stands past `now`; `Err(why)` fails closed when `wall-door.json` does not read.
+    pub fn admission_reason(&self, seat: &str, now: f64) -> Result<Option<String>, String> {
+        Ok(self.open_wall_at(seat, now)?.map(|(end, hold, id)| {
+            format!("seat wall door {id} ({hold}) holds it until {}; unpark releases only this machine hold", rest::epoch_ts(end))
+        }))
+    }
+
+    /// The reset instant a seat's `wall-door.json` entry exempts Layer 7 comms until:
+    /// - open entry (`resumed` null, `released` null): `wall_end`
+    /// - cleanly resumed entry (`resumed` finite, `released` null): `wall_end.min(resumed)` (early-lift bound invariant)
+    /// - released/cancelled/missing entry: `None`.
+    pub fn comms_walled_until_of(entry: Option<&Value>) -> Option<f64> {
+        let obj = entry?.as_object()?;
+        let end = wall_end(obj);
+        if !end.is_finite() || end <= 0.0 {
+            return None;
+        }
+        if obj.get("released").is_some_and(|v| !v.is_null()) {
+            return None;
+        }
+        if let Some(ended_at) = obj.get("resumed").and_then(Value::as_f64).filter(|v| v.is_finite()) {
+            return Some(end.min(ended_at));
+        }
+        Some(end)
+    }
+
+    /// Whether any open watch-only entry is due for wake at `now` ([`Self::tick_watches`]).
+    pub(crate) fn has_due_watch(&self, now: f64) -> bool {
+        if !now.is_finite() { return false; }
+        self.held().is_some_and(|held| {
+            held.values().any(|v| v.as_object().is_some_and(|e| {
+                open(e)
+                    && watch_only(e)
+                    && (tries(e) > 0 || self.due_at(e).is_some_and(|at| now >= at))
+            }))
+        })
+    }
+
+    /// Watch-only wall entry into `walldoor` (used by vendor walls like Devin hourly free limit, OpenCode free limit,
+    /// agy dated banners, and `fleet seat park` on vendor CLIs). NEVER stops or freezes the pane (`watch_only: true`,
+    /// `hold: "watch"`, `stopped: false`, `frozen: false`). Respects `derived_rest_gate` so an owner's manual rest is
+    /// never overwritten, and extends an existing open watch entry when a longer reset arrives (`defer_reset`).
+    /// -> `Ok((episode_id, changed))` (`changed == true` when newly entered or extended).
+    #[allow(clippy::too_many_arguments)]
+    pub fn enter_watch(&self, seat: &str, until: f64, reading: &str, since: f64, now: f64, told: Option<&str>, by: &str) -> Result<(String, bool), String> {
+        if !until.is_finite() || !since.is_finite() || !now.is_finite() || until <= now {
+            return Err("wall reset UNKNOWN or already passed".into());
+        }
+        // A clock drawn to the minute is cut, so the turn goes in a little after it.
+        let end = until + self.number(SKEW_KEY, 30.0);
+        let _held_lock = self.locked()?;
+        let mut held = self.held().ok_or("wall-door: its record does not read")?;
+        if let Some(existing) = held.get_mut(seat).and_then(Value::as_object_mut) {
+            if open(existing) {
+                let current_end = wall_end(existing);
+                if end <= current_end + 1.0 {
+                    return Ok((Self::episode_id_of(seat, existing), false));
+                }
+                // Longer reset observed on the same walled seat: carry the standing rest forward.
+                if let Reader::Read(was_rest) = read::rest_record(&self.global_dir, seat) {
+                    if was_rest.ended.is_none() && was_rest.by == BY && num(existing, "rest_at") == Some(was_rest.at) {
+                        let because = format!("walled until {} (extended by {by})", rest::epoch_ts(until));
+                        match rest::mark_over(&self.global_dir, seat, &was_rest, &because, BY, ROLE, Some(end), now) {
+                            Ok(record) => {
+                                existing.insert("until".into(), json!(until));
+                                existing.insert("resume_at".into(), json!(end));
+                                existing.insert("rest_at".into(), json!(record.at));
+                                existing.insert("reading".into(), json!(reading.chars().take(300).collect::<String>()));
+                                if let Some(t) = told { existing.insert("pane_told".into(), json!(t)); }
+                                let id = Self::episode_id_of(seat, existing);
+                                self.save(&held).map_err(|e| format!("its record did not write: {e}"))?;
+                                return Ok((id, true));
+                            }
+                            Err(rest::Unwritten::Replaced(why) | rest::Unwritten::Failed(why)) => return Err(why),
+                        }
+                    }
+                }
+                // Its rest is over: the seat was woken at that wall's end, its turn met this later one, and the entry only
+                // waited for an answer. This wall is a new one. Any rest that stands, and a freeze not thawed yet, keep theirs.
+                let stands = match read::rest_record(&self.global_dir, seat) {
+                    Reader::Read(r) => r.ended.is_none() && !rest::over(&r, now),
+                    Reader::Unknown(_) => true,
+                    Reader::Absent => false,
+                };
+                if stands || existing.get("frozen").and_then(Value::as_bool) == Some(true) {
+                    return Ok((Self::episode_id_of(seat, existing), false));
+                }
+            }
+            // Do not re-enter the exact same stated reset that was explicitly released early.
+            let served = if existing.get("served") == Some(&Value::Bool(true)) { num(existing, "released") } else { num(existing, "served") };
+            let over = served.is_some_and(|at| since > at)
+                || existing.get("moved_to").is_some_and(|v| !v.is_null()) && ["released", "resumed"].iter().any(|k| num(existing, k).is_some_and(|at| since > at));
+            if num(existing, "until").is_some_and(|u| (u - until).abs() <= 1.0) && !over {
+                return Ok((Self::episode_id_of(seat, existing), false));
+            }
+        }
+        use crate::wake::policy::{derived_rest_gate, DerivedRestAction};
+        if derived_rest_gate(&read::rest_record(&self.global_dir, seat), now).action != DerivedRestAction::Write {
+            return Err(format!("the wall door left {seat}'s existing or unreadable rest alone"));
+        }
+        let because = format!("walled until {} by its pane ({by}; watch-only)", rest::epoch_ts(until));
+        let record = rest::mark(&self.global_dir, seat, &because, BY, ROLE, Some(end), now)?;
+        let doc = json!({
+            "until": until, "since": since, "rest_at": record.at,
+            "reading": reading.chars().take(300).collect::<String>(),
+            "tasks": "none posted: watched vendor wall", "rerouted": [], "lanes_why": null,
+            "stopped": false, "frozen": false, "hold": "watch", "watch_only": true,
+            "tickets": [], "stop": "not stopped: a vendor CLI is never stopped by its wall, only watched",
+            "quiet": null, "resume_at": end, "resumed": null, "released": null,
+            "source": "its pane", "pane_told": told, "parked_by": by,
+        });
+        let id = Self::episode_id_of(seat, doc.as_object().unwrap());
+        held.insert(seat.to_owned(), doc);
+        self.save(&held).map_err(|e| format!("its record did not write: {e}"))?;
+        Ok((id, true))
+    }
+
+    fn thaw_entry(&self, seat: &str, entry: &mut Map<String, Value>, now: f64) -> Result<(), String> {
+        if entry.get("frozen").and_then(Value::as_bool) == Some(true) {
+            match self.thaw_seat(seat, now) {
+                Ok(true) => {
+                    entry.insert("frozen".into(), json!(false));
+                    entry.insert("was_frozen".into(), json!(true));
+                }
+                Ok(false) => return Err("the freeze did not read thawed".into()),
+                Err(err) => return Err(format!("the freeze did not thaw: {err}")),
+            }
+        }
+        Ok(())
+    }
+
+    /// Release an open `walldoor` wall hold (`fleet seat unpark` and `autoswitch` lift): thaws any cgroup freeze first
+    /// (failing closed if thaw fails), ends the walldoor rest record via `rest::end_over` (never touching an owner rest),
+    /// and marks the `wall-door.json` entry released.
+    pub fn unpark(&self, seat: &str, expected: Option<&str>, by: &str, why: &str, now: f64) -> Result<Unparked, String> {
+        let _held_lock = self.locked()?;
+        let mut held = self.held().ok_or("wall-door: its record does not read")?;
+        let Some(entry) = held.get_mut(seat).and_then(Value::as_object_mut) else {
+            return match expected {
+                Some(_) => Err("wall episode changed/UNKNOWN".into()),
+                None => Ok(Unparked::Unchanged { state: "not parked".into() }),
+            };
+        };
+        if let Some(exp) = expected {
+            if !Self::matches_episode(seat, entry, exp) {
+                return Err("wall episode changed/UNKNOWN".into());
+            }
+        }
+        if !open(entry) {
+            let state = if entry.get("resumed").is_some_and(|v| !v.is_null()) { "resumed" } else { "released" };
+            return Ok(Unparked::Unchanged { state: state.to_owned() });
+        }
+        self.thaw_entry(seat, entry, now)?;
+        let rest_at = num(entry, "rest_at");
+        let holder_by = holder(entry);
+        if let Some(at) = rest_at {
+            if let Reader::Read(standing) = read::rest_record(&self.global_dir, seat) {
+                if standing.ended.is_none() && standing.by == holder_by && standing.at == at {
+                    if let Err(rest::Unwritten::Failed(err)) = rest::end_over(&self.global_dir, seat, &standing, by, "owner", Some(why), now) {
+                        return Err(format!("the wall rest did not end: {err}"));
+                    }
+                }
+            }
+        }
+        let id = Self::episode_id_of(seat, entry);
+        let until = wall_end(entry);
+        let_go(entry, why, now);
+        entry.insert("ended_by".into(), json!(by));
+        self.save(&held).map_err(|e| format!("its record did not write: {e}"))?;
+        Ok(Unparked::Released { id, until })
+    }
+
     /// Open wall entries whose rest record is currently standing at `now`, shaped as minimal wall episodes for
     /// `wallhandoff` (`{id, observed_at, phase, reset_at}`). Err when `wall-door.json` does not read.
     pub fn standing_walls(&self, now: f64) -> Result<std::collections::BTreeMap<String, Value>, String> {
@@ -553,7 +1067,7 @@ impl Door {
             }
             let since = num(entry, "since").or_else(|| num(entry, "rest_at")).unwrap_or(now);
             out.insert(seat.clone(), json!({
-                "id": format!("walldoor:{seat}@{}", since as i64),
+                "id": Self::episode_id_of(seat, entry),
                 "observed_at": since,
                 "phase": "parked",
                 "reset_at": end,
@@ -723,10 +1237,15 @@ impl Door {
                 None => (self.reroute(seams, seat, until, source, &key), self.post_rows(seat, stated, until, now)),
                 Some(at) => ((Vec::new(), None), format!("its work is offered to others from {} if no model has answered it by then", rest::epoch_ts(at))),
             };
-            let (frozen, stopped, tickets, hold_kind, freeze_why, stop_said) = self.hold_step(seams, seat, until, &because, until - since, now);
+            let (frozen, stopped, tickets, hold_kind, freeze_why, stop_said) = if told.is_some() {
+                (false, false, Vec::new(), "watch", None, "not stopped: a vendor CLI is never stopped by its wall, only watched".to_owned())
+            } else {
+                self.hold_step(seams, seat, until, &because, until - since, now)
+            };
             let mut doc = json!({
                 "until": stated, "since": since, "rest_at": record.at, "reading": reading.chars().take(300).collect::<String>(),
                 "tasks": tasks, "rerouted": moved, "lanes_why": lanes_why, "stopped": stopped, "frozen": frozen, "hold": hold_kind,
+                "watch_only": told.is_some(),
                 "tickets": tickets, "stop": stop_said, "quiet": quiet, "resume_at": until, "resumed": null, "released": null,
                 "source": source, "pane_told": told,
                 "home": login.map(|(home, _)| home), "account": login.map(|(_, account)| account),
@@ -745,8 +1264,9 @@ impl Door {
         };
         let lanes = if moved.is_empty() { "no in-flight lane to reroute".to_owned() } else { format!("{} in-flight lane(s) posted for reroute", moved.len()) };
         let stop = if stopped { "stopped, so its helpers cannot resume stale work".to_owned() } else { stop_said };
+        let leases = lease_note(&self.global_dir, seat, now).map(|l| format!("; {l}")).unwrap_or_default();
         let said = format!(
-            "@{seat} is at a wall {source} dates: it is RESTING until {} (the wall plus its grace); {lanes}; {tasks}; {stop}; fleet resumes it at {} with a first line naming what moved.",
+            "@{seat} is at a wall {source} dates: it is RESTING until {} (the wall plus its grace); {lanes}; {tasks}; {stop}{leases}; fleet resumes it at {} with a first line naming what moved.",
             rest::epoch_ts(until), rest::epoch_ts(until)
         );
         (seams.tell)(seat, &format!("[fleet wall door] {said}"), &key);
@@ -760,16 +1280,7 @@ impl Door {
         let mut held = self.held().ok_or("its record does not read")?;
         match held.get_mut(seat).and_then(Value::as_object_mut) {
             Some(entry) if open(entry) && num(entry, "rest_at") == Some(rest_at) => {
-                if entry.get("frozen").and_then(Value::as_bool) == Some(true) {
-                    match self.thaw_seat(seat, now) {
-                        Ok(true) => {
-                            entry.insert("frozen".into(), json!(false));
-                            entry.insert("was_frozen".into(), json!(true));
-                        }
-                        Ok(false) => return Err("the freeze did not read thawed".into()),
-                        Err(why) => return Err(format!("the freeze did not thaw: {why}")),
-                    }
-                }
+                self.thaw_entry(seat, entry, now)?;
                 let_go(entry, why, now);
             }
             _ => return Ok(()),
@@ -828,7 +1339,7 @@ impl Door {
     }
 
     /// THE OWED TURN, KEPT (wall tooth fault d; wall refactor step 2b): a stated wall the door did not rest owes its seat one turn at its reset ([`crate::wallturn::Owing`]).
-    pub fn owed(&self) -> Option<std::collections::BTreeMap<String, crate::wallturn::Owed>> {
+    pub fn owed(&self) -> Option<std::collections::BTreeMap<String, Owed>> {
         let held = self.held()?;
         Some(held.iter().filter_map(|(seat, entry)| owed_of(entry.get(OWED_FIELD)?).map(|owed| (seat.clone(), owed))).collect())
     }
@@ -836,7 +1347,7 @@ impl Door {
     /// Keep `seat`'s owed turn as `owed`, None (or a closed one) when it is paid or gone. An open entry this door rests the
     /// seat by owns its wall's turn (its resume types the first line), so no second turn is written into it. An entry that
     /// held only an owed turn goes with it.
-    pub fn keep_owed(&self, seat: &str, owed: Option<&crate::wallturn::Owed>) -> Result<(), String> {
+    pub fn keep_owed(&self, seat: &str, owed: Option<&Owed>) -> Result<(), String> {
         let _held_lock = self.locked()?;
         let mut held = self.held().ok_or("its record does not read")?;
         if held.get(seat).is_some_and(|e| !e.is_object()) {
@@ -912,7 +1423,7 @@ impl Door {
     /// leaves it. A line that did not go in is tried again at each look, `seats.wall_continue_max_misses` times.
     fn ask_login(&self, seams: &Seams<'_>, entry: &mut Map<String, Value>, seat: &str, why: &str, now: f64) -> Option<String> {
         let asked = entry.get("login_asks").and_then(Value::as_i64).unwrap_or(0);
-        let last = entry.get("login_said").and_then(Value::as_str) == Some("sent") || asked >= self.number(crate::wallturn::MAX_MISSES_KEY, 5.0).max(1.0) as i64;
+        let last = entry.get("login_said").and_then(Value::as_str) == Some("sent") || asked >= self.number(MAX_MISSES_KEY, 5.0).max(1.0) as i64;
         let rest_at = num(entry, "rest_at").filter(|_| !last)?;
         let since = num(entry, "since").unwrap_or(now) as i64;
         let line = "[fleet wall door] Your last turn was refused at an account's limit, and your home has moved onto another account since. Go on with your work: your next answer shows fleet which account you run on.";
@@ -977,7 +1488,7 @@ impl Door {
     /// switches between. A seat on any other home is pinned to that home's account. Unread settings make no home the pool's.
     pub(crate) fn on_pool_home(&self, home: &Path) -> bool {
         let Ok(settings) = crate::duty::read_settings_cached(&self.global_dir) else { return false };
-        let shipped = json!("{fleet}/fleet-demopb-claude-home");
+        let shipped = json!("{fleet}/fleet-claude-home");
         crate::rehome::fleet_home(Some(settings.get("accounts.fleet_home_path").unwrap_or(&shipped)), &self.global_dir).is_some_and(|pool| pool == home)
     }
 
@@ -1070,18 +1581,35 @@ impl Door {
     }
 
     pub(crate) fn tick_for(&self, seams: &Seams<'_>, now: f64, sight: Option<&Sight<'_>>) -> Vec<String> {
+        self.tick_where(seams, now, sight, &|_| true)
+    }
+
+    /// The due watches alone, between two of the door's own ticks. Its caller holds no lane ledger and no reader of a home's
+    /// login, so nothing is offered for cover, stopped or asked its login here, and no other entry is looked at.
+    pub(crate) fn tick_watches(&self, seams: &Seams<'_>, now: f64) -> Vec<String> {
+        if !now.is_finite() { return Vec::new(); }
+        self.tick_due(seams, now, None, &watch_only, Vec::new())
+    }
+
+    /// The door's own tick over the entries `may` lets come back: a watch waits out a whole-fleet hold.
+    pub(crate) fn tick_where(&self, seams: &Seams<'_>, now: f64, sight: Option<&Sight<'_>>, may: &dyn Fn(&Map<String, Value>) -> bool) -> Vec<String> {
         if !now.is_finite() {
             return vec!["wall door: clock is not finite".into()];
         }
+        let mut lines = self.cover_later(seams, now, sight);
+        lines.extend(self.stop_again(seams, now, sight));
+        self.tick_due(seams, now, sight, may, lines)
+    }
+
+    /// Step 4 over each due entry `may` takes, its lines after `lines`.
+    fn tick_due(&self, seams: &Seams<'_>, now: f64, sight: Option<&Sight<'_>>, may: &dyn Fn(&Map<String, Value>) -> bool, mut lines: Vec<String>) -> Vec<String> {
         let due_of = |held: &Map<String, Value>| -> Vec<String> {
             held.iter()
-                .filter(|(seat, e)| e.as_object().is_some_and(|e| open(e) && (seams.hands.is_some() || hand(e).is_none())
+                .filter(|(seat, e)| e.as_object().is_some_and(|e| open(e) && may(e) && (seams.hands.is_some() || hand(e).is_none())
                     && (tries(e) > 0 || self.due_at(e).is_some_and(|at| now >= at) || self.moved_off(seat, e, sight) != Moved::No)))
                 .map(|(seat, _)| seat.clone())
                 .collect()
         };
-        let mut lines = self.cover_later(seams, now, sight);
-        lines.extend(self.stop_again(seams, now, sight));
         // A look with nothing due takes no lock; one with something due reads the record again under it.
         let unread = |mut lines: Vec<String>, why: String| { lines.push(format!("wall door: {why}")); lines };
         match self.held() {
@@ -1092,7 +1620,7 @@ impl Door {
         let _held_lock = match self.locked() { Ok(guard) => guard, Err(why) => return unread(lines, why) };
         let Some(mut held) = self.held() else { return unread(lines, "its record does not read".into()) };
         let due = due_of(&held);
-        let (retry_s, max_tries) = (self.number(crate::wallturn::RETRY_KEY, 120.0), self.number(crate::wallturn::MAX_MISSES_KEY, 5.0).max(1.0) as i64);
+        let (retry_s, max_tries) = (self.number(RETRY_KEY, 120.0), self.number(MAX_MISSES_KEY, 5.0).max(1.0) as i64);
         for seat in &due {
             let Some(entry) = held.get_mut(seat).and_then(Value::as_object_mut) else { continue };
             let holder = holder(entry);
@@ -1259,7 +1787,7 @@ impl Door {
                     Some(Ok(Some((status, detail)))) if status == "sent" => (format!("typed its first line ({detail})"), true, false),
                     Some(Ok(Some((status, detail)))) if status == "already" => (format!("found its first line already typed ({detail})"), true, false),
                     Some(Ok(Some((status, detail)))) => {
-                        let last = crate::wallturn::FINAL.contains(&status.as_str());
+                        let last = FINAL.contains(&status.as_str());
                         (format!("did not type: {status} ({detail})"), false, last)
                     }
                     Some(Ok(None)) => {
@@ -1408,7 +1936,7 @@ mod resume_tests {
 
     /// A pane that gives each typed line the same word, None for a pane that is gone; it keeps every key it took.
     struct Pane { word: Cell<Option<&'static str>>, keys: RefCell<BTreeMap<String, Value>> }
-    impl crate::wallturn::Waker for Pane {
+    impl Waker for Pane {
         fn resume(&self, _: &str, _: &str, key: &str) -> Result<Option<(String, String)>, String> {
             if self.word.get() == Some("sent") { self.keys.borrow_mut().insert(key.into(), json!(true)); }
             Ok(self.word.get().map(|w| (w.to_owned(), "the fixture's pane".to_owned())))
@@ -1470,6 +1998,84 @@ mod resume_tests {
         let said = short.enter(AT + 5_000.0, AT);
         short.tick(AT + 60.0);
         assert!(said.contains(STOP_MIN_KEY) && short.stops.get() == 0 && short.entry()["stopped"] == json!(false), "{said}");
+    }
+
+    /// The seat's turn after its wall is refused at a NEW wall (weekly after hourly): the entry is still open, waiting for an
+    /// answer, and its rest is over. That wall is watched to its own date, or nothing would bring the seat back at it.
+    // danger: stuck: a vendor seat walled again right after its wake never wakes at the new reset.
+    #[test]
+    fn a_new_wall_met_by_the_resumed_turn_is_watched_to_its_own_date() {
+        let r = Rig::new("wall-again");
+        r.door.enter_watch(SEAT, AT + 3600.0, "hourly", AT, AT, Some("told"), SENDER).unwrap();
+        r.tick(AT + 3700.0);
+        assert_eq!((r.entry()["resume_tries"].clone(), r.pane.keys.borrow().len()), (json!(1), 1), "{}", r.entry());
+        let next = AT + 86_400.0;
+        let (_, changed) = r.door.enter_watch(SEAT, next, "weekly", AT + 3710.0, AT + 3710.0, Some("told again"), SENDER).unwrap();
+        assert!(changed && r.entry()["until"] == json!(next) && r.entry()["resume_tries"].is_null(), "{}", r.entry());
+        assert!(matches!(wall_state(&Records::global(&r.dir), SEAT, next - 1.0), Ok(WallState::Open { .. })), "it rests until then");
+        r.tick(next + 100.0);
+        assert_eq!(r.pane.keys.borrow().len(), 2, "it is typed again at the new date: {}", r.entry());
+    }
+
+    /// The same standing wall read again with a later reset carries its rest on; the id fleet printed, short too, releases it,
+    /// another one does not.
+    // danger: stuck: a wall drawn longer on a second look wakes its seat into the wall, or its printed id releases nothing.
+    #[test]
+    fn a_longer_reset_carries_a_watched_wall_on_and_its_short_id_releases_it() {
+        let r = Rig::new("longer");
+        let (id, _) = r.door.enter_watch(SEAT, AT + 3600.0, "hourly", AT, AT, Some("told"), SENDER).unwrap();
+        let (_, changed) = r.door.enter_watch(SEAT, AT + 9000.0, "hourly", AT + 60.0, AT + 60.0, None, SENDER).unwrap();
+        assert!(changed && r.entry()["until"] == json!(AT + 9000.0), "{}", r.entry());
+        r.tick(AT + 3700.0);
+        assert!(r.pane.keys.borrow().is_empty(), "nothing is typed at the first date: {}", r.entry());
+        assert!(r.door.unpark(SEAT, Some("578f0088bce6"), "a-lead", "", AT + 3800.0).is_err() && open(r.entry().as_object().unwrap()));
+        let short = crate::lifecycle::short_id(&id);
+        assert!(matches!(r.door.unpark(SEAT, Some(&short), "a-lead", "", AT + 3800.0), Ok(Unparked::Released { .. })), "{short} of {id}");
+        assert!(matches!(wall_state(&Records::global(&r.dir), SEAT, AT + 3900.0), Ok(WallState::Closed)));
+        assert!(matches!(r.door.unpark(SEAT, None, "a-lead", "", AT + 3900.0), Ok(Unparked::Unchanged { .. })), "a repeat changes nothing");
+    }
+
+    /// A stated reset is drawn to the minute, cut: the turn goes in `seats.wall_continue_skew_s` after it, never on it.
+    #[test]
+    fn a_watched_wall_wakes_its_skew_after_the_stated_reset() {
+        let r = Rig::new("skew");
+        r.door.enter_watch(SEAT, AT + 3600.0, "hourly", AT, AT, Some("told"), SENDER).unwrap();
+        r.tick(AT + 3629.0);
+        assert!(r.pane.keys.borrow().is_empty(), "{}", r.entry());
+        r.tick(AT + 3631.0);
+        assert_eq!(r.pane.keys.borrow().len(), 1, "{}", r.entry());
+    }
+
+    /// A freeze that failed but may hold the tree stops nothing: a stop would end a pane whose processes stand frozen.
+    // danger: lost-data: a half-frozen seat's pane ended under its helpers.
+    #[test]
+    fn a_refused_freeze_that_kept_its_custody_stops_nothing() {
+        for (kept, stops) in [(Ok(true), 0), (Err("its cgroup does not read".to_owned()), 0), (Ok(false), 1)] {
+            let mut r = Rig::new(&format!("custody{kept:?}").replace(['"', '(', ')', ' '], ""));
+            let held = kept.clone();
+            r.door = r.door.clone().with_freezer(FreezerSeam {
+                freeze: Arc::new(|_, _, _, _| Err("never read frozen".into())), retained: Arc::new(move |_| held.clone()), thaw: Arc::new(|_, _| Ok(true)),
+            });
+            r.enter(AT + 86_400.0, AT);
+            assert_eq!(r.stops.get(), stops, "{kept:?}: {}", r.entry());
+        }
+    }
+
+    /// An entry a later release writes for a vendor CLI it only watches (`watch_only`) is never stopped by this one, so going
+    /// back to it over a standing wall ends no pane.
+    // danger: lost-data: the helpers inside a watched vendor CLI's pane end with it after a release is taken back.
+    #[test]
+    fn an_entry_that_is_only_watched_is_never_stopped() {
+        let r = Rig::new("watch-only");
+        r.keeps_running();
+        r.enter(AT + 86_400.0, AT);
+        r.tick(AT + 60.0);
+        assert_eq!(r.stops.get(), 2, "control: the door asks again for a seat it still owes its stop");
+        let mut held = r.door.held().unwrap();
+        held[SEAT]["watch_only"] = json!(true);
+        std::fs::write(r.dir.join(".state").join(RECORD), Value::Object(held).to_string()).unwrap();
+        r.tick(AT + 120.0);
+        assert_eq!((r.stops.get(), r.entry()["stopped"].clone()), (2, json!(false)), "{}", r.entry());
     }
 
     /// A busy, refusing or silent pane and a refused resume are each tried a set number of times, then the lead is told once.
@@ -1708,5 +2314,65 @@ mod row_tests {
         }
         std::fs::remove_dir_all(later_dir).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod wall_state_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn state_home(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("walldoor-state-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".state")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_rest_is_open_until_its_date_then_due_and_confirmed_only_by_the_door() {
+        let global = state_home("rest");
+        let at = Records::global(&global);
+        assert_eq!(wall_state(&at, "s1", 1000.0).unwrap(), WallState::Closed);
+        let rested = rest::mark(&global, "s1", "walled; date a guess", "a-lead", "owner", Some(2000.0), 900.0).unwrap();
+        assert!(matches!(wall_state(&at, "s1", 1000.0).unwrap(), WallState::Open { resume_at: Some(r), hold: Hold::Rest(_) } if r == 2000.0));
+        assert!(matches!(wall_state(&at, "s1", 2001.0).unwrap(), WallState::Due { confirmed: false, .. }));
+        Door::new(&global).adopt("s1", &rested).unwrap();
+        assert!(matches!(wall_state(&at, "s1", 2001.0).unwrap(), WallState::Due { confirmed: true, .. }));
+        rest::end(&global, "s1", "a-lead", "owner", None, 2002.0).unwrap();
+        assert_eq!(wall_state(&at, "s1", 2003.0).unwrap(), WallState::Closed, "an ended rest closes the wall");
+        let passes = |_: &rest::RestRecord| true;
+        rest::mark(&global, "s1", "maintenance", "drain", "derived", Some(5000.0), 2004.0).unwrap();
+        assert_eq!(wall_state(&Records { passes: Some(&passes), ..at }, "s1", 2005.0).unwrap(), WallState::Closed, "a rest the caller passes holds nothing");
+        let _ = std::fs::remove_dir_all(&global);
+    }
+
+    #[test]
+    fn a_park_or_freeze_holds_even_when_the_only_rest_evidence_is_global_or_lapsed() {
+        let global = state_home("parkfreeze");
+        let at = Records::global(&global);
+        let freeze = crate::lifecycle::freeze_path(&global, crate::lifecycle::FREEZE_RECORD_DIR, "s4");
+        std::fs::create_dir_all(freeze.parent().unwrap()).unwrap();
+        std::fs::write(&freeze, json!({"seat": "s4", "frozen_at": 900.0, "until": 5000.0, "reason": "wall"}).to_string()).unwrap();
+        assert!(matches!(wall_state(&at, "s4", 1000.0).unwrap(), WallState::Open { resume_at: Some(r), hold: Hold::Freeze(_) } if r == 5000.0),
+            "a standalone freeze holds over the global records");
+        rest::mark(&global, "s4", "walled", "a-lead", "owner", Some(950.0), 900.0).unwrap();
+        assert!(matches!(wall_state(&at, "s4", 1000.0).unwrap(), WallState::Open { hold: Hold::Freeze(_), .. }), "a lapsed rest does not hide the freeze");
+        assert_eq!(wall_state(&at, "s4", 5001.0).unwrap(), WallState::Due { confirmed: false, rest: crate::wake::read::rest_record(&global, "s4").value().cloned().unwrap() },
+            "past the freeze, the lapsed rest is due");
+        let _ = std::fs::remove_dir_all(&global);
+    }
+
+    #[test]
+    fn an_unreadable_rest_or_park_is_err_never_closed() {
+        let global = state_home("unread");
+        std::fs::create_dir_all(crate::lifecycle::rest_path(&global, "s2").parent().unwrap()).unwrap();
+        std::fs::write(crate::lifecycle::rest_path(&global, "s2"), "{").unwrap();
+        assert!(wall_state(&Records::global(&global), "s2", 1.0).is_err(), "unreadable rest holds as Err");
+        let freeze = crate::lifecycle::freeze_path(&global, crate::lifecycle::FREEZE_RECORD_DIR, "s3");
+        std::fs::create_dir_all(freeze.parent().unwrap()).unwrap();
+        std::fs::write(&freeze, "{").unwrap();
+        assert!(wall_state(&Records::global(&global), "s3", 1.0).is_err(), "unreadable freeze holds as Err");
+        let _ = std::fs::remove_dir_all(&global);
     }
 }

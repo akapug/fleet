@@ -58,7 +58,7 @@ fn proof(check: Check, place: &Place, inputs: Option<String>, at: u64, core_ms: 
     Proof { check, place: place.clone(), answer: Answer::Passed, inputs, runner: "toy".into(), job: "j".into(), started_ms: at, ended_ms: at, core_ms }
 }
 fn landed_ev(id: String, place: &Place, touched: Touched, chosen: Vec<TestId>, at: u64) -> Event {
-    Event::Landed(Landed { change: ChangeId(id), author: "toy".into(), place: place.clone(), touched, chosen, asked_at_ms: at, waited: vec![], undoes: None })
+    Event::Landed(Landed { change: ChangeId(id), author: "toy".into(), place: place.clone(), touched, chosen, asked_at_ms: at, waited: vec![], undoes: None, unread: false })
 }
 fn kv_u64(text: &str, key: &str) -> u64 {
     text.lines().find_map(|l| l.strip_prefix(key)?.split_whitespace().next()?.parse().ok()).unwrap_or(0)

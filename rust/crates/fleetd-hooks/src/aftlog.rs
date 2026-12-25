@@ -12,16 +12,20 @@
 //! Files: `<global>/.state/aftlog/<slug(session)>.json` (stop count, the pending line, the last reading's outcome) and
 //! `<global>/.state/aftlog-cuts.jsonl` (one row per item named). Rollback: `inject.aftlog_every_turns` 0.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
-use std::io::Write as _;
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use fleetd_infra::crypto::sha256_hex;
-use fleetd_infra::fs::{open_no_follow, read_no_follow, read_regular, replace_atomic, LockGuard, ReplaceOptions};
+use fleetd_infra::filecache::{AppendLogCache, FileStamp};
+use fleetd_infra::fs::{
+    fadvise_dontneed_range, open_no_follow, read_no_follow, read_regular, replace_atomic, LockGuard, ReplaceOptions,
+    COLD_FADVISE_BYTES,
+};
 use serde_json::{json, Map, Value};
 
 pub const EVERY_KEY: &str = "inject.aftlog_every_turns";
@@ -137,60 +141,249 @@ pub struct Turn {
     pub text: String,
 }
 
-/// What a transcript's tail holds for the reading: the owner's typed prompts and the seat's own text, oldest first,
-/// newest kept whole within `text_budget`; and the seat's model, as its newest assistant record names it.
-pub fn read_turns(transcript: &Path, text_budget: u64) -> std::io::Result<(Vec<Turn>, Option<String>)> {
-    let raw_cap = text_budget.saturating_mul(RAW_PER_TEXT).clamp(1 << 20, RAW_MAX);
-    let (raw, truncated) = read_no_follow(transcript, raw_cap, true)?;
-    let text = String::from_utf8_lossy(&raw);
-    let mut lines: Vec<&str> = text.split('\n').collect();
-    if truncated && !lines.is_empty() {
-        lines.remove(0);
-    }
-    Ok(turns_of(lines.iter().copied(), text_budget))
+const TAIL_CACHE_CAP: usize = 64;
+
+#[derive(Clone, Default)]
+struct TailState {
+    end_offset: u64,
+    window_cut: u64,
+    window_truncated: bool,
+    partial_start: u64,
+    partial: Vec<u8>,
+    turns: VecDeque<(u64, Turn)>,
+    models: VecDeque<(u64, String)>,
 }
 
-/// [`read_turns`] over lines already in hand.
-pub fn turns_of<'a>(lines: impl Iterator<Item = &'a str>, text_budget: u64) -> (Vec<Turn>, Option<String>) {
-    let mut all = Vec::new();
-    let mut model = None;
-    for line in lines {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
+impl TailState {
+    fn covers(&self, raw_cap: u64, file_len: u64) -> bool {
+        let truncated = file_len > raw_cap;
+        let cut = file_len.saturating_sub(raw_cap);
+        !self.window_truncated || (truncated && cut >= self.window_cut)
+    }
+
+    fn parse_and_push(&mut self, line_start: u64, line: &str) {
+        if self.window_truncated && line_start <= self.window_cut {
+            return;
         }
-        let Ok(Value::Object(rec)) = serde_json::from_str::<Value>(line) else { continue };
-        if let Some(words) = crate::powercompact::owners::owner_words_of(&rec) {
-            all.push(Turn { who: Who::Owner, at: at_of(&rec), text: words });
-            continue;
+        let (turn, model) = parse_turn_line(line);
+        if let Some(m) = model {
+            self.models.push_back((line_start, m));
         }
-        if rec.get("type").and_then(Value::as_str) != Some("assistant")
-            || rec.get("isSidechain").is_some_and(crate::facts::truthy)
-        {
-            continue;
-        }
-        let msg = rec.get("message");
-        if let Some(m) = msg.and_then(|m| m.get("model")).and_then(Value::as_str).filter(|m| !m.is_empty() && !m.starts_with('<')) {
-            model = Some(m.to_string());
-        }
-        let texts: Vec<&str> = msg
-            .and_then(|m| m.get("content"))
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
-            .filter_map(|b| b.get("text").and_then(Value::as_str))
-            .collect();
-        let joined = texts.join("\n");
-        if !joined.trim().is_empty() {
-            all.push(Turn { who: Who::Seat, at: at_of(&rec), text: joined });
+        if let Some(t) = turn {
+            self.turns.push_back((line_start, t));
         }
     }
+
+    fn ingest_chunk(&mut self, bytes: &[u8], chunk_start: u64) {
+        let mut pos = 0usize;
+        while let Some(rel_nl) = bytes[pos..].iter().position(|&b| b == b'\n') {
+            let nl = pos + rel_nl;
+            if !self.partial.is_empty() {
+                self.partial.extend_from_slice(&bytes[pos..nl]);
+                let line_start = self.partial_start;
+                let line = String::from_utf8_lossy(&self.partial).into_owned();
+                self.partial.clear();
+                self.parse_and_push(line_start, &line);
+            } else {
+                let line_start = chunk_start + pos as u64;
+                let line = String::from_utf8_lossy(&bytes[pos..nl]);
+                self.parse_and_push(line_start, &line);
+            }
+            pos = nl + 1;
+            self.partial_start = chunk_start + pos as u64;
+        }
+        if pos < bytes.len() {
+            if self.partial.is_empty() {
+                self.partial_start = chunk_start + pos as u64;
+            }
+            self.partial.extend_from_slice(&bytes[pos..]);
+        }
+        self.end_offset = chunk_start + bytes.len() as u64;
+    }
+
+    fn evict_to(&mut self, raw_cap: u64) {
+        let truncated = self.end_offset > raw_cap;
+        let cut = self.end_offset.saturating_sub(raw_cap);
+        if truncated {
+            while self.turns.front().is_some_and(|(off, _)| *off <= cut) {
+                self.turns.pop_front();
+            }
+            while self.models.front().is_some_and(|(off, _)| *off <= cut) {
+                self.models.pop_front();
+            }
+            if !self.window_truncated || cut > self.window_cut {
+                self.window_cut = cut;
+                self.window_truncated = true;
+            }
+        }
+    }
+
+    fn materialize(&self, raw_cap: u64, text_budget: u64) -> (Vec<Turn>, Option<String>) {
+        let truncated = self.end_offset > raw_cap;
+        let cut = self.end_offset.saturating_sub(raw_cap);
+        let (partial_turn, partial_model) = if !self.partial.is_empty() && (!truncated || self.partial_start > cut) {
+            parse_turn_line(&String::from_utf8_lossy(&self.partial))
+        } else {
+            (None, None)
+        };
+        let model = partial_model.or_else(|| {
+            self.models
+                .iter()
+                .rev()
+                .find(|(off, _)| !truncated || *off > cut)
+                .map(|(_, m)| m.clone())
+        });
+        let kept = select_recent_turns(
+            partial_turn
+                .iter()
+                .chain(self.turns.iter().rev().filter(|(off, _)| !truncated || *off > cut).map(|(_, t)| t)),
+            text_budget,
+        );
+        (kept, model)
+    }
+}
+
+fn tail_cache() -> &'static AppendLogCache<TailState> {
+    static CACHE: OnceLock<AppendLogCache<TailState>> = OnceLock::new();
+    CACHE.get_or_init(|| AppendLogCache::new(TAIL_CACHE_CAP))
+}
+
+fn read_bounded_from(file: &mut fs::File, start: u64, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    file.seek(SeekFrom::Start(start))?;
+    let limit = max_bytes.saturating_add(1);
+    let mut out = Vec::new();
+    let mut buf = [0u8; 64 << 10];
+    while (out.len() as u64) < limit {
+        let remain = (limit - out.len() as u64) as usize;
+        let want = remain.min(buf.len());
+        match file.read(&mut buf[..want]) {
+            Ok(0) => break,
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    if out.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("grew while its tail was read: over the {max_bytes}-byte bound"),
+        ));
+    }
+    Ok(out)
+}
+
+/// What a transcript's tail holds for the reading: the owner's typed prompts and the seat's own text, oldest first,
+/// newest kept whole within `text_budget`; and the seat's model, as its newest assistant record names it.
+///
+/// Uses [`AppendLogCache`] so repeated readings of the same growing transcript read 0 bytes when settled and only
+/// the newly appended bytes on growth, preserving byte-for-byte parity with a full `raw_cap` tail scan.
+pub fn read_turns(transcript: &Path, text_budget: u64) -> std::io::Result<(Vec<Turn>, Option<String>)> {
+    let raw_cap = text_budget.saturating_mul(RAW_PER_TEXT).clamp(1 << 20, RAW_MAX);
+    let cache = tail_cache();
+    if let Some(state) = cache.settled_hit(transcript) {
+        if state.covers(raw_cap, state.end_offset) {
+            return Ok(state.materialize(raw_cap, text_budget));
+        }
+    }
+
+    let mut file = open_no_follow(transcript, OpenOptions::new().read(true), true)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    let post_stamp = FileStamp::from_meta(&meta);
+    let file_len = post_stamp.len;
+
+    match cache.resume_or_hit(transcript, &mut file, post_stamp) {
+        Ok(state) if state.covers(raw_cap, file_len) => {
+            return Ok(state.materialize(raw_cap, text_budget));
+        }
+        Err((mut state, read_to))
+            if read_to > 0
+                && file_len.saturating_sub(read_to) < raw_cap
+                && state.covers(raw_cap, file_len) =>
+        {
+            let appended = read_bounded_from(&mut file, read_to, raw_cap)?;
+            if file_len >= COLD_FADVISE_BYTES && !appended.is_empty() {
+                fadvise_dontneed_range(&file, read_to, appended.len() as u64);
+            }
+            state.ingest_chunk(&appended, read_to);
+            state.evict_to(raw_cap);
+            let result = state.materialize(raw_cap, text_budget);
+            if (state.partial.len() as u64) <= raw_cap {
+                cache.store(transcript, &mut file, post_stamp, state.end_offset, state);
+            }
+            return Ok(result);
+        }
+        _ => {}
+    }
+    if file_len == 0 {
+        return Ok(turns_of(std::iter::empty(), text_budget));
+    }
+
+    // Cold miss, rewrite, growth >= raw_cap, or larger text_budget: read the bounded tail on the open handle.
+    let truncated = file_len > raw_cap;
+    let read_start = if truncated { file_len - raw_cap } else { 0 };
+    let raw = read_bounded_from(&mut file, read_start, raw_cap)?;
+    if file_len >= COLD_FADVISE_BYTES && !raw.is_empty() {
+        fadvise_dontneed_range(&file, read_start, raw.len() as u64);
+    }
+    let mut state = TailState {
+        window_cut: read_start,
+        window_truncated: truncated,
+        partial_start: read_start,
+        ..TailState::default()
+    };
+    state.ingest_chunk(&raw, read_start);
+    state.evict_to(raw_cap);
+    let result = state.materialize(raw_cap, text_budget);
+    if (state.partial.len() as u64) <= raw_cap {
+        cache.store(transcript, &mut file, post_stamp, state.end_offset, state);
+    }
+    Ok(result)
+}
+
+fn parse_turn_line(line: &str) -> (Option<Turn>, Option<String>) {
+    let line = line.trim();
+    if line.is_empty() {
+        return (None, None);
+    }
+    let Ok(Value::Object(rec)) = serde_json::from_str::<Value>(line) else {
+        return (None, None);
+    };
+    if let Some(words) = crate::powercompact::owners::owner_words_of(&rec) {
+        return (Some(Turn { who: Who::Owner, at: at_of(&rec), text: words }), None);
+    }
+    if rec.get("type").and_then(Value::as_str) != Some("assistant")
+        || rec.get("isSidechain").is_some_and(crate::facts::truthy)
+    {
+        return (None, None);
+    }
+    let msg = rec.get("message");
+    let model = msg
+        .and_then(|m| m.get("model"))
+        .and_then(Value::as_str)
+        .filter(|m| !m.is_empty() && !m.starts_with('<'))
+        .map(str::to_string);
+    let texts: Vec<&str> = msg
+        .and_then(|m| m.get("content"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+        .filter_map(|b| b.get("text").and_then(Value::as_str))
+        .collect();
+    let joined = texts.join("\n");
+    let turn = (!joined.trim().is_empty()).then(|| Turn { who: Who::Seat, at: at_of(&rec), text: joined });
+    (turn, model)
+}
+
+fn select_recent_turns<'a>(rev_turns: impl Iterator<Item = &'a Turn>, text_budget: u64) -> Vec<Turn> {
     // A record a rewind or a resume replays is one turn; the newest copy is kept.
     let mut seen = HashSet::new();
     let mut kept = Vec::new();
     let mut used = 0u64;
-    for t in all.into_iter().rev() {
+    for t in rev_turns {
         if !seen.insert(sha256_hex(t.text.as_bytes())) {
             continue;
         }
@@ -200,10 +393,26 @@ pub fn turns_of<'a>(lines: impl Iterator<Item = &'a str>, text_budget: u64) -> (
             break;
         }
         used += cost;
-        kept.push(Turn { text, ..t });
+        kept.push(Turn { who: t.who, at: t.at.clone(), text });
     }
     kept.reverse();
-    (kept, model)
+    kept
+}
+
+/// [`read_turns`] over lines already in hand.
+pub fn turns_of<'a>(lines: impl Iterator<Item = &'a str>, text_budget: u64) -> (Vec<Turn>, Option<String>) {
+    let mut all = Vec::new();
+    let mut model = None;
+    for line in lines {
+        let (turn, m) = parse_turn_line(line);
+        if m.is_some() {
+            model = m;
+        }
+        if let Some(t) = turn {
+            all.push(t);
+        }
+    }
+    (select_recent_turns(all.iter().rev(), text_budget), model)
 }
 
 fn at_of(rec: &Map<String, Value>) -> String {
@@ -421,6 +630,10 @@ pub struct Ask<'a> {
 pub fn produce(ask: &Ask<'_>, judge: &dyn Fn(&str, &str) -> Result<String, String>) -> Result<Option<Reading>, String> {
     let k = ask.knobs;
     let done = |outcome: &str, route: &str, pending: Option<Value>| note(ask.global_dir, ask.session, ask.at, outcome, route, pending);
+    if ask.asks.is_empty() {
+        done("skipped: no open owner asks to read against", "", None);
+        return Ok(None);
+    }
     let (turns, seat_model) = match read_turns(ask.transcript, k.tail_bytes) {
         Ok(got) => got,
         Err(e) => {
@@ -438,10 +651,6 @@ pub fn produce(ask: &Ask<'_>, judge: &dyn Fn(&str, &str) -> Result<String, Strin
         done(&format!("refused: {why}"), "", None);
         return Err(why);
     };
-    if ask.asks.is_empty() {
-        done("skipped: no open owner asks to read against", "", None);
-        return Ok(None);
-    }
     let prompt = build_prompt(ask.asks, &turns);
     let mut misses = Vec::new();
     let mut answered = None;
@@ -599,5 +808,72 @@ mod pending_tests {
         assert!(!count_stop(&dir, sid, 2));
         assert!(count_stop(&dir, sid, 2));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn pad_row(fill: &str) -> String {
+        json!({"type": "user", "timestamp": "2026-12-24T01:00:00Z", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": fill.repeat(4000)}]}}).to_string() + "\n"
+    }
+
+    /// danger: stuck: aftlog::read_turns re-reads the full 3 MiB transcript tail on every due Stop instead of only the appended delta
+    #[test]
+    fn read_turns_reads_only_appended_tail_delta_on_repeat_calls() {
+        let dir = std::env::temp_dir().join(format!("aftlog-inc-{}-{}", std::process::id(), fleetd_infra::time::unix_now_ns().unwrap_or(0)));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.jsonl");
+        let pad = pad_row("X");
+        let turn_row = |n: u32, m: &str| {
+            json!({"type": "assistant", "timestamp": format!("2026-12-24T02:00:{:02}Z", n % 60), "message": {"model": m, "content": [{"type": "text", "text": format!("claim-{n:03}")}]}}).to_string() + "\n"
+        };
+        // First turn sits inside the initial 1 MiB tail (text_budget=16_000 -> raw_cap=1_048_576), then gets pushed out by growth.
+        let body = pad.repeat(30) + &turn_row(1, "claude-opus-4-6") + &pad.repeat(240) + &turn_row(2, "claude-opus-4-6");
+        fs::write(&path, body.as_bytes()).unwrap();
+        let (t1, m1) = read_turns(&path, 16_000).unwrap();
+        assert_eq!(m1.as_deref(), Some("claude-opus-4-6"));
+        assert!(t1.iter().any(|t| t.text == "claim-001") && t1.iter().any(|t| t.text == "claim-002"));
+
+        // Append ~40 KiB + a new turn: pushes claim-001 past the 1 MiB window boundary.
+        let extra = pad.repeat(12) + &turn_row(3, "claude-sonnet-4-6");
+        let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+        f.write_all(extra.as_bytes()).unwrap();
+        drop(f);
+
+        let mark = fleetd_infra::proc::thread_read_mark();
+        let (t2, m2) = read_turns(&path, 16_000).unwrap();
+        let delta = fleetd_infra::proc::thread_read_delta(mark).unwrap_or(0);
+        // Exact parity with uncached read_no_follow + turns_of.
+        let (raw, cut) = read_no_follow(&path, 1 << 20, true).unwrap();
+        let raw_s = String::from_utf8_lossy(&raw);
+        let mut lines: Vec<&str> = raw_s.split('\n').collect();
+        if cut && !lines.is_empty() { lines.remove(0); }
+        let expected = turns_of(lines.iter().copied(), 16_000);
+        assert_eq!((&t2, &m2), (&expected.0, &expected.1));
+        assert!(delta < 128 * 1024, "repeat read_turns should read only the appended delta (< 128 KiB, got {delta} B)");
+
+        // Overwrite in place (shorter/different content): cache must invalidate cleanly.
+        fs::write(&path, turn_row(9, "gpt-5")).unwrap();
+        let (t3, m3) = read_turns(&path, 16_000).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(m3.as_deref(), Some("gpt-5"));
+        assert_eq!(t3.len(), 1);
+        assert_eq!(t3[0].text, "claim-009");
+    }
+
+    /// danger: stuck: aftlog::produce reads 3 MiB of transcript even when there are no open owner asks
+    #[test]
+    fn produce_skips_transcript_read_when_no_open_asks() {
+        let dir = std::env::temp_dir().join(format!("aftlog-noask-{}-{}", std::process::id(), fleetd_infra::time::unix_now_ns().unwrap_or(0)));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.jsonl");
+        fs::write(&path, pad_row("Z").repeat(400).as_bytes()).unwrap();
+        let k = Knobs { every: 1, routes: vec!["codex".into()], router_model: String::new(), max_bytes: 400, tail_bytes: 48_000, repeat: 3 };
+        let ask = Ask { global_dir: &dir, session: "no-ask-sess", seat: None, transcript: &path, asks: &[], knobs: &k, at: "2026-12-24T02:00:00Z" };
+        let mark = fleetd_infra::proc::thread_read_mark();
+        let got = produce(&ask, &|_, _| Ok("none".into())).unwrap();
+        let delta = fleetd_infra::proc::thread_read_delta(mark).unwrap_or(0);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(got, None);
+        assert!(delta < 64 * 1024, "produce with empty asks must not read transcript (< 64 KiB, got {delta} B)");
     }
 }

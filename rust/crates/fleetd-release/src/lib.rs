@@ -7,6 +7,7 @@
 /// The duty this crate owns, as PLAN.md names it (the front's ledger and typed refusals read it).
 pub const DUTY: &str = "release door + deploy";
 
+mod answers;
 pub mod argv;
 pub mod boxweight;
 pub mod canary;
@@ -24,6 +25,7 @@ mod gc_holds;
 pub mod pieces;
 pub mod daily;
 pub mod probes;
+pub mod proofs;
 pub mod releaselag;
 mod route_unit_install;
 pub mod route_units;
@@ -187,11 +189,10 @@ pub struct ReleaseSettings {
     pub canary: canary::CanarySettings,
     #[serde(default)]
     pub lag: releaselag::LagSettings,
-    /// How the export follow starts a release's HARM-1 run and asks whether it still runs
-    /// (export::follow::Harm1Launch::systemd, set by the release timer's own process); None starts none, so a pass served
-    /// anywhere else only says the run is owed.
+    /// How the proofs pass starts a run that is owed and asks whether it still runs, set by the timer's own process. None: a
+    /// pass served anywhere else starts nothing.
     #[serde(skip)]
-    pub harm1_launch: Option<export::follow::Harm1Launch>,
+    pub launch: Option<proofs::Launch>,
 }
 
 impl ReleaseSettings {
@@ -218,7 +219,7 @@ impl Default for ReleaseSettings {
             follow: follow::FollowSettings::default(),
             canary: canary::CanarySettings::default(),
             lag: releaselag::LagSettings::default(),
-            harm1_launch: None,
+            launch: None,
         }
     }
 }

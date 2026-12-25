@@ -450,7 +450,7 @@ struct CachedIndex {
     index: IdleIndex,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn resolve_idle_index<'a, F>(
     rows_fn: &Rows,
     cache: &'a mut Option<CachedIndex>,

@@ -17,7 +17,7 @@
 //! rename, a program with no hooks). A seat that does not run is left alone.
 //! `seats.dot_remedies` off: nothing is written and nobody is paged; the page still shows every dot.
 
-use crate::bodies::{keep_record, num, on, read_record, text, words, Emitted, Pass, Seams};
+use crate::bodies::{keep_record, num, on, read_record, words, Emitted, Pass, Seams};
 use crate::harnessver::{LOOK_KEY, MAX_ASKS_KEY};
 use crate::SeatsDuty;
 use serde_json::{json, Map, Value};
@@ -31,6 +31,7 @@ pub const RECORD: &str = "seat-dots.json";
 pub const EVENT: &str = "seat.dot";
 /// The act's switch.
 pub const ENABLED_KEY: &str = "seats.dot_remedies";
+pub const UNREAD_TELL_KEY: &str = "seats.dot_unread_tell";
 /// Who hears of a dot, or a stale binary, that its remedy did not move.
 pub const PAGE_SEAT_KEY: &str = "bones.seat_harness.page_seat";
 /// How a seat with no face gets one.
@@ -55,7 +56,7 @@ pub type DotsFn = Arc<dyn Fn() -> Result<Vec<SeatDots>, String> + Send + Sync>;
 /// The seat a stuck dot or a stuck stale binary is paged to: its own setting, else the estate's lead, else the trunk keeper's
 /// escalation seat.
 fn page_seat(s: &crate::bodies::Setting) -> Option<String> {
-    [PAGE_SEAT_KEY, "seats.integrator_seat", "tasks.trunk_keeper.escalation_seat"].into_iter().map(|k| text(s, k)).find(|t| !t.is_empty())
+    crate::relaunchwatch::escalation_seat(s, &[PAGE_SEAT_KEY])
 }
 
 /// One [ACT] row to that seat, under `key`, which says it once: who was paged, or why nobody was.
@@ -67,32 +68,89 @@ pub(crate) fn page(seams: &Seams, said: &str, key: &str) -> Result<String, Strin
     Ok(to)
 }
 
+/// One [FYI] row to that seat when a paged dot returns to green, under `key`.
+pub(crate) fn tell_recovered(seams: &Seams, said: &str, key: &str) -> Result<String, String> {
+    let (Some(tell), Some(to)) = (&seams.tell, page_seat(&seams.setting)) else {
+        return Err(format!("no page target ({PAGE_SEAT_KEY}, seats.integrator_seat, tasks.trunk_keeper.escalation_seat) or no delivery is bound"));
+    };
+    tell(&to, &format!("[FYI] @{to} {said}"), key).map_err(|e| format!("recovery to {to} not delivered ({e})"))?;
+    Ok(to)
+}
+
 pub struct Watch {
     duty: Arc<SeatsDuty>,
     seams: Seams,
     why: Option<String>,
 }
 
-/// What a look reads of one dot. A dot whose reader failed, or that holds a standing fact, is neither bad nor green.
+/// What a look reads of one non-green dot. Under `UNREAD_TELL_KEY`, a cell whose reader could not read it (unknown, grey
+/// or empty color, not marked standing) is also tracked as `unreadable: true` without running file-writing remedies.
 struct Bad {
     seat: String,
     dot: String,
     color: String,
     detail: String,
+    unreadable: bool,
 }
 
-fn bad_dots(rows: &[SeatDots]) -> BTreeMap<String, Bad> {
+/// A previously-paged dot that returned to green on a live seat.
+struct Recovered {
+    key: String,
+    seat: String,
+    dot: String,
+    detail: String,
+    paged: f64,
+}
+
+fn badge_color(badge: &Value) -> String {
+    badge
+        .get("color")
+        .and_then(Value::as_str)
+        .or_else(|| badge.get("dot").and_then(Value::as_str))
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+}
+
+fn badge_detail(badge: &Value) -> String {
+    badge
+        .get("detail")
+        .and_then(Value::as_str)
+        .or_else(|| badge.get("reading").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("not read")
+        .to_owned()
+}
+
+fn is_green_color(color: &str) -> bool {
+    matches!(color, "green" | "ok")
+}
+
+fn is_unreadable_color(color: &str) -> bool {
+    !matches!(color, "green" | "ok" | "red" | "bad" | "yellow" | "warn")
+}
+
+fn bad_dots(rows: &[SeatDots], unread_tell: bool) -> BTreeMap<String, Bad> {
     let mut out = BTreeMap::new();
     for row in rows.iter().filter(|r| LIVE_SEAT_STATES.contains(&r.state.as_str())) {
         let at_work = AT_WORK.contains(&row.state.as_str());
         for (dot, badge) in &row.dots {
-            let word = |k: &str| badge.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
-            let color = word("color");
-            let asked = at_work && dot != "harness" && color == "yellow" && badge.get("standing") != Some(&json!(true));
-            if color != "red" && !asked {
+            let color = badge_color(badge);
+            let standing = badge.get("standing") == Some(&json!(true));
+            let red = color == "red" || color == "bad";
+            let asked = at_work && dot != "harness" && (color == "yellow" || color == "warn") && !standing;
+            let unreadable = unread_tell && at_work && !standing && is_unreadable_color(&color);
+            if !red && !asked && !unreadable {
                 continue;
             }
-            out.insert(format!("{}/{dot}", row.seat), Bad { seat: row.seat.clone(), dot: dot.clone(), color, detail: word("detail") });
+            let shown_color = if color.is_empty() { "unknown".to_owned() } else { color };
+            let detail = if unreadable {
+                badge_detail(badge)
+            } else {
+                badge.get("detail").and_then(Value::as_str).unwrap_or("").to_owned()
+            };
+            out.insert(format!("{}/{dot}", row.seat), Bad { seat: row.seat.clone(), dot: dot.clone(), color: shown_color, detail, unreadable });
         }
     }
     out
@@ -106,6 +164,7 @@ impl Watch {
     fn look(&mut self, read: &DotsFn, now: f64) -> Result<Vec<Emitted>, String> {
         let s = self.seams.setting.clone();
         let (tries, look_s) = (num(&s, MAX_ASKS_KEY, 2.0).max(1.0) as u64, num(&s, LOOK_KEY, 900.0));
+        let unread_tell = on(&s, UNREAD_TELL_KEY);
         let path = self.duty.fleet_global().join(".state").join(RECORD);
         let mut book: Map<String, Value> = match read_record(&path).map_err(|e| format!("{RECORD} {e}"))? {
             None => Map::new(),
@@ -117,24 +176,78 @@ impl Watch {
             Err(why) => self.why = Some(format!("the faces' names were not checked: {why}")),
         }
         let rows = read()?;
-        let mut bad = bad_dots(&rows);
-        // A dot that is good again ends its count. A dot that was not looked at keeps its own: a seat that does not run, and
-        // the yellow dot of a seat at rest.
-        book.retain(|key, e| bad.contains_key(key) || rows.iter().any(|r| e["seat"] == json!(r.seat)
-            && (!LIVE_SEAT_STATES.contains(&r.state.as_str()) || (e["color"] != json!("red") && !AT_WORK.contains(&r.state.as_str())))));
+        let mut bad = bad_dots(&rows, unread_tell);
+        // A dot that is good again ends its count. Under `UNREAD_TELL_KEY`, a previously-paged dot that returns to green
+        // on a live seat is told once before leaving the book. A dot that was not looked at keeps its own: a seat that
+        // does not run, and the yellow/unreadable dot of a seat at rest.
+        let keep_entry = |key: &String, e: &Value| {
+            bad.contains_key(key)
+                || rows.iter().any(|r| {
+                    e["seat"] == json!(r.seat)
+                        && (!LIVE_SEAT_STATES.contains(&r.state.as_str())
+                            || (e["color"] != json!("red") && e["color"] != json!("bad") && !AT_WORK.contains(&r.state.as_str())))
+                })
+        };
+        let mut recovered: Vec<Recovered> = Vec::new();
+        if unread_tell {
+            for (key, e) in &book {
+                if keep_entry(key, e) {
+                    continue;
+                }
+                let Some(paged) = e["paged"].as_f64() else { continue };
+                let (Some(seat), Some(dot)) = (e["seat"].as_str(), e["dot"].as_str()) else { continue };
+                let Some(row) = rows.iter().find(|r| r.seat == seat) else { continue };
+                if e["color"] != json!("red") && e["color"] != json!("bad") && self.at_rest(seat, now) {
+                    continue;
+                }
+                let Some(badge) = row.dots.get(dot) else { continue };
+                let color = badge_color(badge);
+                if is_green_color(&color) || badge.get("standing") == Some(&json!(true)) {
+                    recovered.push(Recovered {
+                        key: key.clone(),
+                        seat: seat.to_owned(),
+                        dot: dot.to_owned(),
+                        detail: badge_detail(badge),
+                        paged,
+                    });
+                }
+            }
+        }
+        let mut retry_recovery: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        if !recovered.is_empty() {
+            match self.page_recovered(&recovered) {
+                Ok(to) => {
+                    for dot in &recovered {
+                        out.push((EVENT.to_owned(), dot.key.clone(), json!({"seat": dot.seat, "dot": dot.dot, "action": "recovered", "color": "green", "detail": dot.detail, "to": to})));
+                    }
+                }
+                Err(why) => {
+                    self.why = Some(why);
+                    retry_recovery.extend(recovered.into_iter().map(|d| d.key));
+                }
+            }
+        }
+        book.retain(|key, e| keep_entry(key, e) || retry_recovery.contains(key));
 
         let mut acted = false;
         for (key, dot) in &bad {
+            if dot.color != "red" && dot.color != "bad" && self.at_rest(&dot.seat, now) {
+                continue;
+            }
             let entry = book.entry(key.clone()).or_insert_with(|| json!({"seat": dot.seat, "dot": dot.dot, "since": now, "tries": 0}));
             entry["color"] = json!(dot.color);
             entry["detail"] = json!(dot.detail);
             let tried = entry["tries"].as_u64().unwrap_or(0);
             // A front that restarts looks at once: two looks close together are one try.
             let fresh = entry["at"].as_f64().is_some_and(|at| now - at < look_s / 2.0);
-            if !entry["paged"].is_null() || tried >= tries || fresh || (dot.color != "red" && self.at_rest(&dot.seat, now)) {
+            if !entry["paged"].is_null() || tried >= tries || fresh {
                 continue;
             }
-            let (wrote, said) = self.remedy(&dot.seat, &dot.dot, tried == 0);
+            let (wrote, said) = if dot.unreadable {
+                (false, "the cell could not be read; looked again without writing".into())
+            } else {
+                self.remedy(&dot.seat, &dot.dot, tried == 0)
+            };
             acted |= wrote;
             entry["tries"] = json!(tried + 1);
             entry["at"] = json!(now);
@@ -144,12 +257,13 @@ impl Watch {
         }
         if acted {
             match read() {
-                Ok(rows) => bad = bad_dots(&rows),
+                Ok(rows) => bad = bad_dots(&rows, unread_tell),
                 Err(why) => self.why = Some(format!("the dots did not read after the remedies: {why}")),
             }
         }
         let stuck: Vec<&Bad> = bad.iter().filter(|(key, dot)| {
-            dot.dot != "harness" && book.get(*key).is_some_and(|e| e["paged"].is_null() && e["tries"].as_u64().unwrap_or(0) >= tries)
+            (dot.dot != "harness" || dot.unreadable)
+                && book.get(*key).is_some_and(|e| e["paged"].is_null() && e["tries"].as_u64().unwrap_or(0) >= tries)
         }).map(|(_, dot)| dot).collect();
         if !stuck.is_empty() {
             match self.page(&stuck, &book, tries) {
@@ -259,6 +373,16 @@ impl Watch {
         let first = stuck[0];
         let key = format!("bones/seat-dots/stuck/{}/{}/{}/{}", first.seat, first.dot, entry(first)["since"].as_f64().unwrap_or(0.0) as i64, stuck.len());
         page(&self.seams, &body, &key).map_err(|why| format!("{} seat dot(s) stay bad, and {why}", stuck.len()))
+    }
+    /// ONE row for every previously-paged dot that returned to green on this look.
+    fn page_recovered(&self, recovered: &[Recovered]) -> Result<String, String> {
+        let lines: Vec<String> = recovered.iter().map(|dot| {
+            format!("{} {} is green again ({})", dot.seat, dot.dot, dot.detail)
+        }).collect();
+        let body = format!("{} seat dot(s) on the Agents page are back to green: {}", recovered.len(), lines.join(" | "));
+        let first = &recovered[0];
+        let key = format!("bones/seat-dots/green/{}/{}/{}/{}", first.seat, first.dot, first.paged as i64, recovered.len());
+        tell_recovered(&self.seams, &body, &key).map_err(|why| format!("{} seat dot(s) returned to green, and {why}", recovered.len()))
     }
 }
 

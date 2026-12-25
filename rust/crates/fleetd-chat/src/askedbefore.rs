@@ -226,8 +226,10 @@ fn look_for(asker: &Asker, text: &str, most: Option<Duration>, general: bool) ->
         return Found::NotChecked("the clock does not read".into());
     };
     let run = move || {
-        let _slot = slot;
-        let _ = tx.send(fleetd_infra::dutyio::fold("asked-before", || search(&asker, &settings, &text, now, general)));
+        let found = fleetd_infra::dutyio::fold("asked-before", || search(&asker, &settings, &text, now, general));
+        // Free before the answer goes out, or a caller that asks again at once can find its own last lookup still counted.
+        drop(slot);
+        let _ = tx.send(found);
     };
     if let Err(e) = std::thread::Builder::new().name("asked-before".into()).spawn(run) {
         return Found::NotChecked(format!("no thread: {e}"));

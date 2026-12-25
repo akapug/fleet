@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use fleetd_infra::fs::configwrite::expand_path;
@@ -1116,12 +1117,104 @@ fn pci_ids_files() -> Vec<std::path::PathBuf> {
         )
 }
 
+const PCI_NAME_CACHE_CAP: usize = 128;
+
+struct CachedPciName {
+    tick: u64,
+    stamps: Vec<Option<fleetd_infra::filecache::FileStamp>>,
+    name: Option<String>,
+}
+
+#[derive(Default)]
+struct PciNameCache {
+    tick: u64,
+    entries: BTreeMap<(Vec<PathBuf>, String), CachedPciName>,
+}
+
+impl PciNameCache {
+    fn insert(&mut self, key: (Vec<PathBuf>, String), mut entry: CachedPciName) {
+        self.entries.remove(&key);
+        while self.entries.len() >= PCI_NAME_CACHE_CAP {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.tick)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.tick = self.tick.wrapping_add(1);
+        entry.tick = self.tick;
+        self.entries.insert(key, entry);
+    }
+}
+
+static PCI_NAME_CACHE: OnceLock<Mutex<PciNameCache>> = OnceLock::new();
+
+fn pci_name_cache() -> &'static Mutex<PciNameCache> {
+    PCI_NAME_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            let r = fleetd_infra::heap::Reading::new(
+                "housekeeping.vitals.pci_name_cache",
+                "vitals.rs:PCI_NAME_CACHE",
+                "stat-keyed pci.ids vendor:device lookup cache for vitals-probe",
+            )
+            .bound(PCI_NAME_CACHE_CAP);
+            let Some(cache) = PCI_NAME_CACHE.get() else {
+                return Some(vec![r.entries(0)]);
+            };
+            Some(vec![r.read(cache, |r, c| r.entries(c.entries.len()))])
+        });
+        Mutex::new(PciNameCache::default())
+    })
+}
+
+fn pci_ids_stamps(files: &[PathBuf]) -> (Vec<Option<fleetd_infra::filecache::FileStamp>>, bool) {
+    let mut stamps = Vec::with_capacity(files.len());
+    let mut all_settled = true;
+    for path in files {
+        match std::fs::metadata(path) {
+            Ok(meta) if meta.is_file() => {
+                let (stamp, settled) = fleetd_infra::filecache::meta_stamp(&meta);
+                all_settled &= settled;
+                stamps.push(Some(stamp));
+            }
+            _ => stamps.push(None),
+        }
+    }
+    (stamps, all_settled)
+}
+
 /// the source implementation `pci_name`: '1002:6860' -> its pci.ids device name, None when unlisted.
 fn pci_name(pci_id: &str) -> Option<String> {
+    pci_name_in(pci_id, &pci_ids_files())
+}
+
+fn pci_name_in(pci_id: &str, files: &[PathBuf]) -> Option<String> {
     let binding = pci_id.to_lowercase();
     let (vendor, device) = binding.split_once(':')?;
-    for path in pci_ids_files() {
-        let text = read_bounded(&path, 8 << 20);
+    let key = (files.to_vec(), binding.clone());
+    let (pre_stamps, settled) = pci_ids_stamps(files);
+    if settled {
+        if let Ok(mut guard) = pci_name_cache().lock() {
+            if let Some(entry) = guard.entries.get(&key) {
+                if entry.stamps == pre_stamps {
+                    let hit = entry.name.clone();
+                    guard.tick = guard.tick.wrapping_add(1);
+                    let tick = guard.tick;
+                    if let Some(entry_mut) = guard.entries.get_mut(&key) {
+                        entry_mut.tick = tick;
+                    }
+                    return hit;
+                }
+            }
+        }
+    }
+    let mut found = None;
+    'files: for path in files {
+        let text = read_bounded(path, 8 << 20);
         if text.is_empty() {
             continue;
         }
@@ -1136,11 +1229,18 @@ fn pci_name(pci_id: &str) -> Option<String> {
                 }
                 inside = line.starts_with(&format!("{vendor}  "));
             } else if inside && line.starts_with(&format!("\t{device}  ")) {
-                return Some(line[device.len() + 3..].trim().to_string());
+                found = Some(line[device.len() + 3..].trim().to_string());
+                break 'files;
             }
         }
     }
-    None
+    let (post_stamps, _) = pci_ids_stamps(files);
+    if post_stamps == pre_stamps {
+        if let Ok(mut guard) = pci_name_cache().lock() {
+            guard.insert(key, CachedPciName { tick: 0, stamps: post_stamps, name: found.clone() });
+        }
+    }
+    found
 }
 
 /// Parse merged `fuser` output (`path: pid ...`) against `paths`, resolving each PID's process name via `comm_for_pid`.
@@ -2330,5 +2430,44 @@ mod audit18_fail_open_state_tests {
 
         assert!(!ok, "apply_cores must return false when fab-cores.json is corrupt");
         assert_eq!(after, "{corrupt-cores", "apply_cores must not overwrite corrupt fab-cores.json");
+    }
+
+    /// danger: stuck: vitals-probe re-reads the 1.6 MB /usr/share/misc/pci.ids from disk uncached on every AMDGPU
+    /// card every 60s tick (6.42 MB/min = 0.107 MB/s resident read rate).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pci_name_caches_settled_pci_ids_and_invalidates_on_change() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("fleetd-vitals-pci-cache-{}-{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ids_path = dir.join("pci.ids");
+        let mut body = String::with_capacity(1_600_000);
+        for v in 0x2000..0x4800u32 {
+            body.push_str(&format!("{v:04x}  Vendor {v}\n\t0001  Device {v} Padding Text For Size Realism\n"));
+        }
+        body.push_str("1002  Advanced Micro Devices, Inc. [AMD/ATI]\n\t744c  Navi 31 [Radeon RX 7900 XT/XTX]\n");
+        std::fs::write(&ids_path, &body).unwrap();
+        let _clock = fleetd_infra::time::advance_test_clock(Duration::from_secs(3));
+
+        let files = vec![ids_path.clone()];
+        assert_eq!(pci_name_in("1002:744c", &files).as_deref(), Some("Navi 31 [Radeon RX 7900 XT/XTX]"));
+
+        let b = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        for _ in 0..8 {
+            assert_eq!(pci_name_in("1002:744c", &files).as_deref(), Some("Navi 31 [Radeon RX 7900 XT/XTX]"));
+        }
+        let d = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(b);
+        assert!(
+            d < 16 * 1024,
+            "8 repeat pci_name() calls on settled pci.ids must hit cache (< 16 KiB, got {d} B)"
+        );
+
+        // Editing pci.ids must invalidate immediately.
+        body.push_str("\t744d  Navi 31 Revised\n");
+        std::fs::write(&ids_path, &body).unwrap();
+        assert_eq!(pci_name_in("1002:744d", &files).as_deref(), Some("Navi 31 Revised"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

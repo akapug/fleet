@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Read as _;
 use std::os::unix::fs::MetadataExt;
+use fleetd_infra::filecache::FileStamp;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -31,20 +32,12 @@ const KEPT_FOLDERS_MAX: usize = 4_096;
 /// The most cached word hashes across all folders (4M * 8 B = 32 MiB ceiling against many large notes).
 const KEPT_WORDS_MAX: usize = 4_000_000;
 
-/// A file's identity and change stamp: a note whose stamp still reads the same still holds the same words.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Stamp {
-    dev: u64,
-    ino: u64,
-    size: u64,
-    mtime: (i64, i64),
-    ctime: (i64, i64),
-}
+// The stamp is [`FileStamp`] from fleetd-infra: a note whose stamp still reads the same still holds the same words.
 
 /// One sibling as last seen: its stamp, and its telling words as sorted hashes (none: it will not read as a note).
 #[derive(Clone)]
 struct Seen {
-    stamp: Stamp,
+    stamp: FileStamp,
     words: Option<Arc<[u64]>>,
 }
 
@@ -153,14 +146,8 @@ pub(crate) fn cache_stats() -> Value {
     cache_stats_of(kept())
 }
 
-fn stamp_of(meta: &std::fs::Metadata) -> Stamp {
-    Stamp {
-        dev: meta.dev(),
-        ino: meta.ino(),
-        size: meta.size(),
-        mtime: (meta.mtime(), meta.mtime_nsec()),
-        ctime: (meta.ctime(), meta.ctime_nsec()),
-    }
+fn stamp_of(meta: &std::fs::Metadata) -> FileStamp {
+    FileStamp::from_meta(meta)
 }
 
 /// Fast 64-bit hash (FNV-1a with SplitMix64 finalizer) for in-memory word set intersection.
@@ -520,7 +507,7 @@ mod tests {
     #[test]
     fn cache_bounds_entries_folders_words_and_avoids_self_eviction() {
         let make = |n: usize, words_each: usize| -> Folder {
-            let stamp = Stamp { dev: 1, ino: 1, size: 1, mtime: (1, 1), ctime: (1, 1) };
+            let stamp = FileStamp::default();
             (0..n)
                 .map(|i| {
                     let w: Arc<[u64]> = (0..words_each as u64).collect::<Vec<_>>().into();
@@ -587,7 +574,7 @@ mod tests {
 
     #[test]
     fn cache_stats_reports_skipped_when_cache_lock_is_held() {
-        let stamp = Stamp { dev: 1, ino: 1, size: 1, mtime: (1, 1), ctime: (1, 1) };
+        let stamp = FileStamp::default();
         let mut folder = Folder::new();
         folder.insert("n0.md".into(), Seen { stamp, words: Some(Arc::from([1u64, 2, 3])) });
         let mut cache = Cache::default();

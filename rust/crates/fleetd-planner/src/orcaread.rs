@@ -24,6 +24,9 @@ pub const REFRESH: &str = "refresh usage in the pane host on the live account ho
 const PANE_EVENT: [&str; 4] = ["updates the next time claude runs", "updates next time claude runs",
     "updates the next time claude", "updates only when claude runs in its pane"];
 pub const RATE_LIMIT_WORDS: [&str; 3] = ["rate limited", "rate-limited", "http_429"];
+/// The words the pane host says when an account's sign-in itself has ended (Orca 1.4.322: "Sign in again to use this
+/// account."). Every other failed read says nothing about the sign-in.
+const SIGN_IN_ENDED_WORDS: [&str; 1] = ["sign in again"];
 /// How far apart two logins' reset instants of one window may be and still be ONE meter's.
 const ONE_METER_S: f64 = 300.0;
 pub const LONGTAIL_FAMILIES: [&str; 1] = ["antigravity"];
@@ -337,6 +340,12 @@ pub fn pane_event(error: Option<&Value>) -> bool {
 pub fn pane_event_words(why: &str) -> bool {
     let text = why.to_lowercase();
     PANE_EVENT.iter().any(|p| text.contains(p))
+}
+
+/// The host's reason says the account's sign-in has ended, not only that a read failed.
+pub fn sign_in_ended(why: &str) -> bool {
+    let text = why.to_lowercase();
+    SIGN_IN_ENDED_WORDS.iter().any(|w| text.contains(w))
 }
 
 pub fn is_rate_limit(why: &str) -> bool {
@@ -822,8 +831,8 @@ pub fn held_out(rec: Option<&Value>, now: f64) -> Vec<Value> {
 }
 
 pub fn summary(s: &Settings, rec: Option<&Value>, now: f64) -> String {
-    if !s.flag("orcaread.enabled") {
-        return "pane host usage reader off (orcaread.enabled)".into();
+    if let Some(key) = s.meter_off("orcaread.enabled") {
+        return format!("pane host usage reader off ({key})");
     }
     let Some(rec) = rec else { return format!("pane host usage reader has not run (no {})", s.text("orcaread.record_name")) };
     let at = num(rec.get("at")).map_or_else(|| "never".into(), |at| age_hm(now - at));
@@ -896,7 +905,7 @@ impl Body for Pass {
         let poll = s.number("orcaread.poll_s").unwrap_or(300.0);
         let poll = if poll.is_finite() { poll.clamp(1.0, 86_400.0) } else { 300.0 };
         ctx.wake_in(fleetd_infra::time::safe_duration_secs(poll));
-        if !s.flag("orcaread.enabled") || !fleetd_bones::panehost::orca_used(&self.root) {
+        if s.meter_off("orcaread.enabled").is_some() || !fleetd_bones::panehost::orca_used(&self.root) {
             return Outcome::Unchanged;
         }
         match self.tick(now) {

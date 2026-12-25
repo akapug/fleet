@@ -272,6 +272,8 @@ const SPECS: &[Spec] = &[
     Spec { key: "stack.hub.resident_slice", kind: Kind::Name { default: "fleet.slice" } },
     Spec { key: "stack.hub.resident_units", kind: Kind::Words { default: &["fleet-fleetd-*.service"] } },
     Spec { key: "stack.hub.resident_read_window_s", kind: Kind::Count { default: 600, min: 60, max: 86_400 } },
+    Spec { key: "stack.hub.children_cpu_window_s", kind: Kind::Count { default: 1800, min: 60, max: 86_400 } },
+    Spec { key: "stack.hub.children_cpu_bars", kind: Kind::Words { default: &["*=600"] } },
     Spec { key: "stack.hub.resident_read_mbps", kind: Kind::Number { default: 2.0, min: 0.0, max: 100_000.0 } },
     Spec { key: "stack.hub.resident_write_mbps", kind: Kind::Number { default: 2.0, min: 0.0, max: 100_000.0 } },
     Spec { key: "stack.hub.resident_growth_window_s", kind: Kind::Count { default: 3600, min: 300, max: 604_800 } },
@@ -325,6 +327,7 @@ const SPECS: &[Spec] = &[
     Spec { key: "stack.hub.timer_wake_p99_ms", kind: Kind::Number { default: 2.0, min: 0.1, max: 10_000.0 } },
     Spec { key: "stack.hub.timer_wake_max_ms", kind: Kind::Number { default: 16.7, min: 0.1, max: 60_000.0 } },
     Spec { key: "stack.hub.echo_p99_ms", kind: Kind::Number { default: 50.0, min: 1.0, max: 60_000.0 } },
+    Spec { key: "stack.hub.echo_p99_runs", kind: Kind::Count { default: 3, min: 1, max: 64 } },
     Spec { key: "stack.hub.echo_tail_ms", kind: Kind::Number { default: 100.0, min: 1.0, max: 60_000.0 } },
     Spec { key: "stack.hub.echo_tail_trips_max", kind: Kind::Count { default: 10, min: 0, max: 100_000 } },
     Spec { key: "stack.hub.echo_hard_max_ms", kind: Kind::Number { default: 250.0, min: 1.0, max: 60_000.0 } },
@@ -480,6 +483,14 @@ struct CachedFileValues {
 
 static FILE_VALUES_CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<CachedFileValues>>> =
     std::sync::OnceLock::new();
+
+/// What every reader of fab says where a person chose none.
+pub const NO_FAB: &str = "fab is not set up: forge.fab_cli is empty";
+
+/// Whether `values` (a settings.json object) say this box uses no fab: `forge.fab_cli` is there and empty. Unset is fab.
+pub fn fab_off(values: &Map<String, Value>) -> bool {
+    values.get("forge.fab_cli").and_then(Value::as_str).is_some_and(|name| name.trim().is_empty())
+}
 
 fn file_values_cache() -> &'static std::sync::Mutex<Vec<CachedFileValues>> {
     FILE_VALUES_CACHE.get_or_init(|| {

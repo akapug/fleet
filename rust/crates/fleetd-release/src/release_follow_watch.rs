@@ -261,8 +261,14 @@ pub const READING_KEPT_S: u64 = 86_400;
 /// What the front's calls came to, by kind: [calls, CPU us].
 pub type Kinds = BTreeMap<String, [u64; 2]>;
 
-/// The kind of what the front's unit burned beside its calls: its clocks and children, counted in seconds, not in calls.
+/// The kind of what the front's own threads burned beside its calls, counted in seconds, not in calls. Each thread its
+/// `ops.stats` folds by name (`duty_io`) is a kind of its own under it, so the one that grew is named.
 const BESIDE: &str = "work beside the calls";
+/// The kind of what its unit burned past its own threads: the commands it ran, for its clocks and for whoever
+/// asked. A push runs the pushing project's own hooks there.
+const COMMANDS: &str = "commands the front ran";
+
+fn by_the_second(kind: &str) -> bool { kind == COMMANDS || kind.starts_with(BESIDE) }
 
 /// One version's calls by kind past its front's start-up, over every process that ran it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -277,6 +283,9 @@ pub struct VersionCost {
     up_s: u64,
     mark: Kinds,
 }
+
+/// Whether a version was read over at least half of `watch_sustain_s`.
+fn whole(v: &VersionCost, s: &WatchSettings) -> bool { v.span_s * 2 >= s.sustain_s }
 
 /// A version whose calls cost more than the ones of the version before it.
 #[derive(Debug, Clone, PartialEq)]
@@ -305,7 +314,7 @@ impl CostByKind {
             // A version that goes back finds its own counts; one that never ran past its start-up is no measure of the next.
             if self.before.sha == sha { std::mem::swap(&mut self.before, &mut self.now); } else {
                 let ended = std::mem::replace(&mut self.now, VersionCost { sha: sha.to_owned(), ..VersionCost::default() });
-                if ended.span_s > 0 { self.before = ended; }
+                if ended.span_s > 0 && (self.before.span_s == 0 || whole(&ended, s)) { self.before = ended; }
             }
         }
         let v = &mut self.now;
@@ -324,18 +333,19 @@ impl CostByKind {
     }
 
     /// The kinds that cost over `watch_call_cost_x` times what they cost in the version before, and took more cores for it than
-    /// `watch_cost_min_cores` (`watch_cores_max` for the work beside the calls), the largest first.
+    /// `watch_cost_min_cores` (`watch_cores_max` for a kind counted by the second), the largest first.
     fn compare(&mut self, s: &WatchSettings) -> Option<Dearer> {
         let (was, is) = (&self.before, &self.now);
         if s.cost.x <= 0.0 || is.compared || was.span_s == 0 || is.span_s == 0 { return None; }
         let mut grew: Vec<(f64, String)> = is.kinds.iter().filter_map(|(kind, now)| {
             let before = was.kinds.get(kind)?;
-            let (least, room, each_of) = if kind == BESIDE { (1, s.cores_max, "a second") } else { (s.cost.min_calls.max(1), s.cost.min_cores, "a call") };
-            if room <= 0.0 || now[0].min(before[0]) < least { return None; }
+            let (least, room, each_of) = if by_the_second(kind) { (1, s.cores_max, "a second") } else { (s.cost.min_calls.max(1), s.cost.min_cores, "a call") };
+            if room <= 0.0 || now[0].min(before[0]) < least || by_the_second(kind) && !(whole(was, s) && whole(is, s)) { return None; }
             let each = |n: &[u64; 2]| n[1] as f64 / 1e6 / n[0] as f64;
             let (a, b) = (each(before), each(now));
             let cores = (b - a) * now[0] as f64 / is.span_s as f64;
-            (b > a * s.cost.x && cores >= room).then(|| (cores, format!("{kind} {a:.4} -> {b:.4} core seconds {each_of} ({cores:.2} cores more)")))
+            let over = if by_the_second(kind) { format!(", read over {} s and {} s", was.span_s, is.span_s) } else { String::new() };
+            (b > a * s.cost.x && cores >= room).then(|| (cores, format!("{kind} {a:.4} -> {b:.4} core seconds {each_of} ({cores:.2} cores more{over})")))
         }).collect();
         grew.sort_by(|a, b| b.0.total_cmp(&a.0));
         let said = grew.into_iter().map(|(_, l)| l).reduce(|a, b| format!("{a}, {b}")).map(|grew| Dearer { sha: is.sha.clone(), before: was.sha.clone(), grew });
@@ -467,7 +477,7 @@ impl WatchOutcome {
 }
 
 /// One ended watch (`<estate>/follow-state.json` `watch_ends`, oldest first): the release, when its watch was armed and
-/// ended, and how. A later flip keeps it, so the export follow reads which releases were live for a whole green window.
+/// ended, and how. A later flip keeps it, so the proofs pass reads which releases were live for a whole green window.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "StoredEnd", into = "StoredEnd")]
 pub struct WatchEnd {
@@ -505,8 +515,9 @@ impl From<WatchEnd> for StoredEnd {
     }
 }
 
-/// Ended watches the record keeps: what may go out is one of these releases (`source`), the newest that lacks nothing.
-pub const WATCH_ENDS_KEPT: usize = 32;
+/// Ended watches the record keeps: what may go out is one of these releases (`source`), the newest that lacks nothing. At a
+/// release every 18 minutes these are 19 hours, so that one proven the evening before is still there for the day's pass.
+pub const WATCH_ENDS_KEPT: usize = 64;
 
 /// Append how `w` ended to `ends`, keeping the newest [`WATCH_ENDS_KEPT`].
 pub fn record_end(ends: &mut Vec<WatchEnd>, w: &Watch, ended_at: u64, outcome: WatchOutcome) {
@@ -1118,7 +1129,13 @@ pub fn kinds_fields(data: &serde_json::Value, pid: u32, cpu_ns: Option<u64>) -> 
         kind[1] += count("body_cpu_us");
     }
     let calls_us = data.get("totals").and_then(|t| t.get("body_cpu_us")).and_then(serde_json::Value::as_u64);
-    if let Some(us) = cpu_ns.zip(calls_us).and_then(|(all, calls)| (all / 1_000).checked_sub(calls)) { out.insert(BESIDE.to_owned(), [up_s, us]); }
+    let (unit_us, own_us) = (cpu_ns.map(|ns| ns / 1_000), data.get("cpu_us").and_then(serde_json::Value::as_u64));
+    let mut beside = |kind: String, us: Option<u64>| if let Some(us) = us { out.insert(kind, [up_s, us]); };
+    beside(BESIDE.to_owned(), own_us.or(unit_us).zip(calls_us).and_then(|(own, calls)| own.checked_sub(calls)));
+    beside(COMMANDS.to_owned(), unit_us.zip(own_us).and_then(|(unit, own)| unit.checked_sub(own)));
+    for (name, row) in data.get("duty_io").and_then(serde_json::Value::as_object).into_iter().flatten() {
+        beside(format!("{BESIDE} [{name}]"), row.get("cpu_us").and_then(serde_json::Value::as_u64));
+    }
     Some(out)
 }
 
@@ -1243,6 +1260,30 @@ mod tests {
         let mut w = armed(base(0.4, 11.0));
         for (up, over) in [(430, false), (600, true)] { let _ = judge(&mut w, at(up, 4.5, 11.0), 10_000 + up, &s); assert_eq!(w.over.is_some(), over); }
         assert!(matches!(judge(&mut w, at(900, 4.5, 11.0), 10_900, &s), Verdict::Breach(why) if why.contains("watch_cores_ceiling")));
+    }
+
+    /// A short reading is no measure and leaves the last whole one standing; a whole one is named with both spans.
+    #[test]
+    fn the_work_beside_the_calls_is_compared_only_between_whole_readings() {
+        let s = WatchSettings { cores_max: 0.8, ..on() };
+        let beside = |up: u64, cores: f64| Sample { pid: 7, up_s: Some(up), kinds: [(BESIDE.to_owned(), [up, (up as f64 * cores * 1e6) as u64])].into(), ..Sample::default() };
+        let mut c = CostByKind::default();
+        for up in [430, 430 + s.sustain_s / 2] { assert_eq!(c.read(PREV, &beside(up, 1.0), &s), None); }
+        for up in [430, 490] { assert_eq!(c.read("short", &beside(up, 3.0), &s), None); }
+        assert_eq!(c.read(SHA, &beside(430, 2.0), &s), None, "a short reading names nothing");
+        let _ = c.read(SHA, &beside(430 + s.sustain_s / 2, 2.0), &s);
+        let named = c.read("the next one", &beside(300, 1.0), &s).expect("a whole reading twice as dear");
+        assert_eq!((named.before.as_str(), named.sha.as_str()), (PREV, SHA));
+        assert!(named.grew.contains("1.00 cores more, read over"), "{}", named.grew);
+    }
+
+    /// The class: the same line named a release for the hooks of another project's pushes. What the front's own threads
+    /// burn, and which, stands apart from the commands it ran.
+    #[test]
+    fn the_commands_the_front_ran_are_not_its_own_work() {
+        let data = serde_json::json!({"pid": 7, "uptime_s": 100, "cpu_us": 50_000_000, "totals": {"calls": 0, "body_cpu_us": 10_000_000}, "ops": {}, "duty_io": {"a-walk": {"runs": 3, "rchar": 0, "cpu_us": 20_000_000}}});
+        let kinds = kinds_fields(&data, 7, Some(90_000_000_000)).expect("kinds");
+        assert_eq!(kinds, [(BESIDE.to_owned(), [100, 40_000_000]), (format!("{BESIDE} [a-walk]"), [100, 20_000_000]), (COMMANDS.to_owned(), [100, 40_000_000])].into());
     }
 
     /// The class: "cli.run 0.0300 -> 0.6208 core seconds a call" named a release for which commands ran. Each command

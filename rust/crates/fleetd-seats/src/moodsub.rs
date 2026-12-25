@@ -1032,7 +1032,157 @@ struct Shared {
     /// Held over one read and write of [`ROUTES`].
     routes: Mutex<()>,
     /// When the rooms were last read for self-checks, and each seat's newest one ([`Shared::said_itself`]).
-    selfchecks: Mutex<Option<(f64, BTreeMap<String, f64>)>>,
+    selfchecks: Mutex<SelfCheckCache>,
+}
+
+const SELFCHECK_CACHE_MAX_FILES: usize = 512;
+const SELFCHECK_TAIL_BYTES: u64 = 1 << 20;
+const SELFCHECK_PROOF_BYTES: usize = 64;
+
+struct SelfCheckFile {
+    stamp: FileStamp,
+    offset: u64,
+    proof: Vec<u8>,
+    last_seen: BTreeMap<String, f64>,
+    tick: u64,
+}
+
+#[derive(Default)]
+struct SelfCheckCache {
+    last_scan: Option<f64>,
+    seen: BTreeMap<String, f64>,
+    files: BTreeMap<PathBuf, SelfCheckFile>,
+    tick: u64,
+}
+
+fn scan_selfcheck_lines(bytes: &[u8], out: &mut BTreeMap<String, f64>) {
+    for line in String::from_utf8_lossy(bytes).lines().filter(|l| l.contains("self-check")) {
+        let Ok(row) = serde_json::from_str::<Value>(line) else { continue };
+        let (Some(from), Some(text)) = (row["from"].as_str(), row["text"].as_str()) else { continue };
+        let Some(at) = row["ts"].as_str().and_then(fleetd_infra::time::UtcTimestamp::parse_rfc3339) else { continue };
+        if is_selfcheck(text) {
+            let last = out.entry(from.to_lowercase()).or_insert(0.0);
+            *last = last.max(at.as_unix_f64());
+        }
+    }
+}
+
+fn selfcheck_tail_proof(bytes: &[u8]) -> Vec<u8> {
+    let keep = SELFCHECK_PROOF_BYTES.min(bytes.len());
+    bytes[bytes.len() - keep..].to_vec()
+}
+
+/// Update one active room's self-check cache entry using settled-stamp hits (0 B read) and
+/// proof-verified O(delta) append reads, failing closed on symlink/non-regular/unreadable files.
+fn refresh_selfcheck_room(cache: &mut SelfCheckCache, path: &Path) -> Option<BTreeMap<String, f64>> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let Some((before_stamp, settled)) = fleetd_infra::filecache::settled_file(path) else {
+        cache.files.remove(path);
+        return None;
+    };
+    if settled {
+        if let Some(entry) = cache.files.get_mut(path) {
+            if entry.stamp == before_stamp {
+                cache.tick = cache.tick.wrapping_add(1);
+                entry.tick = cache.tick;
+                return Some(entry.last_seen.clone());
+            }
+        }
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    // fail-open-allow: a room that cannot be opened fails closed for self-check suppression (returns None so seat is still checked)
+    let Ok(mut file) = fleetd_infra::fs::open_no_follow(path, &mut opts, true) else {
+        cache.files.remove(path);
+        return None;
+    };
+    let Ok(meta) = file.metadata() else {
+        cache.files.remove(path);
+        return None;
+    };
+    if !meta.is_file() {
+        cache.files.remove(path);
+        return None;
+    }
+    let fstamp = FileStamp::from_meta(&meta);
+    let flen = meta.len();
+
+    let prev = cache.files.get(path).filter(|e| {
+        e.stamp.dev == fstamp.dev && e.stamp.ino == fstamp.ino && e.offset > 0 && !e.proof.is_empty()
+    });
+    if let Some(entry) = prev {
+        let proof_len = entry.proof.len();
+        let can_verify = entry.offset >= proof_len as u64
+            && flen >= entry.offset
+            && flen.saturating_sub(entry.offset) <= SELFCHECK_TAIL_BYTES;
+        if can_verify {
+            let probe_start = entry.offset - proof_len as u64;
+            let need = (flen - probe_start) as usize;
+            let mut buf = vec![0u8; need];
+            if file.seek(SeekFrom::Start(probe_start)).is_ok()
+                && file.read_exact(&mut buf).is_ok()
+                && buf[..proof_len] == entry.proof[..]
+            {
+                let delta = &buf[proof_len..];
+                let mut seen = entry.last_seen.clone();
+                if !delta.is_empty() {
+                    scan_selfcheck_lines(delta, &mut seen);
+                }
+                let complete = delta.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+                let new_offset = entry.offset + complete as u64;
+                let new_proof = if complete > 0 {
+                    selfcheck_tail_proof(&buf[..proof_len + complete])
+                } else {
+                    entry.proof.clone()
+                };
+                if fleetd_infra::filecache::settled_file(path).is_some_and(|(s, _)| s == fstamp) {
+                    cache.tick = cache.tick.wrapping_add(1);
+                    let tick = cache.tick;
+                    cache.files.insert(
+                        path.to_path_buf(),
+                        SelfCheckFile { stamp: fstamp, offset: new_offset, proof: new_proof, last_seen: seen.clone(), tick },
+                    );
+                }
+                return Some(seen);
+            }
+        }
+    }
+
+    let start = flen.saturating_sub(SELFCHECK_TAIL_BYTES);
+    let len = (flen - start) as usize;
+    let mut buf = vec![0u8; len];
+    if file.seek(SeekFrom::Start(start)).is_err() || file.read_exact(&mut buf).is_err() {
+        cache.files.remove(path);
+        return None;
+    }
+    let slice = if start > 0 {
+        match buf.iter().position(|b| *b == b'\n') {
+            Some(nl) => &buf[nl + 1..],
+            None => &[],
+        }
+    } else {
+        &buf[..]
+    };
+    let mut seen = BTreeMap::new();
+    scan_selfcheck_lines(slice, &mut seen);
+    let complete = buf.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+    let new_offset = start + complete as u64;
+    let new_proof = if complete > 0 { selfcheck_tail_proof(&buf[..complete]) } else { Vec::new() };
+    if fleetd_infra::filecache::settled_file(path).is_some_and(|(s, _)| s == fstamp) {
+        cache.tick = cache.tick.wrapping_add(1);
+        let tick = cache.tick;
+        cache.files.insert(
+            path.to_path_buf(),
+            SelfCheckFile { stamp: fstamp, offset: new_offset, proof: new_proof, last_seen: seen.clone(), tick },
+        );
+        while cache.files.len() > SELFCHECK_CACHE_MAX_FILES {
+            let Some(oldest) = cache.files.iter().min_by_key(|(_, e)| e.tick).map(|(p, _)| p.clone()) else {
+                break;
+            };
+            cache.files.remove(&oldest);
+        }
+    }
+    Some(seen)
 }
 
 /// Whether a chat row's own words, past its leading @names and [TAG]s, open a seat's self-check.
@@ -1055,7 +1205,7 @@ impl Shared {
             global: global.to_path_buf(),
             state_root: state_root.to_path_buf(),
             chat_dir: chat_dir.map(Path::to_path_buf),
-            selfchecks: Mutex::new(None),
+            selfchecks: Mutex::new(SelfCheckCache::default()),
             seams,
             state: Mutex::new(MoodState::default()),
             cache: Mutex::new(MoodCache::default()),
@@ -1217,14 +1367,15 @@ impl Shared {
     }
 
     /// Whether `seat` posted a self-check in a room within `mood.selfcheck_answers_s`: it says how the seat is, so its mood
-    /// asks count as answered. The rooms are read at most once a minute, only for a seat that would be reported; a room that
-    /// does not read answers nothing, so the seat is reported.
+    /// asks count as answered. The rooms are read at most once a minute, only for a seat that would be reported; settled
+    /// rooms serve from `SelfCheckCache` (0 B read) and appended rooms read O(delta) bytes; a room that does not read
+    /// answers nothing, so the seat is reported.
     fn said_itself(&self, seat: &str, now: f64) -> bool {
         let span = num(&self.seams.setting, "mood.selfcheck_answers_s", 7200.0);
         let Some(dir) = self.chat_dir.as_deref().filter(|_| span > 0.0) else { return false };
         let mut held = hold(&self.selfchecks);
-        if held.as_ref().is_none_or(|(at, _)| (now - at).abs() >= 60.0) {
-            let mut seen: BTreeMap<String, f64> = BTreeMap::new();
+        if held.last_scan.is_none_or(|at| (now - at).abs() >= 60.0) {
+            let mut active = Vec::new();
             for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
                 let path = entry.path();
                 let quiet = entry.metadata().ok().and_then(|m| m.modified().ok())
@@ -1232,20 +1383,23 @@ impl Shared {
                 if quiet || path.extension().is_none_or(|e| e != "jsonl") {
                     continue;
                 }
-                let Ok((bytes, _)) = fleetd_infra::fs::read_no_follow(&path, 1 << 20, true) else { continue };
-                for line in String::from_utf8_lossy(&bytes).lines().filter(|l| l.contains("self-check")) {
-                    let Ok(row) = serde_json::from_str::<Value>(line) else { continue };
-                    let (Some(from), Some(text)) = (row["from"].as_str(), row["text"].as_str()) else { continue };
-                    let Some(at) = row["ts"].as_str().and_then(fleetd_infra::time::UtcTimestamp::parse_rfc3339) else { continue };
-                    if is_selfcheck(text) {
-                        let last = seen.entry(from.to_lowercase()).or_insert(0.0);
-                        *last = last.max(at.as_unix_f64());
+                active.push(path);
+            }
+            let active_set: BTreeSet<&PathBuf> = active.iter().collect();
+            held.files.retain(|p, _| active_set.contains(p));
+            let mut seen: BTreeMap<String, f64> = BTreeMap::new();
+            for path in &active {
+                if let Some(room_seen) = refresh_selfcheck_room(&mut held, path) {
+                    for (who, ts) in room_seen {
+                        let last = seen.entry(who).or_insert(0.0);
+                        *last = last.max(ts);
                     }
                 }
             }
-            *held = Some((now, seen));
+            held.seen = seen;
+            held.last_scan = Some(now);
         }
-        held.as_ref().and_then(|(_, seen)| seen.get(&seat.to_lowercase())).is_some_and(|at| now - at <= span)
+        held.seen.get(&seat.to_lowercase()).is_some_and(|at| now - at <= span)
     }
 
     /// Whether `seat` cannot answer a mood ask now, so its silence is no news to its lead: a hand's hold ([`ordered_hold`]), or
@@ -1779,12 +1933,8 @@ fn ask_facts(shared: &Shared, seat: &str, now: f64) -> String {
             None => bits.push("measured none".into()),
         }
     }
-    if let Ok(Some(rec)) = crate::record::record_read(&shared.state_root, seat) {
-        if let Some(park) = live_park(rec.get(crate::lifecycle::PARK_FIELD).and_then(Value::as_object), now) {
-            let hold = park.get("hold").and_then(Value::as_str).unwrap_or("?");
-            let reset = park.get("reset_at").and_then(Value::as_f64).unwrap_or(now);
-            bits.push(format!("wall-parked ({hold}) until {}", fleetd_infra::time::epoch_ts_f64(reset)));
-        }
+    if let Ok(Some((reset, hold, _))) = crate::walldoor::Door::new(&shared.global).open_wall_at(seat, now) {
+        bits.push(format!("wall-parked ({hold}) until {}", fleetd_infra::time::epoch_ts_f64(reset)));
     }
     match last_land(shared, seat) {
         Some(at) => bits.push(format!("last land {} ago", ago(now - at))),
@@ -1802,27 +1952,27 @@ struct FrictionFacts {
     last: Option<String>,
 }
 
-/// The `wall_park` object when it is a LIVE park: a reset still ahead and a phase that holds nothing terminal (`woken`/`cancelled` are tombstones).
-fn live_park(park: Option<&Map<String, Value>>, now: f64) -> Option<&Map<String, Value>> {
-    let park = park?;
-    let phase = park.get("phase").and_then(Value::as_str).unwrap_or("");
-    if crate::lifecycle::PARK_TERMINAL.contains(&phase) {
-        return None;
-    }
-    let reset = park.get("reset_at").and_then(Value::as_f64).unwrap_or(now);
-    (reset > now).then_some(park)
-}
-
-/// True when `seat` is held by a rest or park a HAND ordered — the owner or its lead's word, not a machine's: a standing rest record (every rest is a deliberate hold; an unreadable one may stand, so it holds the page back too, the start gate's own posture), or a live `wall_park` whose `by` is not the wall worker (`wall-wake`, the rate-limit park — that one still pages and the row names it).
+/// True when `seat` is held by a rest or wall park a HAND ordered — the owner or its lead's word, not a machine's
+/// derived wall rest: an unreadable rest holds back too, a standing non-walldoor rest holds back, and an open
+/// wall-door entry with a hand `parked_by` holds back.
 fn ordered_hold(shared: &Shared, seat: &str, now: f64) -> bool {
     match crate::wake::read::rest_record(&shared.global, seat) {
         crate::wake::Reader::Unknown(_) => return true,
-        crate::wake::Reader::Read(rec) if !crate::wake::rest::over(&rec, now) => return true,
+        crate::wake::Reader::Read(rec)
+            if !crate::wake::rest::over(&rec, now)
+                && !(rec.by == crate::walldoor::BY && rec.role.as_deref() == Some(crate::walldoor::ROLE)) =>
+        {
+            return true;
+        }
         _ => {}
     }
-    let Ok(Some(rec)) = crate::record::record_read(&shared.state_root, seat) else { return false };
-    let Some(park) = live_park(rec.get(crate::lifecycle::PARK_FIELD).and_then(Value::as_object), now) else { return false };
-    park.get("by").and_then(Value::as_str) != Some(crate::wallturn::SENDER)
+    let Some(held) = crate::walldoor::Door::new(&shared.global).held() else { return false };
+    let Some(entry) = crate::walldoor::Door::open_entry(&held, seat) else { return false };
+    let end = entry.get("resume_at").and_then(Value::as_f64).or_else(|| entry.get("until").and_then(Value::as_f64));
+    if !end.is_some_and(|e| e.is_finite() && e > now) { return false; }
+    entry.get("hand").and_then(Value::as_str).is_some()
+        || entry.get("parked_by").and_then(Value::as_str)
+            .is_some_and(|by| !by.is_empty() && by != crate::walldoor::SENDER && by != crate::walldoor::BY)
 }
 
 /// The last refusal's words for the row: `why` first (what the guard said), else `reason`, whitespace
@@ -2400,6 +2550,74 @@ mod sub_cache_tests {
         assert!(bones.held(&format!("mood-ask/a1/{}", occasion_ms(c1))).is_some(), "spell one's obligation stands");
         assert!(bones.held(&format!("mood-ask/a1/{}", occasion_ms(c2))).is_some(), "spell two's obligation stands");
         bones.stop();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// danger: stuck: `moodsub::Shared::said_itself` previously called uncached `read_no_follow(..., 1 MiB, true)`
+    /// on every chat room modified in the last 2h every 60s (~11+ MiB/pass on `bones-clock`); settled unchanged
+    /// rooms must read 0 B and appended rooms must read O(delta) bytes while failing closed on symlinks.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn said_itself_caches_settled_rooms_and_tails_appends_incrementally() {
+        use std::io::Write as _;
+        let (root, global) = workdir("said-itself-rchar");
+        let chat_dir = root.join("chat");
+        std::fs::create_dir_all(&chat_dir).unwrap();
+        let now = fleetd_bones::clock::now_utc().as_unix_f64();
+        let ts_old = fleetd_infra::time::epoch_ts_f64(now - 300.0);
+        let pad = "p".repeat(1000);
+        // 12 active rooms x ~500 KiB (~6 MiB total) so an uncached re-read fails loudly.
+        for i in 0..12usize {
+            let mut buf = String::with_capacity(520_000);
+            for j in 0..460usize {
+                buf.push_str(
+                    &json!({"id": format!("r-{i}-{j}"), "from": "peer", "ts": ts_old, "text": format!("chat {j} {pad}")}).to_string(),
+                );
+                buf.push('\n');
+            }
+            std::fs::write(chat_dir.join(format!("room-{i:02}.jsonl")), buf).unwrap();
+        }
+
+        let setting: Setting = Arc::new(|k: &str| match k {
+            "mood.selfcheck_answers_s" => json!(7200.0),
+            _ => Value::Null,
+        });
+        let shared = Shared::new(
+            &global,
+            &global,
+            Some(&chat_dir),
+            Seams { setting, relaunch: None, tell: None, rows: None, lands: None },
+        );
+        let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(5));
+
+        // Cold pass populates per-room self-check state.
+        assert!(!shared.said_itself("seat-a", now));
+
+        // Second pass > 60s later over unchanged settled rooms must read < 16 KiB (not ~6 MiB).
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        assert!(!shared.said_itself("seat-a", now + 65.0));
+        let warm_unchanged = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+
+        // Appending 1 self-check row to room-00 must read only O(delta) (< 16 KiB) and detect seat-a.
+        let ts_new = fleetd_infra::time::epoch_ts_f64(now + 125.0);
+        let mut f = std::fs::OpenOptions::new().append(true).open(chat_dir.join("room-00.jsonl")).unwrap();
+        writeln!(f, "{}", json!({"id": "sc-1", "from": "seat-a", "ts": ts_new, "text": "[self-check] flowing"})).unwrap();
+        drop(f);
+        let r1 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        let found = shared.said_itself("seat-a", now + 130.0);
+        let append_delta = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r1);
+        eprintln!("[METRIC moodsub_said_itself] warm_unchanged={warm_unchanged} append_delta={append_delta}");
+        assert!(found, "appended self-check must be detected");
+        assert!(warm_unchanged < 16 * 1024, "unchanged rooms must not be re-read (< 16 KiB), read {warm_unchanged} B");
+        assert!(append_delta < 16 * 1024, "1-line append must read O(delta) (< 16 KiB), read {append_delta} B");
+
+        // Fail-closed: replacing room-00 with a symlink drops its cached self-check.
+        let decoy = root.join("decoy.jsonl");
+        std::fs::write(&decoy, format!("{}\n", json!({"id": "sc-2", "from": "seat-a", "ts": ts_new, "text": "[self-check] decoy"}))).unwrap();
+        std::fs::remove_file(chat_dir.join("room-00.jsonl")).unwrap();
+        std::os::unix::fs::symlink(&decoy, chat_dir.join("room-00.jsonl")).unwrap();
+        assert!(!shared.said_itself("seat-a", now + 200.0), "symlinked room must fail closed");
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

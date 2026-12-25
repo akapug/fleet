@@ -4,9 +4,8 @@ use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::os::unix::process::CommandExt;
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 type EnvList = Arc<[(String, String)]>;
 
@@ -19,7 +18,7 @@ fn current_env() -> Option<EnvList> {
 }
 
 /// Run `f` with `env` applied to every git subprocess spawned on this thread (before per-call overrides).
-pub(crate) fn with_env<T>(env: &Arc<[(String, String)]>, f: impl FnOnce() -> T) -> T {
+pub fn with_env<T>(env: &Arc<[(String, String)]>, f: impl FnOnce() -> T) -> T {
     if env.is_empty() {
         return f();
     }
@@ -143,106 +142,6 @@ pub fn bounded(mut cmd: Command, what: &str, bound: Duration, input: Option<&[u8
     }
 }
 
-/// Which of the push's two clocks ran out.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Expired {
-    /// No line said the hook's gate job had a node before the queue allowance ran out: the tests never ran.
-    Queue,
-    /// The push's own wall, counted from that line.
-    Wall,
-}
-
-/// The push's answer: exit code (-1 when git did not run or a clock ran out), its stdout and stderr as one stream of
-/// lines, in the order git and its hook wrote them, and which clock ran out, if one did.
-#[derive(Debug)]
-pub struct Pushed {
-    pub code: i32,
-    pub lines: Vec<String>,
-    pub expired: Option<Expired>,
-}
-
-pub fn push(
-    dir: &Path,
-    args: &[&str],
-    env: &[(&str, &str)],
-    queue: Duration,
-    wall: Duration,
-    running: impl Fn(&str) -> bool,
-) -> Pushed {
-    let failed = |why: String| Pushed { code: -1, lines: vec![why], expired: None };
-    let (reader, writer) = match std::io::pipe() {
-        Ok(pair) => pair,
-        Err(e) => return failed(format!("git push did not run: {e}")),
-    };
-    let second = match writer.try_clone() {
-        Ok(w) => w,
-        Err(e) => return failed(format!("git push did not run: {e}")),
-    };
-    let mut cmd = command(dir, args);
-    cmd.env_remove(super::pushtests::HOLD_END_ENV).envs(env.iter().copied()).stdin(Stdio::null()).stdout(writer).stderr(second).process_group(0);
-    let spawned = cmd.spawn();
-    // The command holds this process's copies of the pipe's write end: drop them, so the stream ends when git's do.
-    drop(cmd);
-    let mut child = match spawned {
-        Ok(child) => child,
-        Err(e) => return failed(format!("git push did not run: {e}")),
-    };
-    let (tx, rx) = mpsc::channel::<String>();
-    spawn_line_reader(reader, tx, "land-push-read");
-    let mut deadline = Instant::now() + queue.max(wall);
-    let mut placed = false;
-    let mut replaced = false;
-    let mut lines = Vec::new();
-    let clock = |placed: bool| if placed { Expired::Wall } else { Expired::Queue };
-    let mut expired = loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            break Some(clock(placed));
-        }
-        match rx.recv_timeout(left) {
-            Ok(line) => {
-                if running(&line) {
-                    if replaced {
-                        deadline = Instant::now() + wall;
-                    }
-                    replaced = false;
-                    if !placed {
-                        placed = true;
-                        deadline = Instant::now() + wall;
-                    }
-                } else if placed && line.starts_with("PUSH-REPLACED") {
-                    replaced = true;
-                }
-                lines.push(line);
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break None,
-        }
-    };
-    let mut code = -1;
-    if expired.is_none() {
-        // The stream ended; git itself must exit within the clock that is running.
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    code = status.code().unwrap_or(-1);
-                    break;
-                }
-                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
-                _ => {
-                    expired = Some(clock(placed));
-                    break;
-                }
-            }
-        }
-    }
-    if expired.is_some() {
-        let _ = fleetd_infra::isolation::kill_process_group(child.id());
-        let _ = child.wait();
-    }
-    Pushed { code, lines, expired }
-}
-
 pub(crate) fn spawn_line_reader(reader: std::io::PipeReader, tx: mpsc::Sender<String>, name: &'static str) {
     std::thread::spawn(move || {
         fleetd_infra::dutyio::fold(name, move || {
@@ -325,14 +224,6 @@ pub struct Commit {
     pub time: i64,
 }
 
-/// One prospective merge: clean or not, the tree it wrote, and each conflicted path once.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Merged {
-    pub clean: bool,
-    pub tree: String,
-    pub conflicted: Vec<String>,
-}
-
 /// Maximum immutable commit headers cached per `Repo` (`CommitCache`).
 pub(crate) const COMMIT_CACHE_MAX: usize = 16_384;
 
@@ -375,12 +266,11 @@ impl CommitCache {
     }
 }
 
-/// One repository the land service reads, with its helpers and bounded immutable commit-header cache.
+/// One repository the land service reads, with its helper and bounded immutable commit-header cache.
 pub struct Repo {
     dir: PathBuf,
     env: Arc<[(String, String)]>,
     cat: Mutex<Option<Helper>>,
-    merge: Mutex<Option<Helper>>,
     commits: Mutex<CommitCache>,
 }
 
@@ -390,17 +280,8 @@ impl Repo {
             dir: dir.to_owned(),
             env: current_env().unwrap_or_else(|| Arc::from([])),
             cat: Mutex::new(None),
-            merge: Mutex::new(None),
             commits: Mutex::new(CommitCache::default()),
         }
-    }
-
-    pub(crate) fn commit_cache_stats(&self) -> Option<(usize, usize)> {
-        self.commits.try_lock().ok().map(|g| (g.map.len(), g.bytes))
-    }
-
-    pub fn dir(&self) -> &Path {
-        &self.dir
     }
 
     /// One exchange with a helper, started on first use; a helper that fails is dropped, so the next question starts a
@@ -532,157 +413,6 @@ impl Repo {
         Ok(false)
     }
 
-    /// The commits `tip` holds that `base` does not, counted up to `max` (git rev-list --count base..tip).
-    /// Walks `base` and `tip` concurrently in newest-first timestamp order (paint-down-to-common) instead of
-    /// streaming the entire history of `base` down to root.
-    pub fn ahead(&self, base: &str, tip: &str, max: usize) -> Result<usize, String> {
-        if base == tip {
-            let _ = self.commit(base)?;
-            return Ok(0);
-        }
-        const FLAG_BASE: u8 = 1;
-        const FLAG_TIP: u8 = 2;
-
-        let base_c = self.commit(base)?;
-        let tip_c = self.commit(tip)?;
-
-        let mut flags: HashMap<String, u8> = HashMap::new();
-        let mut heap: BinaryHeap<(i64, String)> = BinaryHeap::new();
-        let mut in_heap_tip_only: HashSet<String> = HashSet::new();
-        let mut tip_only: HashSet<String> = HashSet::new();
-        let mut expanded_base: HashSet<String> = HashSet::new();
-        let mut parents_of: HashMap<String, Vec<String>> = HashMap::new();
-        let mut visited_base = 1usize;
-        let mut visited_tip = 1usize;
-
-        flags.insert(base.to_owned(), FLAG_BASE);
-        flags.insert(tip.to_owned(), FLAG_TIP);
-        in_heap_tip_only.insert(tip.to_owned());
-        heap.push((base_c.time, base.to_owned()));
-        heap.push((tip_c.time, tip.to_owned()));
-
-        let paint_base_visited = |start: &str,
-                                  flags: &mut HashMap<String, u8>,
-                                  tip_only: &mut HashSet<String>,
-                                  in_heap_tip_only: &mut HashSet<String>,
-                                  parents_of: &HashMap<String, Vec<String>>| {
-            let mut stack = vec![start.to_owned()];
-            while let Some(cur) = stack.pop() {
-                tip_only.remove(&cur);
-                in_heap_tip_only.remove(&cur);
-                if let Some(ps) = parents_of.get(&cur) {
-                    for p in ps {
-                        let entry = flags.entry(p.clone()).or_insert(0);
-                        if *entry & FLAG_BASE == 0 {
-                            *entry |= FLAG_BASE;
-                            stack.push(p.clone());
-                        }
-                    }
-                }
-            }
-        };
-
-        // Dates order work; they never prove non-reachability. Once TIP is exhausted,
-        // try one graph cut. If inconclusive, keep painting BASE under the same walk cap.
-        let mut checked_cut = false;
-        while let Some((_, oid)) = heap.pop() {
-            if in_heap_tip_only.is_empty() {
-                if tip_only.is_empty() {
-                    return Ok(0);
-                }
-                if !checked_cut {
-                    checked_cut = true;
-                    // A meeting point may be queued twice (once per side).
-                    let sole_frontier = heap.iter().all(|(_, other)| *other == oid).then_some(oid.as_str());
-                    if Self::ahead_proven(base, sole_frontier, &tip_only, &parents_of) {
-                        return Ok(tip_only.len());
-                    }
-                }
-            }
-            in_heap_tip_only.remove(&oid);
-            let f = flags.get(&oid).copied().unwrap_or(0);
-            if f & FLAG_BASE != 0 {
-                if !expanded_base.insert(oid.clone()) {
-                    continue;
-                }
-                let c = self.commit(&oid)?;
-                for p in c.parents {
-                    let cur = flags.get(&p).copied().unwrap_or(0);
-                    if cur & FLAG_BASE != 0 {
-                        continue;
-                    }
-                    if cur == 0 {
-                        visited_base += 1;
-                        if visited_base > max {
-                            return Err(format!("the history of {} passed land.git_walk_max ({max} commits)", short(base)));
-                        }
-                    }
-                    flags.insert(p.clone(), cur | FLAG_BASE);
-                    if cur & FLAG_TIP != 0 {
-                        paint_base_visited(&p, &mut flags, &mut tip_only, &mut in_heap_tip_only, &parents_of);
-                    }
-                    if !expanded_base.contains(&p) {
-                        let pc = self.commit(&p)?;
-                        heap.push((pc.time, p));
-                    }
-                }
-            } else if f & FLAG_TIP != 0 {
-                if tip_only.insert(oid.clone()) && tip_only.len() > max {
-                    return Err(format!("the history of {} passed land.git_walk_max ({max} commits)", short(tip)));
-                }
-                let c = self.commit(&oid)?;
-                parents_of.insert(oid.clone(), c.parents.clone());
-                for p in c.parents {
-                    let cur = flags.get(&p).copied().unwrap_or(0);
-                    if cur != 0 {
-                        continue;
-                    }
-                    visited_tip += 1;
-                    if visited_tip > max {
-                        return Err(format!("the history of {} passed land.git_walk_max ({max} commits)", short(tip)));
-                    }
-                    let pc = self.commit(&p)?;
-                    flags.insert(p.clone(), FLAG_TIP);
-                    in_heap_tip_only.insert(p.clone());
-                    heap.push((pc.time, p));
-                }
-            }
-        }
-
-        Ok(tip_only.len())
-    }
-
-    /// A strict descendant of BASE cannot also be its ancestor. At a simple fork, every
-    /// unvisited BASE path passes through the sole remaining frontier commit. Its strict
-    /// descendants still marked TIP-only are therefore also safe to count. Never infer
-    /// this from just one arm of a merge when other BASE paths remain.
-    fn ahead_proven(
-        base: &str,
-        sole_frontier: Option<&str>,
-        tip_only: &HashSet<String>,
-        parents_of: &HashMap<String, Vec<String>>,
-    ) -> bool {
-        let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
-        for child in tip_only {
-            for parent in &parents_of[child] {
-                children.entry(parent).or_default().push(child);
-            }
-        }
-        let mut proven = HashSet::new();
-        let mut stack = vec![base];
-        stack.extend(sole_frontier);
-        while let Some(parent) = stack.pop() {
-            if let Some(kids) = children.get(parent) {
-                for &child in kids {
-                    if proven.insert(child) {
-                        stack.push(child);
-                    }
-                }
-            }
-        }
-        proven.len() == tip_only.len()
-    }
-
     /// Every merge base of two commits (git merge-base --all): the common ancestors no other common ancestor descends
     /// from. Uses Git's paint-down-to-common priority walk so near-tip forks stop at the merge base instead of
     /// streaming the entire repository history three times.
@@ -792,39 +522,6 @@ impl Repo {
             bases = keep;
         }
         Ok(bases)
-    }
-
-    /// The prospective merge of two commits (git merge-tree --write-tree), through the repository's long-lived helper.
-    pub fn merge_tree(&self, ours: &str, theirs: &str) -> Result<Merged, String> {
-        if !is_oid(ours) || !is_oid(theirs) {
-            return Err("a prospective merge takes two object ids".into());
-        }
-        self.with(&self.merge, &["merge-tree", "--write-tree", "--stdin", "-z", "--no-messages"], |h| {
-            h.ask(&format!("{ours} {theirs}"))?;
-            let status = String::from_utf8_lossy(&h.line(0)?).into_owned();
-            let tree = String::from_utf8_lossy(&h.line(0)?).into_owned();
-            if !is_oid(&tree) {
-                return Err(format!("git merge-tree wrote no tree ({status} {tree})"));
-            }
-            let mut conflicted = Vec::new();
-            loop {
-                let entry = h.line(0)?;
-                if entry.is_empty() {
-                    break;
-                }
-                let entry = String::from_utf8_lossy(&entry).into_owned();
-                if let Some((_, path)) = entry.split_once('\t') {
-                    if !conflicted.iter().any(|p| p == path) {
-                        conflicted.push(path.to_owned());
-                    }
-                }
-            }
-            match status.as_str() {
-                "1" => Ok(Merged { clean: true, tree, conflicted }),
-                "0" => Ok(Merged { clean: false, tree, conflicted }),
-                other => Err(format!("git merge-tree said {other}")),
-            }
-        })
     }
 }
 

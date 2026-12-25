@@ -522,6 +522,7 @@ fn shape_command(cmd: &crate::shellread::Command, conf: &BookConf) -> Option<Str
     if !python && conf.command_groups.contains(&named) {
         want = want.max(1);
     }
+    let plain = want;
     let fab = parts[0] == "fab";
     let mut dashed = false;
     while i < words.len() && (kept < want || extra < SHAPE_EXTRA) {
@@ -578,7 +579,9 @@ fn shape_command(cmd: &crate::shellread::Command, conf: &BookConf) -> Option<Str
             }
             i += 1;
         } else {
-            parts.push(shape_word(t));
+            // A word only a group keeps names the thing asked for: an id says nothing as "_", so it stays as its hash.
+            let said = shape_word(t);
+            parts.push(if kept >= plain && said == "_" { shape_word(&format!("{t} ")) } else { said });
             kept += 1;
             i += 1;
             named.push(' ');

@@ -11,6 +11,7 @@ main[data-page=chat] p{max-width:none}
 .items details{margin:8px 0}.items summary{padding:4px 9px;font-size:var(--t-sm);color:var(--mut)}
 .items .rn{color:var(--fg)}.rn{display:flex;flex-wrap:wrap;align-items:baseline;gap:0 6px;font-weight:600;overflow-wrap:anywhere}.rn small{margin-left:auto}
 .rl{display:block;font-size:var(--t-sm);color:var(--mut);overflow-wrap:anywhere}
+.items .ans{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;color:var(--fg)}
 .room.empty{justify-content:center;align-items:center}
 .room h2{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;margin:0;padding:12px 16px 4px;overflow-wrap:anywhere}
 .room h2 button{margin-left:auto}.back{display:none;color:var(--accent);font-weight:400}.back::before{content:"\2039 "}
@@ -28,26 +29,18 @@ main[data-page=chat] p{max-width:none}
 #rows article.mine{--c:var(--accent);background:color-mix(in srgb,var(--accent) 13%,var(--card));border-color:color-mix(in srgb,var(--accent) 45%,var(--card));border-left-color:var(--accent)}#rows .pending{opacity:.6}#rows .foreign{border-left-style:dashed}
 .side{display:none}
 #rows .answer{margin-top:10px;border:1px solid var(--line2)}
-/* The last exchanges at the foot of an agent's lane (crate::chat::exchange_cards): its own session's words, oldest first,
-   newest last; what was written to it reads apart from what it said. */
-.exchanges{margin-top:10px}
-.exchanges .turn{margin-top:0;border:1px solid var(--line2);border-left:4px solid var(--line2)}
-.exchanges .turn+.turn{margin-top:-1px;border-top-color:transparent}
-.exchanges .turn.asked{border-left-color:var(--accent);background:color-mix(in srgb,var(--accent) 10%,var(--card))}
-.exchanges .turn.mine{border-left-color:var(--accent);background:color-mix(in srgb,var(--accent) 13%,var(--card));border-color:color-mix(in srgb,var(--accent) 45%,var(--card));border-left-color:var(--accent)}
-.exchanges .turn.foreign{border-left-style:dashed}
-.exchanges .turn:last-of-type{border-left-color:var(--ok)}
-details.turns{margin:0;padding:2px 14px;font-size:var(--t-sm);color:var(--mut)}details.turns summary{font-weight:400}
-.turns-note{margin:4px 0 0;font-size:var(--t-xs);color:var(--mut)}
+/* An agent's lane is a conversation (chat.rs Talk): his words tinted as his rows are, the agent's plain on the page, and what
+   stood between them folded to a line. */
+#rows .turn{font-size:var(--t-base);color:var(--fg);background:none;border-color:transparent}#rows .exchanges>.last{border-left-color:var(--ok)}#rows .now{border-left:4px dotted var(--warn)}
 .quote{width:fit-content;max-width:100%;margin:2px 0;padding-left:8px;border-left:2px solid var(--line2);font-size:var(--t-sm);color:var(--mut);cursor:pointer}.quote:hover{border-color:var(--accent)}
 .txt{max-width:88ch}.long:not(.open) .txt{max-height:18em;overflow:hidden;-webkit-mask-image:linear-gradient(#000 70%,transparent);mask-image:linear-gradient(#000 70%,transparent)}
 .whole,.rx{font-size:var(--t-sm)}.whole{color:var(--accent)}.rx{display:flex;flex-wrap:wrap;gap:4px;margin-top:3px;color:var(--mut)}.room .rx-pill{padding:1px 7px;font-size:var(--t-xs);border-radius:99px}.room .rx-pill.mine{border-color:var(--accent);background:var(--soft);color:var(--accent)}#rows article.flash{outline:2px solid var(--accent)}
-details.auto{margin:8px 0 0;padding:2px 14px;font-size:var(--t-sm);color:var(--mut)}.auto summary{font-weight:400}.auto[open]{border-left:2px solid var(--line2)}
+#rows details{margin:8px 0 0;padding:2px 14px;font-size:var(--t-sm);color:var(--mut)}#rows summary{font-weight:400}#rows details[open]{border-left:2px solid var(--line2)}.turns-note{margin:4px 0 0;font-size:var(--t-xs)}
 .new{display:flex;align-items:center;gap:8px;margin:8px 0;font-size:var(--t-sm);color:var(--bad)}.new::before,.new::after{content:"";flex:1;border-top:1px solid}
 .reacts{display:inline-flex;flex-wrap:wrap;gap:2px;margin-left:6px}.room .react{padding:0 6px;font-size:var(--t-xs)}
 .room .jump{position:absolute;right:20px;bottom:5rem;border-color:var(--accent);border-radius:99px;color:var(--accent)}
 form.post{display:flex;gap:8px;align-items:flex-end;padding:10px 12px;border-top:1px solid var(--line)}
-form.post textarea{flex:1;min-width:0;min-height:2.6rem;max-height:40dvh;field-sizing:content;resize:none;padding:8px 12px;font:inherit;color:inherit;background:var(--elev);border:1px solid var(--line2);border-radius:8px}form.post textarea:focus{outline:2px solid var(--accent);outline-offset:-1px}
+form.post textarea{flex:1;min-width:0;min-height:2.6rem;max-height:40dvh;field-sizing:content;resize:none;padding:8px 12px;font:inherit;color:inherit;background:var(--elev);border:1px solid var(--line2);border-radius:8px}form.post textarea::placeholder{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}form.post textarea:focus{outline:2px solid var(--accent);outline-offset:-1px}
 .room form.post button{min-height:2.6rem;color:var(--bg);background:var(--accent);border:0;font-weight:600}.room form.post [data-picture]{color:var(--mut);background:none;font-weight:400}
 .said:not(:empty),.replying,.readonly{margin:0;padding:8px 16px;font-size:var(--t-sm);color:var(--mut);overflow-wrap:anywhere}.said{margin:0}.said.bad{color:var(--bad)}.readonly{border-top:1px solid var(--line)}.replying button{margin-left:6px}
 .ac{margin:0 12px;padding:4px;border:1px solid var(--line2);border-radius:8px;background:var(--elev)}.ac div{padding:6px 10px;border-radius:6px;cursor:pointer}.ac div.on{background:var(--soft);color:var(--accent)}

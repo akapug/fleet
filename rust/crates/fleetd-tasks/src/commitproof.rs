@@ -5,6 +5,7 @@
 //! the first and often only lookup, and the refusal names it.
 
 use crate::git::{has_git_bin_override, Git, How, Ran};
+use fleetd_bones::seat_passes::lifecycle::same_seat;
 use crate::record::{s, Row};
 use crate::text;
 use crate::vcs::{self, Repo, SELECTION_ENV};
@@ -787,22 +788,35 @@ pub(crate) fn proved(sha: String, shas: Vec<String>, trunk: String, trunk_sha: S
 /// What can substitute for a path hit? A close never gets the observation's message exception.
 enum Fit<'a> {
     Observation(Option<&'a str>),
-    Close(Vec<String>),
+    Close(Vec<String>, Option<&'a str>),
     UnscopedClose(Vec<String>),
     // Only for an unscoped proposal or its matching lead confirmation. Still prove trunk ancestry.
     LeadReview,
 }
 
-fn prove(tokens: &[String], repos: &[Where], paths: &[String], fit: Fit<'_>, git: &Git, file_bytes: usize) -> Result<Option<Value>, String> {
+impl Fit<'_> {
+    fn said_by(&self, root: &Path, project: Option<&str>) -> Option<&str> {
+        let Fit::Close(_, Some(closer)) = self else { return None };
+        let lead = project.and_then(|key| {
+            let policy = fleetd_seats::team::home_policy(root).ok()?;
+            fleetd_seats::team::team_of(root, key, &policy).ok().flatten()
+        })
+        .and_then(|team| team.lead());
+        lead.is_some_and(|lead| same_seat(&lead, closer, &fleetd_seats::record::current_names(root))).then_some(*closer)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prove(root: &Path, project: Option<&str>, tokens: &[String], repos: &[Where], paths: &[String], fit: Fit<'_>, git: &Git, file_bytes: usize) -> Result<Option<Value>, String> {
     let accepted = match &fit {
         Fit::Observation(_) => ACCEPTED,
         Fit::LeadReview => "Each cited commit must be on the trunk; a row without scope needs project lead confirmation.",
-        Fit::Close(_) => "Each cited commit must be on the trunk and touch a path named by the row or be authored on its recorded lane.",
+        Fit::Close(..) => "Each cited commit must be on the trunk and touch a path named by the row or be authored on its recorded lane.",
         Fit::UnscopedClose(_) => "Each cited commit must be on the trunk and touch a path named by the row, be authored on a lane the door's sensors bind to this row, or be a land merge whose second parent was authored on such a lane.",
     };
     let mut looked: Vec<String> = Vec::new();
     for at in repos {
-        match prove_in(&at.path, tokens, paths, at.branch.as_deref(), &fit, git, file_bytes) {
+        match prove_in(&at.path, root, project, tokens, paths, at.branch.as_deref(), &fit, git, file_bytes) {
             Verdict::Ok(record) => return Ok(Some(record)),
             Verdict::Refused(why) => return Err(format!("commit-citation proof: {why}. {accepted}")),
             Verdict::NoObject(why) => looked.push(format!("{} ({why})", at.path.display())),
@@ -835,7 +849,8 @@ enum Verdict {
     NoObject(String),
 }
 
-fn prove_in(repo: &Path, tokens: &[String], paths: &[String], branch: Option<&str>, fit: &Fit<'_>, git: &Git, file_bytes: usize) -> Verdict {
+#[allow(clippy::too_many_arguments)]
+fn prove_in(repo: &Path, root: &Path, project: Option<&str>, tokens: &[String], paths: &[String], branch: Option<&str>, fit: &Fit<'_>, git: &Git, file_bytes: usize) -> Verdict {
     let mut shas: Vec<(String, String)> = Vec::new();
     for token in tokens {
         match resolve(repo, token, git) {
@@ -887,7 +902,9 @@ fn prove_in(repo: &Path, tokens: &[String], paths: &[String], branch: Option<&st
         }
     }
     let mut lane_hits = None;
-    let strict = matches!(fit, Fit::Close(_));
+    let mut who: Option<String> = None;
+    let mut saids: Vec<String> = Vec::new();
+    let strict = matches!(fit, Fit::Close(..));
     let prove_paths = strict || !paths.is_empty() || matches!(fit, Fit::UnscopedClose(_));
     if prove_paths {
         for (token, sha) in &shas {
@@ -903,9 +920,20 @@ fn prove_in(repo: &Path, tokens: &[String], paths: &[String], branch: Option<&st
             hit.sort();
             hit.dedup();
             if hit.is_empty() {
+                if let Some(said) = fit.said_by(root, project) {
+                    if let Some(cited) = message_cites_file_line(repo, sha, git) {
+                        if !saids.contains(&cited) {
+                            saids.push(cited);
+                        }
+                        who = Some(said.to_owned());
+                        continue;
+                    }
+                }
+            }
+            if hit.is_empty() {
                 match fit {
                     Fit::Observation(Some(id)) if message_cites(repo, sha, id, git) => continue,
-                    Fit::Close(lanes) if !lanes.is_empty() => {
+                    Fit::Close(ref lanes, _) if !lanes.is_empty() => {
                         if lane_proof(repo, sha, lanes, &shas, git, &mut lane_hits).is_some() {
                             continue;
                         }
@@ -951,6 +979,11 @@ fn prove_in(repo: &Path, tokens: &[String], paths: &[String], branch: Option<&st
     let mut record = proved(shas_out[0].clone(), shas_out, trunk_ref, trunk_sha, repo.to_path_buf(), touched);
     if let Some(hits) = lane_hits {
         record["lanes"] = Value::Object(hits);
+    }
+    if let Some(who) = who {
+        record["said_by"] = Value::from(who);
+        saids.sort();
+        record["said_on"] = Value::Array(saids.into_iter().map(Value::from).collect());
     }
     Verdict::Ok(record)
 }
@@ -1165,7 +1198,8 @@ fn touched_files(repo: &Path, sha: &str, strict: bool, git: &Git) -> Result<Vec<
     Ok(files)
 }
 
-fn message_cites(repo: &Path, sha: &str, row_id: &str, git: &Git) -> bool {
+/// `sha`'s commit message, read once and cached the way [`commit_message_cites`] reads it.
+fn commit_message(repo: &Path, sha: &str, git: &Git) -> Option<String> {
     let cache_key = (!has_git_bin_override() && full_sha(sha)).then(|| (common_cache_key(repo), sha.to_owned()));
     let body = if let Some(key) = &cache_key {
         let mut c = commit_meta_cache().lock().unwrap_or_else(|p| p.into_inner());
@@ -1187,7 +1221,7 @@ fn message_cites(repo: &Path, sha: &str, row_id: &str, git: &Git) -> bool {
         None => {
             let ran = git.call(repo, &["log", "-1", "--format=%B", sha], How { unset: &SELECTION_ENV, ..How::default() });
             if ran.code != 0 {
-                return false;
+                return None;
             }
             if let Some(key) = cache_key {
                 if ran.out.len() <= COMMIT_MSG_ITEM_MAX {
@@ -1206,9 +1240,21 @@ fn message_cites(repo: &Path, sha: &str, row_id: &str, git: &Git) -> bool {
             ran.out
         }
     };
-    text
-        .split(|c: char| !(c.is_alphanumeric() || c == '/' || c == '_' || c == '-'))
-        .any(|tok| tok == row_id)
+    Some(text)
+}
+
+fn message_cites(repo: &Path, sha: &str, row_id: &str, git: &Git) -> bool {
+    commit_message(repo, sha, git).is_some_and(|text| {
+        text.split(|c: char| !(c.is_alphanumeric() || c == '/' || c == '_' || c == '-'))
+            .any(|tok| tok == row_id)
+    })
+}
+
+fn message_cites_file_line(repo: &Path, sha: &str, git: &Git) -> Option<String> {
+    let text = commit_message(repo, sha, git)?;
+    text.split(|c: char| !(c.is_alphanumeric() || c == '/' || c == '_' || c == '-' || c == '.' || c == ':'))
+        .find(|tok| tok.contains(':') && named_path(tok.split(':').next().unwrap_or("")).is_some())
+        .map(str::to_owned)
 }
 
 fn full_sha(s: &str) -> bool {
@@ -1252,6 +1298,7 @@ pub(crate) fn commit_proof(
     st: &crate::settings::Settings,
     git: &Git,
     purpose: Purpose,
+    by: Option<&str>,
 ) -> Result<Option<Value>, String> {
     let tokens = text::cited(note);
     if tokens.is_empty() {
@@ -1291,7 +1338,7 @@ pub(crate) fn commit_proof(
                 Purpose::LeadReview if row_paths.is_empty() && lanes.is_empty() => Fit::LeadReview,
                 // A close on a row that names no path of its own: the bound lanes carry the proof.
                 Purpose::Close if row_paths.is_empty() => Fit::UnscopedClose(lanes),
-                _ => Fit::Close(lanes),
+                _ => Fit::Close(lanes, by),
             };
             (row_paths, fit)
         }
@@ -1301,11 +1348,11 @@ pub(crate) fn commit_proof(
         .filter(|d| !d.is_empty())
         .and_then(|d| normalize_checkout(PathBuf::from(d)))
     {
-        if let Verdict::Ok(record) = prove_in(&dir, &tokens, &paths, None, &fit, git, st.board.git_file_bytes) {
+        if let Verdict::Ok(record) = prove_in(&dir, root, project.as_deref(), &tokens, &paths, None, &fit, git, st.board.git_file_bytes) {
             return Ok(Some(record));
         }
     }
-    match prove(&tokens, &repos, &paths, fit, git, st.board.git_file_bytes) {
+    match prove(root, project.as_deref(), &tokens, &repos, &paths, fit, git, st.board.git_file_bytes) {
         Ok(proof) => Ok(proof),
         Err(why) => {
             let mut why = why;
@@ -1576,12 +1623,17 @@ mod close_tests {
         }
 
         fn check(&self, row: &Row, note: &str, strict: bool) -> Result<Option<Value>, String> {
+            self.check_by(row, note, strict, None)
+        }
+
+        fn check_by(&self, row: &Row, note: &str, strict: bool, by: Option<&str>) -> Result<Option<Value>, String> {
             let st = Settings::from_values(&Row::new()).unwrap();
             let git = Git { timeout: st.git_timeout };
             let t = crate::Tasks::open(&self.0);
             let purpose = if strict { Purpose::Close } else { Purpose::Observation };
-            commit_proof(&t, row, note, None, self.0.to_str(), &st, &git, purpose)
+            commit_proof(&t, row, note, None, self.0.to_str(), &st, &git, purpose, by)
         }
+
     }
 
     #[test]
@@ -1660,7 +1712,7 @@ mod close_tests {
         assert!(repo.check(&miss, &hit, true).unwrap_err().contains("touches none"));
         assert!(repo.check(&miss, &other, true).unwrap().is_some());
         // A `:` whose tail is no line number still names no path (`claimed:SEAT`, `lane/NAME`).
-        assert!(named_paths(&row(&["claimed:fleet-demozb"])).is_empty());
+        assert!(named_paths(&row(&["claimed:fleet-demobc"])).is_empty());
         assert!(named_paths(&row(&["lane/qwen-proxyusage-skip-1216"])).is_empty());
         assert_eq!(named_paths(&row(&["src/a.rs:88"])), vec!["src/a.rs".to_owned()]);
     }
@@ -1691,6 +1743,47 @@ mod close_tests {
     /// A row that names only the lanes of `refs`: its close proves by `Fit::UnscopedClose`.
     fn lanes_only(refs: &[&str]) -> Row {
         Row::from_iter([("refs".to_owned(), json!(refs))])
+    }
+
+    /// danger: refusal: without this test the close door takes ANY cited commit on the trunk as proof, and a false
+    /// close lands on a row whose work never reached the trunk.
+    #[test]
+    fn a_lead_close_over_a_commit_naming_file_and_line_proves_and_records_who_said_it() {
+        // Checkout::new makes the directory and inits `main` in it; a fixed name would collide with a sibling test
+        // of the same run, so this one takes a fresh directory of its own.
+        let repo = Checkout::new("leadcite");
+        // `project-1` is the sibling tests' project name: this fixture registers it and authors its one lead.
+        let row = Row::from_iter([
+            ("id".to_owned(), json!("task/24695")),
+            ("about".to_owned(), json!("project-1")),
+            ("refs".to_owned(), json!(["rust/crates/fleetd-seats/src/duty_ops.rs"])),
+        ]);
+        // The cure lands on another file than the row named at birth, and its message says where the fault stands.
+        repo.git(&["commit", "-q", "--allow-empty", "-m", "cure task/24695", "-m", "the rest hold stands at rust/crates/fleetd-tasks/src/update.rs:702 and is carried over"]);
+        let cure = repo.git(&["rev-parse", "HEAD"]);
+        // The project, registered, and its ONE lead authored, in the same home the door reads (the checkout).
+        let root = repo.0.clone();
+        let here = json!(repo.0.display().to_string());
+        fs::write(root.join("registry.json"), serde_json::to_string(&json!({"projects": {"project-1": {"name": "project-1", "path": here}}})).unwrap()).unwrap();
+        fs::write(
+            root.join("registry-authored.json"),
+            serde_json::to_string(&json!({"projects": {"project-1": {"path": here, "team": {"v": 1, "members": [
+                {"seat": "seat-lead", "family": "test", "role": "lead"}]}}}})).unwrap(),
+        )
+        .unwrap();
+        let note = format!("met: {cure}");
+        let record = repo.check_by(&row, &note, true, Some("seat-lead")).unwrap().unwrap();
+        assert_eq!(record["said_by"], "seat-lead", "{record}");
+        assert_eq!(record["said_on"][0], "rust/crates/fleetd-tasks/src/update.rs:702", "{record}");
+        // THE TOOTH: a commit on another matter — one whose message names no FILE:LINE — still refuses.
+        repo.git(&["commit", "-q", "--allow-empty", "-m", "unrelated chore"]);
+        let other = repo.git(&["rev-parse", "HEAD"]);
+        let refusal = repo.check_by(&row, &format!("met {other}"), true, Some("seat-lead")).unwrap_err();
+        assert!(refusal.contains("touches none of the paths this row names"), "{refusal}");
+        // THE TOOTH: the same citing commit, closed by a seat that is not the lead, still refuses.
+        let refusal = repo.check_by(&row, &note, true, Some("seat-other")).unwrap_err();
+        assert!(refusal.contains("touches none of the paths this row names"), "{refusal}");
+        let _ = (cure, note);
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! 4. A store dir or entry file the walk could not read reads `UNKNOWN (<path>: <why>)`, never
 //! `NOT STORED` over data it did not examine, and every verdict carries `examined: N entry files`.
 
-use crate::settings_ops::{raw_setting_value, SettingsEngine};
+use crate::settings::products::{host_setting, Product};
 use crate::store_act;
 use crate::store_cmd_argv::ParsedArgs;
 use crate::store_jit;
@@ -104,16 +104,16 @@ fn guard_command(bare: &str, typed: &str, cell: Option<&str>) -> String {
 }
 
 fn transcript_tail_bytes(
-    settings: &SettingsEngine,
+    settings: &Product,
     state_root: &Path,
     now: f64,
 ) -> u64 {
     let from_engine = settings
-        .get(KEY_TAIL, None, now)
+        .resolve(KEY_TAIL, None, now)
         .ok()
         .and_then(|r| r.value.as_u64());
     from_engine
-        .or_else(|| raw_setting_value(state_root, KEY_TAIL).and_then(|v| v.as_u64()))
+        .or_else(|| host_setting(state_root, KEY_TAIL).and_then(|v| v.as_u64()))
         .filter(|n| *n > 0)
         .unwrap_or(TAIL_DEFAULT)
 }
@@ -125,14 +125,14 @@ const KEY_CAP: &str = "store.resolve_prompt_cap";
 /// same key). `Ok(n)` is the cap the injector would use; `Err(why)` is a cap this run could not read
 /// -- UNKNOWN with its reason, never a silent fall back to the default. A value outside the catalog's
 /// 1..=64 is a setting that would not resolve, so it is Err too, not a guess.
-fn replay_cap(settings: &SettingsEngine, state_root: &Path, now: f64) -> Result<usize, String> {
+fn replay_cap(settings: &Product, state_root: &Path, now: f64) -> Result<usize, String> {
     let checked = |v: u64| usize::try_from(v).ok().filter(|n| (1..=64).contains(n));
-    if let Some(v) = settings.get(KEY_CAP, None, now).ok().and_then(|r| r.value.as_u64()) {
+    if let Some(v) = settings.resolve(KEY_CAP, None, now).ok().and_then(|r| r.value.as_u64()) {
         return checked(v).ok_or_else(|| format!("{KEY_CAP}={v} is outside the catalog's 1..=64"));
     }
     // The shipped catalog has no such key in some compositions; the flat override is then the only
     // source, exactly as `store_jit::resolve_prompt_cap` falls back to `DEFAULT_RESOLVE_CAP`.
-    match raw_setting_value(state_root, KEY_CAP) {
+    match host_setting(state_root, KEY_CAP) {
         None => Ok(store_jit::DEFAULT_RESOLVE_CAP),
         Some(v) => v
             .as_u64()
@@ -162,7 +162,7 @@ fn unread_verdict(read: &store_jit::LaneRead) -> Option<String> {
 type Readers = (Option<Vec<Reader>>, Option<String>);
 
 fn read_transcript(
-    settings: &SettingsEngine,
+    settings: &Product,
     state_root: &Path,
     now: f64,
     cwd: &str,
@@ -177,7 +177,7 @@ fn read_transcript(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn cmd_miss(
     state_root: &Path,
-    settings: &SettingsEngine,
+    settings: &Product,
     ns: &ParsedArgs,
     project: Option<&str>,
     actor: &str,

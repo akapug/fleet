@@ -20,6 +20,7 @@
 //!
 //! An answer that is missing accuses nobody. A take-out is never taken out. Every number is the project's ([Settings]).
 
+use crate::danger::Pattern;
 use crate::engine::Named;
 use crate::enter_merge::Merger;
 use crate::joined::{wait_confirm_head, Builds, Confirm};
@@ -64,6 +65,15 @@ pub struct Settings {
     /// The two reds of every proof began at least this long after each other.
     #[serde(default = "ten_minutes")]
     pub apart_ms: u64,
+    /// Paths under which no machine takes a change out: what adds or edits a file there may have run in production.
+    #[serde(default)]
+    pub leave: Vec<Pattern>,
+    /// By itself it takes out only what came in by `fleet land enter`. What came onto main another way is named and stays.
+    #[serde(default)]
+    pub only_asked: bool,
+    /// The project's command that prints the commit that is live, asked when a take-out is told. Empty: nothing is said of it.
+    #[serde(default)]
+    pub live_at: Vec<String>,
 }
 
 fn ten_minutes() -> u64 {
@@ -238,6 +248,25 @@ pub const NO_BUILD: &str = "main does not build without it";
 /// So begins what is said of a guilty change that no machine takes out.
 pub const ASKS_A_WORD: &str = "it goes out only by somebody's word";
 
+/// Stands in the reason of a change that a key of the project's row leaves on main.
+pub const BY_ROW: &str = "(engine.out.";
+
+impl Settings {
+    /// Why this project's row leaves the change on main, whatever a red proves of it. None: the row says nothing of it.
+    pub(crate) fn by_row(&self, l: &Landed) -> Option<String> {
+        let under = |p: &&String| crate::danger::any(&self.leave, &BTreeSet::from([(*p).clone()]));
+        if let Some(path) = l.touched.paths.iter().find(under) {
+            return Some(format!("adds or edits {path}, which may have run in production: this project leaves it on main {BY_ROW}leave)"));
+        }
+        (self.only_asked && l.by_hand()).then(|| format!("was merged by hand, not by fleet land enter, and this project takes out by itself only what came in that way {BY_ROW}only_asked)"))
+    }
+
+    /// Why no machine takes the change out.
+    pub(crate) fn stays(&self, l: &Landed) -> Option<String> {
+        l.touched.needs_a_word().map(str::to_owned).or_else(|| self.by_row(l))
+    }
+}
+
 /// So begins what is said of a proven guilty change held only by the hourly take-out bound.
 const HOUR_IS_FULL: &str = "it waits, ";
 
@@ -247,9 +276,8 @@ pub(crate) fn proved_held(end: Ending, why: Option<&str>) -> bool {
 }
 
 /// The word that is asked for, where `one` needs it and goes for `guilty`.
-pub(crate) fn asks_a_word(guilty: &ChangeId, one: &Landed) -> String {
+pub(crate) fn asks_a_word(guilty: &ChangeId, one: &Landed, why: &str) -> String {
     let who = if one.change == *guilty { guilty.0.clone() } else { format!("{} goes out only with {}, which", guilty.0, one.change.0) };
-    let why = one.touched.needs_a_word().unwrap_or("needs it");
     format!("{ASKS_A_WORD}: {who} {why}. Next: enter its cure, or fleet land undo {} WHY", guilty.0)
 }
 
@@ -259,7 +287,7 @@ pub const HIDDEN: &str = "main was red for another reason before";
 pub const SAYS: &str = " The test says: ";
 
 /// A red that ended on one pass says so with the head it passed on: a red of an older head says nothing new.
-pub(crate) const GREEN_ON: &str = "green once on ";
+pub const GREEN_ON: &str = "green once on ";
 
 /// The hunt that ended so has said all there is: another one would come to the same until a cure is handed in.
 pub fn has_said_all(end: Ending, why: Option<&str>) -> bool {
@@ -467,8 +495,9 @@ struct Case<'a> {
     says: Option<Reason>,
     /// The head on which the look at main passed, where that ended the hunt. The pass itself is no row of the log.
     green_on: Option<Oid>,
-    /// True when the hunt ended open because an unanswered head hit the type-check wall (no solo re-search needed).
-    waited_out: bool,
+    /// The hunt ended open, and not for want of a good search: a head's type check hit the wall, or others went out each time the
+    /// change was to be proven. A search made again alone would only say the same later.
+    search_is_good: bool,
     /// Incremental `Builds` reader used only in standalone `Blame::hunt` (when `self.looks` is `None`).
     builds: Option<Builds>,
 }
@@ -489,7 +518,7 @@ impl Blame<'_> {
         let mut end = settle(&mut case)?;
         // A shared search that names nobody may have been led by a neighbour in its jobs: the search is made again with
         // every job this red's alone, and that one says how it ended.
-        if picker.is_some() && !case.waited_out && matches!(end, End::Open(_) | End::Hidden(_) | End::Unsteady) {
+        if picker.is_some() && !case.search_is_good && matches!(end, End::Open(_) | End::Hidden(_) | End::Unsteady) {
             let mut again = self.case_with(red, None);
             again.alone = true;
             again.looks = picker;
@@ -540,7 +569,7 @@ impl Blame<'_> {
     }
 
     fn case_with<'a>(&'a self, red: &'a Red, picker: Option<&'a dyn BisectPick>) -> Case<'a> {
-        Case { part: self, red, picker, looks: picker, alone: false, by_itself: false, between: red.between.clone(), head: None, built: BTreeSet::new(), line: BTreeMap::new(), heads: Vec::new(), gone: BTreeSet::new(), proofs: Vec::new(), rounds: 0, unbuilt: BTreeMap::new(), says: None, green_on: None, waited_out: false, builds: None }
+        Case { part: self, red, picker, looks: picker, alone: false, by_itself: false, between: red.between.clone(), head: None, built: BTreeSet::new(), line: BTreeMap::new(), heads: Vec::new(), gone: BTreeSet::new(), proofs: Vec::new(), rounds: 0, unbuilt: BTreeMap::new(), says: None, green_on: None, search_is_good: false, builds: None }
     }
 
     /// Whether these may go out together for this red, asked now: a guilty change with the later ones that stand on it.
@@ -618,8 +647,8 @@ impl Blame<'_> {
             }
             _ => {
                 let because = Because::Test(guilt.test.clone());
-                if let Some(c) = guilt.out.iter().find(|c| c.touched.needs_a_word().is_some()) {
-                    return Err(End::Held { change: c.change.clone(), why: Hold::AsksAWord(asks_a_word(&c.change, c)) }.into());
+                if let Some((c, why)) = guilt.out.iter().find_map(|c| Some((c, self.set.stays(c)?))) {
+                    return Err(End::Held { change: c.change.clone(), why: Hold::AsksAWord(asks_a_word(&c.change, c, &why)) }.into());
                 }
                 out_of_main(&guilt.out, &because, self.enter, self.log)
             }
@@ -972,7 +1001,7 @@ impl Case<'_> {
                 }
                 let out = vec![one.clone()];
                 if self.twice(&out, &head)?.holds(&out) {
-                    let stay = one.touched.needs_a_word().is_some();
+                    let stay = self.part.set.stays(&one).is_some();
                     let leaving = self.part.going.begin(std::iter::once(&one).filter(|_| !stay));
                     if self.part.holds(self.red, &head.commit, &leaving)? {
                         if is_gone(&self.part.log.after(0, usize::MAX)?, &one) {
@@ -1095,7 +1124,7 @@ impl Case<'_> {
                     Err(End::Cured.into())
                 }
                 StillRed::TimedOut(why) => {
-                    self.waited_out = true;
+                    self.search_is_good = true;
                     Err(End::Open(why).into())
                 }
             },
@@ -1113,7 +1142,7 @@ impl Case<'_> {
                     Err(End::Cured.into())
                 }
                 StillRed::TimedOut(why) => {
-                    self.waited_out = true;
+                    self.search_is_good = true;
                     Err(End::Open(why).into())
                 }
             },
@@ -1251,7 +1280,10 @@ impl Case<'_> {
         let mut known: BTreeSet<Oid> = BTreeSet::new();
         // What made the last proof too old.
         let mut kept = String::new();
-        for again in 0..=self.part.set.ask_again {
+        // Others only overtook the proof, which jobs of this red alone have made. So that is made again, as often as this search
+        // and one made again alone would make it, and no search.
+        let tries = (self.part.set.ask_again + 1) * if self.picker.is_some() { 2 } else { 1 };
+        for again in 0..tries {
             let rows = self.part.log.after(0, usize::MAX)?;
             if self.green_since(&rows, &since) || out.iter().all(|l| is_gone(&rows, l)) {
                 return Ok(End::Cured);
@@ -1270,7 +1302,7 @@ impl Case<'_> {
             self.still_red_before_out()?;
             // Only enter `Going` once guilt is proven on two boxes: an unproven hunt must never make another
             // concurrent hunt think the change is already leaving main.
-            let stay = out.iter().any(|c| c.touched.needs_a_word().is_some());
+            let stay = out.iter().any(|c| self.part.set.stays(c).is_some());
             let leaving_ref = leaving.get_or_insert_with(|| self.part.going.begin(out.iter().filter(|_| !stay)));
             let rows = self.part.log.after(0, usize::MAX)?;
             let (gone, going) = Blame::went_since(&rows, &since, leaving_ref);
@@ -1295,7 +1327,7 @@ impl Case<'_> {
                 Some(Confirm::Head { at, landed, .. }) => (at, landed.place),
                 Some(Confirm::NoneBuilt) => return Ok(End::Open("no head in the log has built".into())),
                 Some(Confirm::TimedOut) => {
-                    self.waited_out = true;
+                    self.search_is_good = true;
                     return Ok(End::Open("a newer head's type check did not answer before the wall".into()));
                 }
             };
@@ -1375,6 +1407,7 @@ impl Case<'_> {
             known.extend(gone.iter().chain(&going).map(|l| l.place.commit.clone()));
             since = head.commit;
         }
+        self.search_is_good = true;
         let names: Vec<&str> = out.iter().map(|l| l.change.0.as_str()).collect();
         Ok(End::Open(format!("{} would go, and each time it was to be proven {kept}. It stays", names.join(", "))))
     }

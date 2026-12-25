@@ -138,6 +138,8 @@ impl<'a> SettingsView<'a> {
     }
 }
 
+const NO_VERDICT_YET: &str = "proxywatch has recorded no upstream verdict yet";
+
 fn families_signal(global_dir: &Path, cfg: &SettingsView<'_>, now: f64) -> (&'static str, String) {
     let pw_path = global_dir.join(".state").join("proxywatch.json");
     let watched = Watched::read(&pw_path);
@@ -146,7 +148,7 @@ fn families_signal(global_dir: &Path, cfg: &SettingsView<'_>, now: f64) -> (&'st
         Ok(doc) => doc,
     };
     let Some(upstream) = doc.get("upstream").and_then(Value::as_object).filter(|u| !u.is_empty()) else {
-        return ("UNKNOWN", "proxywatch has recorded no upstream verdict yet".into());
+        return ("UNKNOWN", NO_VERDICT_YET.into());
     };
     let Some(written) = doc
         .get("ts")
@@ -288,6 +290,19 @@ fn resolve_shared_checkout(global_dir: &Path, cfg: &SettingsView<'_>) -> Result<
         }
     }
     Ok(own_release_home_repo())
+}
+
+fn manifest_unread(global_dir: &Path) -> Option<String> {
+    let estates = [global_dir.join("artifacts/fleet"), global_dir.to_path_buf()];
+    let own = fleetd_infra::proc::own_exe().ok().and_then(|exe| exe.parent().filter(|p| p.file_name() == Some(OsStr::new("bin")))?.parent().map(Path::to_path_buf));
+    estates.iter().filter_map(|e| crate::console_follow::live_release_dir(e)).chain(own).find_map(|release| {
+        let manifest = release.join("artifact-manifest.json");
+        match read_cached_bounded_bytes(&manifest, MAX_MANIFEST_BYTES as usize) {
+            Ok(bytes) if serde_json::from_slice::<Value>(&bytes).is_ok_and(|doc| doc.is_object()) => None,
+            Err(ReadError::NotFound) => None,
+            _ => Some(format!("{} did not read", manifest.display())),
+        }
+    })
 }
 
 fn resolve_git_ref(gitdir: &Path, ref_name: &str, depth: u8) -> Result<String, String> {
@@ -543,12 +558,11 @@ fn names_remote(gitdir: &Path, remote: &str) -> bool {
 fn shared_checkout_signal(global_dir: &Path, cfg: &SettingsView<'_>) -> (&'static str, String) {
     let repo = match resolve_shared_checkout(global_dir, cfg) {
         Ok(Some(p)) => p,
-        Ok(None) => {
-            return (
-                "UNKNOWN",
-                "no shared checkout configured (shared_ff.checkout is empty and no release manifest names home_repo)".into(),
-            );
-        }
+        // None named is no fault, but only where every release manifest that could have named one reads.
+        Ok(None) => return match manifest_unread(global_dir) {
+            None => ("GREEN", "none yet: no shared checkout is set up".into()),
+            Some(why) => ("UNKNOWN", format!("shared checkout: {why}")),
+        },
         Err(why) => return ("UNKNOWN", format!("shared checkout settings unreadable: {why}")),
     };
     let remote = match cfg.get("shared_ff.remote") {
@@ -728,6 +742,9 @@ pub(crate) fn enrich_readiness(
         }
     }
 
+    // No agent was ever added: there is no window to list and no family record owed, so what was never written is
+    // "none yet". A record that is there is still judged.
+    let none_yet = records.is_empty();
     let pane = match data.facts.get("panes").and_then(Value::as_u64) {
         Some(n) => ("GREEN", format!("the pane host answered: {n} panes listed")),
         None => match data
@@ -737,6 +754,7 @@ pub(crate) fn enrich_readiness(
             .filter(|s| !s.is_empty())
         {
             Some(why) => ("UNKNOWN", why.to_owned()),
+            None if none_yet => ("GREEN", "none yet".into()),
             None => ("UNKNOWN", "pane host is not bound to this console".into()),
         },
     };
@@ -759,7 +777,11 @@ pub(crate) fn enrich_readiness(
     let listeners_said = format!("{working} working, {listening} listening, {down_i} put down on purpose");
 
     let cfg = SettingsView::open(global_dir, settings);
-    let families = families_signal(global_dir, &cfg, now_s());
+    let families = match families_signal(global_dir, &cfg, now_s()) {
+        // The watcher ran and found no family to judge, or has not written at all: with no agent either, that is none yet.
+        (_, said) if none_yet && (said == NO_VERDICT_YET || matches!(global_dir.join(".state/proxywatch.json").try_exists(), Ok(false))) => ("GREEN", "none yet".into()),
+        judged => judged,
+    };
     let checkout = shared_checkout_signal(global_dir, &cfg);
 
     let signals = [
@@ -908,11 +930,12 @@ mod readiness_cache_tests {
         // Build a > 4.5 MiB packed-refs (above backing.rs FILE_CACHE_MAX_ITEM_BYTES = 4 MiB)
         // holding refs/remotes/origin/main (no loose refs/remotes/origin dir).
         let mut packed = String::with_capacity(4_800_000);
+        // Its rows stand in the order the header promises: a sorted file is searched by halves.
         packed.push_str("# pack-refs with: peeled fully-peeled sorted\n");
-        packed.push_str(&format!("{sha} refs/remotes/origin/main\n"));
         for i in 0..60_000 {
             packed.push_str(&format!("{sha} refs/heads/pad/branch-{i:06}-padding-text\n"));
         }
+        packed.push_str(&format!("{sha} refs/remotes/origin/main\n"));
         assert!(packed.len() > 4_500_000, "packed-refs fixture must exceed 4 MiB: {}", packed.len());
         fs::write(gitdir.join("packed-refs"), &packed).unwrap();
 

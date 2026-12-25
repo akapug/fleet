@@ -59,6 +59,9 @@ struct ScrubPassReport {
     /// How many seats of this installation's roster the copy named and now names by a neutral name; 0 with no roster to read.
     #[serde(default)]
     seats: usize,
+    /// Words that only have the form of a seat's name: how many, and where the first are.
+    #[serde(default)]
+    seat_note: Option<String>,
     #[serde(default)]
     renames: BTreeMap<String, String>,
     #[serde(default)]
@@ -148,6 +151,8 @@ pub(crate) fn apply_public_copy_scrub(
     blobs: &mut BTreeMap<String, Vec<u8>>,
     synthetic_oids: &mut BTreeSet<String>,
     limits: &ResourceLimits,
+    names: &[String],
+    needles: &[scrub::NeedleForm],
     refusals: &mut Vec<ScrubFinding>,
     warnings: &mut Vec<String>,
 ) -> Result<(), ReleaseError> {
@@ -189,8 +194,8 @@ pub(crate) fn apply_public_copy_scrub(
         return Ok(());
     };
 
-    let tool_dir = TempDirGuard::new("export-v3-tool", limits.tmp_dir.as_deref())?;
-    let tree_dir = TempDirGuard::new("export-v3-tree", limits.tmp_dir.as_deref())?;
+    let tool_dir = TempDirGuard::new("export-v3-tool")?;
+    let tree_dir = TempDirGuard::new("export-v3-tree")?;
     let script_file = tool_dir.path().join("scrub-public.py");
     let words_file = tool_dir.path().join("words.json");
     fs::write(&script_file, script_bytes)
@@ -247,7 +252,8 @@ pub(crate) fn apply_public_copy_scrub(
         args.push(dir.as_str());
     }
 
-    let mut cmd = limits.build_command(SCRUB_PYTHON, &args);
+    let mut cmd = std::process::Command::new(SCRUB_PYTHON);
+    cmd.args(&args);
     cmd.current_dir("/").env_clear();
     match std::env::var_os("PATH") {
         Some(path) => { cmd.env("PATH", path); }
@@ -256,9 +262,6 @@ pub(crate) fn apply_public_copy_scrub(
     cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("LC_ALL", "C.UTF-8");
-    if let Some(tmp) = &limits.tmp_dir {
-        cmd.env("TMPDIR", tmp).env("TMP", tmp).env("TEMP", tmp);
-    }
 
     let timeout = limits.timeout_s.map_or(SCRUB_TIMEOUT, Duration::from_secs);
     let ran = child::capped(&mut cmd, None, timeout, SCRUB_OUTPUT_MAX)
@@ -288,7 +291,7 @@ pub(crate) fn apply_public_copy_scrub(
             .find(|l| !l.trim().is_empty())
             .or_else(|| out_txt.lines().rev().find(|l| !l.trim().is_empty()))
             .unwrap_or("no error output");
-        let snippet: String = tail.chars().take(SAID_MAX).collect();
+        let snippet: String = scrub::mask_sensitive(tail, names, needles).chars().take(SAID_MAX).collect();
         refusals.push(ScrubFinding::new(
             ScrubClass::PublicCopyInvalid,
             spec.script.clone(),
@@ -364,6 +367,7 @@ pub(crate) fn apply_public_copy_scrub(
     }
 
     *kept = new_kept;
+    warnings.extend(report.seat_note.map(|n| scrub::mask_sensitive(&n, names, needles)));
     warnings.push(format!(
         "public_copy_scrub: edited {}, renamed {}, seats {}, removed {}, dated {}/{} ({:.2}/1k <= {:.2}/1k)",
         report.edited,

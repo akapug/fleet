@@ -41,7 +41,10 @@ const (
 		"  --again JOB, --job-id ID\n" +
 		"  not served, and refused by name: --steps, --state, --control, --cache-results, --rerun-since, --focus, --plan,\n" +
 		"  --volume, --role, --isolated-toolchain"
-	jobUsage = "usage: fab job <get|list|log|cancel|wait|tail|top|artifacts|resize|priority> [OPTIONS] [JOB_ID]\n" +
+	jobUsage = "usage: fab job <get|show|state|list|log|cancel|wait|tail|top|artifacts|resize|priority> [OPTIONS] [JOB_ID]\n" +
+		"  fab job get JOB             the job's whole record as JSON\n" +
+		"  fab job show JOB            the same record get prints (a synonym for get)\n" +
+		"  fab job state JOB           the job's one word: its state (RUNNING, SUCCEEDED, ...)\n" +
 		"  fab job log JOB [--offset N] --follow   its log from byte N on as it grows, to the job's end; exits with its result\n" +
 		"  fab job list --waiting        this project's waiting jobs, one line each with why it waits\n" +
 		"  fab job priority JOB CLASS    put your own waiting job in another class: p0, normal or background"
@@ -1364,7 +1367,7 @@ func cmdJob(args []string) int {
 	}
 	rest := args[1:]
 	switch verb {
-	case "get", "list", "log", "cancel", "wait", "top", "artifacts", "resize", "priority":
+	case "get", "show", "state", "list", "log", "cancel", "wait", "top", "artifacts", "resize", "priority":
 	case "reconcile":
 		const detail = "fab job reconcile is unavailable: fabd's job.reconcile runs a queue-wide placement pass and ignores the job and decision, so no per-job reconcile is served yet"
 		if len(rest) == 1 && isHelpWord(rest[0]) {
@@ -1523,6 +1526,11 @@ func cmdJob(args []string) int {
 			bytesLimit = n
 		default:
 			if strings.HasPrefix(a, "-") {
+				if verb == "get" && a == "--json" {
+					// `fab job get` prints JSON already; --json is a no-op it accepts.
+					asJSON = true
+					continue
+				}
 				fmt.Fprintf(os.Stderr, "fab job %s: unknown flag %q (%s)\n", verb, a, jobUsage)
 				return 1
 			}
@@ -1572,7 +1580,7 @@ func cmdJob(args []string) int {
 	}
 
 	switch verb {
-	case "get", "wait", "log": // never a verb that writes
+	case "get", "show", "state", "wait", "log": // never a verb that writes
 		if len(positional) == 1 {
 			if positional[0], err = wholeJobID(b, project, positional[0]); err != nil {
 				return exitForErr(err)
@@ -1606,9 +1614,9 @@ func cmdJob(args []string) int {
 			fmt.Fprintf(os.Stderr, "fab job list: fabd lists finished jobs submitted since %s; an older one reads by its id (fab job get JOB)\n", dayClockZ(held+1))
 		}
 		return 0
-	case "get":
+	case "get", "show":
 		if len(positional) != 1 {
-			fmt.Fprintln(os.Stderr, "fab job get: name a job")
+			fmt.Fprintln(os.Stderr, "fab job "+verb+": name a job")
 			return 1
 		}
 		doc, err := fabclient.JobGet(b, project, positional[0])
@@ -1617,6 +1625,17 @@ func cmdJob(args []string) int {
 		}
 		out, _ := json.Marshal(doc)
 		fmt.Println(string(out))
+		return 0
+	case "state":
+		if len(positional) != 1 {
+			fmt.Fprintln(os.Stderr, "fab job state: name a job")
+			return 1
+		}
+		doc, err := fabclient.JobGet(b, project, positional[0])
+		if err != nil {
+			return exitForErr(err)
+		}
+		fmt.Println(fabclient.PyStr(doc["state"]))
 		return 0
 	case "wait":
 		if len(positional) != 1 {
@@ -1808,7 +1827,7 @@ func printWaiting(b *fabclient.Binding, project string, asJSON bool) int {
 	for _, rowAny := range queued {
 		row, _ := rowAny.(map[string]any)
 		fmt.Printf("%s %s %d cores waited %ds %s: %s\n", fabclient.PyStr(row["job_id"]), fabclient.PyStr(row["priority"]),
-			fabclient.NumInt(row["cpu_millicores"])/1000, fabclient.NumInt(row["waited_s"]), fabclient.PyStr(row["submitted_by"]),
+			fabclient.NumInt(row["cpu_millicores"])/1000, fabclient.NumInt(row["waited_s"]), fabclient.ServedBy(row),
 			strings.Join(strings.Fields(fabclient.QueueReason(row)), " "))
 	}
 	return 0

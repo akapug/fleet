@@ -1446,7 +1446,7 @@ fn read_row(
         notes.push(format!("fleet chat read: --full prints ONE row whole; a list of {} ids prints each row cut at chat.read_row_chars", ids.len()));
         full = false;
     }
-    let located = crate::locate::locate_rows(r.store, &ids, "read --id");
+    let located = crate::locate::locate_rows_for_seat(r.store, &ids, "read --id", r.seat);
     let mut span_views: std::collections::BTreeMap<(std::path::PathBuf, String), crate::span_index::SingleRowView> = Default::default();
     let mut span_missing: std::collections::BTreeSet<(std::path::PathBuf, String)> = Default::default();
     let mut reads: std::collections::BTreeMap<std::path::PathBuf, std::sync::Arc<Checked>> = Default::default();

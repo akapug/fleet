@@ -138,6 +138,12 @@ pub enum Danger {
     Login,
     Public,
     Guard,
+    /// A change to this door, its veto list, or its two buttons: ALWAYS read first by another family,
+    /// even when `dangers_mode` is `flag`, so no change can take away its own flag.
+    Door,
+    /// The author explicitly passed `fleet land enter --read-first`: hold for another family's read even when
+    /// `dangers_mode` is `flag` or no path danger fired.
+    Asked,
 }
 
 impl Danger {
@@ -148,8 +154,40 @@ impl Danger {
             Danger::OneWayMigration => Some("migrates one way"),
             Danger::Money => Some("touches money"),
             Danger::Login => Some("touches a login"),
-            Danger::Public | Danger::Guard => None,
+            Danger::Public | Danger::Guard | Danger::Door | Danger::Asked => None,
         }
+    }
+
+    /// Whether this danger ALWAYS keeps its reader before landing, even when `dangers_mode` is `flag`.
+    pub fn always_read_first(self) -> bool {
+        matches!(self, Danger::Door | Danger::Asked)
+    }
+
+    /// Urgency tier for veto lists and first-rank reading order (0 = most urgent: data deletions on top).
+    pub fn veto_rank(self) -> u8 {
+        match self {
+            Danger::Deletes | Danger::OneWayMigration => 0,
+            Danger::Money | Danger::Login => 1,
+            Danger::Public | Danger::Guard | Danger::Door | Danger::Asked => 2,
+        }
+    }
+}
+
+/// How the door treats a change with a `Danger` (other than `Danger::Door`, which ALWAYS stays read-first).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DangersMode {
+    /// Permissive door: the change lands carrying its dangers and `"unread"`, asks a reader of another
+    /// family at landing (first rank), and stands in the console Work "Landed, yours to veto" list.
+    #[default]
+    Flag,
+    /// Blocking door: refuses with `Refusal::ReadFirst` until another family has read the tip.
+    ReadFirst,
+}
+
+impl DangersMode {
+    fn usual(&self) -> bool {
+        *self == Self::Flag
     }
 }
 
@@ -247,6 +285,32 @@ pub enum Commits {
     Squash,
 }
 
+/// How a project whose changes are pull requests of a forge takes one in ([crate::enter]'s `request`): the forge's own squash merge
+/// makes it main, so the request ends as merged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Requests {
+    /// The forge's own client, with the login it has on this machine.
+    pub client: String,
+    /// HOST/OWNER/NAME, where the project's url does not say it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    /// One call of it may take so long.
+    pub wall_ms: u64,
+    /// The project's own look at the words and names that a landing would publish, asked before anything is merged. `{message}` is a
+    /// file with the words; `{commit}`, on `{parent}`, is a commit that is never published, with everybody the forge may name in it.
+    /// It ends with an error where main may not have them. Empty: none.
+    #[serde(default)]
+    pub look: Vec<String>,
+}
+
+/// The pull request that a change is, and who asked for it to land. Its author may be another one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Request {
+    pub number: u64,
+    pub by: String,
+}
+
 impl Commits {
     fn usual(&self) -> bool {
         *self == Self::Merge
@@ -280,6 +344,12 @@ pub struct Project {
     /// of them `"passed": true` or `false`, or `"skipped": "why"` for one that says by itself that it can say nothing there.
     #[serde(default)]
     pub tests: Vec<String>,
+    /// Optional list of part commands that each list and run their own part of the tests in one job, side by side on a new head:
+    /// each prints its listing rows (and may start running linked binaries right away), prints `{"listed": N}` once its listing
+    /// is whole, and prints its answer rows (which count only once `{"listed": N}` arrives). Put the warm-cache/heaviest part
+    /// (Cargo) first: only part 0's runner box is remembered for follow-up runs. Empty: list with `tests` and ask in a second job.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tests_parts: Vec<Vec<String>>,
     /// Prints one line a part: its folder, then the folders of the parts it builds against, separated by blanks. A file belongs to
     /// the part with the longest folder above it; a file in no part belongs to all of them.
     pub parts: Vec<String>,
@@ -287,6 +357,10 @@ pub struct Project {
     /// change lands on, never from the change, so that no change can take itself off the list.
     #[serde(default)]
     pub dangers: BTreeMap<Danger, Vec<Pattern>>,
+    /// Whether changes with a danger land flagged (`flag`, the default) or wait for another family (`read_first`).
+    /// Changes to the door itself, its veto list, or its two buttons (`Danger::Door`) ALWAYS stay read-first.
+    #[serde(default, skip_serializing_if = "DangersMode::usual")]
+    pub dangers_mode: DangersMode,
     /// The folder of the Git hooks every push to main goes through; one that is not absolute is in the project's checkout.
     #[serde(default)]
     pub guard: Option<PathBuf>,
@@ -310,6 +384,9 @@ pub struct Project {
     /// With `"commits": "squash"`: who every commit made here names as author and committer, in place of the lane's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub person: Option<Person>,
+    /// Its changes can come as pull requests. None: `--request` is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requests: Option<Requests>,
     /// The project's own look at a change's lines ([crate::judge]). It can add a danger to those of `dangers`, and take none
     /// away. Empty: none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -366,6 +443,12 @@ pub struct Change {
     /// What `--because` said: it takes a change that is not read first past a no that its author was refused for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub because: Option<String>,
+    /// It lands by its forge's merge call and not by a push.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<Request>,
+    /// The author explicitly asked `fleet land enter --read-first`: wait for another family's read even under `flag`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_first: bool,
 }
 
 /// The landing that brought another change's commits with its own.
@@ -511,9 +594,17 @@ pub struct Landed {
     /// Set when this commit takes another change out.
     #[serde(default)]
     pub undoes: Option<ChangeId>,
+    /// True when this change landed with dangers under `dangers_mode = "flag"` without another family having read it first.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unread: bool,
 }
 
 impl Landed {
+    /// It came onto main another way than by the door: with no record of its own it goes by the name of its commit.
+    pub fn by_hand(&self) -> bool {
+        self.change.0 == self.place.commit.as_str()
+    }
+
     /// The row as it is kept: the names past [NAMED_CHOSEN] only counted.
     pub fn kept(mut self) -> Self {
         self.touched.unnamed += self.chosen.len().saturating_sub(NAMED_CHOSEN) as u64;

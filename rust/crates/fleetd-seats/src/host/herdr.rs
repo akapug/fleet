@@ -18,6 +18,9 @@ use super::{
 };
 use serde_json::Value;
 
+/// More rows than any pane has on screen.
+const BLANK_ROWS_MAX: usize = 1000;
+
 /// The `herdr` pane-host adapter. Executable and call timeout come from settings.
 pub struct Herdr {
     exe: String,
@@ -474,7 +477,9 @@ impl PaneHost for Herdr {
     }
 
     fn tail(&self, handle: &str, lines: usize) -> Result<String, HostError> {
-        let depth = lines.max(1).to_string();
+        // `--lines` counts the blank rows under the cursor, so ask past them for as many rows as no pane is tall; the
+        // trim below then keeps the last `lines` of text, as tmux's tail does.
+        let depth = lines.saturating_add(BLANK_ROWS_MAX).to_string();
         let shown = self.call_text(
             &["pane", "read", handle, "--source", "recent", "--lines", &depth],
             None,

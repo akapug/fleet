@@ -91,10 +91,61 @@ impl Trees for Merger {
 }
 
 impl Merger {
+    /// Whether this take-out holds nothing but `gone` reversed: its tree is its parent's with what `gone` did to `before`
+    /// (the main right under it) undone, so no line in it is one that main did not hold then or does not hold now. A clash, a
+    /// line more or a git that fails is no.
+    pub(crate) fn only_takes_out(&self, made: &Place, gone: &Oid, before: &Oid) -> bool {
+        self.git(&["merge-tree", "--write-tree", &format!("--merge-base={gone}"), made.parent.as_str(), before.as_str()]).is_ok_and(|tree| tree == made.tree.as_str())
+    }
+
+    /// So many lines this commit adds to these files.
+    pub(crate) fn lines_added(&self, of: &Place, files: &[String]) -> Result<u64, String> {
+        let mut args = vec!["--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--numstat", of.parent.as_str(), of.commit.as_str(), "--"];
+        args.extend(files.iter().map(String::as_str));
+        Ok(self.git(&args)?.lines().filter_map(|l| l.split('\t').next()?.parse::<u64>().ok()).sum())
+    }
+
     /// The lines this commit added and took away. None: not known, and only the order of a search hangs on it.
     pub(crate) fn changed_lines(&self, of: &Place) -> Option<String> {
         let text = self.git(&["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--unified=0", of.parent.as_str(), of.commit.as_str(), "--"]).ok()?; // fail-open-allow: only the order of the search hangs on it
         let changed = |l: &&str| l.starts_with(['+', '-']) && !l.starts_with("+++ ") && !l.starts_with("--- ");
         Some(text.lines().filter(changed).collect::<Vec<_>>().join("\n"))
+    }
+}
+
+#[cfg(test)]
+mod only_takes_out {
+    use crate::enter_merge::{Merger, Repo, oid};
+    use crate::kinds::Place;
+
+    /// danger: secret: a take-out with a line woven in is passed unread as if it only gave back what its landing took away
+    #[test]
+    fn a_line_woven_into_a_take_out_is_not_taken_for_one_that_comes_back() {
+        let root = std::env::temp_dir().join(format!("land-takes-out-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git").arg("-C").arg(&root).args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"]).args(args).env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            oid(String::from_utf8_lossy(&out.stdout).trim()).ok()
+        };
+        let commit = |text: &str| {
+            std::fs::write(root.join("a"), text).unwrap();
+            git(&["add", "a"]);
+            git(&["commit", "-qm", "c"]);
+            git(&["rev-parse", "HEAD"]).unwrap()
+        };
+        git(&["init", "-q"]);
+        let before = commit("one\ntwo\n");
+        let gone = commit("one\n");
+        let made = |text: &str| {
+            git(&["checkout", "-q", "--detach", gone.as_str()]);
+            let commit = commit(text);
+            Place { tree: git(&["rev-parse", "HEAD^{tree}"]).unwrap(), commit, parent: gone.clone() }
+        };
+        let trees = Merger::new(Repo { store: root.join(".git"), remote: None, trunk: "main".into(), joins: Default::default(), guard: None, name: "t".into(), email: "t@example.invalid".into(), swaps: 1 });
+        assert!(trees.only_takes_out(&made("one\ntwo\n"), &gone, &before));
+        assert!(!trees.only_takes_out(&made("one\ntwo\nthree\n"), &gone, &before));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -347,6 +347,24 @@ pub fn ranges_against(repo: &Repo, old: Option<&[u8]>, path: &[u8], base: Option
     Ok(hunk_ranges(&o.out))
 }
 
+/// The lines that `commit` has and `base` has not in one file, as [`hunk_ranges`] reads them. `old`: the name it had there.
+pub(super) fn ranges_between(repo: &Repo, base: &str, commit: &str, old: Option<&[u8]>, path: &[u8]) -> Result<Option<Vec<(usize, usize)>>, String> {
+    // A name that is no text can not be asked for, and then every line counts.
+    if [Some(path), old].into_iter().flatten().any(|p| std::str::from_utf8(p).is_err()) {
+        return Ok(None);
+    }
+    let lit = |p: &[u8]| String::from_utf8_lossy(p).into_owned();
+    let mut args: Vec<String> = ["--literal-pathspecs", "-c", "diff.algorithm=histogram", "diff", "-U0", "--no-color", "--no-ext-diff", "--no-textconv", "-M", base, commit, "--"]
+        .iter().map(|s| (*s).to_owned()).collect();
+    args.extend(old.map(lit));
+    args.push(lit(path));
+    let o = repo.git(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    if !o.ok() {
+        return Err(format!("git diff failed for {}: {}", show(path), show(o.err_text().as_bytes())));
+    }
+    Ok(hunk_ranges(&o.out))
+}
+
 pub fn diff_ranges(repo: &Repo, e: &Entry, parents: &[String]) -> Result<Option<Vec<(usize, usize)>>, String> {
     if parents.len() < 2 {
         if e.status == 'A' {

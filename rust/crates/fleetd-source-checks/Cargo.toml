@@ -1,0 +1,14 @@
+[package]
+name = "fleetd-source-checks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+autotests = false
+description = "Leaf Class A source- and docs-reading checks with zero workspace crate dependencies."
+
+[dev-dependencies]
+# Unified with fleetd-infra / --workspace features so `-p fleetd-source-checks` shares the warm target slot.
+regex-lite = { version = "=0.1.9" }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "=1.0.154", features = ["float_roundtrip"] }
+toml = "=0.8.23"

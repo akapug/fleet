@@ -183,27 +183,21 @@ pub fn worktree_check(seat: &str, tree: Option<&str>) -> Check {
     }
 }
 
-/// The remedy every mis-bound wall episode answers: one class, whatever seat it is on.
-pub const WALL_PARK_REMEDY: &str = "an ended episode bound to a former name of this seat re-binds on the next wall pass; any other binding is custody to reconcile by hand before the seat parks, wakes or renames again";
+/// The remedy when `wall-door.json` or a wall rest is unreadable.
+pub const WALL_DOOR_REMEDY: &str = "inspect <global>/.state/wall-door.json and the seat's rest record; use `fleet seat unpark <seat>` to clear a stale machine hold";
 
-/// The record's wall episode (`wall_park`) as custody reads it (`fleetd_seats::lifecycle::episode`): ok for one
-/// that validates, n/a for none, and a FAULT for one that does not, naming `wall_park.binding.seat` when the
-/// episode is bound to a seat name other than the record's own.
-pub fn wall_park_check(seat: &str, record: &Map<String, Value>) -> Check {
-    const NAME: &str = "wall park";
-    use fleetd_seats::lifecycle::{episode, short_id, PARK_FIELD};
-    match episode(&Value::Object(record.clone())) {
-        Ok(Some(held)) => Check::say(NAME, OK, format!("{} episode {}", held.phase, short_id(&held.id))),
+/// The seat's `walldoor` entry at `now`: `OK` when open and readable, `NA` when absent/closed, `FAULT` when
+/// `wall-door.json` does not read.
+pub fn wall_door_check(seat: &str, global: &Path, now: f64) -> Check {
+    const NAME: &str = "wall door";
+    match fleetd_seats::walldoor::Door::new(global).open_wall_at(seat, now) {
+        Ok(Some((end, hold, id))) => Check::say(
+            NAME,
+            OK,
+            format!("{hold} episode {} until {}", fleetd_seats::lifecycle::short_id(&id), fleetd_seats::wake::rest::epoch_ts(end)),
+        ),
         Ok(None) => Check::say(NAME, NA, "no wall episode"),
-        Err(why) => {
-            let own = record.get("seat").and_then(Value::as_str).unwrap_or(seat);
-            let bound = record.get(PARK_FIELD).and_then(|p| p.get("binding")).and_then(|b| b.get("seat")).and_then(Value::as_str);
-            let detail = match bound {
-                Some(bound) if !bound.eq_ignore_ascii_case(own) => format!("wall_park.binding.seat names {bound}, not {own}: {why}"),
-                _ => format!("wall_park: {why}"),
-            };
-            Check::new(NAME, FAULT, detail, WALL_PARK_REMEDY, None)
-        }
+        Err(why) => Check::new(NAME, FAULT, format!("wall-door: {why}"), WALL_DOOR_REMEDY, None),
     }
 }
 
@@ -231,130 +225,209 @@ pub fn harness_keys_check(record: &Map<String, Value>, global: &Path, state_root
     }
 }
 
-/// The setting naming this node's estate defaults file, whose effort rows are the policy [`effort_check`] judges by.
+/// The setting naming this node's estate defaults file, whose retired effort rows [`effort_check`] still recognises.
 pub const ESTATE_DEFAULTS_SETTING: &str = "seats.estate_defaults_file";
 const EFFORT: &str = "effortLevel";
 const MODELS: &str = "modelSettings";
+const EFFORT_ENV: &str = "CLAUDE_CODE_EFFORT_LEVEL";
+const EFFORT_REMEDY: &str = "effort relaunch";
 
 struct EffortPolicy {
-    file: String,
-    top: Option<String>,
-    models: BTreeMap<String, String>,
     retired_top: Vec<String>,
     retired_models: BTreeMap<String, Vec<String>>,
 }
 
 impl EffortPolicy {
-    fn read(settings: &Settings, global: &Path) -> Result<EffortPolicy, String> {
-        let name = settings.text("seats.estate_defaults_file");
+    fn read_retired(settings: &Settings, global: &Path) -> Option<EffortPolicy> {
+        let name = settings.text(ESTATE_DEFAULTS_SETTING);
         if name.is_empty() {
-            return Err(format!("no estate defaults file is configured ({ESTATE_DEFAULTS_SETTING} is empty)"));
+            return None;
         }
         let path = if Path::new(&name).is_absolute() { PathBuf::from(&name) } else { global.join(&name) };
-        let file = path.to_string_lossy().into_owned();
-        // fail-open-allow: a file that will not read is the check's fault, named with its error, never a clean read
-        let doc: Value = match fs::read(&path) {
-            Err(e) if e.kind() == ErrorKind::NotFound => return Err(format!("{file} does not exist")),
-            Err(e) => return Err(format!("{file} does not read ({e})")),
-            Ok(raw) => serde_json::from_slice(&raw).map_err(|_| format!("{file} does not read (not JSON)"))?,
-        };
-        let Some(rows) = doc.get("home_settings").and_then(Value::as_array) else {
-            return Err(format!("{file} carries no home_settings list"));
-        };
-        let mut policy = EffortPolicy { file, top: None, models: BTreeMap::new(), retired_top: Vec::new(), retired_models: BTreeMap::new() };
+        // fail-open-allow: estate-defaults retired-value annotation is optional enrichment; seats.role_traits is the policy
+        let raw = fs::read(&path).ok()?;
+        let doc: Value = serde_json::from_slice(&raw).ok()?;
+        let rows = doc.get("home_settings").and_then(Value::as_array)?;
+        let mut policy = EffortPolicy { retired_top: Vec::new(), retired_models: BTreeMap::new() };
         for row in rows.iter().filter_map(Value::as_object) {
             let Some(keys) = row.get("keys").and_then(Value::as_array).filter(|k| k.last().and_then(Value::as_str) == Some(EFFORT)) else { continue };
-            let value = row.get("value").and_then(Value::as_str).filter(|v| !v.is_empty()).map(str::to_owned);
             let retired: Vec<String> = row.get("retired").and_then(Value::as_array).into_iter().flatten()
                 .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned)).collect();
+            if retired.is_empty() { continue; }
             if keys.len() == 1 {
-                if value.is_some() { policy.top = value; }
-                if !retired.is_empty() { policy.retired_top = retired; }
+                policy.retired_top = retired;
             } else if let (3, Some(MODELS), Some(model)) = (keys.len(), keys[0].as_str(), keys[1].as_str().filter(|m| !m.is_empty())) {
-                if let Some(v) = value { policy.models.insert(model.to_owned(), v); }
-                if !retired.is_empty() { policy.retired_models.insert(model.to_owned(), retired); }
+                policy.retired_models.insert(model.to_owned(), retired);
             }
         }
-        if policy.top.is_none() && policy.models.is_empty() {
-            return Err(format!("{} names no effort level", policy.file));
+        Some(policy)
+    }
+
+    fn is_retired(&self, model: Option<&str>, level: &str) -> bool {
+        if let Some(m) = model {
+            if let Some(list) = self.retired_models.get(m) {
+                if list.iter().any(|r| r == level) { return true; }
+            }
         }
-        Ok(policy)
-    }
-
-    fn level(&self, model: &str) -> Option<&str> {
-        self.models.get(model).or(self.top.as_ref()).map(String::as_str)
-    }
-
-    fn key(&self, model: &str) -> String {
-        if self.models.contains_key(model) { format!("{MODELS}.{model}.{EFFORT}") } else { EFFORT.to_owned() }
-    }
-
-    fn retired(&self, model: &str) -> &[String] {
-        if self.models.contains_key(model) { self.retired_models.get(model).map_or(&[], Vec::as_slice) } else { &self.retired_top }
+        self.retired_top.iter().any(|r| r == level)
     }
 }
 
+/// A launch argv's own `--flag VALUE` or `--flag=VALUE`.
 fn launch_word<'a>(words: &'a [String], flag: &str) -> Option<&'a str> {
     let eq = format!("{flag}=");
     words.iter().enumerate().find_map(|(at, w)| {
-        if w == flag { words.get(at + 1).map(String::as_str) } else { w.strip_prefix(eq.as_str()) }
+        if w == flag {
+            words.get(at + 1).map(String::as_str).filter(|v| !v.is_empty() && !v.starts_with('-'))
+        } else {
+            w.strip_prefix(eq.as_str()).filter(|v| !v.is_empty())
+        }
     })
 }
 
-pub fn effort_check(record: &Map<String, Value>, settings: &Settings, global: &Path) -> Check {
-    const NAME: &str = "effort";
-    let harness = record.get("harness").and_then(Value::as_str).unwrap_or("");
-    if !matches!(harness, "claude-native" | "claude-proxy") {
-        return Check::say(NAME, NA, format!("a {harness} seat runs no claude effort"));
+/// Read NUL-separated strings from a `/proc/<pid>/{cmdline,environ}` file (bounded to 1 MiB).
+fn read_proc_nul(path: &Path) -> Result<Vec<String>, std::io::Error> {
+    // fail-open-allow: procfs read error propagates via ? to Check::unknown; never fails open
+    let file = fs::File::open(path)?;
+    let mut buf = Vec::new();
+    // fail-open-allow: procfs read error propagates via ? to Check::unknown; never fails open
+    file.take(1 << 20).read_to_end(&mut buf)?;
+    Ok(buf.split(|b| *b == 0).filter(|s| !s.is_empty()).map(|s| String::from_utf8_lossy(s).into_owned()).collect())
+}
+
+/// Find the live main process pid for `seat` in `census`, or `Err` when the process listing did not read.
+fn live_main_pid(seat: &str, census: &fleetd_seats::census::Census) -> Result<Option<i32>, String> {
+    if let fleetd_seats::census::Seats::Unknown(why) = census.seats() {
+        return Err(format!("the process census did not read ({why})"));
     }
-    let policy = match EffortPolicy::read(settings, global) {
-        Ok(p) => p,
-        Err(why) => return Check::say(NAME, NA, why),
-    };
+    if let Some(pids) = census.by_seat.get(seat) {
+        if let Some(row) = census.rows.iter().find(|r| pids.contains(&r.pid) && !r.child && !r.headless) {
+            return Ok(Some(row.pid));
+        }
+    }
+    Ok(census.rows.iter()
+        .find(|r| r.seat.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(seat)) && !r.child && !r.headless)
+        .map(|r| r.pid))
+}
+
+/// What effort level fleet expects `seat` to run at, and why:
+/// 1. Record's own `launch_args` `--effort`,
+/// 2. Record's own `effort` field,
+/// 3. Record's own `launch_env.CLAUDE_CODE_EFFORT_LEVEL`,
+/// 4. `seats.role_traits` `effort` trait (`high` by default, settable per role or per seat).
+fn expected_effort(seat: &str, record: &Map<String, Value>, settings: &Settings) -> (String, String) {
     let words: Vec<String> = record.get("launch_args").and_then(Value::as_array).into_iter().flatten()
         .map(|w| w.as_str().map_or_else(|| w.to_string(), str::to_owned)).collect();
-    let model = record.get("model").and_then(Value::as_str).filter(|m| !m.is_empty()).or_else(|| launch_word(&words, "--model"));
-    let Some(model) = model else {
-        return Check::unknown(NAME, "its model does not read (its record and its launch words name none), so no policy row applies");
+    if let Some(level) = launch_word(&words, "--effort") {
+        return (level.to_lowercase(), "its record's launch_args".to_owned());
+    }
+    if let Some(level) = record.get("effort").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        return (level.to_lowercase(), "its record's effort".to_owned());
+    }
+    if let Some(level) = record.get("launch_env").and_then(|e| e.get(EFFORT_ENV)).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        return (level.to_lowercase(), "its record's launch_env".to_owned());
+    }
+    let rows = settings.words(fleetd_infra::role_traits::KEY);
+    let role = record.get("role").and_then(Value::as_str).map(|r| r.trim().to_lowercase()).filter(|r| !r.is_empty());
+    let said = fleetd_infra::role_traits::Traits::new(&rows, seat, role.as_deref()).get(fleetd_infra::role_traits::EFFORT);
+    (said.value, format!("seats.role_traits ({})", said.why))
+}
+
+/// Judged against the seat's expected level (its record override, else `seats.role_traits` `effort` trait,
+/// `high` by default). Nothing is rewritten; a mismatch recommends `fleet seat relaunch <seat>`.
+/// A stopped seat reads `n/a` naming what its next start will pass.
+pub fn effort_check(
+    seat: &str,
+    record: &Map<String, Value>,
+    settings: &Settings,
+    global: &Path,
+    census: &fleetd_seats::census::Census,
+    proc_root: &Path,
+) -> Check {
+    const NAME: &str = "effort";
+    let harness = record.get("harness").and_then(Value::as_str).unwrap_or("");
+    if !matches!(harness, "claude" | "claude-native" | "claude-proxy") {
+        return Check::say(NAME, NA, format!("a {harness} seat runs no claude effort"));
+    }
+    let (want, want_why) = expected_effort(seat, record, settings);
+    let pid = match live_main_pid(seat, census) {
+        Ok(Some(pid)) => pid,
+        Ok(None) => return Check::say(NAME, NA, format!("not running; next start sets --effort {want} ({want_why})")),
+        Err(why) => return Check::unknown(NAME, why),
     };
+    let pid_dir = proc_root.join(pid.to_string());
+    let live_argv = match read_proc_nul(&pid_dir.join("cmdline")) {
+        Ok(argv) => argv,
+        Err(e) => return Check::unknown(NAME, format!("live process pid {pid} cmdline did not read ({e})")),
+    };
+    let live_env_raw = match read_proc_nul(&pid_dir.join("environ")) {
+        Ok(env) => env,
+        Err(e) => return Check::unknown(NAME, format!("live process pid {pid} environ did not read ({e})")),
+    };
+    let live_env: BTreeMap<String, String> = live_env_raw.into_iter()
+        .filter_map(|item| item.split_once('=').map(|(k, v)| (k.to_owned(), v.to_owned())))
+        .collect();
+    let rec_words: Vec<String> = record.get("launch_args").and_then(Value::as_array).into_iter().flatten()
+        .map(|w| w.as_str().map_or_else(|| w.to_string(), str::to_owned)).collect();
+    let model = launch_word(&live_argv, "--model")
+        .or_else(|| record.get("model").and_then(Value::as_str).filter(|m| !m.is_empty()))
+        .or_else(|| launch_word(&rec_words, "--model"));
     let suffix = settings.text("seat.model_window_suffix");
-    let name = if !suffix.is_empty() { model.strip_suffix(suffix.as_str()).unwrap_or(model) } else { model };
-    let Some(want) = policy.level(name) else {
-        return Check::say(NAME, NA, format!("{} names no level for {name}, nor for other names", policy.file));
-    };
-    let (got, place) = match launch_word(&words, "--effort") {
-        Some(level) => (Some(level.to_owned()), "--effort in its launch words".to_owned()),
-        None => match home_settings(record, global) {
+    let model_name = model.map(|m| if !suffix.is_empty() { m.strip_suffix(suffix.as_str()).unwrap_or(m) } else { m });
+    let model_label = model_name.unwrap_or("its model");
+
+    let (got, place) = if let Some(level) = launch_word(&live_argv, "--effort") {
+        (Some(level.to_lowercase()), format!("--effort on live process pid {pid}"))
+    } else if let Some(level) = live_env.get(EFFORT_ENV).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        (Some(level.to_lowercase()), format!("{EFFORT_ENV} on live process pid {pid}"))
+    } else {
+        let config_home = live_env.get("CLAUDE_CONFIG_DIR").map(String::as_str).filter(|s| !s.trim().is_empty())
+            .or_else(|| record.get("config_home").and_then(Value::as_str).filter(|s| !s.trim().is_empty()));
+        match home_settings_at(config_home, global) {
             Err(why) => return Check::unknown(NAME, why),
-            Ok(doc) => declared(&doc, name, policy.models.contains_key(name)),
-        },
+            Ok(doc) => match declared_live(&doc, model_name) {
+                Some((level, key)) => (Some(level.to_lowercase()), format!("{key} in settings.json (live pid {pid}, no --effort flag)")),
+                None => (None, format!("live pid {pid}, no --effort flag")),
+            },
+        }
     };
-    let key = policy.key(name);
-    let remedy = format!("set {key} = {want} in its home's settings.json");
+
+    let retired = EffortPolicy::read_retired(settings, global)
+        .is_some_and(|p| got.as_deref().is_some_and(|g| p.is_retired(model_name, g)));
+    let remedy = format!("`fleet seat relaunch {seat}` starts it with `--effort {want}`");
+    let would_do = Some(format!("fleet seat relaunch {seat}"));
     match got {
-        None => Check::say(NAME, OK, format!("no level set for {name}; the estate policy sets {want}")),
-        Some(got) if policy.retired(name).contains(&got) => Check::new(NAME, FAULT,
-            format!("carries {got} for {name} ({place}), a value the estate defaults retire; it sets {want}"), remedy, None),
-        Some(got) if got != want => Check::new(NAME, FAULT, format!("runs {got} for {name} ({place}); the estate defaults set {want}"), remedy, None),
-        Some(got) => Check::say(NAME, OK, format!("{got} for {name} ({place})")),
+        None => Check::say(NAME, OK, format!("no level set for {model_label} ({place}); {want_why} sets {want} at next start")),
+        Some(got) if got == want => Check::say(NAME, OK, format!("{got} for {model_label} ({place})")),
+        Some(got) if retired => Check::new(NAME, FAULT,
+            format!("runs {got} for {model_label} ({place}), a retired value; {want_why} sets {want}"), remedy, would_do)
+            .remedy_class(EFFORT_REMEDY),
+        Some(got) => Check::new(NAME, FAULT,
+            format!("runs {got} for {model_label} ({place}); {want_why} sets {want}"), remedy, would_do)
+            .remedy_class(EFFORT_REMEDY),
     }
 }
 
-fn declared(doc: &Map<String, Value>, model: &str, scoped: bool) -> (Option<String>, String) {
-    let own = doc.get(MODELS).and_then(|m| m.get(model)).and_then(|r| r.get(EFFORT)).and_then(Value::as_str).filter(|l| !l.is_empty());
-    if let Some(level) = own {
-        return (Some(level.to_owned()), format!("{MODELS}.{model}.{EFFORT}"));
+/// The level a settings.json declares for `model`: `modelSettings.<model>.effortLevel` first, then top-level
+/// `effortLevel` (matching Claude Code's own fallback when a model has no entry of its own).
+fn declared_live(doc: &Map<String, Value>, model: Option<&str>) -> Option<(String, String)> {
+    if let Some(m) = model {
+        let own = doc.get(MODELS).and_then(|ms| ms.get(m)).and_then(|r| r.get(EFFORT))
+            .and_then(Value::as_str).map(str::trim).filter(|l| !l.is_empty());
+        if let Some(level) = own {
+            return Some((level.to_owned(), format!("{MODELS}.{m}.{EFFORT}")));
+        }
     }
-    match doc.get(EFFORT).and_then(Value::as_str).filter(|l| !scoped && !l.is_empty()) {
-        Some(level) => (Some(level.to_owned()), EFFORT.to_owned()),
-        None => (None, String::new()),
-    }
+    doc.get(EFFORT).and_then(Value::as_str).map(str::trim).filter(|l| !l.is_empty())
+        .map(|level| (level.to_owned(), EFFORT.to_owned()))
 }
 
-fn home_settings(record: &Map<String, Value>, global: &Path) -> Result<Map<String, Value>, String> {
+/// The seat home's settings document at `home`, or why it does not read. A settings.json that is itself a link
+/// is refused, as every settings writer refuses it.
+fn home_settings_at(home: Option<&str>, global: &Path) -> Result<Map<String, Value>, String> {
     let fleet_home = global.parent().unwrap_or(global);
-    let Some(home) = record.get("config_home").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) else {
-        return Err("its config home is not one fleet manages (its record names none)".into());
+    let Some(home) = home.filter(|s| !s.trim().is_empty()) else {
+        return Err("its config home is not one fleet manages (its record and live process name none)".into());
     };
     let path = expand_path(home, Some(fleet_home.parent().unwrap_or(fleet_home))).join("settings.json");
     let shown = path.display();
@@ -608,10 +681,10 @@ pub fn seat_skills_link_check(
     let Some(hub) = hub.filter(|h| h.is_dir()) else {
         return Check::unknown(SKILLS_MISSING_NAME, "canonical skills hub is absent or unconfigured; needs user");
     };
-    let Ok(parent_md) = fs::symlink_metadata(&cdir) else {
+    let Ok(parent_md) = fs::metadata(&cdir) else {
         return unreadable("FileNotFoundError");
     };
-    if !parent_md.file_type().is_dir() {
+    if !parent_md.is_dir() {
         return unreadable("NotADirectoryError");
     }
     if fleetd_seats::home::effective_uid().is_some_and(|me| parent_md.uid() != me) {

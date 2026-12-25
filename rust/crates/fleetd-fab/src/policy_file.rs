@@ -9,6 +9,8 @@
 //!   `fleet settings history` merges: who, why, old and new. A row that can't be written puts the old file back and
 //!   refuses.
 //!
+//! - config.set {key, value: null} takes the key out of the file, and the running fabd reads its default;
+//!
 //! A key the fab node door owns (fabd_node::door_setting) is never written here: the door writes it from its fleet
 //! setting at each pass, so config.set refuses it and names that setting.
 
@@ -62,9 +64,10 @@ pub fn value(cfg: &FabConfig, key: &str) -> Option<Value> {
 pub struct Written { pub old: Option<Value>, pub file: PathBuf, pub ledger: Option<PathBuf> }
 
 /// Write `key` = `value` into fabd's policy file and its ledger row (`who`, `why`, `live_old`: the value in force
-/// before, when the live settings held one). Err leaves the file as it was: BadRequest for a value the file may not hold,
-/// Internal for a file or ledger that does not read or write.
-pub fn write(cfg: &FabConfig, key: &str, value: &Value, who: &str, why: &str, live_old: Option<&Value>) -> Result<Written, FabError> {
+/// before, when the live settings held one). None takes the key out wherever the file holds it, so the next start runs
+/// its default. Err leaves the file as it was: BadRequest for a value the file may not hold, Internal for a file or
+/// ledger that does not read or write.
+pub fn write(cfg: &FabConfig, key: &str, value: Option<&Value>, who: &str, why: &str, live_old: Option<&Value>) -> Result<Written, FabError> {
     let io = |e: String| FabError::internal(format!("config.set {key}: fabd's policy file was not written, nothing changed: {e}"));
     if let Some(overlay) = cfg.settings_overlay.as_deref() {
         let doc = read_doc(overlay).map_err(io)?.doc;
@@ -79,12 +82,19 @@ pub fn write(cfg: &FabConfig, key: &str, value: &Value, who: &str, why: &str, li
     let file = path(cfg);
     let Read { raw, mut doc, mode } = read_doc(&file).map_err(io)?;
     let old = held(&doc, key);
-    if at_top(&doc, key) {
-        doc.insert(key.to_owned(), value.clone());
-    } else {
-        let policy = doc.entry("policy").or_insert_with(|| Value::Object(Map::new()));
-        let policy = policy.as_object_mut().ok_or_else(|| io(format!("{}: policy is not a JSON object", file.display())))?;
-        policy.insert(key.to_owned(), value.clone());
+    match value {
+        None => {
+            if key.contains('.') { doc.remove(key); }
+            for part in ["service", "policy"] {
+                if let Some(part) = doc.get_mut(part).and_then(Value::as_object_mut) { part.remove(key); }
+            }
+        }
+        Some(value) if at_top(&doc, key) => { doc.insert(key.to_owned(), value.clone()); }
+        Some(value) => {
+            let policy = doc.entry("policy").or_insert_with(|| Value::Object(Map::new()));
+            let policy = policy.as_object_mut().ok_or_else(|| io(format!("{}: policy is not a JSON object", file.display())))?;
+            policy.insert(key.to_owned(), value.clone());
+        }
     }
     let next = Value::Object(doc);
     let mut probe = FabConfig::for_dir(&cfg.data_dir);
@@ -100,8 +110,8 @@ pub fn write(cfg: &FabConfig, key: &str, value: &Value, who: &str, why: &str, li
     let was = live_old.cloned().or_else(|| old.clone()).unwrap_or(Value::Null);
     if let Some(ledger) = cfg.settings_ledger.as_deref() {
         let row = json!({
-            "ts": fleetd_infra::time::epoch_ts(crate::now_ms() as i64 / 1000), "product": "fab", "op": "set", "key": key,
-            "change": [was, value], "who": who, "why": why, "until": null, "project": null,
+            "ts": fleetd_infra::time::epoch_ts(crate::now_ms() as i64 / 1000), "product": "fab", "op": if value.is_some() { "set" } else { "revert" }, "key": key,
+            "change": [was, value.cloned().or_else(|| crate::daemon::built_in(key))], "who": who, "why": why, "until": null, "project": null,
             "file": file.display().to_string(),
         });
         if let Err(e) = append_row(ledger, &row) {

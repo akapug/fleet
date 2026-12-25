@@ -25,8 +25,6 @@ pub mod notes;
 pub mod resident;
 pub mod secret_names;
 pub mod settings;
-pub mod settings_catalog;
-pub mod settings_ops;
 mod store_act;
 mod store_backup;
 mod store_cmd_argv;
@@ -50,11 +48,10 @@ mod store_whispers;
 pub mod store_verbs;
 
 /// The crate's process-wide memos no duty holds, for the front's heap census: the resolved store lanes and the parsed
-/// settings files.
+/// settings files (one engine, one memo: `settings::products`).
 pub fn heap_census() -> Vec<fleetd_infra::heap::Reading> {
     let mut out = store_jit::census();
     out.extend(settings::products::census());
-    out.extend(settings_ops::census());
     out.extend(store_model::census());
     out.extend(store_whispers::census());
     out
@@ -65,7 +62,7 @@ pub use replica::ReplicaDuty;
 pub use map_duty::MapDuty;
 pub use settings::SettingsDuty;
 pub use store_cmd_write::dry_check;
-pub use store_command::ResolveDuty;
+pub use store_command::{caller_is_owner, ResolveDuty};
 pub use store_scope::scope_table;
 pub mod time;
 

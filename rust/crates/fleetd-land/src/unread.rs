@@ -11,8 +11,9 @@
 //! A verdict counts for the commits it could see: what its tip held that main did not have when it was given, or, given after
 //! the landing, what came in with that tip. One on a joined tip of many changes counts for the last of them alone.
 
+use crate::desk::seat_of;
 use crate::hands::Offer;
-use crate::kinds::{Fault, Oid};
+use crate::kinds::{ChangeId, Danger, Fault, Oid, Project};
 use crate::log::{Entry, Event};
 use fleetd_infra::glob::glob_matches;
 use serde::{Deserialize, Serialize};
@@ -306,6 +307,7 @@ pub fn count(rows: &[Row], log: &[Entry], s: &Settings, now_ms: u64) -> Count {
         }
     };
     let mut held: HashMap<&Oid, (&str, u64)> = HashMap::new();
+    let mut no_findings: Vec<(usize, u64)> = Vec::new();
     for e in log {
         match &e.event {
             Event::Reading { change, by, until_ms, .. } => drop(held.insert(change, (by, *until_ms))),
@@ -316,10 +318,42 @@ pub fn count(rows: &[Row], log: &[Entry], s: &Settings, now_ms: u64) -> Count {
                 commits.iter().filter_map(|c| at.get(c)).for_each(|i| says(*i, s.family(by), e.at_ms, false, by, finding));
             }
             // One table of families for builder and reader: a seat record names some models by their seat.
+            // Accept either a commit of the lane (groups) OR the merge commit on main (via its second parent).
             Event::Read { tip, by, .. } => {
-                let of = at.get(tip).and_then(|i| group[*i]);
+                let mut gs: Vec<usize> = Vec::new();
+                if let Some(&i) = at.get(tip) {
+                    if let Some(g) = group[i] {
+                        gs.push(g);
+                    }
+                    if let Some(p2) = commits[i].parents.get(1).and_then(|p| at.get(p)).and_then(|pi| group[*pi]) {
+                        if !gs.contains(&p2) {
+                            gs.push(p2);
+                        }
+                    }
+                }
                 let typed = bare.contains(&(by.split(' ').next().unwrap_or(by), tip.as_str()));
-                of.iter().flat_map(|g| &groups[*g]).for_each(|i| says(*i, s.family(by), e.at_ms, typed, by, false));
+                gs.into_iter().flat_map(|g| &groups[g]).for_each(|i| says(*i, s.family(by), e.at_ms, typed, by, false));
+            }
+            Event::Beat { did, .. } => {
+                if let Some(no) = crate::words::no(did) {
+                    let mut gs: Vec<usize> = Vec::new();
+                    if let Some(&i) = at.get(&no.tip) {
+                        if let Some(g) = group[i] {
+                            gs.push(g);
+                        }
+                        if let Some(p2) = commits[i].parents.get(1).and_then(|p| at.get(p)).and_then(|pi| group[*pi]) {
+                            if !gs.contains(&p2) {
+                                gs.push(p2);
+                            }
+                        }
+                    }
+                    let fam = s.family(seat_of(&no.by));
+                    for i in gs.into_iter().flat_map(|g| &groups[g]) {
+                        if fam.is_some_and(|f| s.family(&commits[*i].seat) != Some(f)) {
+                            no_findings.push((*i, e.at_ms));
+                        }
+                    }
+                }
             }
             _ => {}
         }
@@ -347,9 +381,14 @@ pub fn count(rows: &[Row], log: &[Entry], s: &Settings, now_ms: u64) -> Count {
             (gone[i], gone[*out]) = (true, true);
         }
     }
+    for (i, when) in no_findings {
+        found[i] = Some(found[i].map_or(when, |f| f.min(when)));
+    }
 
     // What each landing of the engine brought: all under its commit that is not under the main it stood on or an earlier one.
     let (mut engine, mut done) = (vec![false; commits.len()], vec![false; commits.len()]);
+    let mut flagged_dangers: Vec<BTreeSet<String>> = vec![BTreeSet::new(); commits.len()];
+    let mut flagged_urgent: Vec<bool> = vec![false; commits.len()];
     let under = |from: &Oid, done: &mut Vec<bool>| {
         let (mut open, mut new) = (vec![from], Vec::new());
         while let Some(id) = open.pop() {
@@ -365,7 +404,17 @@ pub fn count(rows: &[Row], log: &[Entry], s: &Settings, now_ms: u64) -> Count {
         let Event::Landed(l) = &e.event else { continue };
         under(&l.place.parent, &mut done);
         let brought: Vec<usize> = under(&l.place.commit, &mut done).into_iter().filter(|i| group[*i].is_some() && !gone[*i]).collect();
-        brought.iter().for_each(|i| engine[*i] = true);
+        for &i in &brought {
+            engine[i] = true;
+            if l.unread && !l.touched.dangers.is_empty() {
+                for d in &l.touched.dangers {
+                    flagged_dangers[i].insert(format!("{d:?}").to_lowercase());
+                    if d.veto_rank() == 0 {
+                        flagged_urgent[i] = true;
+                    }
+                }
+            }
+        }
         if brought.is_empty() {
             continue;
         }
@@ -381,13 +430,19 @@ pub fn count(rows: &[Row], log: &[Entry], s: &Settings, now_ms: u64) -> Count {
     }
 
     let hit = |path: &str, patterns: &[crate::danger::Pattern]| patterns.iter().any(|p| glob_matches(path, p.as_str()));
+    // By path: whether it ranks last, else the dangers it is under with their ranks. Main names the same files over and over.
+    let mut marks: HashMap<&str, Marks> = HashMap::new();
+    for (path, _) in commits.iter().flat_map(|c| &c.files) {
+        marks.entry(path).or_insert_with(|| {
+            let under = s.first.iter().enumerate().flat_map(|(r, kinds)| kinds.iter().filter(|(_, patterns)| hit(path, patterns)).map(move |(kind, _)| (r, kind)));
+            (hit(path, &s.last), under.collect())
+        });
+    }
     let dangers_of = |files: &[&(String, u64)]| {
         let (mut dangers, mut rank) = (BTreeSet::new(), s.first.len() + usize::from(files.is_empty()));
-        for (r, kinds) in s.first.iter().enumerate() {
-            for (kind, _) in kinds.iter().filter(|(_, patterns)| files.iter().any(|(path, _)| hit(path, patterns))) {
-                dangers.insert(kind.clone());
-                rank = rank.min(r);
-            }
+        for (r, kind) in files.iter().flat_map(|(path, _)| &marks[path.as_str()].1) {
+            dangers.insert((*kind).clone());
+            rank = rank.min(*r);
         }
         (dangers, rank)
     };
@@ -399,7 +454,7 @@ pub fn count(rows: &[Row], log: &[Entry], s: &Settings, now_ms: u64) -> Count {
         }
         let last = commits[tip];
         // The whole change, read or not: a day's sample is drawn from these, so its rank is of all of it.
-        let every: Vec<&(String, u64)> = alive.iter().flat_map(|i| &commits[*i].files).filter(|(path, _)| !hit(path, &s.last)).collect();
+        let every: Vec<&(String, u64)> = alive.iter().flat_map(|i| &commits[*i].files).filter(|(path, _)| !marks[path.as_str()].0).collect();
         let (dangers, rank) = dangers_of(&every);
         out.landings.push(Landing {
             id: last.id.clone(),
@@ -417,8 +472,14 @@ pub fn count(rows: &[Row], log: &[Entry], s: &Settings, now_ms: u64) -> Count {
         if left.is_empty() {
             continue;
         }
-        let files: Vec<&(String, u64)> = left.iter().flat_map(|c| &c.files).filter(|(path, _)| !hit(path, &s.last)).collect();
-        let (dangers, rank) = dangers_of(&files);
+        let files: Vec<&(String, u64)> = left.iter().flat_map(|c| &c.files).filter(|(path, _)| !marks[path.as_str()].0).collect();
+        let (mut dangers, mut rank) = dangers_of(&files);
+        for &i in g {
+            if read[i].is_none() && !gone[i] && !flagged_dangers[i].is_empty() {
+                dangers.extend(flagged_dangers[i].iter().cloned());
+                rank = 0;
+            }
+        }
         out.unread.push(Change {
             id: last.id.clone(),
             came_ms: last.came_ms,
@@ -432,9 +493,146 @@ pub fn count(rows: &[Row], log: &[Entry], s: &Settings, now_ms: u64) -> Count {
             held: held.get(&last.id).filter(|(_, until)| *until > now_ms).map(|(by, until)| ((*by).to_owned(), *until)),
         });
     }
-    out.unread.sort_by(|a, b| (!a.engine, a.rank, a.came_ms, &a.id).cmp(&(!b.engine, b.rank, b.came_ms, &b.id)));
+    let urgent = |c: &Change| c.dangers.iter().any(|d| matches!(d.as_str(), "deletes" | "onewaymigration" | "one_way_migration"));
+    out.unread.sort_by(|a, b| (!a.engine, a.rank, !urgent(a), a.came_ms, &a.id).cmp(&(!b.engine, b.rank, !urgent(b), b.came_ms, &b.id)));
     out
 }
+
+/// One flagged change that landed unread under `dangers_mode = "flag"` and has not yet been read by another family.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlaggedUnread {
+    pub commit: Oid,
+    pub tip: Option<Oid>,
+    pub change: ChangeId,
+    pub author: String,
+    pub dangers: BTreeSet<Danger>,
+    pub at_ms: u64,
+    pub paths: Vec<String>,
+}
+
+/// Batched ancestry lookup: given a list of candidate commit OIDs, returns the subset that are ancestors of the target commit.
+pub type AncestorLookup<'a> = dyn Fn(&[&Oid]) -> Result<std::collections::HashSet<Oid>, Fault> + 'a;
+
+/// Reads `log_path` incrementally (lifecycle + read events) and returns every flagged unread landing
+/// whose landed commit is an ancestor of the queried commit (computed in ONE batched `ancestors` lookup
+/// over only the unread flagged landings and their undos), whose undo (if any) is not an ancestor of
+/// that commit, and that has not yet been read by enough readers of another family.
+pub fn flagged_in_log(
+    log_path: &std::path::Path,
+    ancestors: &AncestorLookup<'_>,
+    family_of: &dyn Fn(&str) -> Option<String>,
+    project: &Project,
+) -> Result<Vec<FlaggedUnread>, Fault> {
+    if !log_path.is_file() {
+        return Ok(Vec::new());
+    }
+    let mut rows = crate::heads::with_lifecycle(log_path, true, |rows| rows.to_vec())?;
+    for entry in crate::heads::unread_entries(log_path)? {
+        if matches!(entry.event, Event::Read { .. } | Event::ReadAfter { .. }) {
+            rows.push(entry);
+        }
+    }
+    flagged_in(&rows, ancestors, family_of, project)
+}
+
+/// Every flagged unread landing in `rows` whose landed commit is an ancestor of the queried commit (`ancestors`),
+/// whose undo (if any) is not an ancestor of that commit, and that has not yet been read by enough readers of
+/// another model family. Sorted by urgency (deletions/migrations first, then money/logins, then others), newest first.
+pub(crate) fn flagged_in(
+    rows: &[Entry],
+    ancestors: &AncestorLookup<'_>,
+    family_of: &dyn Fn(&str) -> Option<String>,
+    project: &Project,
+) -> Result<Vec<FlaggedUnread>, Fault> {
+    let mut asked: HashMap<&ChangeId, (&Oid, &str)> = HashMap::new();
+    let mut undone_by: HashMap<&ChangeId, Vec<&Oid>> = HashMap::new();
+    let mut reads: HashMap<&Oid, Vec<(String, String)>> = HashMap::new();
+    let mut candidates: Vec<(u64, &crate::kinds::Landed)> = Vec::new();
+    for e in rows {
+        match &e.event {
+            Event::Asked(c) if c.through.is_none() => {
+                asked.insert(&c.id, (&c.tip, c.author_family.as_str()));
+            }
+            Event::Landed(l) => {
+                if let Some(target) = &l.undoes {
+                    undone_by.entry(target).or_default().push(&l.place.commit);
+                } else if l.unread && !l.touched.dangers.is_empty() {
+                    candidates.push((e.at_ms, l));
+                }
+            }
+            Event::TakenOut { change, commit, .. } => {
+                undone_by.entry(change).or_default().push(commit);
+            }
+            Event::Read { tip, by, family } => {
+                reads.entry(tip).or_default().push((by.clone(), family.clone()));
+            }
+            Event::ReadAfter { change, commits, by, family, .. } => {
+                reads.entry(change).or_default().push((by.clone(), family.clone()));
+                for c in commits {
+                    reads.entry(c).or_default().push((by.clone(), family.clone()));
+                }
+            }
+            _ => {}
+        }
+    }
+    // Filter out already-read landings BEFORE calling git, so a clear repo runs zero git subprocesses.
+    let mut unread_candidates: Vec<(u64, &crate::kinds::Landed, Option<Oid>, &str)> = Vec::new();
+    let mut need: Vec<&Oid> = Vec::new();
+    for (at_ms, l) in candidates {
+        let author = seat_of(&l.author);
+        let (tip, recorded_family) = match asked.get(&l.change) {
+            Some((tip, fam)) => (Some((*tip).clone()), (*fam).to_owned()),
+            None => (None, crate::readers::UNKNOWN.to_owned()),
+        };
+        let author_family = if !crate::readers::is_unknown(&recorded_family) {
+            recorded_family
+        } else {
+            family_of(author).unwrap_or_else(|| project.family_of(author, crate::readers::UNKNOWN))
+        };
+        let mut seen_readers: Vec<(String, String)> = Vec::new();
+        for oid in [Some(&l.place.commit), tip.as_ref()].into_iter().flatten() {
+            if let Some(list) = reads.get(oid) {
+                seen_readers.extend(list.iter().cloned());
+            }
+        }
+        if crate::readers::enough(author, &author_family, &seen_readers) {
+            continue;
+        }
+        need.push(&l.place.commit);
+        if let Some(outs) = undone_by.get(&l.change) {
+            need.extend(outs.iter().copied());
+        }
+        unread_candidates.push((at_ms, l, tip, author));
+    }
+    if unread_candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let reachable = ancestors(&need)?;
+    let mut out = Vec::new();
+    for (at_ms, l, tip, author) in unread_candidates {
+        if !reachable.contains(&l.place.commit) {
+            continue;
+        }
+        if undone_by.get(&l.change).is_some_and(|outs| outs.iter().any(|u| reachable.contains(*u))) {
+            continue;
+        }
+        out.push(FlaggedUnread {
+            commit: l.place.commit.clone(),
+            tip,
+            change: l.change.clone(),
+            author: author.to_owned(),
+            dangers: l.touched.dangers.clone(),
+            at_ms,
+            paths: l.touched.paths.iter().take(6).cloned().collect(),
+        });
+    }
+    let tier = |f: &FlaggedUnread| f.dangers.iter().map(|d| d.veto_rank()).min().unwrap_or(2);
+    out.sort_by(|a, b| tier(a).cmp(&tier(b)).then_with(|| b.at_ms.cmp(&a.at_ms)).then_with(|| a.commit.cmp(&b.commit)));
+    Ok(out)
+}
+
+/// Whether a path ranks last, and the dangers it is under with their ranks.
+type Marks<'a> = (bool, Vec<(usize, &'a String)>);
 
 /// One UTC day in milliseconds.
 const DAY_MS: u64 = 86_400_000;

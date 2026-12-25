@@ -78,6 +78,8 @@ func lastLine(text string) string {
 // Every reply that stores nothing ends the command non-zero, its last line starting NOT STORED with the front's
 // reason, whichever step refused it.
 func TestAPostTheFrontDidNotStoreSaysNotStoredLastAndExitsNonZero(t *testing.T) {
+	t.Setenv("FLEET_CHAT_RETRY_PATIENCE_MS", "50")
+	t.Setenv("FLEET_CHAT_RETRY_BACKOFF_MS", "5")
 	busy := map[string]any{"ok": false, "error": "session_busy", "detail": "session fence is busy; no consumer effects started"}
 	refused := map[string]any{"ok": true, "data": map[string]any{"lines": []string{}, "notes": []string{"fleet chat: --dm wants a seat name"}, "rc": 2}}
 	for _, tc := range []struct {

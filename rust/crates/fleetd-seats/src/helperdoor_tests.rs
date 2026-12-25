@@ -60,12 +60,19 @@ fn from_the_ask_on_no_new_helper_starts_and_the_refusal_names_the_end() {
     assert_eq!(ask("Agent"), None, "a dropped restart holds nothing");
 }
 
-#[test]
-fn a_helper_is_told_once_only_when_its_time_is_up_and_then_counts_as_cut() {
+/// A helper seen inside a call of no answer yet, with the restart of its seat asked.
+fn inside_a_call() -> Seat {
     let s = Seat::new();
     s.running(HELPER);
+    s.wrote(HELPER, "assistant", json!([{"type": "tool_use", "id": "call-1", "name": "Bash", "input": {"command": "sleep 5"}}]), T0 - 40.0);
     s.open(T0);
     s.queue();
+    s
+}
+
+#[test]
+fn a_helper_is_told_once_only_when_its_time_is_up_and_then_counts_as_cut() {
+    let s = inside_a_call();
     let look = |now: f64| step(&s.root, "s", &s.dirs(), true, KNOBS, now, None).unwrap();
     assert!(matches!(look(T0 + 10.0), Step::Waits(_)));
     assert_eq!(tell(&s.root, "s", HELPER, T0 + 11.0), None, "it may still end by itself");
@@ -74,11 +81,31 @@ fn a_helper_is_told_once_only_when_its_time_is_up_and_then_counts_as_cut() {
     assert!(said.contains("Commit") && said.contains("two-line note"), "{said}");
     assert_eq!(tell(&s.root, "s", HELPER, T0 + 903.0), None, "once");
     assert_eq!(tell(&s.root, "s", "a-stranger", T0 + 903.0), None);
-    // It stopped because it was told: it is continued, not finished.
+    // It stopped because it was told, and its call never got an answer: it is continued, not finished.
     s.meta(HELPER, json!({"finished": true}));
     assert_eq!(look(T0 + 910.0), Step::Due, "none runs any more");
     let door = stopped(&s.root, "s", "sid", &s.dirs(), 0.0, T0 + 920.0).unwrap();
     assert_eq!(door.helpers[0].fate, Fate::Cut, "{door:?}");
+    let turn = first_turn(&door, &s.root).expect("a list");
+    assert!(turn.contains("You were inside this call, its outcome is unknown") && turn.contains("Bash:"), "{turn}");
+}
+
+/// A helper that was told of the restart and then went on, answered its call and ended with its note is listed with that note
+/// and its last finished call, and never as cut inside a call of unknown outcome. One cut where it stood stays so.
+#[test]
+fn a_told_helper_that_ended_with_its_note_is_listed_with_it_and_never_as_cut_inside_a_call() {
+    let s = inside_a_call();
+    step(&s.root, "s", &s.dirs(), true, KNOBS, T0 + 901.0, None).unwrap(); // its time is up, so it may be told
+    assert!(tell(&s.root, "s", HELPER, T0 + 902.0).is_some());
+    // It answered its call, and ended with its note of what is done and the very next step.
+    s.wrote(HELPER, "user", json!([{"type": "tool_result", "tool_use_id": "call-1", "content": "ok"}]), T0 - 30.0);
+    s.wrote(HELPER, "assistant", json!([{"type": "text", "text": "done; next: the suite"}]), T0 - 20.0);
+    s.meta(HELPER, json!({"finished": true}));
+    let door = stopped(&s.root, "s", "sid", &s.dirs(), 0.0, T0 + 920.0).unwrap();
+    assert_eq!(door.helpers[0].fate, Fate::Finished, "{door:?}");
+    let turn = first_turn(&door, &s.root).unwrap();
+    assert!(!turn.contains("You were inside this call") && turn.contains("This restart cut none"), "{turn}");
+    assert!(turn.contains("done; next: the suite") && turn.contains("Bash:") && turn.contains(HELPER), "{turn}");
 }
 
 #[test]
@@ -258,7 +285,7 @@ fn a_folded_seats_helpers_are_carried_beside_its_new_session() {
     std::fs::create_dir_all(&dirs[0]).unwrap();
     std::fs::write(dirs[0].join(format!("agent-{HELPER}.jsonl")), format!("{after}\n")).unwrap();
     let running = living(&dirs, T0 - 10.0, None).helpers;
-    assert_eq!((running.len(), running[0].brief.as_str(), running[0].inside), (1, "THE BRIEF", true));
+    assert_eq!((running.len(), running[0].brief.as_str(), running[0].calls.len()), (1, "THE BRIEF", 1));
     assert!(running[0].last_act.as_ref().is_some_and(|a| a.contains("after the fold")));
     let door = stopped(&s.root, "s", "new", &dirs, T0 - 100.0, T0).unwrap();
     assert_eq!(door.helpers.iter().map(|h| (h.id.as_str(), h.fate)).collect::<Vec<_>>(), [(HELPER, Fate::Cut)]);
@@ -336,59 +363,131 @@ fn the_folders_are_the_sessions_own_and_the_one_this_process_left() {
     assert_eq!(named(T0 - 1.0), ["new"], "left by an earlier process, whose helpers were counted then");
 }
 
-const ENDS: &[(&str, &str, &str)] = &[
-    ("fleetd-bones/src/desktop_wake.rs", "measure_echo", "its own throwaway probe pane"),
-    ("fleetd-front/src/harness.rs", "serve", "refuses a seat's pane while helpers of it run (in_pane)"),
-    ("fleetd-housekeeping/src/leftovers.rs", "close", "a pane that holds a bare shell and no agent"),
-    ("fleetd-seats/src/duty/lifecycle.rs", "end_seat_pane", "stop, close, a node's drain: listed before the end and as it ends, the next start carries it; stop and close refuse once"),
-    ("fleetd-seats/src/duty/lifecycle.rs", "send_seat_exit", "the whole fleet's drain: listed before the exit, the next start carries it"),
-    ("fleetd-seats/src/duty/relaunch.rs", "queue_relaunch", "the door"),
-    ("fleetd-seats/src/duty/relaunch.rs", "relaunch_finish", "the door; and a vendor's own failed start"),
-    ("fleetd-seats/src/duty/wall.rs", "stop_pane", "a park: listed before the stop and as it ends, the resume carries it"),
-    ("fleetd-seats/src/host.rs", "replace", "the pane of a seat already ended"),
-    ("fleetd-seats/src/host.rs", "runtime_request", "the pane host itself"),
-    ("fleetd-seats/src/host.rs", "stop_owned", "the pane host itself"),
-    ("fleetd-seats/src/host/orca/samepane.rs", "close_left_behind", "a dead tab, once its seat's new pane runs"),
-    ("fleetd-seats/src/host/orca/samepane.rs", "close_moved_from", "the seat's own old tab in the folder it left, freed by a start's proofs, once its new pane runs"),
-    ("fleetd-seats/src/host/orca/samepane.rs", "stop_exact", "the pane host itself"),
-    ("fleetd-seats/src/relaunchstop.rs", "signals", "the stop itself"),
-    ("fleetd-seats/src/relaunchstop.rs", "stop_first", "the stop itself"),
-];
+/// danger: stuck: helperdoor::living re-reads all .meta.json and 256 KiB transcript tails uncached on every call (4.4 GB / 733 MB per call in lane-fill-nudge)
+#[test]
+fn living_caches_settled_helper_metas_and_tails_across_calls() {
+    use std::io::Write;
+    let s = Seat::new();
+    let sub = s.root.join("p/sess/subagents");
+    std::fs::create_dir_all(&sub).unwrap();
+    let pad = "p".repeat(3800);
+    let mut filler = String::with_capacity(280_000);
+    for _ in 0..72 {
+        filler.push_str(&json!({"type": "progress", "timestamp": "2026-12-20T00:00:00Z", "pad": pad}).to_string());
+        filler.push('\n');
+    }
+    for i in 0..24 {
+        let id = format!("old{i:02}");
+        std::fs::write(sub.join(format!("agent-{id}.meta.json")), json!({"description": format!("old {i}")}).to_string()).unwrap();
+        let u = json!({"type": "user", "timestamp": "2026-12-20T00:00:00Z", "message": {"content": "old brief"}});
+        let a = json!({"type": "assistant", "timestamp": "2026-12-20T00:00:10Z", "message": {"content": [{"type": "text", "text": "done"}]}});
+        std::fs::write(sub.join(format!("agent-{id}.jsonl")), format!("{u}\n{filler}{a}\n")).unwrap();
+    }
+    let live_path = sub.join("agent-live01.jsonl");
+    std::fs::write(sub.join("agent-live01.meta.json"), json!({"description": "work task/24093"}).to_string()).unwrap();
+    let lu = json!({"type": "user", "timestamp": "2026-12-24T00:00:00Z", "message": {"content": "work task/24093 now"}});
+    let la = json!({"type": "assistant", "timestamp": "2026-12-24T00:05:00Z", "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls"}}]}});
+    std::fs::write(&live_path, format!("{lu}\n{filler}{la}\n")).unwrap();
+
+    let since = fleetd_infra::time::UtcTimestamp::parse_iso_utc("2026-12-24T00:00:00Z").unwrap().as_unix_f64();
+    let lp = live_path.clone();
+    let census: SubagentCensus = std::sync::Arc::new(move |_| Ok(vec![("live01".into(), lp.clone(), HelperVerdict::Runs(Runs::Working))]));
+    let _clock = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(10));
+
+    let first = living(std::slice::from_ref(&sub), since, Some(&census));
+    assert!(first.unread.is_empty(), "unread: {:?}", first.unread);
+    assert_eq!(first.helpers.len(), 1);
+    assert_eq!(first.helpers[0].id, "live01");
+    assert!(first.helpers[0].brief.contains("task/24093"));
+
+    let mark = fleetd_infra::proc::thread_read_mark();
+    for _ in 0..5 {
+        let again = living(std::slice::from_ref(&sub), since, Some(&census));
+        assert!(again.unread.is_empty());
+        assert_eq!(again.helpers.len(), 1);
+        assert_eq!(again.helpers[0].id, "live01");
+    }
+    let delta = fleetd_infra::proc::thread_read_delta(mark).unwrap_or(0);
+    assert!(delta < 128 * 1024, "5 repeat living() calls over 25 settled 280 KiB helpers must hit cache (< 128 KiB, got {delta} B)");
+
+    // Invalidation: appending a newer record past `since` to an old transcript must be detected immediately.
+    let mut f = std::fs::OpenOptions::new().append(true).open(sub.join("agent-old00.jsonl")).unwrap();
+    writeln!(f, "{}", json!({"type": "assistant", "timestamp": "2026-12-24T00:06:00Z", "message": {"content": [{"type": "text", "text": "resumed"}]}})).unwrap();
+    drop(f);
+    let after = living(std::slice::from_ref(&sub), since, Some(&census));
+    assert!(after.unread.iter().any(|u| u.contains("old00")), "cache must invalidate on append: {:?}", after.unread);
+    assert!(fleetd_infra::heap::registered().iter().any(|r| r.owner == "seats.helperdoor.digest"), "digest cache must register in heap census");
+}
+
+// THE CENSUS (`every_place_that_ends_an_agents_process_is_named_with_how_it_meets_the_door`) moved to
+// `fleetd-source-checks/tests/helperdoor_ends.rs` so cross-crate process-stop edits are checked in the fast `"source"` part.
+
+/// The message a restart gives the one helper whose transcript is `transcript`, cut where it stands.
+fn told_of(transcript: &str) -> String {
+    let s = Seat::new();
+    s.meta(HELPER, json!({}));
+    std::fs::write(s.dir.join(format!("agent-{HELPER}.jsonl")), transcript).unwrap();
+    let door = stopped(&s.root, "s", "sid", &s.dirs(), 0.0, T0 + 920.0).unwrap();
+    assert_eq!(door.helpers.len(), 1, "{door:?}");
+    first_turn(&door, &s.root).expect("a list")
+}
+
+const LONG_CALL: &str = r##"{"type":"user","timestamp":"2026-12-25T05:04:21.000Z","message":{"content":"THE BRIEF"}}
+{"type":"assistant","timestamp":"2026-12-25T05:04:25.000Z","message":{"content":[{"type":"tool_use","id":"t1","name":"REPL","input":{"code":"const r = await $`bash /tmp/ticks.sh long-call`.timeout(2400000).nothrow();"}}]}}
+{"type":"user","timestamp":"2026-12-25T05:04:25.000Z","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"(dispatched #12)"}]}}
+"##;
+const JOB_LATE: &str = r##"{"type":"user","timestamp":"2026-12-25T05:04:21.000Z","message":{"content":"THE BRIEF"}}
+{"type":"assistant","timestamp":"2026-12-25T05:04:25.000Z","message":{"content":[{"type":"tool_use","id":"t1","name":"REPL","input":{"code":"const r = await $`cd /tmp/w && sleep 560`.timeout(590000);"}}]}}
+{"type":"user","timestamp":"2026-12-25T05:04:25.000Z","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"(dispatched #9)"}]}}
+{"type":"attachment","timestamp":"2026-12-25T05:13:45.000Z","attachment":{"type":"poll_events","envelopes":["<event nonce=\"x\" kind=\"repl-eval\" at=\"2026-12-25T05:13:45Z\" eval=\"9\" status=\"settled\">\n<result>{ e: 0 }</result>\n</event>"]}}
+{"type":"assistant","timestamp":"2026-12-25T05:13:45.000Z","message":{"content":[{"type":"tool_use","id":"t2","name":"Bash","input":{"command":"sleep 560"}}]}}
+{"type":"user","timestamp":"2026-12-25T05:13:45.000Z","message":{"content":[{"type":"tool_result","tool_use_id":"t2","content":""}]}}
+{"type":"assistant","timestamp":"2026-12-25T05:18:48.000Z","message":{"content":[{"type":"tool_use","id":"t4","name":"REPL","input":{"code":"const r3 = await $`cd /tmp/w && fab test --repo . --detach -- sleep 240`;"}}]}}
+{"type":"user","timestamp":"2026-12-25T05:18:48.000Z","message":{"content":[{"type":"tool_result","tool_use_id":"t4","content":"(dispatched #23)"}]}}
+{"type":"assistant","timestamp":"2026-12-25T05:18:48.000Z","message":{"content":[{"type":"tool_use","id":"t5","name":"Poll","input":{}}]}}
+{"type":"user","timestamp":"2026-12-25T05:18:49.000Z","message":{"content":[{"type":"tool_result","tool_use_id":"t5","content":"<system>nonces: x</system>\n<event nonce=\"x\" kind=\"repl-eval\" at=\"2026-12-25T05:13:45Z\" eval=\"23\" status=\"settled\">\n<result>{ e: 0 }</result>\n</event>"}]}}
+{"type":"api-request-blob","message":{"content":[{"type":"tool_use","id":"t4","name":"REPL","input":{"code":"const r3 = await $`cd /tmp/w && fab test --repo . --detach -- sleep 240`;"}}]}}
+{"type":"api-request-blob","message":{"content":[{"type":"tool_result","tool_use_id":"t4","content":"(dispatched #23)"}]}}
+{"type":"assistant","timestamp":"2026-12-25T05:18:50.000Z","message":{"content":[{"type":"tool_use","id":"t6","name":"REPL","input":{"code":"const r4 = await $`cd /tmp/w && fab job wait job_0123456789abcdef`.nothrow().timeout(600000);"}}]}}
+{"type":"user","timestamp":"2026-12-25T05:18:50.000Z","message":{"content":[{"type":"tool_result","tool_use_id":"t6","content":"(dispatched #24)"}]}}
+{"type":"assistant","timestamp":"2026-12-25T05:18:50.000Z","message":{"content":[{"type":"tool_use","id":"t7","name":"Poll","input":{}}]}}
+"##;
+
+// danger: lost-data: a helper that is not told runs its call a second time.
+#[test]
+fn a_helper_cut_inside_a_dispatched_script_is_told_of_that_script() {
+    let said = told_of(LONG_CALL);
+    assert!(said.contains("check what it did before you run it again: REPL: const r = await $`bash /tmp/ticks.sh long-call`"), "{said}");
+}
+
+// danger: lost-data: a helper that is not told runs its call a second time.
+#[test]
+fn a_helper_cut_in_a_poll_is_told_of_the_script_that_runs_not_of_the_poll() {
+    let said = told_of(JOB_LATE);
+    assert!(said.contains("inside this call") && said.contains("fab job wait job_0123456789abcdef") && !said.contains("Poll:"), "{said}");
+    assert!(!said.contains("sleep 560") && !said.contains("sleep 240"), "an ended script is not named: {said}");
+}
+
+// danger: lost-data: a helper that is not told runs its call a second time.
+#[test]
+fn several_open_scripts_are_each_named_newest_last_and_a_told_end_closes_one() {
+    let script = |id: &str, n: u8| format!("{}\n{}\n",
+        json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": id, "name": "REPL", "input": {"code": format!("run-{n}")}}]}}),
+        json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": id, "content": format!("(dispatched #{n})")}]}}));
+    let both = format!("{LONG_CALL}{}{}", script("a", 13), script("b", 14));
+    let said = told_of(&both);
+    assert!(said.contains("inside these 3 calls") && said.find("long-call") < said.find("run-13") && said.find("run-13") < said.find("run-14"), "{said}");
+    let lost = json!({"type": "attachment", "attachment": {"type": "poll_events", "envelopes": ["<event nonce=\"x\" kind=\"repl-eval\" eval=\"13\" status=\"lost\">gone</event>"]}});
+    let said = told_of(&format!("{both}{lost}\n"));
+    assert!(said.contains("inside these 2 calls") && !said.contains("run-13"), "{said}");
+}
 
 #[test]
-fn every_place_that_ends_an_agents_process_is_named_with_how_it_meets_the_door() {
-    const CALLS: [&str; 12] = ["close_proven(", "\"terminal.close\",", "\"terminal.stopExact\",", "host.stop(", ")?.stop(", "stop_first(", "stop_in_place(", "signal_verified(", "exit, true)", "exit_text, true)", "type_into_bounded(seat, &handle, exit", "send_keys(\"/exit"];
-    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_owned();
-    let mut todo: Vec<PathBuf> = std::fs::read_dir(&crates).unwrap().flatten().map(|e| e.path().join("src")).filter(|p| p.is_dir()).collect();
-    let mut found = BTreeSet::new();
-    while let Some(dir) = todo.pop() {
-        for path in std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()) {
-            let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            if name.contains("test") { continue; }
-            if path.is_dir() { todo.push(path); continue; }
-            if !name.ends_with(".rs") { continue; }
-            let text = std::fs::read_to_string(&path).unwrap();
-            if !CALLS.iter().any(|c| text.contains(c)) { continue; }
-            let file = path.strip_prefix(&crates).unwrap().to_string_lossy().into_owned();
-            let (mut within, mut tests, mut cfg) = (String::new(), None, false);
-            for line in text.lines() {
-                let (code, indent) = (line.trim(), line.len() - line.trim_start().len());
-                if let Some(at) = tests {
-                    if code.starts_with('}') && indent == at { tests = None; }
-                    continue;
-                }
-                if code.starts_with("mod ") && code.ends_with('{') && cfg { tests = Some(indent); continue; }
-                cfg = code.starts_with("#[cfg(") && code.contains("test") || cfg && code.starts_with("#[");
-                if code.starts_with("//") { continue; }
-                if let Some((_, rest)) = code.split_once("fn ").filter(|(before, _)| before.is_empty() || before.ends_with(' ')) {
-                    let name: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
-                    if rest[name.len()..].starts_with(['(', '<']) { within = name; }
-                }
-                let declares = CALLS.iter().any(|c| code.contains(&format!("fn {c}")));
-                if !declares && CALLS.iter().any(|c| code.contains(c)) { found.insert((file.clone(), within.clone())); }
-            }
-        }
-    }
-    let named: BTreeSet<(String, String)> = ENDS.iter().map(|(file, within, _)| ((*file).to_owned(), (*within).to_owned())).collect();
-    assert_eq!(found, named);
+fn a_transcript_that_did_not_read_is_said_so_and_never_read_as_no_call() {
+    let s = Seat::new();
+    s.running(HELPER);
+    let mut door = stopped(&s.root, "s", "sid", &s.dirs(), 0.0, T0 + 920.0).unwrap();
+    door.unread = vec![format!("the transcript of {HELPER} did not read")];
+    let said = first_turn(&door, &s.root).unwrap();
+    assert!(said.contains("Your transcript did not read, so what you were running is not known"), "{said}");
 }

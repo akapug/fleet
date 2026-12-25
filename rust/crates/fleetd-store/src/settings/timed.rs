@@ -48,6 +48,39 @@ fn matching_deadline(rec: &Value, raw: &Value) -> Result<Option<f64>, ()> {
     Ok(rec.get("value").is_some_and(|v| val::py_eq(v, raw)).then_some(exp))
 }
 
+/// A legacy inline timed wrapper `{"value": V, "until"|"until_epoch": T}`: what it reads at `now`, or `None` when
+/// `raw` is not one.
+fn inline_fields(raw: &Value) -> Option<(&Value, f64)> {
+    let Value::Object(map) = raw else { return None };
+    let value = &map.iter().find(|(k, _)| k == "value")?.1;
+    let end = ["until_epoch", "until"]
+        .into_iter()
+        .find_map(|k| map.iter().find(|(n, _)| n == k).and_then(|(_, v)| parse_until_pyjson(v)))?;
+    Some((value, end))
+}
+
+/// `raw` through its inline wrapper when it carries one, else `raw` itself.
+fn inline_view(raw: &Value, now: f64) -> TimedView {
+    let plain = || TimedView { value: Some(raw.clone()), until: None, expired: false, malformed: false, ended: None };
+    let Some((value, end)) = inline_fields(raw) else { return plain() };
+    if now >= end {
+        return TimedView {
+            value: None,
+            until: None,
+            expired: true,
+            malformed: false,
+            ended: format_iso(end),
+        };
+    }
+    TimedView {
+        value: Some(value.clone()),
+        until: format_iso(end),
+        expired: false,
+        malformed: false,
+        ended: None,
+    }
+}
+
 /// Evaluate `key` in `doc` through `_settings_until` at `now` (unix seconds).
 pub fn view(doc: &Value, key: &str, now: f64) -> TimedView {
     let raw = match doc.get(key) {
@@ -64,13 +97,9 @@ pub fn view(doc: &Value, key: &str, now: f64) -> TimedView {
     };
     let rec = doc.get(RECORDS).and_then(|r| r.get(key));
     let Some(rec) = rec else {
-        return TimedView {
-            value: Some(raw.clone()),
-            until: None,
-            expired: false,
-            malformed: false,
-            ended: None,
-        };
+        // With no `_settings_until` record, a legacy inline `{"value": V, "until"|"until_epoch": T}` wrapper is
+        // still a timed write: it reads as its value while live, and retires with its deadline.
+        return inline_view(raw, now);
     };
     let deadline = matching_deadline(rec, raw);
     let Ok(Some(exp)) = deadline else {
@@ -221,4 +250,31 @@ fn record_inner(
     if !table.is_empty() {
         doc.push((RECORDS.to_string(), Value::Object(table)));
     }
+}
+
+/// A legacy inline timed wrapper `{"value": V, "until"|"until_epoch": T}`.
+fn inline_wrapper(raw: &serde_json::Value) -> Option<&serde_json::Map<String, serde_json::Value>> {
+    raw.as_object()
+        .filter(|o| o.contains_key("value") && (o.contains_key("until") || o.contains_key("until_epoch")))
+}
+
+/// An inline wrapper's deadline: `until_epoch` first, then `until`, each through the shared `_settings_until` parser.
+fn inline_until(obj: &serde_json::Map<String, serde_json::Value>) -> Option<f64> {
+    ["until_epoch", "until"]
+        .into_iter()
+        .find_map(|k| obj.get(k).and_then(fleetd_infra::settings_until::parse_until_value))
+}
+
+/// The earliest instant strictly after `after` at which a read of this `settings.json` document can change with
+/// no write to it: a `_settings_until` record's deadline, or a legacy inline wrapper's. A warm reader refills at
+/// this instant, so it never serves a timed value the cold read has already expired.
+pub fn next_change(doc: &serde_json::Map<String, serde_json::Value>, after: f64) -> Option<f64> {
+    let inline = doc
+        .values()
+        .filter_map(|raw| inline_wrapper(raw).and_then(inline_until))
+        .filter(|u| *u > after);
+    fleetd_infra::settings_until::next_deadline(doc, after)
+        .into_iter()
+        .chain(inline)
+        .reduce(f64::min)
 }

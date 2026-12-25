@@ -179,7 +179,7 @@ pub const DECLARED_EFFECTS: &[OpSpec] = &[
     OpSpec { op: "owed_told", phase: Phase::After, args: &[("seat", Arg::Text), ("ids", Arg::Texts)] },
     OpSpec { op: "owed_refresh", phase: Phase::After, args: &[("seat", Arg::Text)] },
     OpSpec { op: "hubcost_trap", phase: Phase::After, args: &[("folder", Arg::Text), ("script", Arg::Text), ("text", Arg::Text)] },
-    OpSpec { op: "hubcost_pend", phase: Phase::After, args: &[("tool_use_id", Arg::Text), ("keys", Arg::Json), ("command", Arg::TextOrNull), ("cwd", Arg::TextOrNull), ("root", Arg::TextOrNull), ("bg", Arg::Bool), ("hub_only", Arg::BoolOrAbsent)] },
+    OpSpec { op: "hubcost_pend", phase: Phase::After, args: &[("tool_use_id", Arg::Text), ("keys", Arg::Json), ("command", Arg::TextOrNull), ("cwd", Arg::TextOrNull), ("root", Arg::TextOrNull), ("bg", Arg::Bool), ("hub_only", Arg::BoolOrAbsent), ("walk", Arg::BoolOrAbsent)] },
     OpSpec { op: "hubcost_settle", phase: Phase::After, args: &[("tool_use_id", Arg::TextOrNull)] },
     OpSpec { op: "touch_seen", phase: Phase::After, args: &[("path", Arg::Text)] },
     OpSpec { op: "chat_delivery_publish", phase: Phase::After, args: &[("path", Arg::Text), ("entry", Arg::Json)] },
@@ -214,8 +214,13 @@ pub const DECLARED_EFFECTS: &[OpSpec] = &[
     OpSpec { op: "swallow_log", phase: Phase::After, args: &[("where", Arg::Text), ("exc", Arg::Text), ("msg", Arg::Text)] },
     // An edit-check finding shown on an answer: the settlement moves the session's delivered cursor past it.
     OpSpec { op: "editcheck_spend", phase: Phase::After, args: &[("session", Arg::Text), ("offset", Arg::Text)] },
+    // An edit-check advisory hint shown (or suppressed) on an answer: moves the hint cursor, records dedup/turn state, and bumps hints_told.
+    OpSpec { op: "editcheck_hint_spend", phase: Phase::After, args: &[("session", Arg::Text), ("offset", Arg::Text), ("told", Arg::Json)] },
     OpSpec { op: "saiddone_record", phase: Phase::After, args: &[("seat", Arg::Text), ("rows", Arg::Json), ("state", Arg::Json)] },
     OpSpec { op: "whisper_after", phase: Phase::After, args: &[("rendered", Arg::Json)] },
+    // Pinned always-on rules delivered at SessionStart for a headless helper or agy subagent: stamps seen-state after
+    // `sessionstart_boundary` so a later opening `agy:PreInvocation` wake does not deliver the same rules twice.
+    OpSpec { op: "session_pinned", phase: Phase::After, args: &[("session", Arg::Text), ("digest", Arg::Text)] },
     OpSpec { op: "memory_stamp_write", phase: Phase::Claim, args: &[("path", Arg::Text), ("expect", Arg::TextOrNull), ("text", Arg::Text)] },
     // PreCompact's capture and a carried fold's consumption, written once the answer has left (crate::powercompact).
     OpSpec { op: "powercompact_precompact", phase: Phase::After, args: &[("capture", Arg::Json)] },

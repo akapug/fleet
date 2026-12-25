@@ -45,6 +45,21 @@ pub const GREP_REWRITE_RUNG: &str = "hub-cost.pa-grep";
 pub const GREP_REWRITE_NOTE: &str = "[fleet hub-cost] this `git grep` ran as the configured assistant grep with the same \
 words: the same stdout and exit code, from one process (hub_cost.rewrite_grep_to_pa).";
 
+/// The rung a `pa grep | head` rewrite is counted under in the friction ledger (`bypass:rewrite.hub-cost.pa-grep-head`).
+pub const PA_GREP_HEAD_REWRITE_RUNG: &str = "hub-cost.pa-grep-head";
+
+/// The note a `pa grep | head` rewrite carries, so the seat knows trailing `| head` was folded into `--limit`.
+pub const PA_GREP_HEAD_REWRITE_NOTE: &str = "[fleet hub-cost] folded trailing `| head` into `--limit` on assistant grep \
+so it stops after N matches instead of scanning past the limit.";
+
+/// One harmless pre-judge command rewrite that is still judged by every rung in the chain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreRewrite {
+    pub command: String,
+    pub note: &'static str,
+    pub rung: &'static str,
+}
+
 /// `classbrief.pa_angle` default: none — a team ships the ANGLES line that names its assistant call.
 pub const DEFAULT_ANGLE: &str = "";
 
@@ -168,11 +183,6 @@ impl PaHints {
         best.map(|(_, text)| text.as_str())
     }
 
-    /// The call's command with each `git grep` spelled as the configured assistant grep (`assistant.command` plus
-    /// `grep`), when `rule`'s heavy admission of a Bash call may run that way: the switch is on, `rule` is one of
-    /// `judge.pa_equivalent_rules`, `assistant.command` names a binary that resolves on `path` (the
-    /// caller's PATH), and every `git grep` in the command is one the lexical scan finds
-    /// (`fleetd_infra::shell::spans_opening`) where the shell reader does, in git grep's shape with the options the configured grep parses ([`answered_shape`]). None leaves the call as it was.
     pub fn grep_rewrite(&self, rule: &str, payload: &Map<String, Value>, path: Option<&str>) -> Option<String> {
         if !self.rewrite_grep || !self.rules.iter().any(|r| r == rule) {
             return None;
@@ -185,11 +195,7 @@ impl PaHints {
         if starts.is_empty() {
             return None;
         }
-        // The binary is spelled by the path the check found, so the shell runs the one checked here, whatever PATH its
-        // own startup files leave it.
-        let (binary, tail) = self.assistant.split_first()?;
-        let tool = tool_on(path?, binary)?;
-        let tail = if tail.is_empty() { String::new() } else { format!(" {}", tail.join(" ")) };
+        let (tool, tail) = self.resolved_assistant_grep(path)?;
         // The shell reader's own reading of the same text must find the same git greps, each a plain top-level command
         // (no assignment or wrapper before it, which the spelling below would not carry), and each in an answered shape.
         let read = fleetd_infra::shell::read(command, None, &std::collections::BTreeMap::new(), 4);
@@ -218,6 +224,438 @@ impl PaHints {
         }
         out.push_str(&command[at..]);
         Some(out)
+    }
+
+    /// Pre-judge harmless rewrites that run before the hosted batch so every rung still judges the rewritten call:
+    /// 1. Native `<assistant> grep <args> [2>&1|2>/dev/null] | head [-n N|-N|bare]` -> `<assistant> grep <args_with_limit>`.
+    /// 2. Supported `git grep <args> | wc -l` -> `<assistant_path> grep <args> | wc -l` (when `hub_cost.rewrite_grep_to_pa`).
+    pub fn pre_rewrite(&self, payload: &Map<String, Value>, path: Option<&str>) -> Option<PreRewrite> {
+        if let Some(command) = self.pa_grep_head_rewrite(payload) {
+            return Some(PreRewrite {
+                command,
+                note: PA_GREP_HEAD_REWRITE_RUNG_NOTE.0,
+                rung: PA_GREP_HEAD_REWRITE_RUNG_NOTE.1,
+            });
+        }
+        if let Some(command) = self.git_grep_wc_rewrite(payload, path) {
+            return Some(PreRewrite {
+                command,
+                note: GREP_REWRITE_NOTE,
+                rung: GREP_REWRITE_RUNG,
+            });
+        }
+        None
+    }
+
+    /// Group #2: rewrite a standalone two-stage native-mode `<assistant> grep <args> [2>&1|2>/dev/null] | head [-n N|-N|bare]`
+    /// into `<assistant> grep <args>` with `--limit min(existing, N)` (default `N=10` for bare `head`), dropping `| head`.
+    /// Never touches git-grep mode (`--` or short flags `-n`/`-l`/`-c` where `--limit` is invalid), unsafe `head` flags
+    /// (`-c`, `-n +5`, `-n -5`), multi-stage pipes, loops, redirects on `head`, or compound commands.
+    pub fn pa_grep_head_rewrite(&self, payload: &Map<String, Value>) -> Option<String> {
+        if self.assistant.is_empty() || payload.get("tool_name").and_then(Value::as_str) != Some("Bash") {
+            return None;
+        }
+        let command = payload.get("tool_input")?.get("command")?.as_str()?;
+        if command.is_empty() || command.len() > MAX_HINT_COMMAND_BYTES {
+            return None;
+        }
+        let (left_raw, _right_raw) = split_single_safe_pipe(command)?;
+        let read = fleetd_infra::shell::read(command, None, &std::collections::BTreeMap::new(), 4);
+        if read.unread.is_some() || read.loops > 0 || !read.loop_bodies.is_empty() || read.commands.len() != 2 {
+            return None;
+        }
+        let (c0, c1) = (&read.commands[0], &read.commands[1]);
+        if c0.piped_from.is_some()
+            || c1.piped_from != Some(0)
+            || !c0.assigns.is_empty()
+            || !c1.assigns.is_empty()
+            || !c0.wrapped.is_empty()
+            || !c1.wrapped.is_empty()
+            || c0.stdin_body.is_some()
+            || c1.stdin_body.is_some()
+            || c0.origin == "remote"
+            || c1.origin == "remote"
+            || !c1.redirects.is_empty()
+        {
+            return None;
+        }
+        if !c0.redirects.iter().all(|(op, target)| !target.dynamic && !target.glob && op == ">" && target.text == "/dev/null") {
+            return None;
+        }
+        let prefix_len = self.assistant.len() + 1;
+        if c0.words.len() <= prefix_len || c0.words[..prefix_len].iter().any(|w| w.dynamic || w.glob) {
+            return None;
+        }
+        if c0.program() != self.assistant[0]
+            || c0.words[1..self.assistant.len()].iter().zip(&self.assistant[1..]).any(|(w, want)| w.text != *want)
+            || c0.words[self.assistant.len()].text != "grep"
+        {
+            return None;
+        }
+        let grep_args = &c0.words[prefix_len..];
+        if grep_args.is_empty()
+            || grep_args.iter().any(|w| {
+                !w.dynamic
+                    && (w.text == "--"
+                        || w.text == "help"
+                        || w.text == "--help"
+                        || (w.text.starts_with('-') && !w.text.starts_with("--")))
+            })
+        {
+            return None;
+        }
+        let head_n = parse_safe_head_limit(c1)?;
+        rewrite_pa_grep_limit(left_raw, prefix_len, head_n)
+    }
+
+    fn resolved_assistant_grep(&self, path: Option<&str>) -> Option<(String, String)> {
+        let (binary, tail) = self.assistant.split_first()?;
+        if binary.eq_ignore_ascii_case(crate::answer_limit::CLAUDE) {
+            return None;
+        }
+        let tool = tool_on(path?, binary)?;
+        let tail = if tail.is_empty() { String::new() } else { format!(" {}", tail.join(" ")) };
+        Some((tool, tail))
+    }
+
+    /// Group #3: rewrite supported `git grep <args> | wc -l` calls to `<assistant_path> <tail> grep <args> | wc -l`
+    /// before `book.measured.git grep | wc` refuses them. Every `git grep` in the command must pass `answered_shape`
+    /// (bit-for-bit identical stdout/line-count/exit code) and at least one must pipe directly to a terminal `wc -l`/`wc --lines`.
+    pub fn git_grep_wc_rewrite(&self, payload: &Map<String, Value>, path: Option<&str>) -> Option<String> {
+        if !self.rewrite_grep || payload.get("tool_name").and_then(Value::as_str) != Some("Bash") {
+            return None;
+        }
+        let command = payload.get("tool_input")?.get("command")?.as_str()?;
+        let starts = fleetd_infra::shell::spans_opening(command, &["git", "grep"])?;
+        if starts.is_empty() {
+            return None;
+        }
+        let (tool, tail) = self.resolved_assistant_grep(path)?;
+        let read = fleetd_infra::shell::read(command, None, &std::collections::BTreeMap::new(), 4);
+        if read.unread.is_some() || read.loops > 0 || !read.loop_bodies.is_empty() {
+            return None;
+        }
+        let greps: Vec<(usize, &fleetd_infra::shell::Command)> = read
+            .commands
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.program() == "git" && c.args().first().is_some_and(|w| !w.dynamic && w.text == "grep"))
+            .collect();
+        if greps.len() != starts.len()
+            || greps.iter().any(|(_, c)| {
+                let gargs = &c.args()[1..];
+                c.words[0].text != "git"
+                    || !c.assigns.is_empty()
+                    || !c.wrapped.is_empty()
+                    || c.piped_from.is_some()
+                    || c.origin == "remote"
+                    || !has_raw_git_grep_trigger(gargs)
+                    || !answered_shape(gargs)
+            })
+        {
+            return None;
+        }
+        let is_wc_l = |c: &fleetd_infra::shell::Command| -> bool {
+            c.program() == "wc"
+                && c.assigns.is_empty()
+                && c.wrapped.is_empty()
+                && c.origin != "remote"
+                && c.args().len() == 1
+                && !c.args()[0].dynamic
+                && !c.args()[0].glob
+                && matches!(c.args()[0].text.as_str(), "-l" | "--lines")
+        };
+        let has_terminal_wc_l = greps.iter().any(|(gidx, _)| {
+            read.commands.iter().enumerate().any(|(widx, wc)| {
+                wc.piped_from == Some(*gidx)
+                    && is_wc_l(wc)
+                    && !read.commands.iter().any(|other| other.piped_from == Some(widx))
+            })
+        });
+        if !has_terminal_wc_l {
+            return None;
+        }
+        let mut out = String::with_capacity(command.len() + 16 * starts.len());
+        let mut at = 0;
+        for (start, end) in starts {
+            out.push_str(&command[at..start]);
+            out.push_str(&tool);
+            out.push_str(&tail);
+            out.push_str(" grep");
+            at = end;
+        }
+        out.push_str(&command[at..]);
+        Some(out)
+    }
+}
+
+const PA_GREP_HEAD_REWRITE_RUNG_NOTE: (&str, &str) = (PA_GREP_HEAD_REWRITE_NOTE, PA_GREP_HEAD_REWRITE_RUNG);
+
+/// Assistant `pa grep` enters raw git-grep output mode (bit-for-bit matching `git grep` line counts)
+/// ONLY when given a literal short flag (`-n`, `-c`, `-l`, `-i`, `-w`, `-E`, ...) before `--` OR a literal `--`.
+/// Bare (`git grep alpha`, `git grep alpha f.txt`) or long-flag-only (`git grep --count alpha f.txt`) shapes
+/// enter `pa_nav` envelope mode or error and MUST NOT be rewritten for `| wc -l`.
+fn has_raw_git_grep_trigger(words: &[fleetd_infra::shell::Word]) -> bool {
+    let mut seen_positional = false;
+    for w in words {
+        if w.dynamic || w.glob {
+            seen_positional = true;
+            continue;
+        }
+        let t = w.text.as_str();
+        if t == "--" {
+            return true;
+        }
+        if !seen_positional {
+            if t.starts_with("--") {
+                continue;
+            }
+            if t.starts_with('-') && t.len() >= 2 {
+                return true;
+            }
+            seen_positional = true;
+        }
+    }
+    false
+}
+
+const MAX_REWRITE_LIMIT: u64 = 100_000;
+
+fn parse_pos_limit(text: &str) -> Option<u64> {
+    if text.is_empty() || text.len() > 6 || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: u64 = text.parse().ok()?;
+    (1..=MAX_REWRITE_LIMIT).contains(&n).then_some(n)
+}
+
+fn parse_safe_head_limit(cmd: &fleetd_infra::shell::Command) -> Option<u64> {
+    if cmd.words.first().is_none_or(|w| w.dynamic || w.glob || w.text != "head") {
+        return None;
+    }
+    let args = cmd.args();
+    if args.iter().any(|w| w.dynamic || w.glob) {
+        return None;
+    }
+    match args {
+        [] => Some(10),
+        [one] => {
+            let t = one.text.as_str();
+            if let Some(rest) = t.strip_prefix("--lines=") {
+                parse_pos_limit(rest)
+            } else if let Some(rest) = t.strip_prefix("-n") {
+                parse_pos_limit(rest)
+            } else if let Some(rest) = t.strip_prefix('-') {
+                parse_pos_limit(rest)
+            } else {
+                None
+            }
+        }
+        [flag, val] if matches!(flag.text.as_str(), "-n" | "--lines") => parse_pos_limit(&val.text),
+        _ => None,
+    }
+}
+
+/// Split a single top-level two-stage pipeline `LEFT | RIGHT`, rejecting control operators, subshells,
+/// substitutions, heredocs, comments, multi-stage pipes, and any redirection other than `2>&1` or `2>/dev/null` on LEFT.
+fn split_single_safe_pipe(command: &str) -> Option<(&str, &str)> {
+    const FORBIDDEN_UNQUOTED: &[u8] = b";&\n\r(){}`<>";
+    let b = command.as_bytes();
+    let mut pipe_at: Option<usize> = None;
+    let mut i = 0;
+    while i < b.len() {
+        let ch = b[i];
+        if ch == b'\\' {
+            if i + 1 >= b.len() {
+                return None;
+            }
+            i += 2;
+            continue;
+        }
+        if ch == b'\'' {
+            let close = b[i + 1..].iter().position(|&q| q == b'\'')?;
+            i = i + 2 + close;
+            continue;
+        }
+        if ch == b'"' {
+            let mut j = i + 1;
+            loop {
+                let c = *b.get(j)?;
+                if c == b'\\' {
+                    j += 2;
+                } else if c == b'"' {
+                    i = j + 1;
+                    break;
+                } else if c == b'`' || (c == b'$' && b.get(j + 1) == Some(&b'(')) {
+                    return None;
+                } else {
+                    j += 1;
+                }
+            }
+            continue;
+        }
+        if ch == b'|' {
+            if pipe_at.is_some() || matches!(b.get(i + 1), Some(b'|' | b'&')) {
+                return None;
+            }
+            pipe_at = Some(i);
+            i += 1;
+            continue;
+        }
+        if ch == b'2' && pipe_at.is_none() && (i == 0 || matches!(b[i - 1], b' ' | b'\t')) {
+            let rest = &b[i..];
+            if rest.starts_with(b"2>&1") && b.get(i + 4).is_none_or(|c| matches!(c, b' ' | b'\t' | b'|')) {
+                i += 4;
+                continue;
+            }
+            if rest.starts_with(b"2>/dev/null") && b.get(i + 11).is_none_or(|c| matches!(c, b' ' | b'\t' | b'|')) {
+                i += 11;
+                continue;
+            }
+        }
+        if FORBIDDEN_UNQUOTED.contains(&ch)
+            || (ch == b'$' && b.get(i + 1) == Some(&b'('))
+            || (ch == b'#' && (i == 0 || matches!(b[i - 1], b' ' | b'\t')))
+        {
+            return None;
+        }
+        i += 1;
+    }
+    let at = pipe_at?;
+    let left = command[..at].trim();
+    let right = command[at + 1..].trim();
+    (!left.is_empty() && !right.is_empty()).then_some((left, right))
+}
+
+struct RawToken {
+    start: usize,
+    end: usize,
+    text: String,
+    quoted: bool,
+    stderr_redir: bool,
+}
+
+fn tokenize_left(left: &str) -> Option<Vec<RawToken>> {
+    let b = left.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        while i < b.len() && matches!(b[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i >= b.len() {
+            break;
+        }
+        let start = i;
+        let mut text = String::new();
+        let mut quoted = false;
+        while i < b.len() && !matches!(b[i], b' ' | b'\t') {
+            match b[i] {
+                b'\'' => {
+                    quoted = true;
+                    let close = b[i + 1..].iter().position(|&q| q == b'\'')?;
+                    text.push_str(&left[i + 1..i + 1 + close]);
+                    i = i + 2 + close;
+                }
+                b'"' => {
+                    quoted = true;
+                    let mut j = i + 1;
+                    loop {
+                        match *b.get(j)? {
+                            b'\\' => {
+                                let next = *b.get(j + 1)? as char;
+                                text.push(next);
+                                j += 2;
+                            }
+                            b'"' => {
+                                i = j + 1;
+                                break;
+                            }
+                            _ => {
+                                let ch = left[j..].chars().next()?;
+                                text.push(ch);
+                                j += ch.len_utf8();
+                            }
+                        }
+                    }
+                }
+                b'\\' => {
+                    quoted = true;
+                    let ch = left.get(i + 1..)?.chars().next()?;
+                    text.push(ch);
+                    i += 1 + ch.len_utf8();
+                }
+                _ => {
+                    let ch = left[i..].chars().next()?;
+                    text.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+        }
+        let raw = &left[start..i];
+        let stderr_redir = !quoted && matches!(raw, "2>&1" | "2>/dev/null");
+        out.push(RawToken { start, end: i, text, quoted, stderr_redir });
+    }
+    Some(out)
+}
+
+fn rewrite_pa_grep_limit(left: &str, prefix_len: usize, head_n: u64) -> Option<String> {
+    let tokens = tokenize_left(left)?;
+    let arg_tokens: Vec<&RawToken> = tokens.iter().filter(|t| !t.stderr_redir).collect();
+    if arg_tokens.len() <= prefix_len {
+        return None;
+    }
+    let mut existing: Option<(u64, usize, usize)> = None;
+    let mut idx = prefix_len;
+    while idx < arg_tokens.len() {
+        let tok = arg_tokens[idx];
+        if tok.text == "--limit" {
+            if tok.quoted || existing.is_some() {
+                return None;
+            }
+            let val = arg_tokens.get(idx + 1)?;
+            if val.quoted {
+                return None;
+            }
+            let m = parse_pos_limit(&val.text)?;
+            existing = Some((m, val.start, val.end));
+            idx += 2;
+            continue;
+        }
+        if let Some(rest) = tok.text.strip_prefix("--limit=") {
+            if tok.quoted || existing.is_some() {
+                return None;
+            }
+            let m = parse_pos_limit(rest)?;
+            existing = Some((m, tok.start + "--limit=".len(), tok.end));
+        }
+        idx += 1;
+    }
+    if let Some((m, vs, ve)) = existing {
+        if m <= head_n {
+            return Some(left.to_owned());
+        }
+        let mut out = String::with_capacity(left.len());
+        out.push_str(&left[..vs]);
+        out.push_str(&head_n.to_string());
+        out.push_str(&left[ve..]);
+        return Some(out);
+    }
+    // Insert `--limit {head_n}` before any trailing stderr redirections (`2>&1` / `2>/dev/null`), else at the end.
+    let mut insert_at = left.len();
+    for tok in tokens.iter().rev() {
+        if tok.stderr_redir {
+            insert_at = tok.start;
+        } else {
+            break;
+        }
+    }
+    let head = left[..insert_at].trim_end();
+    let tail = left[insert_at..].trim_start();
+    if tail.is_empty() {
+        Some(format!("{head} --limit {head_n}"))
+    } else {
+        Some(format!("{head} --limit {head_n} {tail}"))
     }
 }
 
@@ -745,10 +1183,123 @@ mod tests {
     }
 
     #[test]
+    fn a_rewritten_search_never_answers_with_a_program_version() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("g5-pa-grep-agent-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Both programs resolve on PATH, so a None below is the shape's own reading, never a missing binary.
+        for name in ["astool", "claude"] {
+            let exe = dir.join(name);
+            std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let on = format!("{}", dir.display());
+        let hints = configured();
+        let call = |h: &PaHints, c: &str| h.grep_rewrite("hub-cost", &bash(c), Some(&on));
+        // The real call, alone and inside a for loop, and the shape it carries into the loop: none is rewritten,
+        // so the shell runs git grep itself and prints git grep's own lines and exit code.
+        let real = "timeout 8 git -C /r grep -lE '(a|b):8082'";
+        for command in [
+            real.to_string(),
+            format!("for d in /r /s; do {real}; done"),
+            r#"for d in /r /s; do timeout 8 git -C "$d" grep -lE '(a|b):8082'; done"#.to_string(),
+            "timeout 8 git -C /r grep -nE 'a|b' -- rust".to_string(),
+        ] {
+            assert_eq!(call(&hints, &command), None, "{command}");
+        }
+        // A form the rewrite does not know runs unchanged.
+        assert_eq!(call(&hints, "git grep -o x -- rust"), None);
+        // The agent program is never the assistant grep: `claude grep -v` prints its own version, which reads
+        // like a search's answer. Both `grep_rewrite` and its pre-judge `git_grep_wc_rewrite` sibling must refuse it.
+        let agent = PaHints { assistant: vec!["claude".to_string(), "pa".to_string()], ..configured() };
+        assert_eq!(call(&agent, "git grep -n x -- rust"), None);
+        assert_eq!(agent.git_grep_wc_rewrite(&bash("git grep -n x -- rust | wc -l"), Some(&on)), None);
+        assert_eq!(agent.pre_rewrite(&bash("git grep -n x -- rust | wc -l"), Some(&on)), None);
+        // One that is not the agent still rewrites: the call above is read, not skipped for want of a binary.
+        assert!(call(&hints, "git grep -n x -- rust").is_some());
+        assert!(hints.git_grep_wc_rewrite(&bash("git grep -n x -- rust | wc -l"), Some(&on)).is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn the_longest_shape_wins_whatever_the_row_order() {
         let rows = vec!["cargo=any cargo".to_string(), "cargo run=a snippet".to_string()];
         let hints = PaHints::from_parts(&rows, &["hub-cost".into()], "");
         assert_eq!(hints.for_refusal("hub-cost", &bash("cargo run")), Some("a snippet"));
         assert_eq!(hints.for_refusal("hub-cost", &bash("cargo build")), Some("any cargo"));
+    }
+
+    /// danger: refusal: safe `pa grep | head` and `git grep | wc -l` rewrites must preserve exact semantics and refuse unsafe forms.
+    #[test]
+    fn pa_grep_head_and_git_grep_wc_pre_rewrites_preserve_semantics_and_reject_unsafe() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("g5-pa-pre-rewrite-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("astool");
+        std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let on = format!("{}:/usr/bin", dir.display());
+        let hints = configured();
+
+        // Group #2: native-mode `pa grep | head` -> `--limit min(existing, N)` without `| head`.
+        for (input, want) in [
+            ("astool pa grep 'fn where' --path src 2>&1 | head -20", "astool pa grep 'fn where' --path src --limit 20 2>&1"),
+            ("astool pa grep 'fn where' --path src 2>/dev/null | head -n 15", "astool pa grep 'fn where' --path src --limit 15 2>/dev/null"),
+            ("astool pa grep 'x' --limit 10 2>&1 | head -40", "astool pa grep 'x' --limit 10 2>&1"),
+            ("astool pa grep 'x' --limit 50 2>&1 | head -15", "astool pa grep 'x' --limit 15 2>&1"),
+            ("astool pa grep 'x' --limit=50 | head --lines=12", "astool pa grep 'x' --limit=12"),
+            ("astool pa grep 'x' --path src | head", "astool pa grep 'x' --path src --limit 10"),
+        ] {
+            assert_eq!(hints.pa_grep_head_rewrite(&bash(input)).as_deref(), Some(want), "{input}");
+        }
+        // Group #2 negatives: git-grep mode, unsafe head flags, redirects, multi-stage pipes, quoted --limit.
+        for bad in [
+            "astool pa grep -n 'x' -- src | head -20",
+            "astool pa grep 'x' -- src | head -20",
+            "astool pa grep 'x' --path src | head -n +5",
+            "astool pa grep 'x' --path src | head -n -5",
+            "astool pa grep 'x' --path src | head -c 100",
+            "astool pa grep 'x' --path src | head -20 | grep y",
+            "astool pa grep 'x' --path src | head -20 > /tmp/out",
+            "astool pa grep 'x' --path src > /tmp/out | head -20",
+            "astool pa grep '--limit' --path src | head -20",
+            "astool pa grep 'x' --limit 10 --limit 20 | head -5",
+            "astool pa grep 'x' --path src | head -0",
+            "astool pa grep 'x' --path src | head -20; echo hi",
+            "astool pa grep '[' f.txt | head -20 && echo next",
+            "astool pa grep '[' f.txt | head -20 || echo fallback",
+            "set -e; astool pa grep '[' f.txt | head -20",
+        ] {
+            assert_eq!(hints.pa_grep_head_rewrite(&bash(bad)), None, "must not rewrite: {bad}");
+        }
+
+        // Group #3: supported raw-mode `git grep ... | wc -l` -> `<exe> pa grep ... | wc -l`.
+        let exe_s = exe.display();
+        for (input, want) in [
+            ("git grep -n 'foo' -- src | wc -l", format!("{exe_s} pa grep -n 'foo' -- src | wc -l")),
+            ("git grep -n alpha | wc -l", format!("{exe_s} pa grep -n alpha | wc -l")),
+            ("git grep alpha -- f.txt | wc -l", format!("{exe_s} pa grep alpha -- f.txt | wc -l")),
+            ("git grep -- alpha f.txt | wc -l", format!("{exe_s} pa grep -- alpha f.txt | wc -l")),
+            ("cd /r && git grep -c 'bar' -- rust | wc --lines", format!("cd /r && {exe_s} pa grep -c 'bar' -- rust | wc --lines")),
+        ] {
+            assert_eq!(hints.git_grep_wc_rewrite(&bash(input), Some(&on)), Some(want), "{input}");
+        }
+        for bad in [
+            "git grep alpha | wc -l",
+            "git grep alpha f.txt | wc -l",
+            "git grep --count alpha | wc -l",
+            "git grep --line-number alpha f.txt | wc -l",
+            "git grep --name-only alpha f.txt | wc -l",
+            "git grep -o 'foo' -- src | wc -l",
+            "git grep -f pats | wc -l",
+            "git grep 'bare' | wc -l",
+            "git grep -n 'foo' -- src | wc -w",
+            "git grep -n 'foo' -- src | wc -l | cat",
+            "git grep -n 'foo' -- src",
+        ] {
+            assert_eq!(hints.git_grep_wc_rewrite(&bash(bad), Some(&on)), None, "must not rewrite: {bad}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

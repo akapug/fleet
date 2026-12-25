@@ -1199,6 +1199,7 @@ mod tests {
                     asked_at_ms: at_ms - 1000,
                     waited: Vec::new(),
                     undoes: None,
+                    unread: false,
                 }),
             );
             serde_json::to_string(&entry).unwrap()

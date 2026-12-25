@@ -164,7 +164,17 @@ pub fn carry_source(global: &std::path::Path, settings: &Map<String, Value>) -> 
     carry_source_with_release(global, settings, crate::identity::running_release_root().as_deref())
 }
 
+/// Whether `carry.plugin_dir` is `none`: a person who compacts another way has no seat load the plugin.
+pub fn carry_off(settings: &Map<String, Value>) -> bool { text(settings.get(CARRY_PLUGIN_KEY)).is_some_and(|word| word.trim() == "none") }
+
+/// `list` without a carry plugin a shell or a record still names, while [`carry_off`].
+pub fn without_carry(settings: &Map<String, Value>, list: &str) -> String {
+    let off = carry_off(settings);
+    list.split(':').filter(|dir| !(off && is_plugin(dir, "fleet-carry"))).collect::<Vec<_>>().join(":")
+}
+
 fn carry_source_with_release(global: &std::path::Path, settings: &Map<String, Value>, release: Option<&Path>) -> String {
+    if carry_off(settings) { return String::new(); }
     let named = plugin_folder(settings, CARRY_PLUGIN_KEY);
     if named.is_empty() { shipped_plugin(global, settings, release, "fleet-carry") } else { named }
 }
@@ -263,6 +273,7 @@ pub fn plugin_dirs(global: &std::path::Path, settings: &Map<String, Value>, load
     let carry = carry_folder(global, settings);
     let ours: Vec<&str> = [cv.as_str(), carry.as_str()].into_iter().filter(|f| !f.is_empty()).collect();
     let Some(inherited) = inherited else { return if loads.is_empty() { PluginDirs::Leave } else { PluginDirs::Set(loads.join(":")) }; };
+    let inherited = without_carry(settings, inherited);
     let mut dirs: Vec<&str> = inherited.split(':').filter(|d| !d.is_empty() && !ours.contains(d) && !is_plugin(d, STATUS_PLUGIN) && sealed_plugin(d).is_none()).collect();
     dirs.extend(loads.iter().map(String::as_str));
     if dirs.is_empty() { PluginDirs::Unset } else { PluginDirs::Set(dirs.join(":")) }

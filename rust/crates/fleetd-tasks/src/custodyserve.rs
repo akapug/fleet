@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use fleetd_infra::json::truthy;
 
-const POLICY_KEYS: [&str; 14] = [
+const POLICY_KEYS: [&str; 13] = [
     "actuators.enabled",
     "subagent_cap.default",
     "subagent_cap.by_family",
@@ -25,7 +25,6 @@ const POLICY_KEYS: [&str; 14] = [
     "vendorread.antigravity_model_groups",
     "stopguard.slots_memo_s",
     "evenpace.snapshot_name",
-    "seats.wall_park_enabled",
     "custody.headroom_floor_pct",
     "plan.reliability_low",
     "plan.reliability_window_s",
@@ -1293,16 +1292,6 @@ fn seat_reading(
         lifecycle::RestReading::Unreadable(why) => Some(why.clone()),
         _ => None,
     };
-    // An unreadable or mismatched wall_park custody record holds THIS seat (parked=true, walled=false)
-    // just as an unreadable rest record does, rather than aborting the entire fleet's custody census.
-    let (episode_parked, episode_why) = match lifecycle::episode(record) {
-        Ok(ep) => (
-            ep.as_ref()
-                .is_some_and(|e| !lifecycle::PARK_TERMINAL.contains(&e.phase.as_str())),
-            None,
-        ),
-        Err(why) => (false, Some(why)),
-    };
     let seat_record = register
         .get(name)
         .map_err(|e| format!("seat record unread: {name} ({e})"))?
@@ -1323,17 +1312,12 @@ fn seat_reading(
     // No lane-end reader and no process census are bound: running_rows stays empty, program_alive absent.
     let lanes_why = "no lane-end reader is bound here";
     let (width, width_why) = declared_width(doc, memo.as_ref(), family);
-    let (door_walled, door_why) = if held.is_some() {
-        match fleetd_seats::walldoor::Door::new(root).walled_until(name, now) {
-            Ok(w) => (w, None),
-            Err(why) => (false, Some(why)),
-        }
-    } else {
-        (false, None)
+    let (door_walled, door_why) = match fleetd_seats::walldoor::Door::new(root).walled_until(name, now) {
+        Ok(w) => (w && held.is_some(), None),
+        Err(why) => (false, Some(why)),
     };
     let mut why = rest_why
         .clone()
-        .or_else(|| episode_why.clone())
         .or_else(|| door_why.clone())
         .or(memo_why);
     if why.is_none() {
@@ -1358,9 +1342,9 @@ fn seat_reading(
     seat.insert("width".into(), width.map(Value::from).unwrap_or(Value::Null));
     seat.insert(
         "parked".into(),
-        Value::Bool(episode_parked || door_walled || resting || rest_why.is_some() || episode_why.is_some() || door_why.is_some()),
+        Value::Bool(door_walled || resting || rest_why.is_some() || door_why.is_some()),
     );
-    seat.insert("walled".into(), Value::Bool(episode_parked || door_walled));
+    seat.insert("walled".into(), Value::Bool(door_walled));
     seat.insert("running_rows".into(), json!([]));
     seat.insert("execution_rows".into(), execution_rows);
     seat.insert("execution_why".into(), Value::String(execution_why.into()));
@@ -2049,26 +2033,14 @@ mod hardening_w3_tests {
                 "seat": "bob",
                 "harness": "vendor-cli",
                 "family": "claude",
-                "room": "proj",
-                "wall_park": {
-                    "binding": {
-                        "seat": "old-bob",
-                        "harness": "vendor-cli",
-                        "worktree": "/tmp/old-bob",
-                        "agent_cmd": "agent",
-                        "pane_host": "orca",
-                        "handle": "term_1"
-                    },
-                    "hold": "watch",
-                    "id": "deadbeef",
-                    "phase": "cancelled",
-                    "process": {"pid": 42, "starttime": 100},
-                    "reset_at": t + 3600.0
-                }
+                "room": "proj"
             })
             .to_string(),
         )
         .unwrap();
+        let rest_dir = global.join(".state/seat-rest");
+        std::fs::create_dir_all(&rest_dir).unwrap();
+        std::fs::write(rest_dir.join("bob.json"), b"{not valid json").unwrap();
         std::fs::write(
             global.join(".state/stopguard-slots-bob.json"),
             json!({"v": 1, "seat": "bob", "at": t, "project": "proj", "family": "claude", "running": 0, "effective": 6}).to_string(),
@@ -2080,15 +2052,15 @@ mod hardening_w3_tests {
         let custody = Custody::open(&global, &domain, &st);
 
         let first = custody.outbox_tick(t);
-        assert_eq!(first["state"].as_str(), Some("OK"), "one seat's invalid wall_park must not abort fleet reading: {first}");
-        assert_eq!(first["seat"].as_str(), Some("alice"), "invalid wall_park seat must be excluded from refill: {first}");
+        assert_eq!(first["state"].as_str(), Some("OK"), "one seat's unreadable rest must not abort fleet reading: {first}");
+        assert_eq!(first["seat"].as_str(), Some("alice"), "unreadable rest seat must be excluded from refill: {first}");
         assert_eq!(first["refill"]["state"].as_str(), Some("proposed"), "{first}");
 
         let store_doc: Value = serde_json::from_slice(&std::fs::read(global.join("custody.json")).unwrap()).unwrap();
         let bob_body = &store_doc["bodies"]["seat"]["bob"];
         assert_eq!(bob_body["parked"].as_bool(), Some(true), "bob must be held parked: {bob_body}");
-        assert_eq!(bob_body["walled"].as_bool(), Some(false), "unreadable wall_park must not claim a proven wall: {bob_body}");
-        assert_eq!(bob_body["why"].as_str(), Some("wall park custody UNKNOWN"), "{bob_body}");
+        assert_eq!(bob_body["walled"].as_bool(), Some(false), "unreadable rest must not claim a proven wall: {bob_body}");
+        assert!(bob_body["why"].as_str().is_some_and(|w| !w.is_empty()), "why must name the unreadable rest: {bob_body}");
 
         // Next tick stays warm on the held snapshot: 0 store reads, 0 row re-hashes, 0 snapshot clones.
         let before_reads = crate::custody::store_reads();

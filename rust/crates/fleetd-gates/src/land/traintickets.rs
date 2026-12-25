@@ -82,11 +82,11 @@ fn expand(text: &str, fab_home: &Path) -> PathBuf {
 impl TicketSettings {
     /// The settings the fab home's override names at `at` (each within its law, else its default).
     pub fn read(fab_home: &Path, at: f64) -> TicketSettings {
-        Self::from_doc(fab_home, &super::lander::override_doc(fab_home), at)
+        Self::from_doc(fab_home, &super::shared::override_doc(fab_home), at)
     }
 
     pub(crate) fn from_doc(fab_home: &Path, doc: &Map<String, Value>, at: f64) -> TicketSettings {
-        let over = |key: &str| super::lander::over(doc, key, at);
+        let over = |key: &str| super::shared::over(doc, key, at);
         let path = |key: &str, default: &str| {
             let text = over(key).and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()).unwrap_or(default);
             expand(text, fab_home)

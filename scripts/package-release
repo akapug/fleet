@@ -3,7 +3,8 @@
 #
 #   sh scripts/package-release [--target TARGET] TAG OUT [STAGED]
 #   sh scripts/package-release --stamp-install DIR
-#   sh scripts/package-release --needs [TARGET]     the compilers TARGET builds with, PROGRAM@VERSION a line
+#   sh scripts/package-release --needs [TARGET]     the compilers of record for TARGET (scripts/release-built-with), PROGRAM@VERSION a line
+#   sh scripts/package-release --check-box          whether this box has rustc, go, cc and ld as recorded there; names each it has not
 #   sh scripts/package-release --verify-macho arm64|x86_64 FILE...
 #   sh scripts/package-release --sign-macho FILE...
 #
@@ -488,6 +489,10 @@ while [ "$#" -gt 0 ]; do
             needs_only=1
             shift
             ;;
+        --check-box)
+            needs_only=box
+            shift
+            ;;
         --target)
             [ "$#" -ge 2 ] || usage
             target=$2
@@ -510,7 +515,7 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-[ "$needs_only" = 1 ] || [ "$#" = 2 ] || [ "$#" = 3 ] || usage
+[ -n "$needs_only" ] || [ "$#" = 2 ] || [ "$#" = 3 ] || usage
 if [ -z "$target" ]; then
     case "${FLEET_RELEASE_ARCH:-x86_64}" in
         x86_64)  target=x86_64-unknown-linux-musl ;;
@@ -550,8 +555,8 @@ case "$target" in
 esac
 
 # The compilers this target builds with: rustc and go and the C compiler and linker, and zig where the target is
-# cross-compiled through it. Each is measured as PROGRAM@VERSION, the form node.capability_probes `versions` takes, so a
-# package job is placed only on a box that has these exact versions, and a box that lacks one says which, before it builds.
+# cross-compiled through it. --needs says them as PROGRAM@VERSION, the form node.capability_probes `versions` takes, so a
+# package job is placed only on a box that has these exact versions; a box that lacks one says which, before it builds.
 compiler_needs() {
     printf '%s\n' rustc go cc ld
     case "$target" in
@@ -561,7 +566,7 @@ compiler_needs() {
 }
 compiler_version() {
     case "$1" in
-        rustc) rustc --version 2>/dev/null | awk '{print $2}' ;;
+        rustc) ( cd "${0%/*}/../rust" 2>/dev/null; rustc --version 2>/dev/null ) | awk '{print $2}' ;;   # rust/ may name its own
         go)    go version 2>/dev/null | awk '{print $3}' ;;
         zig)   zig version 2>/dev/null | awk '{print $NF}' ;;
         *)     timeout -k 1 10 "$1" --version 2>/dev/null | head -n 1 | awk '{print $NF}' ;;
@@ -580,8 +585,33 @@ compiler_needs_report() {
     printf 'package-release: this box lacks the compilers%s that a %s release needs\n' "$lacking" "$target" >&2
     return 1
 }
+case "$0" in (*/*) record=${0%/*}/release-built-with ;; (*) record=release-built-with ;; esac   # no dirname: a bare PATH holds none
+recorded_version() {
+    case "$1" in
+        rustc) awk '$1 == "rustc" {print $2}' "$record" ;;
+        go)    awk '$1 == "go" {print $3}' "$record" ;;
+        ld)    awk '$1 == "GNU" && $2 == "ld" {print $NF}' "$record" ;;
+        *)     awk -v c="$1" '$1 == c {print $NF}' "$record" ;;
+    esac
+}
+if [ "$needs_only" = box ]; then
+    wrong=0
+    for c in rustc go cc ld; do
+        have=$(compiler_version "$c") want=$(recorded_version "$c")
+        [ -n "$want" ] && [ "$have" = "$want" ] && continue
+        printf 'package-release: %s is %s on this box, and a release is built with %s (scripts/release-built-with). Nothing was packed.\n' "$c" "${have:-missing}" "${want:-a version nobody recorded}" >&2
+        wrong=1
+    done
+    exit "$wrong"
+fi
 if [ -n "$needs_only" ]; then
-    compiler_needs_report || exit 1
+    # Asked for the policy, so it is the record that speaks, never the versions this box happens to have.
+    for c in $(compiler_needs); do
+        v=$(recorded_version "$c")
+        [ -n "$v" ] || v=$(compiler_version "$c")   # zig is in no record: the box's own answers
+        [ -n "$v" ] || { printf 'package-release: neither %s nor this box says a version of %s, which a %s release needs\n' "$record" "$c" "$target" >&2; exit 1; }
+        printf '%s@%s\n' "$c" "$v"
+    done
     exit 0
 fi
 tag=$1
@@ -605,22 +635,22 @@ printf '%s/\n' "$root" >"$named"
 [ "$HOME" = /root ] || printf '%s/\n' "$HOME" >>"$named"   # /root is every container's home, and a rule names it
 
 # With these versions this commit packs to the same bytes in any folder; another build of cc or ld gives other bytes.
-# docs/install.md tells everyone how to repeat the official release, so it is only made with the versions named there.
+# docs/build-from-source.md tells everyone how to repeat the official release, so it is only made with the versions named there.
 built_with() {
     [ "$target" = x86_64-unknown-linux-musl ] || return 0
     [ "$url" = "$official/$tag" ] && ! cmp -s "$root/scripts/release-built-with" "$1" || return 0
     {
         printf 'package-release: a release for %s is built with\n' "$official"; sed 's/^/    /' "$root/scripts/release-built-with"
         printf 'and %s\n' "$2"; [ ! -f "$1" ] || sed 's/^/    /' "$1"
-        printf 'Build it in the container of docs/install.md, or set FLEET_RELEASE_URL to a page of your own. Nothing was packed.\n'
+        printf 'Build it in the container of docs/build-from-source.md, or set FLEET_RELEASE_URL to a page of your own. Nothing was packed.\n'
     } >&2
     exit 1
 }
 # The programs say the version of rust/Cargo.toml (fleetd --version), so an official tag names that version:
 # v$version, or v$version and more after a dash, the shape of a tag published before every release was a number,
 # which scripts/public-release reads as history (SUFFIXED) and never cuts again. A clone of the public copy must
-# still pack that published tag to the same bytes (docs/install.md, "Check a release yourself"). So here a tag
-# only may not name another version than the programs say.
+# still pack that published tag to the same bytes (docs/build-from-source.md, "Check a release yourself"). So here
+# a tag only may not name another version than the programs say.
 version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' "$root/rust/Cargo.toml" 2>/dev/null) || version=
 if [ "$url" = "$official/$tag" ]; then
     case $tag in
@@ -708,7 +738,7 @@ EOF
             CFLAGS_aarch64_apple_darwin="$cc_flags" \
             CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER="$work/zig-bin/zig-cc" \
             RUSTFLAGS="$rust_flags" CARGO_PROFILE_RELEASE_STRIP=debuginfo \
-            cargo build --locked --release --target "$target" -p fleetd-front --bin fleetd -p fleetd-fab --bin fabd )
+            cargo build --locked --release --target "$target" -p fleetd-front --bin fleetd -p fleetd-fab --bin fabd -p fleetd-gates --bin fleet-land )
     else
         ( cd "$root/rust" && \
             ZIG_GLOBAL_CACHE_DIR="$work/zig-cache/global" ZIG_LOCAL_CACHE_DIR="$work/zig-cache/local" \
@@ -718,7 +748,7 @@ EOF
             CFLAGS_x86_64_apple_darwin="$cc_flags" \
             CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER="$work/zig-bin/zig-cc" \
             RUSTFLAGS="$rust_flags" CARGO_PROFILE_RELEASE_STRIP=debuginfo \
-            cargo build --locked --release --target "$target" -p fleetd-front --bin fleetd -p fleetd-fab --bin fabd )
+            cargo build --locked --release --target "$target" -p fleetd-front --bin fleetd -p fleetd-fab --bin fabd -p fleetd-gates --bin fleet-land )
     fi
     mkdir "$work/$commit"
     FLEET_RELEASE_HOME_REPO='' FLEET_RELEASE_VERSION="$version" GOOS=darwin GOARCH="$goarch" GOFLAGS=-trimpath \
@@ -761,7 +791,7 @@ else
         ( cd "$root/rust" && CC_x86_64_unknown_linux_musl=musl-gcc CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc \
             CFLAGS_x86_64_unknown_linux_musl="$cflags" \
             RUSTFLAGS="$rustflags" CARGO_PROFILE_RELEASE_STRIP=debuginfo \
-            cargo build --locked --release --target "$target" -p fleetd-front --bin fleetd -p fleetd-fab --bin fabd )
+            cargo build --locked --release --target "$target" -p fleetd-front --bin fleetd -p fleetd-fab --bin fabd -p fleetd-gates --bin fleet-land )
     else
         if command -v aarch64-linux-musl-gcc >/dev/null 2>&1; then
             cc_arm64=aarch64-linux-musl-gcc
@@ -810,7 +840,7 @@ EOF
             AR_aarch64_unknown_linux_musl="$ar_arm64" CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="$linker_arm64" \
             CFLAGS_aarch64_unknown_linux_musl="$cflags$extra_cflags" \
             RUSTFLAGS="$rustflags $extra_rustflags" CARGO_PROFILE_RELEASE_STRIP=debuginfo \
-            cargo build --locked --release --target "$target" -p fleetd-front --bin fleetd -p fleetd-fab --bin fabd )
+            cargo build --locked --release --target "$target" -p fleetd-front --bin fleetd -p fleetd-fab --bin fabd -p fleetd-gates --bin fleet-land )
     fi
     mkdir "$work/$commit"
     # Set and empty: the packed release names no checkout as its home.
@@ -824,7 +854,7 @@ fi
 GIT_CONFIG_GLOBAL=/dev/null python3 -I "$root/scripts/release-notices.py" >"$work/notices"
 sha256sum <"$work/notices" >"$work/notices.sha256"
 if ! cmp -s "$root/scripts/release-licenses/bundle.sha256" "$work/notices.sha256"; then
-    printf 'package-release: THIRD-PARTY-LICENSES missing or out of date; regenerate it as in docs/install.md\n' >&2
+    printf 'package-release: THIRD-PARTY-LICENSES missing or out of date; regenerate it as in docs/build-from-source.md\n' >&2
     exit 1
 fi
 mv -T -- "$work/notices" "$work/$commit/THIRD-PARTY-LICENSES"

@@ -5,6 +5,7 @@
 
 use crate::backing::open_read;
 use fleetd_infra::fs::{fadvise_dontneed_range, COLD_FADVISE_BYTES};
+use fleetd_infra::filecache::FileStamp;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{Read, Seek, SeekFrom};
@@ -90,8 +91,10 @@ struct TailCacheEntry {
     ino: u64,
     offset: u64,
     file_len: u64,
-    mtime: (i64, i64),
-    ctime: (i64, i64),
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
     tail_probe: Vec<u8>,
     cap: u64,
     skip_until_nl: bool,
@@ -189,38 +192,21 @@ fn evict_tail(path: &Path) {
     }
 }
 
-#[derive(Clone, Copy)]
-struct MetaStamp {
-    dev: u64,
-    ino: u64,
-    len: u64,
-    mtime: (i64, i64),
-    ctime: (i64, i64),
+/// The one workspace stamp ([`FileStamp`]): dev, ino, len, mtime and ctime all carried.
+fn tail_meta_stamp(meta: &std::fs::Metadata) -> FileStamp {
+    FileStamp::from_meta(meta)
 }
 
-fn tail_meta_stamp(meta: &std::fs::Metadata) -> MetaStamp {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        MetaStamp {
-            dev: meta.dev(),
-            ino: meta.ino(),
-            len: meta.len(),
-            mtime: (meta.mtime(), meta.mtime_nsec()),
-            ctime: (meta.ctime(), meta.ctime_nsec()),
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        MetaStamp { dev: 0, ino: 0, len: meta.len(), mtime: (0, 0), ctime: (0, 0) }
-    }
+/// Whether a `hooks-unanswered.jsonl` `event` names a CLI verb (`fleet ...` or `fab ...`), not a hook.
+pub(crate) fn is_cli_verb_event(ev: &str) -> bool {
+    ev.starts_with("fleet ") || ev.starts_with("fab ")
 }
 
 fn parse_unanswered_line(line: &str, line_start: u64) -> Option<UnansweredRow> {
     let r = serde_json::from_str::<Value>(line).ok()?;
     let ts_ms = r.get("ts").and_then(Value::as_f64)?;
     let ev = r.get("event").and_then(Value::as_str).unwrap_or_default();
-    let is_verb = ev.starts_with("fleet ") || ev.starts_with("fab ");
+    let is_verb = is_cli_verb_event(ev);
     let answered_by_python = r.get("answered_by").and_then(Value::as_str) == Some("python");
     let why_raw = match r.get("why") {
         Some(Value::String(s)) => s.clone(),
@@ -346,7 +332,9 @@ fn read_cached_tail<R>(
                 && e.ino == sstamp.ino
                 && e.file_len == sstamp.len
                 && e.mtime == sstamp.mtime
+                && e.mtime_nsec == sstamp.mtime_nsec
                 && e.ctime == sstamp.ctime
+                && e.ctime_nsec == sstamp.ctime_nsec
                 && e.cap == cap
         });
         if is_hit {
@@ -362,8 +350,7 @@ fn read_cached_tail<R>(
                 && e.ino == sstamp.ino
                 && e.cap == cap
                 && sstamp.len > e.file_len
-                && sstamp.mtime >= e.mtime
-                && sstamp.len.saturating_sub(e.offset) <= cap
+                                && sstamp.len.saturating_sub(e.offset) <= cap
             {
                 Some(AppendCandidate {
                     dev: e.dev,
@@ -437,8 +424,10 @@ fn read_cached_tail<R>(
                         entry.rows.trim_to_cap(fstamp.len, cap);
                         entry.offset = chunk.next_offset;
                         entry.file_len = fstamp.len;
-                        entry.mtime = fstamp.mtime;
                         entry.ctime = fstamp.ctime;
+                        entry.ctime_nsec = fstamp.ctime_nsec;
+                        entry.mtime = fstamp.mtime;
+                        entry.mtime_nsec = fstamp.mtime_nsec;
                         entry.tail_probe = new_probe;
                         entry.skip_until_nl = chunk.skip_until_nl;
                         entry.last_used = tick;
@@ -483,7 +472,9 @@ fn read_cached_tail<R>(
             offset: chunk.next_offset,
             file_len: fstamp.len,
             mtime: fstamp.mtime,
+            mtime_nsec: fstamp.mtime_nsec,
             ctime: fstamp.ctime,
+            ctime_nsec: fstamp.ctime_nsec,
             tail_probe,
             cap,
             skip_until_nl: chunk.skip_until_nl,
@@ -499,11 +490,16 @@ fn read_cached_tail<R>(
     Ok(out)
 }
 
+fn never_written(path: &Path) -> bool {
+    matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
 fn read_unanswered(path: &Path, now: f64) -> Value {
     let mut rows: Vec<UnansweredRow> = Vec::new();
     let mut files = Vec::new();
     let older = PathBuf::from(format!("{}.1", path.display()));
     let cutoff = now - 3600.0;
+    let never = never_written(path) && never_written(&older) && path.parent().is_some_and(Path::is_dir);
     for (i, p) in [path.to_path_buf(), older].iter().enumerate() {
         let (size, first) = match read_cached_tail(p, UNANSWERED_CAP, |cached, size| {
             let mut first: Option<f64> = None;
@@ -517,6 +513,9 @@ fn read_unanswered(path: &Path, now: f64) -> Value {
             (size, first)
         }) {
             Ok(res) => res,
+            // Neither file was ever written, in a folder that is there: no call has gone unanswered. A rotated `.1`
+            // with no current file was written once, so that stays unread.
+            Err(_) if i == 0 && never => break,
             Err(e) if i == 0 => {
                 return json!({"state": "UNKNOWN", "why": format!("the NO ANSWER ledger unread: {e}")});
             }
@@ -576,4 +575,26 @@ fn read_unanswered(path: &Path, now: f64) -> Value {
 /// The NO ANSWER ledger's last hour under `global`, for the stack's routes layer and console readers.
 pub fn unanswered_at(global: &Path, now: f64) -> Value {
     read_unanswered(&global.join(UNANSWERED_FILE), now)
+}
+
+#[cfg(test)]
+mod never_written_tests {
+    use super::*;
+
+    /// danger: false-green: a ledger that was written and is gone, or does not read, is never a quiet hour.
+    #[test]
+    fn a_ledger_never_written_counts_none_and_a_lost_one_is_still_told() {
+        let dir = std::env::temp_dir().join(format!("fleetd-unanswered-never-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let now = 1_798_000_000.0;
+        assert_eq!(read_unanswered(&dir.join("gone/l.jsonl"), now)["state"], "UNKNOWN", "no folder to write it in");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fresh = read_unanswered(&dir.join("l.jsonl"), now);
+        assert_eq!((&fresh["windows"]["m60"]["verbs"], &fresh["state"]), (&json!(0), &Value::Null), "{fresh}");
+        std::fs::write(dir.join("l.jsonl.1"), "").unwrap();
+        assert_eq!(read_unanswered(&dir.join("l.jsonl"), now)["state"], "UNKNOWN", "it was written once");
+        std::fs::create_dir_all(dir.join("m.jsonl")).unwrap();
+        assert_eq!(read_unanswered(&dir.join("m.jsonl"), now)["state"], "UNKNOWN", "it does not read");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

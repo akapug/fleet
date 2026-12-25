@@ -30,7 +30,7 @@ const PROJECT_COLORS: [&str; 12] = [
 const LEDGER: &str = "lane-capacity.jsonl";
 const FLEET: &str = "fleet";
 const FLEET_COLOR: &str = "var(--w2)";
-const SMALL_COLOR: &str = "var(--p-small)";
+pub(crate) const SMALL_COLOR: &str = "var(--p-small)";
 /// A project with at least this share of the page's measure (agents' half hours, lanes run, claimed core-time) is big
 /// enough to follow by eye and takes a hue; the rest share the quiet tone.
 pub(crate) const BIG_SHARE: f64 = 0.03;

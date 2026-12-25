@@ -1127,6 +1127,11 @@ mod hot25_round4_tests {
             Arc::new(BTreeMap::new()),
             cfg.clone(),
         );
+        // Warm the store's one-time settings-catalog parse before the window: the refactor routed the lens
+        // walk's `racy_s` knob read through the settings engine, whose first read parses the shipped catalog
+        // once per process. That parse is a process-lifetime cache, not rows this lens loop retains, so it
+        // must not be counted as dead-row retention here.
+        let _ = fleetd_store::settings::catalog::Catalog::shipped_fleet_arc();
         // Warm 8 distinct project lenses over the 320 JIT + 1 always store.
         // Without the cure, HeldRows retains 8 * 321 * ~8.5 KiB ~= 22 MiB of dead non-pinned rows.
         let before_in_use = fleetd_infra::alloc::arena_stats().map(|a| a.in_use_bytes);

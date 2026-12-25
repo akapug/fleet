@@ -237,22 +237,47 @@ pub(super) fn offsets_from_value(row: &Value) -> Option<CursorOffsets> {
     })
 }
 
-pub(super) const CURSOR_MEMO_MAX: usize = 4096;
-pub(super) const CURSOR_MEMO_MAX_BYTES: usize = 2 << 20;
+pub(super) const CURSOR_MEMO_MAX: usize = 65_536;
+pub(super) const CURSOR_MEMO_MAX_BYTES: usize = 32 << 20;
+const CURSOR_MEMO_CONTAINER_OVERHEAD: usize = 320;
 pub(super) type MemoStamp = crate::statkey::Stamp;
 
 pub(super) type MemoEntry = (MemoStamp, CachedCursor, u64, bool);
 
-#[derive(Default)]
 pub(super) struct CursorMemo {
     pub(super) entries: HashMap<Arc<Path>, MemoEntry>,
     pub(super) order: BTreeMap<u64, Arc<Path>>,
     seq: u64,
     pub(super) bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl Default for CursorMemo {
+    fn default() -> Self {
+        Self::with_caps(CURSOR_MEMO_MAX, CURSOR_MEMO_MAX_BYTES)
+    }
 }
 
 impl CursorMemo {
+    pub(super) fn with_caps(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: BTreeMap::new(),
+            seq: 0,
+            bytes: 0,
+            max_entries,
+            max_bytes,
+        }
+    }
+
     fn cost(path: &Path, cached: &CachedCursor) -> usize { path.as_os_str().len().saturating_add(cached.heap_bytes()) }
+
+    fn projected_total_bytes(&self, extra_entries: usize, extra_bytes: usize) -> usize {
+        self.bytes
+            .saturating_add(extra_bytes)
+            .saturating_add(self.entries.len().saturating_add(extra_entries).saturating_mul(CURSOR_MEMO_CONTAINER_OVERHEAD))
+    }
 
     pub(super) fn get(&mut self, path: &Path, stamp: MemoStamp, settled: bool) -> Option<CachedCursor> {
         let entry = self.entries.get_mut(path)?;
@@ -267,8 +292,8 @@ impl CursorMemo {
     pub(super) fn insert(&mut self, path: &Path, stamp: MemoStamp, cached: CachedCursor, wt: bool) {
         self.remove(path);
         let cost = Self::cost(path, &cached);
-        if cost > CURSOR_MEMO_MAX_BYTES { return; }
-        while self.entries.len() >= CURSOR_MEMO_MAX || self.bytes.saturating_add(cost) > CURSOR_MEMO_MAX_BYTES {
+        if cost.saturating_add(CURSOR_MEMO_CONTAINER_OVERHEAD) > self.max_bytes { return; }
+        while self.entries.len() >= self.max_entries || self.projected_total_bytes(1, cost) > self.max_bytes {
             let Some((_, oldest)) = self.order.pop_first() else { break; };
             if let Some((_, old_cached, _, _)) = self.entries.remove(&oldest) {
                 self.bytes = self.bytes.saturating_sub(Self::cost(&oldest, &old_cached));

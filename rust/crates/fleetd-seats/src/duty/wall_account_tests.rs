@@ -20,7 +20,7 @@ fn t(clock: &str) -> f64 { at(&format!("2026-12-23T{clock}Z")) }
 fn stated() -> f64 { at("2026-12-29T04:01:00Z") }
 
 struct Typed(RefCell<Vec<String>>, RefCell<BTreeMap<String, Value>>);
-impl crate::wallturn::Waker for Typed {
+impl crate::walldoor::Waker for Typed {
     fn resume(&self, _: &str, line: &str, key: &str) -> Result<Option<(String, String)>, String> {
         self.0.borrow_mut().push(line.to_owned());
         self.1.borrow_mut().insert(key.to_owned(), json!(true));
@@ -75,7 +75,7 @@ impl Estate {
             census.by_seat.insert(SEAT.into(), vec![4242]);
             census
         }), Arc::new(|| Ok(vec![])));
-        let home = if pinned { root.join(OLD) } else { root.join("fleet-demopb-claude-home") };
+        let home = if pinned { root.join(OLD) } else { root.join("fleet-claude-home") };
         let mut rec = json!({"v": 2, "seat": SEAT, "worktree": "/w", "harness": crate::recipe::CLAUDE_NATIVE, "session": "s-1", "config_home": home.display().to_string()})
             .as_object().unwrap().clone();
         record::put_map(&duty.register(), SEAT, &mut rec).unwrap();
@@ -93,7 +93,7 @@ impl Estate {
 
     /// The host points the fleet home at `account` at `when`, as autoswitch's retarget does: a new link.
     fn home_on(&self, account: &str, when: f64) {
-        let link = self.root.join("fleet-demopb-claude-home");
+        let link = self.root.join("fleet-claude-home");
         let _ = fs::remove_file(&link);
         std::os::unix::fs::symlink(self.root.join(account), &link).unwrap();
         assert!(std::process::Command::new("touch").args(["-h", "-d", &format!("@{when}")]).arg(&link).status().unwrap().success());

@@ -13,7 +13,7 @@ use fleetd_infra::fs::{configwrite, read_no_follow};
 use serde_json::Value;
 
 use crate::secret_names::is_secret_filename;
-use crate::settings_ops::SettingsEngine;
+use crate::settings::products::Product;
 use crate::store_obs;
 
 const USAGE: &str = concat!(
@@ -110,9 +110,9 @@ fn user_home_for(state_root: &Path) -> Option<PathBuf> {
         .or_else(|| store_obs::home_dir().map(PathBuf::from))
 }
 
-fn backups_dir(state_root: &Path, settings: &SettingsEngine, now: f64) -> PathBuf {
+fn backups_dir(state_root: &Path, settings: &Product, now: f64) -> PathBuf {
     let raw = settings
-        .get("owner_web.config_backups_dir", None, now)
+        .resolve("owner_web.config_backups_dir", None, now)
         .ok()
         .and_then(|r| r.value.as_str().map(str::to_string))
         .filter(|s| !s.is_empty())
@@ -308,7 +308,7 @@ fn format_cw_err(err: &configwrite::CwError) -> String {
 pub(crate) fn serve(
     state_root: &Path,
     front_state_root: Option<&Path>,
-    settings: &SettingsEngine,
+    settings: &Product,
     words: &[String],
     cwd: Option<&str>,
     stdin: Option<&str>,

@@ -90,8 +90,8 @@ func TestAClaimWhoseWaitEndsSaysItMayHaveGoneThroughAndNamesTheReadBack(t *testi
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.RemoveAll(home) })
-	// The wait is 200 ms, not the route's 120 s: serveWorkVerb floors a lease verb at workLeaseTimeout (120 s), so a
-	// test that waited the whole wait would be a two-minute test. This is that wait's whole cost, and it is the same
+	// The wait is 200 ms, not the route's 120 s: serveWorkVerb floors a lease verb at workLeaseTimeout (120 s), so
+	// pass --timeout 200 (takeWorkTimeout) rather than waiting two minutes. This is that wait's whole cost, and it is the same
 	// arm the cure serves.
 	table := workTable()
 	table["services"] = map[string]any{"fleet": map[string]any{
@@ -106,7 +106,7 @@ func TestAClaimWhoseWaitEndsSaysItMayHaveGoneThroughAndNamesTheReadBack(t *testi
 	// `fab work claim` is a write the table classifies, so the client makes ONE attempt: it never retries a claim,
 	// which is what would take two rooms of one lane.
 	before := accepted()
-	_, stderr, code := runEntry(t, home, fab, key, "work", "claim", "slow-lane")
+	_, stderr, code := runEntry(t, home, fab, key, "work", "claim", "--timeout", "200", "slow-lane")
 	if code != 2 {
 		t.Fatalf("a claim whose wait ended must exit 2, got %d: %q", code, stderr)
 	}

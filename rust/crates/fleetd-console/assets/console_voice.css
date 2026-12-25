@@ -4,7 +4,6 @@
 .vmic.on{color:var(--accent);border-color:var(--accent)}
 .vmic svg{width:1.15rem;height:1.15rem}
 .voverlay{position:fixed;inset:0;z-index:1000;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:0;padding:max(20px,env(safe-area-inset-top)) 20px max(40px,env(safe-area-inset-bottom));background:linear-gradient(180deg,#1a1a2e 0%,#16213e 100%);color:#fff;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
-.voverlay[hidden]{display:none}
 .vclose{position:absolute;top:max(20px,env(safe-area-inset-top));right:20px;width:44px;height:44px;display:flex;align-items:center;justify-content:center;background:rgba(255,255,255,.1);border:0;border-radius:50%;color:#fff;cursor:pointer}
 .vclose svg{width:24px;height:24px}
 .vstatus{position:absolute;top:max(20px,env(safe-area-inset-top));left:20px;display:flex;align-items:center;gap:8px;font-size:14px}
@@ -22,28 +21,27 @@
 .voverlay.nometer .vcircle{animation:vpulse 1.6s infinite}
 .vcircle svg{width:64px;height:64px}
 .vbubble{max-width:80%;padding:16px 24px;border-radius:16px;background:rgba(255,255,255,.1);backdrop-filter:blur(8px);font-size:18px;text-align:center;overflow-wrap:anywhere}
-.vbubble[hidden]{display:none}
 .vreply{max-width:80%;padding:12px 20px;border-radius:16px;background:rgba(78,205,196,.14);border:1px solid rgba(78,205,196,.4);font-size:15px;text-align:center;overflow-wrap:anywhere}
-.vreply[hidden]{display:none}
 .vreply small{display:block;margin-top:4px;color:rgba(255,255,255,.55);font-size:11px}
 .vhelp{max-width:280px;color:rgba(255,255,255,.6);font-size:14px;text-align:center}
-.verr{position:absolute;bottom:130px;max-width:86vw;padding:12px 24px;border-radius:8px;background:#ff6b6b;color:#fff;font-size:14px;text-align:center}
-.verr[hidden]{display:none}
+.verr{position:absolute;bottom:calc(max(40px,env(safe-area-inset-bottom)) + 216px);max-width:86vw;padding:12px 24px;border-radius:8px;background:#ff6b6b;color:#fff;font-size:14px;text-align:center}
 .vbar{position:absolute;bottom:max(40px,env(safe-area-inset-bottom));display:flex;gap:24px;align-items:center}
 .vloud{position:absolute;bottom:calc(max(40px,env(safe-area-inset-bottom)) + 84px);display:flex;gap:12px;align-items:center;font-size:14px;color:rgba(255,255,255,.75)}
-.vloud[hidden]{display:none}
 .vloud input{width:min(14rem,50vw);height:32px;accent-color:#4ecdc4}
 .vbtn{width:56px;height:56px;display:flex;align-items:center;justify-content:center;background:rgba(255,255,255,.1);border:0;border-radius:50%;color:#fff;cursor:pointer;touch-action:manipulation}
 .vbtn svg{width:24px;height:24px}
-.vbtn[hidden],.vchips[hidden]{display:none}
 .vbtn.off{background:#ff6b6b}
 .vmain{width:72px;height:72px;box-shadow:0 4px 20px rgba(0,0,0,.3)}
 .vmain.send{background:#4ecdc4;box-shadow:0 4px 20px rgba(78,205,196,.5)}
 .vmain.listening{background:#ff6b6b}
 .vmain.idle,.vmain.thinking,.vmain.processing{background:#4ecdc4}
 .vmain svg{width:32px;height:32px}
+.vpocketb{position:absolute;bottom:calc(max(40px,env(safe-area-inset-bottom)) + 128px);width:min(20rem,80vw);min-height:68px;padding:8px 16px;font-family:inherit;font-size:20px;font-weight:600;color:#fff;background:rgba(255,255,255,.1);border:1px solid rgba(255,255,255,.3);border-radius:32px;cursor:pointer;touch-action:manipulation}
+.vpocket{position:fixed;inset:0;z-index:1;display:flex;align-items:center;justify-content:center;background:#000;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
+.vpocket[hidden],.vpocketb[hidden]{display:none}
+.vpocketb small{display:block;margin-top:4px;font-size:13px;font-weight:400;color:rgba(255,255,255,.75)}
+.vhint{white-space:pre-line;max-width:80vw;color:#9a9a9a;font-size:18px;line-height:1.5;text-align:center;pointer-events:none}
 .vdemo{display:flex;flex-direction:column;gap:10px;align-items:center;max-width:92vw;margin-top:8px}
-.vdemo[hidden]{display:none}
 .vchips{display:flex;flex-wrap:wrap;gap:8px;justify-content:center}
 .vchip{padding:8px 14px;border-radius:99px;background:rgba(255,255,255,.1);border:1px solid rgba(255,255,255,.2);color:#fff;font-size:14px;cursor:pointer}
 .vchip:active{background:rgba(255,255,255,.25)}

@@ -127,7 +127,7 @@ const WRITES: &[&[&str]] = &[
     &["accounts", "seed"], &["accounts", "store"], &["incidents", "dark"], &["index", "cap"],
     &["precompute", "refresh"], &["stale", "sweep"], &["offpeak"], &["score", "refresh"],
     &["task", "mirror"], &["autoswitch"], &["burn", "certify"],
-    &["upstream-watch"], &["heal", "judge"], &["landlease", "pass"], &["landlease", "release"],
+    &["upgrades", "run"], &["upgrades", "back"], &["upstream-watch"], &["heal", "judge"], &["landlease", "pass"], &["landlease", "release"],
 ];
 
 const APPLIED: &[&[&str]] = &[

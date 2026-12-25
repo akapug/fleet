@@ -32,7 +32,8 @@ const STATE_DIR_NAME: &str = ".fleet-corpus";
 const CONDENSED: &str = "condense.jsonl";
 const MOVED: &str = "moved.jsonl";
 const CURSOR: &str = "scan-cursor.json";
-const CURSOR_SCHEMA: i64 = 1;
+/// Schema 2 caches both `.jsonl` and `.jsonl.zst` transcript names in each directory entry.
+const CURSOR_SCHEMA: i64 = 2;
 /// A directory whose mtime is this close to the scan's start may still be changing in the same clock tick: its listing
 /// is not trusted next run (git's racy-index rule).
 const RACY_NS: i128 = 2_000_000_000;
@@ -275,6 +276,14 @@ fn claude_config_dirs(user_home: &str, global_dir: &str, st: &Settings) -> Vec<(
     census
 }
 
+fn is_transcript_name(name: &str) -> bool {
+    name.ends_with(".jsonl") || name.ends_with(".jsonl.zst")
+}
+
+fn plain_transcript_path(path: &str) -> Option<&str> {
+    path.strip_suffix(".zst").filter(|p| p.ends_with(".jsonl"))
+}
+
 #[derive(Clone, Copy)]
 enum Match {
     Transcript,
@@ -285,10 +294,10 @@ enum Match {
 impl Match {
     fn takes(self, name: &str, reldir: &[String]) -> bool {
         match self {
-            Match::Transcript => name.ends_with(".jsonl"),
-            Match::Rollout => name.starts_with("rollout-") && name.ends_with(".jsonl"),
+            Match::Transcript => is_transcript_name(name),
+            Match::Rollout => name.starts_with("rollout-") && is_transcript_name(name),
             Match::UnderTranscriptDir => {
-                name.ends_with(".jsonl") && reldir.iter().any(|p| p == "projects" || p == "subagents")
+                is_transcript_name(name) && reldir.iter().any(|p| p == "projects" || p == "subagents")
             }
         }
     }
@@ -363,7 +372,7 @@ fn list_dir(path: &str) -> io::Result<(Vec<String>, Vec<String>, u64, u64)> {
         let Ok(kind) = entry.file_type() else { continue };
         if kind.is_dir() {
             subdirs.push(name);
-        } else if name.ends_with(".jsonl") {
+        } else if is_transcript_name(&name) {
             files.push(name);
         } else if kind.is_symlink() {
             links += 1;
@@ -382,8 +391,8 @@ fn names(v: Option<&Value>) -> Vec<String> {
     v.and_then(Value::as_array).map(|a| a.iter().filter_map(|n| n.as_str().map(str::to_string)).collect()).unwrap_or_default()
 }
 
-/// Each .jsonl under root as (directory, reldir parts, name). A directory whose (inode, mtime) matches old's entry
-/// reuses that entry's names; every other is listed. new gets each visited directory's entry.
+/// Each .jsonl or .jsonl.zst under root as (directory, reldir parts, name). A directory whose (inode, mtime) matches
+/// old's entry reuses that entry's names; every other is listed. new gets each visited directory's entry.
 fn walk(root: &str, old: &Map<String, Value>, new: &mut Map<String, Value>, cost: &mut Cost, started_ns: i128) -> Vec<(String, Vec<String>, String)> {
     let mut found = Vec::new();
     let mut stack: Vec<(String, Vec<String>)> = vec![(root.to_string(), Vec::new())];
@@ -427,10 +436,13 @@ fn walk(root: &str, old: &Map<String, Value>, new: &mut Map<String, Value>, cost
 /// A path's claim to a file two paths reach: one the manifest knows beats one it doesn't, the later copy beats the
 /// earlier, and a tie keeps the first met.
 fn rank(known: &Map<String, Value>, path: &str) -> (u8, String) {
-    match known.get(path).and_then(Value::as_object) {
-        Some(ent) => (1, ent.get("ts").and_then(Value::as_str).unwrap_or("").to_string()),
-        None => (0, String::new()),
+    if let Some(ent) = known.get(path).and_then(Value::as_object) {
+        return (2, ent.get("ts").and_then(Value::as_str).unwrap_or("").to_string());
     }
+    if let Some(ent) = plain_transcript_path(path).and_then(|p| known.get(p)).and_then(Value::as_object) {
+        return (1, ent.get("ts").and_then(Value::as_str).unwrap_or("").to_string());
+    }
+    (0, String::new())
 }
 
 /// Every transcript under the specs' roots -> (rows, the new cursor), inode-deduped with the first root winning.
@@ -594,14 +606,24 @@ fn ent_str<'a>(ent: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
 }
 
 /// (pending, unchanged, elsewhere): pending is new or grown, plus rows whose archived copy is gone with no move row for
-/// its daily dated at or after the copy; elsewhere is rows whose copy went with a recorded move.
+/// its daily dated at or after the copy; elsewhere is rows whose copy went with a recorded move. A packed `.jsonl.zst`
+/// not yet recorded under its own path is covered when its plain `.jsonl` is recorded with the same mtime (in-place
+/// compression preserves mtime) and that archived copy is still on disk or recorded moved.
 fn plan(rows: &[Row], man: &Map<String, Value>, dest: &str, moved: &HashMap<String, Map<String, Value>>) -> (Vec<Row>, Vec<Row>, Vec<Row>) {
     let (mut pending, mut unchanged, mut elsewhere) = (Vec::new(), Vec::new(), Vec::new());
     for r in rows {
-        let ent = man.get(&r.p).and_then(Value::as_object);
-        let same = ent.is_some_and(|e| e.get("sz").and_then(Value::as_u64) == Some(r.sz)
-            && e.get("mtns").and_then(Value::as_i64).map(i128::from) == Some(r.mtns));
-        let Some(ent) = ent.filter(|_| same) else {
+        let ent = match man.get(&r.p).and_then(Value::as_object) {
+            Some(e) => {
+                let same = e.get("sz").and_then(Value::as_u64) == Some(r.sz)
+                    && e.get("mtns").and_then(Value::as_i64).map(i128::from) == Some(r.mtns);
+                same.then_some(e)
+            }
+            None => plain_transcript_path(&r.p)
+                .and_then(|plain| man.get(plain))
+                .and_then(Value::as_object)
+                .filter(|e| e.get("mtns").and_then(Value::as_i64).map(i128::from) == Some(r.mtns)),
+        };
+        let Some(ent) = ent else {
             pending.push(r.clone());
             continue;
         };

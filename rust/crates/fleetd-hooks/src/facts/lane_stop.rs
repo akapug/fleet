@@ -1500,7 +1500,7 @@ fn read_door_sensor_admit(ctx: &LiveFactContext, args: &Value) -> Result<Value, 
         return Ok(door_sensor_not_moved("door.sensor_board_missing"));
     };
     let num = |key: &str| doc.get(key).and_then(Value::as_f64);
-    let fresh = num("at").zip(num("max_age_s")).is_some_and(|(at, max_age)| (0.0..=max_age).contains(&(ctx.now_epoch - at)));
+    let fresh = num("at").zip(num("max_age_s")).is_some_and(|(at, max_age)| (-max_age..=max_age).contains(&(ctx.now_epoch - at)));
     if !fresh {
         return Ok(door_sensor_not_moved("door.sensor_board_stale"));
     }
@@ -2540,6 +2540,7 @@ fn read_pane_composer(ctx: &LiveFactContext, args: &Value) -> Result<Value, Stri
         DraftState::Null => Some("null"),
         DraftState::NonString => Some("non_string"),
         DraftState::Unknown => Some("unknown"),
+        DraftState::Busy => Some("busy"),
     };
     Ok(json!({ "text": text, "why": why }))
 }

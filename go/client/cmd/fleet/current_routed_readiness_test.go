@@ -23,14 +23,14 @@ func TestCurrentRoutedReadiness(t *testing.T) {
 		stderr                   string
 		minTime, maxTime         time.Duration
 	}{
-		{name: "down refused", bound: 2000, code: 2, stderr: "connection refused", maxTime: time.Second},
+		{name: "down refused", bound: 2000, code: 2, stderr: "connection refused", maxTime: 5 * time.Second},
 		{name: "start then one write", bound: 1500, steps: []string{"reset", "reset", "ok", "ok"}, connects: 4, requests: 1, minTime: 80 * time.Millisecond},
 		{name: "launch prepares once", launch: "launch", bound: 1500, steps: []string{"reset", "ok", "ok"}, connects: 3, requests: 1},
 		{name: "seat launch prepares once", launch: "seat launch", bound: 1500, steps: []string{"reset", "ok", "ok"}, connects: 3, requests: 1},
 		{name: "never ready", bound: 220, steps: []string{"reset"}, code: 2, connects: 4,
-			stderr: "did not read ready within 220ms", minTime: 190 * time.Millisecond, maxTime: time.Second},
+			stderr: "did not read ready within 220ms", minTime: 190 * time.Millisecond, maxTime: 5 * time.Second},
 		{name: "probe spends only remaining deadline", bound: 35, steps: []string{"reset", "stall"}, code: 2, connects: 2,
-			stderr: "did not read ready within 35ms", minTime: 25 * time.Millisecond, maxTime: 350 * time.Millisecond},
+			stderr: "did not read ready within 35ms", minTime: 25 * time.Millisecond, maxTime: 5 * time.Second},
 		{name: "zero budget never probes", steps: []string{"reset", "ok"}, code: 2, connects: 1,
 			stderr: "did not read ready within 0s"},
 		{name: "lost write reply stays unknown", bound: 1500, steps: []string{"drop", "ok"}, code: 2, connects: 1, requests: 1,

@@ -611,7 +611,7 @@ impl PassConfig {
         }
         let margin_s = s.number("proxywatch.cache_fresh_margin_s").unwrap_or(600.0).max(0.0);
         Self {
-            pass_enabled: s.flag("proxywatch.pass_enabled"),
+            pass_enabled: s.flag("proxywatch.pass_enabled") && s.own_proxy(),
             first_delay_s: s.number("proxywatch.first_delay_s").unwrap_or(30.0).max(1.0),
             dark_every_s: s.number("proxywatch.dark_every_s").unwrap_or(60.0).max(1.0),
             pass_period_s: period_s,

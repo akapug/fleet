@@ -194,7 +194,7 @@
         "fab release nightly status"
       ],
       "written_by": [],
-      "doc": "The front serves every spelling (fleetd-release argv.rs): follow, export, door and daily; nightly is refused by name. Unknown ones are refused, never handed on."
+      "doc": "The front serves every spelling (fleetd-release argv.rs): follow, export, proofs, door and daily; nightly is refused by name. Unknown ones are refused, never handed on."
     },
     "fab-release-run": {
       "prefix": "fab release nightly run",
@@ -1346,6 +1346,17 @@
       ],
       "doc": "Aged open work, swept by one housekeeping pass. The pass reads each project's task ledger read-only (<fab home>/<project>/tasks.jsonl, or the path ledger-routes.json routes) and posts ONE digest per owner to the alerts room, each line naming a row untouched past stale.untouched_after_s and proposing CONCUR or OVERRULE."
     },
+    "upgrades": {
+      "prefix": "fleet upgrades",
+      "writer": "new",
+      "reads": [
+        "fleet upgrades"
+      ],
+      "written_by": [
+        "fleet upgrades"
+      ],
+      "doc": "The programs fleet stands on, one line each: have, newest, who installs it, the last try and why it waits. The daily upstream-watch pass does the work (rust/crates/fleetd-housekeeping/src/upgrade_engine.rs); run NAME does one now, back NAME puts the former copy back. Its record is .state/upgrades/programs.json."
+    },
     "upstream-watch": {
       "prefix": "fleet",
       "writer": "new",
@@ -1982,7 +1993,8 @@
         "fleet seat add": 60000,
         "fleet seat agent-mint": 60000,
         "fleet seat face": 60000,
-        "fleet seat type": 120000
+        "fleet seat type": 120000,
+        "fleet upgrades": 1200000
       },
       "ready": "notify",
       "start_timeout_s": 300,
@@ -2125,18 +2137,18 @@
       "boot": "mirror_refresh.boot",
       "timeout_s": "mirror_refresh.timeout_s"
     },
-    "export_follow": {
-      "unit": "fab-export-follow",
-      "argv": "exportfollow.argv",
-      "every": "exportfollow.every",
-      "timeout_s": "exportfollow.timeout_s"
+    "release_proofs": {
+      "unit": "fleet-release-proofs",
+      "argv": "releaseproofs.argv",
+      "every": "releaseproofs.every",
+      "timeout_s": "releaseproofs.timeout_s"
     },
     "release_daily": {
       "unit": "fleet-release-daily",
       "argv": "releasedaily.argv",
       "at": "releasedaily.at",
       "timeout_s": "releasedaily.timeout_s",
-      "doc": "Once a day the newest commit that may go out is made the candidate of the next public release (scripts/public-release candidate), and the room is told what is new. It never publishes."
+      "doc": "Once a day the newest commit that may go out is made the candidate of the next public release (scripts/public-release candidate). It never publishes; a day with nothing that may go out ends red with the reason."
     },
     "registry_publish": {
       "unit": "fleet-registry-publish",
@@ -2152,6 +2164,11 @@
     }
   },
   "old_timers_off": {
+    "fab-export-follow": {
+      "verb": "release export follow",
+      "why": "It kept a private copy of each live release that nothing read. The proofs a release needs have a unit of their own.",
+      "answered_by": "fab release proofs says how far a release is proved, and fab release daily prepares the public one."
+    },
     "fleet-land-flow": {
       "verb": "land-flow",
       "why": "The old lander's board drew its queue every 20 s. The queue is gone.",
@@ -2649,6 +2666,7 @@
     "fleet tools": "new",
     "fleet transcript": "new",
     "fleet tuning": "new",
+    "fleet upgrades": "new",
     "fleet upstream-watch": "new",
     "fleet vitals": "new",
     "fleet watch": "new",
@@ -3321,7 +3339,7 @@
     "fleet health": {
       "owner": "",
       "why": "Observed retired spelling; explanation only, never execution.",
-      "successor": "no known successor in this release; legacy behavior remains unavailable",
+      "successor": "`fleet q stack` says whether fleet is well, and the console's /health page shows it (`fleet door` prints the console's address)",
       "provenance": "journal/2026-11-15-path-usage-census.md:267; ebdcc3352345:routes.json not_yet; docs/old-verbs.md records demand only; no established equivalent"
     },
     "fleet hold": {

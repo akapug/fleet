@@ -72,6 +72,7 @@ struct CachedSegment {
     cursor: u64,
     tail_probe: Vec<u8>,
     covered_since: f64,
+    max_row_ts: Option<f64>,
     base_offset: u64,
     rows: Vec<CachedRow>,
     approx_bytes: usize,
@@ -200,6 +201,7 @@ struct ScanAppendCandidate {
     cursor: u64,
     probe: Vec<u8>,
     covered_since: f64,
+    max_row_ts: Option<f64>,
     base_offset: u64,
     rows: Vec<CachedRow>,
 }
@@ -342,10 +344,13 @@ fn scan_window(state_root: &Path, now: f64, window_min: i64) -> Result<WindowSca
                 let (stamp, settled) = fleetd_infra::filecache::meta_stamp(&meta);
                 if let Ok(mut cache) = scan_window_cache().lock() {
                     if let Some(entry) = cache.entries.get(&seg.path) {
+                        let empty_before_since = entry.rows.is_empty()
+                            && entry.max_row_ts.is_some_and(|t| t < since);
+                        let covers_window = since >= entry.covered_since || empty_before_since;
                         if settled
                             && entry.stamp == stamp
                             && entry.cursor == stamp.len
-                            && since >= entry.covered_since
+                            && covers_window
                         {
                             let span = stamp.len.saturating_sub(entry.base_offset);
                             if total_span.saturating_add(span) <= SPAN_MAX_BYTES {
@@ -368,7 +373,7 @@ fn scan_window(state_root: &Path, now: f64, window_min: i64) -> Result<WindowSca
                             && entry.cursor > 0
                             && !entry.tail_probe.is_empty()
                             && entry.cursor >= entry.tail_probe.len() as u64
-                            && since >= entry.covered_since
+                            && covers_window
                             && stamp.len.saturating_sub(entry.base_offset) <= SPAN_MAX_BYTES
                         {
                             append_candidate = Some(ScanAppendCandidate {
@@ -376,6 +381,7 @@ fn scan_window(state_root: &Path, now: f64, window_min: i64) -> Result<WindowSca
                                 cursor: entry.cursor,
                                 probe: entry.tail_probe.clone(),
                                 covered_since: entry.covered_since,
+                                max_row_ts: entry.max_row_ts,
                                 base_offset: entry.base_offset,
                                 rows: entry.rows.clone(),
                             });
@@ -423,6 +429,7 @@ fn scan_window(state_root: &Path, now: f64, window_min: i64) -> Result<WindowSca
             cursor: prev_cursor,
             probe: prev_probe,
             mut covered_since,
+            mut max_row_ts,
             base_offset,
             mut rows,
         }) = append_candidate
@@ -461,8 +468,14 @@ fn scan_window(state_root: &Path, now: f64, window_min: i64) -> Result<WindowSca
                                 if let Ok(text) = std::str::from_utf8(&delta[..complete_len]) {
                                     for line in text.lines() {
                                         match parse_usage_line(line) {
-                                            Ok(Some(r)) if r.when() >= covered_since => rows.push(r),
-                                            Ok(_) => {}
+                                            Ok(Some(r)) => {
+                                                let w = r.when();
+                                                max_row_ts = Some(max_row_ts.map_or(w, |m| m.max(w)));
+                                                if w >= covered_since {
+                                                    rows.push(r);
+                                                }
+                                            }
+                                            Ok(None) => {}
                                             Err(()) => {
                                                 clean = false;
                                                 break;
@@ -499,6 +512,7 @@ fn scan_window(state_root: &Path, now: f64, window_min: i64) -> Result<WindowSca
                                                 cursor: new_cursor,
                                                 tail_probe: new_probe,
                                                 covered_since,
+                                                max_row_ts,
                                                 base_offset,
                                                 rows,
                                                 approx_bytes,
@@ -533,6 +547,7 @@ fn scan_window(state_root: &Path, now: f64, window_min: i64) -> Result<WindowSca
         file.seek(SeekFrom::Start(start)).map_err(|e| format!("{}: {e}", seg.path.display()))?;
         let mut seg_unparsed = 0i64;
         let mut cached_rows = Vec::new();
+        let mut max_row_ts: Option<f64> = None;
         let mut cache_ok = true;
         let mut pos = start;
         let mut ended_with_nl = flen == start;
@@ -565,8 +580,10 @@ fn scan_window(state_root: &Path, now: f64, window_min: i64) -> Result<WindowSca
                 .map_err(|e| format!("{}: {e}", seg.path.display()))?;
             match parse_usage_line(line) {
                 Ok(Some(row)) => {
+                    let w = row.when();
+                    max_row_ts = Some(max_row_ts.map_or(w, |m| m.max(w)));
                     apply_cached_row(&row, since, now, &mut saw_read_rows, &mut seats);
-                    if cache_ok && row.when() >= since {
+                    if cache_ok && w >= since {
                         if cached_rows.len() < SCAN_CACHE_MAX_EVENTS_PER_FILE {
                             cached_rows.push(row);
                         } else {
@@ -579,6 +596,14 @@ fn scan_window(state_root: &Path, now: f64, window_min: i64) -> Result<WindowSca
                     seg_unparsed += 1;
                     cache_ok = false;
                 }
+            }
+        }
+        if start == flen {
+            if flen == 0 {
+                max_row_ts = Some(f64::NEG_INFINITY);
+            } else {
+                let mut f = reader.into_inner();
+                max_row_ts = last_line_ts(&mut f, flen);
             }
         }
         unparsed += seg_unparsed;
@@ -600,6 +625,7 @@ fn scan_window(state_root: &Path, now: f64, window_min: i64) -> Result<WindowSca
                         cursor: pos,
                         tail_probe: tail_ring,
                         covered_since: since,
+                        max_row_ts,
                         base_offset: start,
                         rows: cached_rows,
                         approx_bytes,
@@ -749,6 +775,32 @@ fn rate_text(reached: i64, requests: i64) -> String {
 fn row_ts(line: &[u8]) -> Option<f64> {
     let row = fleetd_infra::json::decode::<Value>(line).ok()?;
     row["at"].as_f64().or_else(|| row["ts"].as_f64())
+}
+
+/// Newest timestamp from the final complete line within the last 64 KiB of a segment, used when
+/// `seek_since` lands at EOF so wider subsequent windows skip re-bisecting stale legacy ledgers.
+fn last_line_ts(file: &mut std::fs::File, flen: u64) -> Option<f64> {
+    let back = flen.min(65_536);
+    let from = flen - back;
+    file.seek(SeekFrom::Start(from)).ok()?;
+    let mut buf = Vec::with_capacity(back as usize);
+    file.take(back).read_to_end(&mut buf).ok()?;
+    let slice = if from > 0 {
+        let nl = buf.iter().position(|&b| b == b'\n')?;
+        &buf[nl + 1..]
+    } else {
+        &buf[..]
+    };
+    for raw in slice.rsplit(|&b| b == b'\n') {
+        let trimmed = raw.strip_suffix(b"\r").unwrap_or(raw);
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(ts) = row_ts(trimmed) {
+            return Some(ts);
+        }
+    }
+    None
 }
 
 /// Every requested seat's reading in one pass over the ledger: the shape `familylanes::Activity` consumes.
@@ -1626,6 +1678,52 @@ mod tests {
         assert_eq!(after_tail["seat-big"]["requests"], json!(expected_calls + 1));
         assert_eq!(after_tail["seat-big"]["reached"], json!(expected_429 + 1));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// danger: stuck: capacity-probe (30-min window) misses SCAN_WINDOW_CACHE after capacity-board (3-min window)
+    /// on stale multi-GB legacy proxy-usage.jsonl, re-bisecting the legacy file on every pass.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn settled_stale_legacy_ledger_hits_cache_across_wider_window() {
+        use std::io::Write;
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("g5-proxy429-stale-legacy-{}-{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let now = 1_760_000_000.0;
+        let legacy = dir.join(LEDGER);
+        let pad = "p".repeat(1500);
+        {
+            let mut f = std::fs::File::create(&legacy).unwrap();
+            for i in 0..2500u32 {
+                let ts = now - 86_400.0 + (i as f64) * 10.0;
+                let line = format!(
+                    "{}\n",
+                    json!({"kind": "request", "seat": "old-seat", "at": ts, "pad": &pad})
+                );
+                f.write_all(line.as_bytes()).unwrap();
+            }
+            f.flush().unwrap();
+        }
+        let _clock = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
+
+        // 3-min window (capacity-board) warms cache on the stale 4 MiB legacy file.
+        let r3 = refusals(&dir, now, 3).unwrap();
+        assert!(r3.is_empty());
+
+        // 30-min window (capacity-probe) must hit cache with ~0 B read because newest row in legacy is > 10h old.
+        let b = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        for _ in 0..5 {
+            let r30 = refusals(&dir, now, 30).unwrap();
+            assert!(r30.is_empty());
+        }
+        let d = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(b);
+        assert!(
+            d < 32 * 1024,
+            "5 wider-window (30m) calls over settled stale legacy proxy-usage.jsonl must hit cache (< 32 KiB, got {d} B)"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,30 +1,40 @@
+//! Duty 4's land service as the front serves it: the `land`, `gate`, and `landproj` verbs of `cli.run`.
+//!
+//! Changes enter main through `fleet land enter` (`next.rs`, `stand.rs`, `alone.rs`) and come back out through
+//! `fleet land undo`. The old batching lander (`fleet land --apply`, `revert`, `withdraw`, `batch`, `check`, `on-main`,
+//! `adopt`) has been removed; those spellings refuse with the live replacement (`fleet land enter`, `fleet land undo`,
+//! `fleet land may`, `fleet land danger`).
 
-use super::lander::{
-    announce_exit, Batch, BatchMember, Lander, OnMain, Request, Revert, Withdraw, RC_REFUSED, RC_USAGE,
+use super::lead;
+use super::meter::{self, Meter, MeterArgs};
+use super::ports::{ActClose, RoomPost, TaskDoor};
+use super::shared::{
+    announce_exit, over, override_doc, project_root, shell_quote, state_dir_path, trunk_of, RC_REFUSED, RC_USAGE,
 };
 use fleetd_infra::duty::{Call, CliAnswer, Duty, Refusal, Writes, WORDS_OP};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-const USAGE: &str = "usage: %s [--apply] [--fix] [--via-fabd] [--past-jam ROW]... [--json] [--repo DIR]\n       %s report [--json] [--repo DIR]\n       %s revert SHA --because TEXT [--apply] [--json] [--repo DIR]\n       %s batch TIP|PATCH TIP|PATCH... [--apply] [--json] [--repo DIR]\n       %s check [--all] [--json] [--repo DIR]\n       %s on-main TIP --commit SHA --files A,B [--because TEXT] [--withdraw] [--json] [--repo DIR]\n       %s trains [--last N] [--json] [--repo DIR]\n       %s withdraw TIP --because TEXT [--json] [--repo DIR]\nMerges main into the lane, pushes through the hook's push-tests rung, which holds a land redder than main, and fast-forwards the shared checkout. No read gates it; the lane's read comes after the land. Past the red-minutes cap (land.red_minutes_cap_per_day), it halts ordinary lands only for an owned open keeper episode without its witnessed main-cure exception; --fix is the cure path. Without --apply it stops before the push. `revert SHA` undoes one landed commit (SHA must be on the trunk), pushes the plain revert and records it; never a force push. --via-fabd delegates to the configured fabd LAND job, testing and advancing its composed candidate. `batch` lands several READY tips (lane, branch or sha) or patch files as ONE change: composed on main's tip as one land train, one push-tests rung on the union, a member the rung's failure names dropped and named, each member's commits kept; no worktree is needed. `check` names every land guard this lane's tip would trip, in each guard's own words with its cure, and the guards it did not run with why; it writes nothing and never refuses. `on-main TIP` states, with evidence, that a delivered conflict's lane content is already on main by another path (the commit that carries it and the files); it lands nothing, and `--withdraw` reopens the duty when a later finding shows the evidence was wrong. `trains` shows the newest land train records of this trunk's station (who drove, each train's lanes, head, outcome and rung jobs, each member's outcome: landed, refused with its failing tests, dropped or requeued with why); it writes nothing. `withdraw TIP` takes a queued ticket (a land still waiting, or one whose process was stopped) out of the land train's queue so no train carries it, with a ledger record of who and why; a ticket already riding a train is refused, and `revert` is the cure if it lands.";
+/// Usage text for `fleet land`.
+const USAGE: &str = "usage: %s enter [--request N] [--because REASON]\n       %s undo NAME WHY\n       %s read SHA [WORDS | --no WHY]\n       %s yes SHA\n       %s unread\n       %s heads\n       %s may [FOLDER]\n       %s danger PROJECT.json PATH...\n       %s out REPO.json CHANGE [LOG]\n       %s meter [--json] [--repo DIR]\n       %s lease pass|release ...\n       %s export-check [COMMIT [WAIT_S]] [--base SHA] [--checked | --part=graph]\nPuts committed work on main (`enter`), takes a landing out (`undo`), records or holds cross-family reads (`read`, `yes`, `unread`), checks permissions or risk (`may`, `danger`, `out`), or reads the land meter (`meter`).";
 
-const ELSEWHERE_SUBS: [&str; 2] = ["report", "trains"];
-const ELSEWHERE_FLAGS: [&str; 4] = ["--fix", "--via-fabd", "--json", "--past-jam"];
-const FLAGS: [&str; 4] = ["--apply", "--fix", "--via-fabd", "--json"];
-const NOT_MOVED: [(&str, &str); 9] = [
-    ("--bnw", "no read gates a land, so there is none to skip: the push-tests rung holds a redder land, and a read comes after it"),
-    ("--preflight", "the old tree's door preflight (seam ceiling, unit census, spawn audit) checks the old tree's own cut; this tree's tests guard its own, and the push's hook runs them"),
-    ("--after", "the landing engine runs main's tests behind each land (`fleet q main`)"),
-    ("--sha", "it went with --after: the landing engine judges every landed commit"),
-    ("--base", "it went with --preflight"),
-    ("--remote-park-tick", "no remote custody ticket is kept here"),
-    ("--cancel-ticket", "no remote custody ticket is kept here"),
-    ("--unknown", "no remote custody ticket is kept here"),
-    ("--reason", "no remote custody ticket is kept here"),
-];
+/// Flags that only belonged to the removed plain `fleet land [--apply]` command.
+const OLD_PLAIN_FLAGS: [&str; 6] = ["--apply", "--repo", "--fix", "--via-fabd", "--json", "--past-jam"];
 
 fn usage_refusal(text: String, spelling: &str) -> CliAnswer {
     CliAnswer { lines: Vec::new(), notes: vec![text, announce_exit(RC_USAGE, spelling)], rc: RC_USAGE }
+}
+
+fn removed_refusal(what: &str, replacement: &str, spelling: &str) -> CliAnswer {
+    CliAnswer {
+        lines: Vec::new(),
+        notes: vec![
+            format!("{what}: the old lander has been removed; use {replacement} instead"),
+            announce_exit(RC_REFUSED, spelling),
+        ],
+        rc: RC_REFUSED,
+    }
 }
 
 /// The fleet home and fab home of the front over `global`: the fleet home its parent (unwrapping an explicit
@@ -59,67 +69,18 @@ type EstatePair = dyn Fn(&str, &str) -> bool + Send + Sync;
 
 struct BoundLane {
     lane: PathBuf,
-    /// Canonical roots that served file operands (`batch` patch files) must stay within.
-    /// Empty for trusted in-process `LandDuty::answer` callers; non-empty for served `Duty::call` requests.
-    file_roots: Vec<PathBuf>,
 }
 
 impl BoundLane {
     fn open(lane: PathBuf) -> Self {
-        Self { lane, file_roots: Vec::new() }
+        Self { lane }
     }
-
-    fn check_file(&self, path: &Path) -> Result<PathBuf, CliAnswer> {
-        if self.file_roots.is_empty() {
-            return Ok(path.to_path_buf());
-        }
-        match std::fs::canonicalize(path) {
-            Ok(real) if self.file_roots.iter().any(|root| real.starts_with(root)) => Ok(real),
-            _ => {
-                let r = super::custody::auth_denied();
-                Err(CliAnswer {
-                    lines: Vec::new(),
-                    notes: vec![format!("fleet land: {}: {}", r.reason, r.detail.unwrap_or_default())],
-                    rc: 1,
-                })
-            }
-        }
-    }
-}
-
-/// Upper bound for one served `fleet land batch` patch file read into memory during single-pass classification.
-const BATCH_PATCH_MAX_BYTES: u64 = 32 * 1024 * 1024;
-
-/// Read a canonical path returned by `BoundLane::check_file` without following a symlink in any component.
-fn read_held_file(real: &Path, max_bytes: u64) -> std::io::Result<(String, Vec<u8>)> {
-    use std::io::{Error, ErrorKind, Read};
-    let (parent, name, _) = fleetd_infra::fs::HeldDirectory::open_parent_of(real)?;
-    let file = parent.open_read(&name)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Err(Error::new(ErrorKind::InvalidInput, "not a regular file"));
-    }
-    if meta.len() > max_bytes {
-        return Err(Error::new(ErrorKind::InvalidData, format!("{} bytes, over the {max_bytes}-byte bound", meta.len())));
-    }
-    let mut bytes = Vec::new();
-    file.take(max_bytes.saturating_add(1)).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > max_bytes {
-        return Err(Error::new(ErrorKind::InvalidData, format!("over the {max_bytes}-byte bound")));
-    }
-    Ok((name.to_string_lossy().into_owned(), bytes))
-}
-
-fn read_checked_patch(bound: &BoundLane, cand: &Path) -> Result<(String, Vec<u8>), CliAnswer> {
-    let real = bound.check_file(cand)?;
-    read_held_file(&real, BATCH_PATCH_MAX_BYTES)
-        .map_err(|e| CliAnswer { lines: Vec::new(), notes: vec![format!("fleet land: {}: {e}", real.display())], rc: 1 })
 }
 
 type LaneCheck<'a> = dyn Fn(PathBuf) -> Result<BoundLane, CliAnswer> + 'a;
 
 /// What a served caller with no operator-bound repository is told by a verb that writes or runs in its lane.
-const UNBOUND: &str = "UNKNOWN: canonical land project/repository binding absent for this caller (the front's operator registry-bindings.json binds no repository to its project and repository ids), so no verb that writes or runs in a lane is served to it (an install of one project binds it with `fleet projects add <checkout> --apply`, then a restart of the server: `systemctl --user restart` with the login service's unit name, or `fleetd --registry-binding-home <checkout>` by hand); `fleet land check` and `fleet land meter` answer it from the measured checkout";
+const UNBOUND: &str = "UNKNOWN: canonical land project/repository binding absent for this caller (the front's operator registry-bindings.json binds no repository to its project and repository ids), so no verb that writes or runs in a lane is served to it (an install of one project binds it with `fleet projects add <checkout> --apply`, then a restart of the server: `systemctl --user restart` with the login service's unit name, or `fleetd --registry-binding-home <checkout>` by hand); `fleet land enter` works in any project whose team names you, and `fleet land meter` answers from the measured checkout";
 
 const LANDPROJ_USAGE: &str = "usage: fleet landproj [--tick | --force | --status] [--json]\n  Whether fleet's land view is current: fleetd's land meter folds every land and keeper verdict on the kernel's own\n  clock (land.meter.every_s), so --tick and --force write nothing and report its last pass; --status prints OK or\n  UNKNOWN with its age against landproj.stale_after_s. `fleet land meter` has the numbers.";
 const LANDPROJ_FLAGS: [&str; 5] = ["--tick", "--force", "--status", "--json", "--install-timer"];
@@ -131,48 +92,148 @@ fn refused(reason: &str, detail: &str) -> CliAnswer {
     CliAnswer { lines: Vec::new(), notes: vec![format!("fleet land: {reason}: {detail}")], rc: 1 }
 }
 
-/// The land service as a duty: verb `land`, answered by one resident `Lander`.
+/// The land service as a duty: verb `land`.
 pub struct LandDuty {
-    pub(crate) lander: Lander,
-    repo_binding: Option<std::sync::Arc<RepoBinding>>,
+    fleet_home: PathBuf,
+    fab_home: PathBuf,
+    tasks: Option<Arc<dyn TaskDoor>>,
+    room_post: Option<Arc<dyn RoomPost>>,
+    act_close: Option<Arc<dyn ActClose>>,
+    claims_root: PathBuf,
+    git_env: Arc<[(String, String)]>,
+    env_overrides: Arc<[(String, Option<String>)]>,
+    meter: Meter,
+    repo_binding: Option<Arc<RepoBinding>>,
     /// Whether a proved pair is the one this front's own store has (no other estate's, and none issued for one repository).
     estate_pair: Option<Box<EstatePair>>,
-    /// The release tree the measured checkout is found from (escalation `measured_repo`): what `check` and `meter`
-    /// read for a served caller the operator bindings name no repository for.
+    /// The release tree the measured checkout is found from (escalation `measured_repo`): what `meter`
+    /// reads for a served caller the operator bindings name no repository for.
     release_tree: Option<PathBuf>,
     /// The new landing system (next.rs): its logs and stores, the maker of the part that merges, a fab client that is not
     /// the release's own.
     pub(super) desk: fleetd_land::desk::Desk,
-    pub(super) parts: std::sync::Arc<fleetd_land::desk::Parts>,
+    pub(super) parts: Arc<fleetd_land::desk::Parts>,
     pub(super) fab: Option<PathBuf>,
     /// Signs the orders for a project that a process of its own stands for.
-    pub(super) seal: Option<std::sync::Arc<super::stand::Seal>>,
+    pub(super) seal: Option<Arc<super::stand::Seal>>,
+    /// A test takes a pull request in this process, where no engine stands. Never so in a release.
+    pub(super) requests_here: bool,
 }
 
 impl LandDuty {
     pub fn new(global: &Path) -> LandDuty {
         let (fleet_home, fab_home) = homes(global);
-        Self::with(Lander::new(&fleet_home, &fab_home))
+        Self::with_homes(&fleet_home, &fab_home)
     }
 
-    pub fn with(lander: Lander) -> LandDuty {
-        let desk = fleetd_land::desk::Desk::new(lander.fleet_home());
-        LandDuty { lander, repo_binding: None, estate_pair: None, release_tree: None, desk, parts: std::sync::Arc::new(super::next::door), fab: None, seal: None }
+    /// The service over an explicit fleet home and fab home.
+    pub fn with_homes(fleet_home: &Path, fab_home: &Path) -> LandDuty {
+        let desk = fleetd_land::desk::Desk::new(fleet_home);
+        LandDuty {
+            fleet_home: fleet_home.to_owned(),
+            fab_home: fab_home.to_owned(),
+            tasks: None,
+            room_post: None,
+            act_close: None,
+            claims_root: fleet_home.join("_global"),
+            git_env: Arc::from([]),
+            env_overrides: Arc::from([]),
+            meter: Meter::new(fleet_home, fab_home),
+            repo_binding: None,
+            estate_pair: None,
+            release_tree: None,
+            desk,
+            parts: Arc::new(super::next::door),
+            fab: None,
+            seal: None,
+            requests_here: false,
+        }
+        .with_git_env(&[])
+        .with_env(&[])
+    }
+
+    pub(crate) fn fleet_home(&self) -> &Path {
+        &self.fleet_home
+    }
+
+    pub(crate) fn fab_home(&self) -> &Path {
+        &self.fab_home
+    }
+
+    pub(crate) fn tasks(&self) -> Option<&Arc<dyn TaskDoor>> {
+        self.tasks.as_ref()
+    }
+
+    pub(crate) fn claims_file(&self) -> Result<PathBuf, String> {
+        fleetd_infra::claimsbook::path(&self.claims_root)
+    }
+
+    pub(crate) fn env_var(&self, name: &str) -> Option<String> {
+        if let Some((_, val)) = self.env_overrides.iter().rev().find(|(k, _)| k == name) {
+            return val.clone();
+        }
+        std::env::var(name).ok()
+    }
+
+    pub(crate) fn project_state_dir(&self, where_: &Path) -> PathBuf {
+        super::git::with_env(&self.git_env, || state_dir_path(&self.fab_home, &self.fleet_home, &project_root(where_)))
+    }
+
+    pub(in crate::land) fn room(&self, root: &Path) -> Result<String, String> {
+        lead::room_of(&self.fleet_home, &self.fab_home, root)
+    }
+
+    pub(in crate::land) fn tell_room(&self, root: &Path, text: &str, key: &str) -> Result<String, String> {
+        lead::tell_room(&self.fleet_home, &self.fab_home, self.room_post.as_ref(), root, text, key)
+    }
+
+    pub(in crate::land) fn tell_read(&self, root: &Path, text: &str) -> Result<String, String> {
+        lead::tell_read(&self.fleet_home, &self.fab_home, self.room_post.as_ref(), root, text)
+    }
+
+    pub(in crate::land) fn close_acts(&self, room: &str, project: &str, lane: &str, sha: &str) -> Result<(), String> {
+        match &self.act_close {
+            Some(close) => close.close(room, project, lane, sha),
+            None => Ok(()),
+        }
+    }
+
+    /// Extra environment variables applied to every git child spawned by this service.
+    pub fn with_git_env(mut self, env: &[(&str, &str)]) -> Self {
+        self.git_env = env.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect::<Vec<_>>().into();
+        self
+    }
+
+    /// Extra environment overrides (`Some(v)` sets, `None` unsets) read by `export-check --checked`.
+    pub fn with_env(mut self, env: &[(&str, Option<&str>)]) -> Self {
+        self.env_overrides = env
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), v.map(str::to_owned)))
+            .collect::<Vec<_>>()
+            .into();
+        self
     }
 
     /// The service entering changes through `parts`, its jobs sent by the client `fab`.
-    pub fn with_parts(mut self, parts: std::sync::Arc<fleetd_land::desk::Parts>, fab: Option<PathBuf>) -> Self {
+    pub fn with_parts(mut self, parts: Arc<fleetd_land::desk::Parts>, fab: Option<PathBuf>) -> Self {
         (self.parts, self.fab) = (parts, fab);
         self
     }
 
-    pub fn with_seal(mut self, seal: std::sync::Arc<super::stand::Seal>) -> Self {
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn with_requests_here(mut self) -> Self {
+        self.requests_here = true;
+        self
+    }
+
+    pub fn with_seal(mut self, seal: Arc<super::stand::Seal>) -> Self {
         self.seal = Some(seal);
         self
     }
 
     pub fn with_repo_binding(mut self, resolve: impl Fn(&str, &str) -> Result<Option<PathBuf>, Refusal> + Send + Sync + 'static) -> Self {
-        self.repo_binding = Some(std::sync::Arc::new(resolve));
+        self.repo_binding = Some(Arc::new(resolve));
         self
     }
 
@@ -190,58 +251,44 @@ impl LandDuty {
     /// The checkout the clock's meter pass and the trunk keeper measure (escalation `measured_repo`, read per call so a
     /// moved setting answers at once).
     fn measured(&self) -> Result<PathBuf, CliAnswer> {
-        crate::escalation::measured_repo(self.lander.fleet_home(), self.release_tree.as_deref()).ok_or_else(|| {
+        crate::escalation::measured_repo(&self.fleet_home, self.release_tree.as_deref()).ok_or_else(|| {
             refused("land_custody_state", "UNKNOWN: no measured checkout (land.meter.repo and keeper_lag.repo are empty and no release tree names its home repository), so a caller with no land binding has nothing to read")
         })
     }
 
-    /// A read-only verb's lane for a caller with no land binding: the measured checkout or one of its registered worktrees,
-    /// proved the same way a bound lane is (custody::bound_lane), with the note that names what it was read against.
-    fn measured_lane(&self, where_: &Path) -> Result<(PathBuf, String), CliAnswer> {
-        let root = self.measured()?;
-        let (lane, _) = super::custody::bound_lane(&root, where_).map_err(|r| refused(r.reason, &r.detail.unwrap_or_default()))?;
-        Ok((lane, format!("fleet land: this caller has no land project/repository binding, so this read-only answer is for the measured checkout {}", root.display())))
-    }
-
-    /// The land meter's pass over the checkout at `where_` at `at` (lander/meter.rs `meter_pass`), as duty 5's clock runs it
+    /// The land meter's pass over the checkout at `where_` at `at` (meter.rs `meter_pass`), as duty 5's clock runs it
     /// (watch.rs `pass:landmeter`): None, or why the pass did not keep its state or publish its report.
     pub fn meter_pass(&self, where_: &Path, at: f64) -> Option<String> {
-        super::git::with_env(&self.lander.git_env, || {
-            let report = self.lander.meter_pass_clock(where_, at);
+        super::git::with_env(&self.git_env, || {
+            let report = self.meter.meter_pass_clock(where_, at);
             let errors = report.get("errors").and_then(Value::as_object)?;
             ["state", "published"].iter().find_map(|k| errors.get(*k).and_then(Value::as_str).map(|why| format!("{k}: {why}")))
         })
     }
 
-    /// The service telling a conflict refusal's author through `tell` (lander/conflict.rs).
-    pub fn with_tell(self, tell: std::sync::Arc<dyn super::lander::Tell>) -> LandDuty {
-        LandDuty { lander: self.lander.with_tell(tell), ..self }
-    }
-
-    /// The service reading duty 3's job records through `receipts`: a NEW RED refusal's HOMEWORK line and a landed row's
-    /// `rung_cpu_s` (land::ports).
-    pub fn with_receipts(self, receipts: std::sync::Arc<dyn super::ports::LaneReceipts>) -> LandDuty {
-        LandDuty { lander: self.lander.with_receipts(receipts), ..self }
-    }
-
     /// The service's meter filing and observing its band rows through duty 8's `tasks` (land::ports).
-    pub fn with_tasks(self, tasks: std::sync::Arc<dyn super::ports::TaskDoor>) -> LandDuty {
-        LandDuty { lander: self.lander.with_tasks(tasks), ..self }
+    pub fn with_tasks(mut self, tasks: Arc<dyn TaskDoor>) -> LandDuty {
+        self.meter.set_tasks(Arc::clone(&tasks));
+        self.tasks = Some(tasks);
+        self
     }
 
     /// The service posting red-cap asks to the resolved active project lead's room through duty 9 (land::ports).
-    pub fn with_room_post(self, room_post: std::sync::Arc<dyn super::ports::RoomPost>) -> LandDuty {
-        LandDuty { lander: self.lander.with_room_post(room_post), ..self }
+    pub fn with_room_post(mut self, room_post: Arc<dyn RoomPost>) -> LandDuty {
+        self.room_post = Some(room_post);
+        self
     }
 
     /// The service closing a landed change's open [ACT] rows through duty 9's ack op (land::ports).
-    pub fn with_act_close(self, act_close: std::sync::Arc<dyn super::ports::ActClose>) -> LandDuty {
-        LandDuty { lander: self.lander.with_act_close(act_close), ..self }
+    pub fn with_act_close(mut self, act_close: Arc<dyn ActClose>) -> LandDuty {
+        self.act_close = Some(act_close);
+        self
     }
 
-    /// Read leases from the custody book of `global`, the front's own global dir (Lander::with_claims_root).
-    pub fn with_claims_root(self, global: &Path) -> LandDuty {
-        LandDuty { lander: self.lander.with_claims_root(global), ..self }
+    /// Read leases from the custody book of `global`, the front's own global dir.
+    pub fn with_claims_root(mut self, global: &Path) -> LandDuty {
+        self.claims_root = global.to_owned();
+        self
     }
 
     /// In-process land answer for trusted callers; served requests go through `Duty::call` and always check their scope.
@@ -250,179 +297,62 @@ impl LandDuty {
     }
 
     /// `unbound`: a served caller the operator bindings name no repository for. Every verb that writes or runs in a lane
-    /// refuses it through `check_lane`; `check` and `meter` answer it from the measured checkout instead.
+    /// refuses it through `check_lane`; `meter` answers it from the measured checkout instead.
     fn answer_checked(&self, args: &[String], cwd: &Path, seat: Option<&str>, check_lane: &LaneCheck<'_>, unbound: bool) -> CliAnswer {
-        super::git::with_env(&self.lander.git_env, || self.answer_checked_inner(args, cwd, seat, check_lane, unbound))
+        super::git::with_env(&self.git_env, || self.answer_checked_inner(args, cwd, seat, check_lane, unbound))
     }
 
-    fn answer_checked_inner(&self, args: &[String], cwd: &Path, seat: Option<&str>, check_lane: &LaneCheck<'_>, unbound: bool) -> CliAnswer {
+    fn answer_checked_inner(&self, args: &[String], cwd: &Path, _seat: Option<&str>, check_lane: &LaneCheck<'_>, unbound: bool) -> CliAnswer {
         let spelling = "fleet land";
-        if let Some(first) = args.first() {
-            if matches!(first.as_str(), "-h" | "--help" | "help") {
-                return CliAnswer::out(0, vec![usage(spelling)]);
+        match args.first().map(String::as_str) {
+            None => removed_refusal("fleet land", "`fleet land enter` (it works in any registered project, with or without a standing engine)", spelling),
+            Some("-h" | "--help" | "help") => CliAnswer::out(0, vec![usage(spelling)]),
+            Some("meter") => self.meter(&args[1..], cwd, spelling, check_lane, unbound),
+            Some("export-check") => self.export_check(&args[1..], cwd, check_lane),
+            Some(sub @ ("revert" | "withdraw")) => {
+                removed_refusal(&format!("fleet land {sub}"), "`fleet land undo NAME WHY`", spelling)
             }
-            if first == "check" {
-                return self.check(&args[1..], cwd, spelling, check_lane, unbound);
+            Some("check") => {
+                removed_refusal("fleet land check", "`fleet land may`, `fleet land danger`, or `fleet land enter`", spelling)
             }
-            if first == "revert" {
-                return self.revert(&args[1..], cwd, spelling, seat, check_lane);
+            Some(sub @ ("batch" | "on-main" | "adopt")) => {
+                removed_refusal(&format!("fleet land {sub}"), "`fleet land enter` (or `fleet land undo`)", spelling)
             }
-            if first == "withdraw" {
-                return self.withdraw(&args[1..], cwd, spelling, seat, check_lane);
+            Some(sub @ ("report" | "trains")) => {
+                removed_refusal(&format!("fleet land {sub}"), "`fleet q lands` (what landed) or `fleet land heads` (what waits and what stands)", spelling)
             }
-            if first == "batch" {
-                return self.batch(&args[1..], cwd, spelling, seat, check_lane);
+            Some(flag) if OLD_PLAIN_FLAGS.contains(&flag) => {
+                removed_refusal("fleet land", "`fleet land enter` (it works in any registered project, with or without a standing engine)", spelling)
             }
-            if first == "on-main" {
-                return self.on_main(&args[1..], cwd, spelling, seat, check_lane);
-            }
-            if first == "adopt" {
-                return adopt(&args[1..], spelling);
-            }
-            if first == "meter" {
-                return self.meter(&args[1..], cwd, spelling, check_lane, unbound);
-            }
-            if first == "export-check" {
-                return self.export_check(&args[1..], cwd, check_lane);
-            }
-        }
-        let (apply, repo) = match plain_words(args, spelling) {
-            Ok(words) => words,
-            Err(refusal) => return refusal,
-        };
-        let where_ = lane_dir(cwd, repo.as_deref());
-        let where_ = match check_lane(where_.clone()) {
-            Ok(bound) => bound.lane,
-            // A project that lands through another door needs no binding here: it is told that door, not to make one.
-            Err(refusal) => return match self.lander.refuse_own_driver(&where_) {
-                Err(stop) => CliAnswer { lines: Vec::new(), notes: vec![stop.said(), announce_exit(RC_REFUSED, spelling)], rc: RC_REFUSED },
-                Ok(()) => refusal,
-            },
-        };
-        let got = self.lander.land(&Request { where_: &where_, apply, seat });
-        CliAnswer { lines: got.lines, notes: got.notes, rc: got.rc }
-    }
-}
-
-fn plain_words(args: &[String], spelling: &str) -> Result<(bool, Option<String>), CliAnswer> {
-    let (mut apply, mut repo) = (false, None::<String>);
-    let mut elsewhere = args.first().filter(|first| ELSEWHERE_SUBS.contains(&first.as_str())).cloned();
-    let mut i = 0;
-    while elsewhere.is_none() && i < args.len() {
-        let a = args[i].as_str();
-        if let Some((_, why)) = NOT_MOVED.iter().find(|(flag, _)| *flag == a) {
-            return Err(usage_refusal(format!("{spelling} {a} is not served here: {why}"), spelling));
-        }
-        if FLAGS.contains(&a) || a == "--past-jam" {
-            if ELSEWHERE_FLAGS.contains(&a) {
-                elsewhere = Some(a.to_owned());
-                break;
-            }
-            apply = true;
-        } else if a == "--repo" && i + 1 < args.len() {
-            repo = Some(args[i + 1].clone());
-            i += 1;
-        } else {
-            let mut notes = vec![format!(
-                "{spelling}: unknown or incomplete argument {}\n{}",
-                super::lander::shell_quote(a),
-                usage(spelling)
-            )];
-            notes.push(announce_exit(RC_USAGE, spelling));
-            return Err(CliAnswer { lines: Vec::new(), notes, rc: RC_USAGE });
-        }
-        i += 1;
-    }
-    if let Some(word) = elsewhere {
-        let notes = vec![
-            format!(
-                "{spelling} {word}: the release's lander answers this spelling (the fleet client runs it); the land service answers {spelling} [--apply] [--repo DIR]"
-            ),
-            announce_exit(RC_USAGE, spelling),
-        ];
-        return Err(CliAnswer { lines: Vec::new(), notes, rc: RC_USAGE });
-    }
-    Ok((apply, repo))
-}
-
-/// The lane a plain land runs in: --repo (relative to the caller's directory), else the caller's directory.
-fn lane_dir(cwd: &Path, repo: Option<&str>) -> PathBuf {
-    match repo {
-        Some(r) if Path::new(r).is_absolute() => PathBuf::from(r),
-        Some(r) => cwd.join(r),
-        None => cwd.to_owned(),
-    }
-}
-
-fn adopt(args: &[String], spelling: &str) -> CliAnswer {
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let flags = match parse_sub_flags(&refs, &[], spelling) {
-        Ok(flags) => flags,
-        Err(refusal) => return refusal,
-    };
-    if flags.jams || flags.seen.iter().any(|f| !matches!(*f, "--apply" | "--json")) {
-        return usage_refusal(usage(spelling), spelling);
-    }
-    let lines = if flags.seen.contains(&"--json") { vec!["{\"stations\": []}".to_string()] } else { Vec::new() };
-    CliAnswer::out(0, lines)
-}
-
-struct SubFlags<'a> {
-    seen: Vec<&'a str>,
-    jams: bool,
-    vals: [Option<&'a str>; 4], // --repo, --because, --commit, --files
-}
-
-fn parse_sub_flags<'a>(args: &[&'a str], val_keys: &[&str], spelling: &str) -> Result<SubFlags<'a>, CliAnswer> {
-    let (mut seen, mut jams, mut vals) = (Vec::new(), false, [None; 4]);
-    let mut i = 0;
-    while i < args.len() {
-        let a = args[i];
-        if let Some((_, why)) = NOT_MOVED.iter().find(|(flag, _)| *flag == a) {
-            return Err(usage_refusal(format!("{spelling} {a} is not served here: {why}"), spelling));
-        }
-        let next = args.get(i + 1).copied();
-        if FLAGS.contains(&a) {
-            seen.push(a);
-        } else if a == "--past-jam" && next.is_some() {
-            jams = true;
-            i += 1;
-        } else if val_keys.contains(&a) && next.is_some() {
-            let slot = match a { "--repo" => 0, "--because" => 1, "--commit" => 2, _ => 3 };
-            vals[slot] = next;
-            i += 1;
-        } else {
-            return Err(usage_refusal(
-                format!("{spelling}: unknown or incomplete argument {}\n{}", super::lander::shell_quote(a), usage(spelling)),
+            Some(other) => usage_refusal(
+                format!("{spelling}: unknown or incomplete argument {}\n{}", shell_quote(other), usage(spelling)),
                 spelling,
-            ));
+            ),
         }
-        i += 1;
     }
-    Ok(SubFlags { seen, jams, vals })
 }
 
 impl LandDuty {
     fn landproj(&self, args: &[String]) -> CliAnswer {
         let spelling = "fleet landproj";
         if let Some(bad) = args.iter().find(|a| !LANDPROJ_FLAGS.contains(&a.as_str())) {
-            let notes = vec![format!("{spelling}: unknown argument {}", super::lander::shell_quote(bad)), LANDPROJ_USAGE.to_owned()];
+            let notes = vec![format!("{spelling}: unknown argument {}", shell_quote(bad)), LANDPROJ_USAGE.to_owned()];
             return CliAnswer { lines: Vec::new(), notes, rc: RC_USAGE };
         }
         if args.iter().any(|a| a == "--install-timer") {
             return CliAnswer::out(0, vec![LANDPROJ_NO_TIMER.to_owned()]);
         }
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
-        let fleet = super::lander::override_doc(self.lander.fleet_home());
+        let fleet = override_doc(&self.fleet_home);
         let num = |key: &str, default: i64, min: i64, max: i64| {
-            super::lander::over(&fleet, key, now).and_then(Value::as_i64).filter(|n| (min..=max).contains(n)).unwrap_or(default)
+            over(&fleet, key, now).and_then(Value::as_i64).filter(|n| (min..=max).contains(n)).unwrap_or(default)
         };
         let (bound, interval) = (num("landproj.stale_after_s", 600, 60, 86_400), num("land.meter.every_s", 120, 30, 3600));
         let (mut report, mut pass_age) = (None, None);
         let (ok, why) = match self.measured() {
             Err(_) => (false, "no measured checkout (land.meter.repo and keeper_lag.repo are empty and no release tree names its home repository), so there is no land view to read".to_owned()),
             Ok(measured) => {
-                let (path, kept) = self.lander.kept_report(&measured);
+                let (path, kept) = self.meter.kept_report(&measured);
                 report = Some(path.to_string_lossy().into_owned());
                 match kept.map(|doc| doc.map(|d| d.get("at").and_then(Value::as_f64))) {
                     Err(e) => (false, format!("the land view's kept report did not read, so it is UNKNOWN, never empty: {e}")),
@@ -466,37 +396,16 @@ impl LandDuty {
         CliAnswer { lines: vec![line], notes: Vec::new(), rc }
     }
 
-    fn check(&self, rest: &[String], cwd: &Path, spelling: &str, check_lane: &LaneCheck<'_>, unbound: bool) -> CliAnswer {
-        let show_all = rest.iter().any(|a| a == "--all");
-        let args: Vec<&str> = rest.iter().map(String::as_str).filter(|a| *a != "--all").collect();
-        let f = match parse_sub_flags(&args, &["--repo"], spelling) {
-            Ok(f) => f,
-            Err(ans) => return ans,
-        };
-        if f.jams || f.seen.iter().any(|s| *s != "--json") {
-            return usage_refusal(usage(spelling), spelling);
-        }
-        let where_ = f.vals[0].map_or_else(|| cwd.to_owned(), |r| cwd.join(r));
-        let (where_, said) = if unbound {
-            match self.measured_lane(&where_) { Ok((lane, said)) => (lane, Some(said)), Err(refusal) => return refusal }
-        } else {
-            match check_lane(where_) { Ok(bound) => (bound.lane, None), Err(refusal) => return refusal }
-        };
-        let got = self.lander.check(&where_, f.seen.contains(&"--json"), show_all);
-        CliAnswer { lines: got.lines, notes: said.into_iter().chain(got.notes).collect(), rc: got.rc }
-    }
-
     /// `fleet land meter`: a bound caller's call runs the pass over its checkout; a caller with no land binding reads the
-    /// clock's last published pass over the measured checkout (lander/meter.rs `meter_kept`), since a pass keeps the meter's
+    /// clock's last published pass over the measured checkout (meter.rs `meter_kept`), since a pass keeps the meter's
     /// state and steps band rows.
     fn meter(&self, rest: &[String], cwd: &Path, spelling: &str, check_lane: &LaneCheck<'_>, unbound: bool) -> CliAnswer {
-        use super::lander::meter::{self, MeterArgs};
         match meter::parse_args(rest, cwd, spelling) {
             Err(got) => CliAnswer { lines: got.lines, notes: got.notes, rc: got.rc },
             Ok(MeterArgs::Help) => CliAnswer::out(0, vec![meter::USAGE.into()]),
             Ok(MeterArgs::Run { json_out, .. }) if unbound => {
                 let measured = match self.measured() { Ok(m) => m, Err(refusal) => return refusal };
-                let got = self.lander.meter_kept(&measured, json_out);
+                let got = self.meter.meter_kept(&measured, json_out);
                 CliAnswer { lines: got.lines, notes: got.notes, rc: got.rc }
             }
             Ok(MeterArgs::Run { where_, json_out }) => {
@@ -505,7 +414,7 @@ impl LandDuty {
                 if json_out {
                     checked.push("--json".to_owned());
                 }
-                let got = self.lander.meter(&checked, &bound.lane, spelling);
+                let got = self.meter.meter(&checked, &bound.lane, spelling);
                 CliAnswer { lines: got.lines, notes: got.notes, rc: got.rc }
             }
         }
@@ -520,7 +429,7 @@ impl LandDuty {
         use super::pushhook::export::{self, ExportDecision, ExportLists, GraphJobResult};
         use super::pushhook::reach::FactsCache;
         let cwd = match check_lane(cwd.to_owned()) { Ok(bound) => bound.lane, Err(refusal) => return refusal };
-        let bounds = super::pushhook::GitBounds::load(self.lander.fab_home());
+        let bounds = super::pushhook::GitBounds::load(&self.fab_home);
         let mut positional = Vec::new();
         let mut base: Option<&str> = None;
         let mut it = rest.iter();
@@ -533,7 +442,7 @@ impl LandDuty {
         }
         let commit = positional.first().copied().unwrap_or("HEAD");
         let wait_s: u64 = positional.get(1).and_then(|s| s.parse().ok()).unwrap_or(240);
-        let slot_dir = self.lander.project_state_dir(&cwd).join("export-check");
+        let slot_dir = self.project_state_dir(&cwd).join("export-check");
         let mut cache = FactsCache::new();
         if rest.iter().any(|a| a == "--part=graph") {
             return match export::run_graph_half(&cwd, commit, &mut cache, bounds.call) {
@@ -541,13 +450,13 @@ impl LandDuty {
                 Err(e) => CliAnswer { lines: Vec::new(), notes: vec![e], rc: 1 },
             };
         }
-        let overrides = super::lander::override_doc(self.lander.fab_home());
+        let overrides = override_doc(&self.fab_home);
         let patterns = match overrides.get(fleetd_infra::regex::SECRET_PATTERNS_KEY) {
             Some(serde_json::Value::String(text)) => Some(text.clone()),
             Some(v) if !v.is_null() => Some(v.to_string()),
             _ => None,
         };
-        let lists = ExportLists::load(&self.lander.fleet_home().join("_global"), patterns.as_deref());
+        let lists = ExportLists::load(&self.fleet_home.join("_global"), patterns.as_deref());
         let refused = std::cell::RefCell::new(Vec::<String>::new());
         let run_lines = |r: &Path, c: &str| -> Result<i32, String> {
             let found = export::scan_lines(r, base, c, &lists, bounds)?;
@@ -566,7 +475,7 @@ impl LandDuty {
                 Ok((run_lines(&cwd, commit)? == 0)
                     && export::run_graph_half(&cwd, commit, &mut cache, bounds.call).map(|(rc, _)| rc == 0)?)
             };
-            let checked_env = self.lander.env_var(export::CHECKED_ENV);
+            let checked_env = self.env_var(export::CHECKED_ENV);
             return match export::checked_file(checked_env.as_deref(), &slot_dir) {
                 Some(cache_path) => match export::check_export_cached(&cache_path, &cwd, commit, &key, bounds.call, run) {
                     Ok((true, from_cache)) => CliAnswer::out(0, vec![format!("export-check ok cached={from_cache}")]),
@@ -587,14 +496,14 @@ impl LandDuty {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.0);
-        let place_s = super::lander::over(&overrides, export::PLACE_KEY, at)
+        let place_s = over(&overrides, export::PLACE_KEY, at)
             .and_then(Value::as_i64)
             .filter(|n| (1..=3600).contains(n))
             .unwrap_or(300) as u64;
-        let gate_priority = super::lander::over(&overrides, export::GATE_PRIORITY_KEY, at)
+        let gate_priority = over(&overrides, export::GATE_PRIORITY_KEY, at)
             .and_then(Value::as_str)
             .unwrap_or("p0");
-        let priority = super::lander::over(&overrides, export::PRIORITY_KEY, at)
+        let priority = over(&overrides, export::PRIORITY_KEY, at)
             .and_then(Value::as_str)
             .unwrap_or(export::PRIORITY_GATE);
         let ask = export::GraphJobAsk {
@@ -638,117 +547,12 @@ impl LandDuty {
             ExportDecision::Refuse { reason } => refusal(reason),
         }
     }
-}
-
-impl LandDuty {
-    fn on_main(&self, rest: &[String], cwd: &Path, spelling: &str, seat: Option<&str>, check_lane: &LaneCheck<'_>) -> CliAnswer {
-        let mut args: Vec<&str> = rest.iter().map(String::as_str).collect();
-        let tip = if args.first().is_some_and(|a| !a.starts_with('-')) { Some(args.remove(0)) } else { None };
-        let withdraw = args.contains(&"--withdraw");
-        args.retain(|a| *a != "--withdraw");
-        let f = match parse_sub_flags(&args, &["--commit", "--files", "--because", "--repo"], spelling) {
-            Ok(f) => f,
-            Err(ans) => return ans,
-        };
-        if f.jams || f.seen.iter().any(|s| *s != "--json") {
-            return usage_refusal(usage(spelling), spelling);
-        }
-        let where_ = f.vals[0].map_or_else(|| cwd.to_owned(), |r| cwd.join(r));
-        let where_ = match check_lane(where_) { Ok(bound) => bound.lane, Err(refusal) => return refusal };
-        let got = self.lander.on_main_statement(&OnMain {
-            where_: &where_, tip, commit: f.vals[2], files: f.vals[3], because: f.vals[1],
-            withdraw, json: f.seen.contains(&"--json"), seat,
-        });
-        CliAnswer { lines: got.lines, notes: got.notes, rc: got.rc }
-    }
-
-    fn revert(&self, rest: &[String], cwd: &Path, spelling: &str, seat: Option<&str>, check_lane: &LaneCheck<'_>) -> CliAnswer {
-        let mut args: Vec<&str> = rest.iter().map(String::as_str).collect();
-        let sha = if args.first().is_some_and(|a| !a.starts_with('-')) { Some(args.remove(0)) } else { None };
-        let f = match parse_sub_flags(&args, &["--repo", "--because"], spelling) {
-            Ok(f) => f,
-            Err(ans) => return ans,
-        };
-        if f.jams || f.seen.iter().any(|s| !matches!(*s, "--json" | "--apply")) {
-            return usage_refusal(usage(spelling), spelling);
-        }
-        let Some(sha) = sha else {
-            return usage_refusal(format!("{spelling} revert: name the landed commit to revert (a sha or a lane)\n{}", usage(spelling)), spelling);
-        };
-        let where_ = f.vals[0].map_or_else(|| cwd.to_owned(), |r| cwd.join(r));
-        let where_ = match check_lane(where_) { Ok(bound) => bound.lane, Err(refusal) => return refusal };
-        let got = self.lander.revert(&Revert {
-            where_: &where_, token: sha, because: f.vals[1],
-            apply: f.seen.contains(&"--apply"), json: f.seen.contains(&"--json"), seat,
-        });
-        CliAnswer { lines: got.lines, notes: got.notes, rc: got.rc }
-    }
-
-    fn withdraw(&self, rest: &[String], cwd: &Path, spelling: &str, seat: Option<&str>, check_lane: &LaneCheck<'_>) -> CliAnswer {
-        let mut args: Vec<&str> = rest.iter().map(String::as_str).collect();
-        let tip = if args.first().is_some_and(|a| !a.starts_with('-')) { Some(args.remove(0)) } else { None };
-        let f = match parse_sub_flags(&args, &["--repo", "--because"], spelling) {
-            Ok(f) => f,
-            Err(ans) => return ans,
-        };
-        let Some(tip) = tip.filter(|_| !f.jams && f.seen.iter().all(|s| *s == "--json")) else {
-            let msg = if tip.is_none() { format!("{spelling} withdraw: name the queued tip (a sha or a lane) and say why (--because TEXT)\n{}", usage(spelling)) } else { usage(spelling) };
-            return usage_refusal(msg, spelling);
-        };
-        let where_ = f.vals[0].map_or_else(|| cwd.to_owned(), |r| cwd.join(r));
-        let where_ = match check_lane(where_) { Ok(bound) => bound.lane, Err(refusal) => return refusal };
-        let req = Withdraw { where_: &where_, token: tip, because: f.vals[1], json: f.seen.contains(&"--json"), seat };
-        let got = self.lander.withdraw(&req);
-        CliAnswer { lines: got.lines, notes: got.notes, rc: got.rc }
-    }
-
-    fn batch(&self, rest: &[String], cwd: &Path, spelling: &str, seat: Option<&str>, check_lane: &LaneCheck<'_>) -> CliAnswer {
-        let split = rest.iter().position(|a| a.starts_with('-')).unwrap_or(rest.len());
-        let (members, tail) = rest.split_at(split);
-        let args: Vec<&str> = tail.iter().map(String::as_str).collect();
-        let f = match parse_sub_flags(&args, &["--repo"], spelling) {
-            Ok(f) => f,
-            Err(ans) => return ans,
-        };
-        if members.is_empty() {
-            return usage_refusal(format!("{spelling} batch: name two or more READY tips or patch files; it takes --apply, --json and --repo only\n{}", usage(spelling)), spelling);
-        }
-        if f.jams || f.seen.iter().any(|s| !matches!(*s, "--json" | "--apply")) {
-            return usage_refusal(usage(spelling), spelling);
-        }
-        let where_ = f.vals[0].map_or_else(|| cwd.to_owned(), |r| cwd.join(r));
-        let bound = match check_lane(where_) { Ok(bound) => bound, Err(refusal) => return refusal };
-        let checked = if bound.file_roots.is_empty() {
-            None
-        } else {
-            let mut items = Vec::with_capacity(members.len());
-            for token in members {
-                let cand = super::lander::normpath(&cwd.join(token));
-                if cand.is_file() {
-                    let (name, bytes) = match read_checked_patch(&bound, &cand) {
-                        Ok(patch) => patch,
-                        Err(refusal) => return refusal,
-                    };
-                    items.push(BatchMember::Patch { token: token.clone(), name, bytes });
-                } else {
-                    items.push(BatchMember::Ref(token.clone()));
-                }
-            }
-            Some(items)
-        };
-        let got = self.lander.batch(&Batch {
-            cwd, where_: &bound.lane, tokens: members,
-            checked: checked.as_deref(),
-            apply: f.seen.contains(&"--apply"), json: f.seen.contains(&"--json"), seat,
-        });
-        CliAnswer { lines: got.lines, notes: got.notes, rc: got.rc }
-    }
 
     /// `fleet land lease pass|release` (land_lease.rs): reads/writes the BNW lease over the fleet settings product
     /// using the proved caller seat and live roster; requires no working directory.
     fn lease(&self, rest: &[String], call: &Call<'_>) -> CliAnswer {
         let seat = call.caller_text("name").unwrap_or("");
-        crate::land_lease::serve(rest, self.lander.fleet_home(), self.lander.fab_home(), seat, call.roster)
+        crate::land_lease::serve(rest, &self.fleet_home, &self.fab_home, seat, call.roster)
     }
 
     /// `fleet land out REPO.json CHANGE [LOG]`: would it come out of main cleanly; main does not move.
@@ -758,7 +562,7 @@ impl LandDuty {
             // NAME.json is read with the log of project NAME.
             [repo, change] => {
                 let name = Path::new(repo).file_stem().and_then(std::ffi::OsStr::to_str).unwrap_or_default();
-                (repo, change, fleetd_land::desk::log_of(self.lander.fleet_home(), name))
+                (repo, change, fleetd_land::desk::log_of(&self.fleet_home, name))
             }
             [repo, change, log] => (repo, change, PathBuf::from(log)),
             _ => return CliAnswer::refuse(2, fleetd_land::take_out::USAGE.to_string()),
@@ -819,9 +623,9 @@ impl LandDuty {
     /// What right.rs judges by, as it is now.
     pub(super) fn facts<T>(&self, ask: impl FnOnce(&fleetd_land::right::Facts) -> T) -> T {
         ask(&fleetd_land::right::Facts {
-            global: &self.lander.fleet_home().join("_global"),
-            fab_home: self.lander.fab_home(),
-            trunk: &super::lander::trunk_of,
+            global: &self.fleet_home.join("_global"),
+            fab_home: &self.fab_home,
+            trunk: &trunk_of,
             slug: &crate::commitguard::hostpath::github_slug,
             anon_probe: None,
             native: &|| super::next::native_family(&self.next_settings()),
@@ -831,7 +635,7 @@ impl LandDuty {
 
     fn meter_call(&self, rest: &[String], call: &Call<'_>, caller: &Value) -> Result<CliAnswer, Refusal> {
         if fleetd_infra::argv::asks_help(rest) {
-            return Ok(CliAnswer::out(0, vec![super::lander::meter::USAGE.into()]));
+            return Ok(CliAnswer::out(0, vec![meter::USAGE.into()]));
         }
         let root = super::custody::caller_root(caller, self.repo_binding.as_deref());
         let unbound = matches!(root, Ok(None));
@@ -842,7 +646,7 @@ impl LandDuty {
         };
         let check_lane = |where_: PathBuf| match &root {
             Ok(Some(root)) => super::custody::bound_lane(root, &where_)
-                .map(|(lane, file_roots)| BoundLane { lane, file_roots })
+                .map(|(lane, _)| BoundLane { lane })
                 .map_err(|r| refused(r.reason, &r.detail.unwrap_or_default())),
             Ok(None) => Err(refused("land_custody_state", UNBOUND)),
             Err(r) => Err(refused(r.reason, r.detail.as_deref().unwrap_or_default())),
@@ -857,7 +661,7 @@ impl Duty for LandDuty {
     }
 
     fn census(&self) -> Vec<fleetd_infra::heap::Reading> {
-        self.lander.census()
+        Vec::new()
     }
 
     fn ops(&self) -> &[&'static str] {
@@ -874,8 +678,6 @@ impl Duty for LandDuty {
         if gate { &[crate::gate_run::EXCLUDE_HOSTS] } else { &[] }
     }
 
-    /// A land with --apply writes (the lane, the trunk, the record); a dry run writes the record and may merge the trunk
-    /// into the lane, so every land call is a write and a retried one joins the first run.
     fn writes(&self, op: &str) -> Option<Writes> {
         // `fleet landproj` reads the kept report and writes nothing; `--help` on `land lease` / `land meter` reads nothing.
         (op == WORDS_OP).then_some(|request| {
@@ -899,8 +701,8 @@ impl Duty for LandDuty {
         let Some(caller) = call.caller else { return Err(Refusal::new("authentication_required")) };
         if call.op != WORDS_OP {
             return super::custody::dispatch(
-                self.lander.fleet_home(),
-                self.lander.fab_home(),
+                &self.fleet_home,
+                &self.fab_home,
                 call.op,
                 call.request,
                 caller,
@@ -919,6 +721,7 @@ impl Duty for LandDuty {
                 match words.get(1).map(String::as_str) {
                     Some("enter") => return Ok(self.next_enter(&words[2..], call, caller).to_value()),
                     Some("read") => return Ok(self.next_read(&words[2..], call, caller).to_value()),
+                    Some("yes") => return Ok(self.next_yes(&words[2..], call, caller)),
                     Some("unread") => return Ok(self.next_unread(&words[2..], call, caller).to_value()),
                     Some("undo") => return Ok(self.next_undo(&words[2..], call, caller).to_value()),
                     Some("heads") => return Ok(self.next_heads(&words[2..], call).to_value()),
@@ -944,7 +747,7 @@ impl Duty for LandDuty {
                 let root = super::custody::caller_root(caller, self.repo_binding.as_deref());
                 let check_lane = |where_: PathBuf| match &root {
                     Ok(Some(root)) => super::custody::bound_lane(root, &where_)
-                        .map(|(lane, file_roots)| BoundLane { lane, file_roots })
+                        .map(|(lane, _)| BoundLane { lane })
                         .map_err(|r| refused(r.reason, &r.detail.unwrap_or_default())),
                     Ok(None) => Err(refused("land_custody_state", UNBOUND)),
                     Err(r) => Err(refused(r.reason, r.detail.as_deref().unwrap_or_default())),
@@ -967,8 +770,8 @@ impl Duty for LandDuty {
                     return Err(Refusal::with("unavailable", "fab gate: this front cannot name its own release (current_exe)"));
                 };
                 let ctx = crate::gate_run::Ctx {
-                    fleet_home: self.lander.fleet_home(),
-                    fab_home: self.lander.fab_home(),
+                    fleet_home: &self.fleet_home,
+                    fab_home: &self.fab_home,
                     cwd: &cwd,
                     seat: caller.get("name").and_then(Value::as_str),
                     tools: &tools,
@@ -983,7 +786,7 @@ impl Duty for LandDuty {
 
 #[cfg(test)]
 mod tests {
-    use super::homes_with;
+    use super::{homes_with, LandDuty};
     use std::path::{Path, PathBuf};
 
     fn env_of(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
@@ -1018,5 +821,48 @@ mod tests {
             homes_with(explicit_state_root, &env_of(&[("FAB_HOME", "/alt/fab"), ("HOME", "/estate")])),
             (PathBuf::from("/estate/.fleet"), PathBuf::from("/alt/fab"))
         );
+    }
+
+    #[test]
+    fn old_lander_verbs_refuse_and_name_their_replacements() {
+        let duty = LandDuty::with_homes(Path::new("/tmp/fleet-unused"), Path::new("/tmp/fab-unused"));
+        let cwd = Path::new("/tmp");
+        let ask = |words: &[&str]| {
+            let owned: Vec<String> = words.iter().map(|s| (*s).to_owned()).collect();
+            let ans = duty.answer(&owned, cwd, Some("seat-a"));
+            (ans.rc, ans.notes.join("\n"))
+        };
+
+        for args in [&[][..], &["--apply"], &["--repo", "."], &["--fix", "--apply"]] {
+            let (rc, text) = ask(args);
+            assert_eq!(rc, 1, "{args:?}: {text}");
+            assert!(text.contains("fleet land enter"), "{args:?} must name fleet land enter: {text}");
+        }
+
+        for args in [&["revert", "abc123", "--because", "broken"][..], &["withdraw", "lane/x", "--because", "done"]] {
+            let (rc, text) = ask(args);
+            assert_eq!(rc, 1, "{args:?}: {text}");
+            assert!(text.contains("fleet land undo"), "{args:?} must name fleet land undo: {text}");
+        }
+
+        let (rc, text) = ask(&["check", "--json"]);
+        assert_eq!(rc, 1, "check: {text}");
+        assert!(
+            text.contains("fleet land may") && text.contains("fleet land danger") && text.contains("fleet land enter"),
+            "check must name may/danger/enter: {text}"
+        );
+
+        for sub in ["batch", "on-main", "adopt"] {
+            let (rc, text) = ask(&[sub]);
+            assert_eq!(rc, 1, "{sub}: {text}");
+            assert!(
+                text.contains("fleet land enter") && text.contains("fleet land undo"),
+                "{sub} must name enter/undo: {text}"
+            );
+        }
+
+        let (rc, text) = ask(&["--not-a-real-flag"]);
+        assert_eq!(rc, 2, "unknown flag must return usage rc 2: {text}");
+        assert!(text.contains("unknown or incomplete argument"), "{text}");
     }
 }

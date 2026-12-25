@@ -23,7 +23,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 const FRICTION_CACHE_MAX: usize = 64;
 /// Only persist on-disk checkpoints for friction files at least this large (avoids tiny test churn).
 const FRICTION_CKPT_MIN_BYTES: u64 = 64 << 10;
-const FRICTION_CKPT_STAMP: &str = "fleetd-hooks/friction-fold/v1";
+const FRICTION_CKPT_STAMP: &str = "fleetd-hooks/friction-fold/v2";
+pub(super) const FRICTION_FOLD_VERSION: u8 = 2;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct CensusAgg {
@@ -47,6 +48,9 @@ struct CensusAgg {
 
 impl CensusAgg {
     fn record_row(&mut self, row: &Value, at_f64: f64, guard: &str, prefix: &str) {
+        if fleetd_infra::friction::is_synthetic_probe(row) {
+            return;
+        }
         match category(row, prefix) {
             Some("declared") => {
                 let reason = token_or(row.get("reason"));
@@ -259,6 +263,8 @@ struct CachedCensusHour {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct CachedCensusFile {
+    #[serde(default)]
+    version: u8,
     path: PathBuf,
     prefix: String,
     excluded: Vec<String>,
@@ -301,6 +307,8 @@ struct CachedCostHour {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct CachedCostFile {
+    #[serde(default)]
+    version: u8,
     path: PathBuf,
     excluded: Vec<String>,
     cursor: FileCursor,
@@ -478,7 +486,10 @@ fn fold_census_file(path: &Path, census: &mut Census) -> std::io::Result<()> {
         })
         .or_else(|| {
             let mut loaded: CachedCensusFile = load_ckpt(path, "census")?;
-            if loaded.prefix != census.prefix || loaded.excluded != census.excluded {
+            if loaded.version != FRICTION_FOLD_VERSION
+                || loaded.prefix != census.prefix
+                || loaded.excluded != census.excluded
+            {
                 return None;
             }
             loaded.path = path.to_path_buf();
@@ -526,6 +537,7 @@ fn fold_census_file(path: &Path, census: &mut Census) -> std::io::Result<()> {
             }
             CursorMatch::Reset => (
                 CachedCensusFile {
+                    version: FRICTION_FOLD_VERSION,
                     path: path.to_path_buf(),
                     prefix: census.prefix.clone(),
                     excluded: census.excluded.clone(),
@@ -538,6 +550,7 @@ fn fold_census_file(path: &Path, census: &mut Census) -> std::io::Result<()> {
         },
         None => (
             CachedCensusFile {
+                version: FRICTION_FOLD_VERSION,
                 path: path.to_path_buf(),
                 prefix: census.prefix.clone(),
                 excluded: census.excluded.clone(),
@@ -868,7 +881,7 @@ fn fold_cost_file(
         })
         .or_else(|| {
             let mut loaded: CachedCostFile = load_ckpt(path, "cost")?;
-            if loaded.excluded != excluded_prefixes {
+            if loaded.version != FRICTION_FOLD_VERSION || loaded.excluded != excluded_prefixes {
                 return None;
             }
             loaded.path = path.to_path_buf();
@@ -918,6 +931,7 @@ fn fold_cost_file(
             }
             CursorMatch::Reset => (
                 CachedCostFile {
+                    version: FRICTION_FOLD_VERSION,
                     path: path.to_path_buf(),
                     excluded: excluded_prefixes.to_vec(),
                     cursor: FileCursor::default(),
@@ -929,6 +943,7 @@ fn fold_cost_file(
         },
         None => (
             CachedCostFile {
+                version: FRICTION_FOLD_VERSION,
                 path: path.to_path_buf(),
                 excluded: excluded_prefixes.to_vec(),
                 cursor: FileCursor::default(),
@@ -1968,6 +1983,9 @@ impl Census {
     }
 
     fn record_valid_row(&mut self, row: &Value, at_f64: f64, guard: &str) {
+        if fleetd_infra::friction::is_synthetic_probe(row) {
+            return;
+        }
         match category(row, &self.prefix) {
             Some("declared") => {
                 let reason = token_or(row.get("reason"));
@@ -2970,6 +2988,102 @@ mod tests {
         assert_eq!(after[2]["rankings"]["refusals"][0]["observed_events"], json!(2));
         assert_eq!(after[3]["causes"][0]["hits"], json!(2));
         assert!(inc_read < 256 * 1024, "post-restart append resume over {len} B read {inc_read} B");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// danger: refusal: historical release probe rows in friction.jsonl inflate refusal census, cost, and autopilot counts.
+    #[test]
+    fn historical_synthetic_probe_rows_are_ignored_by_census_cost_autopilot_and_agg() {
+        use std::io::Write as _;
+        let root = std::env::temp_dir().join(format!("g5f-friction-probe-filter-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".state")).unwrap();
+        let ledger = root.join(".state/friction.jsonl");
+
+        let probe_exact = json!({
+            "id": "p1",
+            "ts": "2026-12-05T18:00:00Z",
+            "guard": "argv-guard",
+            "seat": "hook-decision-probe",
+            "session": "hook-decision-probe",
+            "reason": "PreToolUse:Bash:hub-cost",
+            "facts": {"tool_use_id": "toolu_probe_deny", "shape": "find:path.flag.arg"},
+        });
+        let probe_tool_id = json!({
+            "id": "p2",
+            "ts": "2026-12-05T18:01:00Z",
+            "guard": "argv-guard",
+            "seat": "custom-seat",
+            "session": "custom-session",
+            "reason": "PreToolUse:Bash:hub-cost",
+            "facts": {"tool_use_id": "toolu_probe_extra", "shape": "find:path"},
+        });
+        let probe_session = json!({
+            "id": "p3",
+            "ts": "2026-12-05T18:02:00Z",
+            "guard": "push-guard",
+            "seat": "custom-seat",
+            "session": "hook-decision-probe",
+            "reason": "PreToolUse:Bash:hub-cost",
+            "facts": {"tool_use_id": "toolu_other"},
+        });
+        let real_argv = json!({
+            "id": "r1",
+            "ts": "2026-12-05T18:03:00Z",
+            "guard": "argv-guard",
+            "seat": "fleet-demobc",
+            "session": "real-session",
+            "reason": "PreToolUse:Bash:hub-cost",
+            "facts": {"tool_use_id": "toolu_real_1", "shape": "git:arg"},
+        });
+        let real_push = json!({
+            "id": "r2",
+            "ts": "2026-12-05T18:04:00Z",
+            "guard": "push-guard",
+            "seat": "fleet-demobc",
+            "session": "real-session",
+            "reason": "PreToolUse:Bash:push",
+            "facts": {"tool_use_id": "toolu_real_2"},
+        });
+        {
+            let mut f = std::fs::File::create(&ledger).unwrap();
+            for row in [&probe_exact, &probe_tool_id, &probe_session, &real_argv, &real_push] {
+                writeln!(f, "{row}").unwrap();
+            }
+        }
+
+        let now = 1_796_504_400.0;
+        let map = settings_map();
+
+        let census_ans = serve(&root, &map, &["--days".into(), "1".into(), "--json".into()], now).unwrap();
+        assert_eq!(census_ans.rc, 0);
+        let cdoc: Value = serde_json::from_str(&census_ans.lines[0]).unwrap();
+        assert_eq!(cdoc["total"], json!(2), "only the 2 real refusals should count: {cdoc}");
+        assert_eq!(cdoc["command_shapes"], json!({"git:arg": 1}), "probe shapes must be excluded: {cdoc}");
+
+        let cost_ans = serve(&root, &map, &["cost".into(), "--days".into(), "1".into(), "--json".into()], now).unwrap();
+        assert_eq!(cost_ans.rc, 0);
+        let kdoc: Value = serde_json::from_str(&cost_ans.lines[0]).unwrap();
+        let total_cost_events: i64 = kdoc["rankings"]["refusals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["observed_events"].as_i64())
+            .sum();
+        assert_eq!(total_cost_events, 2, "cost must exclude probe rows: {kdoc}");
+
+        let ap_ans = serve(&root, &map, &["autopilot".into(), "--dry-run".into(), "--json".into()], now).unwrap();
+        assert_eq!(ap_ans.rc, 0);
+        let adoc: Value = serde_json::from_str(&ap_ans.lines[0]).unwrap();
+        let ap_hits: i64 = adoc["causes"].as_array().unwrap().iter().filter_map(|c| c["hits"].as_i64()).sum();
+        assert_eq!(ap_hits, 1, "autopilot must exclude probe push-guard row: {adoc}");
+
+        // Direct CensusAgg::record_row guard against synthetic probe rows.
+        let mut agg = CensusAgg::default();
+        agg.record_row(&probe_exact, now, "argv-guard", "bypass:");
+        agg.record_row(&probe_tool_id, now, "argv-guard", "bypass:");
+        assert_eq!(agg.total, 0, "CensusAgg::record_row must ignore synthetic probes");
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

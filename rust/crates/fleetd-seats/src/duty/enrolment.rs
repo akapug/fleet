@@ -1,20 +1,20 @@
 use super::*;
 
 const ADOPT_USAGE: &str = "usage: fleet seat add <seat> --adopt-launch PATH [--provider P] [--upstream-model M] [--model M] [--plan P] [--replace] [--dry-run]";
-const ADD_USAGE: &str = "usage: fleet seat add <seat> --harness claude-native|claude-proxy|vendor-cli --family F [--project P] [--model M] [--provider P] [--upstream-model M] [--plan P] [--proxy-port N | --proxy-dir DIR] [--endpoint URL [--token-file PATH]] [--cli CLI | --agent-cmd C] [--driver-state DIR] [--cwd DIR | --worktree DIR] [--pane-host H] [--role R] [--room R] [--config-home DIR] [--approve-start] [--title T] [--repo DIR] [--node N] [--replace] [--dry-run]\n  --approve-start (with an absolute --config-home and --cwd) lets the seat's first start trust that worktree and its repository and accept bypass-permissions in that home; without it a named home is seeded with preferences only";
+const ADD_USAGE: &str = "usage: fleet seat add <seat> [--cli CLI] [--harness claude-native|claude-proxy|vendor-cli] [--family F] [--project P] [--model M] [--provider P] [--upstream-model M] [--plan P] [--proxy-port N | --proxy-dir DIR] [--endpoint URL [--token-file PATH]] [--agent-cmd C] [--driver-state DIR] [--cwd DIR | --worktree DIR] [--pane-host H] [--role R] [--room R] [--config-home DIR] [--approve-start] [--title T] [--repo DIR] [--node N] [--replace] [--dry-run]\n  --approve-start (with an absolute --config-home and --cwd) lets the seat's first start trust that worktree and its repository and accept bypass-permissions in that home; without it a named home is seeded with preferences only\n  what you leave out is taken from the seat name's ending, the programs on PATH and your git folder, and said; --harness then --family name it yourself";
 
-const ADD_VALUED: [&str; 35] = [
+const ADD_VALUED: [&str; 36] = [
     "--harness", "--pane-host", "--cwd", "--role", "--room", "--project", "--model", "--config-home", "--title",
     "--driver-state", "--agent-cmd", "--cli", "--process", "--repo", "--worktree", "--usage-cmd", "--login-hint",
     "--post-cmd", "--until", "--require-cmd", "--mcp-inventory", "--limit-regex", "--limit-sleep-s", "--directory",
     "--node", "--family", "--plan", "--proxy-port", "--proxy-dir", "--endpoint", "--token-file", "--adopt-launch",
-    "--provider", "--upstream-model", "--upstream-key-file",
+    "--provider", "--upstream-model", "--upstream-key-file", "--claude-exe",
 ];
-const ADD_RECORD_FLAGS: [&str; 31] = [
+const ADD_RECORD_FLAGS: [&str; 32] = [
     "--harness", "--pane-host", "--cwd", "--role", "--room", "--project", "--model", "--config-home", "--title",
     "--driver-state", "--agent-cmd", "--cli", "--process", "--repo", "--worktree", "--usage-cmd", "--login-hint",
     "--post-cmd", "--until", "--require-cmd", "--mcp-inventory", "--limit-regex", "--limit-sleep-s", "--directory",
-    "--node", "--family", "--plan", "--proxy-port", "--proxy-dir", "--endpoint", "--token-file",
+    "--node", "--family", "--plan", "--proxy-port", "--proxy-dir", "--endpoint", "--token-file", "--claude-exe",
 ];
 const ADD_PROVENANCE: [&str; 4] = ["--provider", "--upstream-model", "--model", "--plan"];
 
@@ -117,19 +117,12 @@ pub(super) fn role_grant_now(duty: &SeatsDuty, call: &Call<'_>, seat: &str, role
 
 /// Ordinary enrolment and launcher adoption share authority, not the harness requirement.
 pub(super) fn seat_add(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAnswer {
-    let (words, flags) = match scan_add(rest) {
+    let (words, mut flags) = match scan_add(rest) {
         Ok(AddScan::Help) => return CliAnswer::refuse(2, format!("{ADD_USAGE}\n{ADOPT_USAGE}")),
         Ok(AddScan::Unknown(flag)) => return CliAnswer::refuse(2, format!("fleet seat add: {flag} is not a flag it takes")),
         Ok(AddScan::Words(words, flags)) => (words, flags),
         Err(err) => return CliAnswer::refuse(2, format!("fleet seat add: {err}")),
     };
-    if words.len() == 1 && flags.is_empty() {
-        // A bare `fleet seat add <family>` minted a login and a proxy for a family; that is not in this tree yet.
-        return CliAnswer::refuse(2, format!(
-            "fleet seat add {}: minting a family's login and proxy is not in fleet 0.1 yet; `fleet seat add <seat> --harness ...` records a seat whose login exists",
-            words[0]
-        ));
-    }
     let Some(seat) = words.first().filter(|s| words.len() == 1 && record::valid_name(s)) else {
         return CliAnswer::refuse(2, ADD_USAGE.into());
     };
@@ -141,6 +134,18 @@ pub(super) fn seat_add(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Cl
         if let Some(denied) = add_may_act(duty, call, seat) { return denied; }
         return adopt_launch(duty, seat, path, &flags);
     }
+    if let Some(denied) = add_may_act(duty, call, seat) { return denied; }
+    let mut took = Vec::new();
+    if addfill::applies(&flags) {
+        if !flags.contains_key("--replace") && matches!(duty.register().add_slot(seat), Ok(record::AddSlot::Held)) {
+            return CliAnswer::refuse(1, format!("fleet seat add: {seat} already has a record; --replace overwrites it"));
+        }
+        let caller_path = call.request.get("env").and_then(|env| env.get("PATH")).and_then(Value::as_str);
+        match addfill::fill(duty, call.request.get("cwd").and_then(Value::as_str), caller_path, seat, &mut flags) {
+            Ok(said) => took = said,
+            Err(refusal) => return CliAnswer::refuse(2, refusal),
+        }
+    }
     if !flags.contains_key("--harness") { return CliAnswer::refuse(2, ADD_USAGE.into()); }
     if let Some(refusal) = family_refusal(seat, flags.get("--family").map(String::as_str)) { return CliAnswer::refuse(2, refusal); }
     if flags.contains_key("--mint-proxy") || flags.contains_key("--upstream-key-file") {
@@ -148,7 +153,6 @@ pub(super) fn seat_add(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Cl
         // mint beside the record: the rendered folder is read as the seat's record on its first read, as an old seat's is.
         return CliAnswer::refuse(2, "fleet seat add: --mint-proxy and --upstream-key-file are not served: store the provider key with `fleet secrets put REF --from-file PATH (--json-path A.B | --env-key NAME)`, then write the seat folder's proxy config with `fleet secrets render-proxy <global>/seats/<seat> --provider P --model M --upstream-key-ref REF`; the folder is read as the seat's record on its first read".into());
     }
-    if let Some(denied) = add_may_act(duty, call, seat) { return denied; }
     if let Some(denied) = role_refusal(duty, call, flags.get("--role").map(String::as_str), "fleet seat add") { return denied; }
     let mut record = Map::new();
     for flag in ADD_RECORD_FLAGS {
@@ -244,13 +248,19 @@ pub(super) fn seat_add(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Cl
         Ok(slot) => slot,
         Err(err) => return CliAnswer::refuse(1, format!("fleet seat add: {err}")),
     };
-    // A CLAUDE SEAT STARTS ON A HOME OF ITS OWN, so an add that names none is refused here, plan and add alike, rather
-    // than recorded for its start to refuse. A folder that already names the seat's home (a proxy's, whose home is
-    // `<folder>/claude`) supplies it, as the add below writes the folder's facts under its own words.
+    // A CLAUDE SEAT STARTS ON A HOME OF ITS OWN, so an add that names none takes the seat's own folder under fleet's
+    // global one. A folder that already names the seat's home (a proxy's, whose home is `<folder>/claude`) supplies
+    // it, as the add below writes the folder's facts under its own words.
     let folder_home = matches!(&slot, record::AddSlot::Folder(base) if base.get("config_home").and_then(Value::as_str).is_some_and(|h| !h.trim().is_empty()));
-    if let Some(harness) = homeless_claude(&record).filter(|_| !folder_home) {
-        return CliAnswer::refuse(1, format!(
-            "fleet seat add: REFUSED - {seat}: record names no config home, and a {harness} seat starts only on a home of its own; name it with --config-home DIR (an absolute directory). Nothing was recorded"));
+    if homeless_claude(&record).is_some() && !folder_home {
+        let own = duty.global_dir.join("seats").join(seat).join("claude");
+        let fresh = !own.exists();
+        let shown = own.to_string_lossy().into_owned();
+        took.push(format!("--config-home {shown}: the seat's own folder (--config-home)"));
+        if fresh && !record.contains_key("endpoint") && record.get("harness").and_then(Value::as_str) == Some(crate::recipe::CLAUDE_NATIVE) {
+            took.push(format!("sign in: that home has no login yet; after `fleet seat spawn {seat}`, type /login in the seat's window"));
+        }
+        record.insert("config_home".into(), json!(shown));
     }
     let folder_port = matches!(&slot, record::AddSlot::Folder(base) if crate::proxytriple::start_port(base).is_some());
     if record.get("harness").and_then(Value::as_str) == Some(crate::recipe::CLAUDE_PROXY)
@@ -299,6 +309,7 @@ pub(super) fn seat_add(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Cl
         lines.extend(room.iter().map(|dir| format!("  its folder: {dir}, a room of its own in its project")));
         lines.extend(no_room.iter().map(|why| format!("  {why}")));
         lines.extend(agentmint_plan_on_add(duty, &register, seat, &record).into_iter().map(|line| format!("  {line}")));
+        lines.extend(took.iter().map(|line| format!("  {line}")));
         return CliAnswer::out(0, lines);
     }
     record.insert("ts".into(), json!(record::now_ts()));
@@ -309,11 +320,13 @@ pub(super) fn seat_add(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Cl
                 record.get("harness").and_then(Value::as_str).unwrap_or(""),
                 record.get("pane_host").and_then(Value::as_str).unwrap_or(""),
             )];
+            lines.extend(took.iter().map(|line| format!("  {line}")));
             if crate::carryoptin::power_compact(None, record.get("harness").and_then(Value::as_str)) {
                 lines.push("  power compaction: on by default for a Claude-harness seat (the opt-in file only overrides)".to_owned());
             }
             lines.extend(room.iter().map(|dir| format!("  {}", make_own_room(seat, dir))));
             lines.extend(no_room.iter().map(|why| format!("  {why}")));
+            lines.extend(crate::team::join_line(&duty.global_dir, seat, &record).map(|words| format!("  {words}")));
             if let Some(dir) = record.get("worktree").and_then(Value::as_str) {
                 lines.extend(duty.start_trust_warning(seat, &record, Path::new(dir)).map(|words| format!("  {words}")));
             }

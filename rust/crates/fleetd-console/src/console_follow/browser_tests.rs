@@ -197,6 +197,12 @@ impl Served {
         }));
         // The task rows, where a fixture wrote some.
         let rows = root.join("tasks.json");
+        // The board that shares out helpers, where a fixture wrote one.
+        let board = root.join("board.json");
+        let mut live = crate::live::LiveSources::default();
+        if board.is_file() {
+            live.op = Some(Arc::new(move |_: &str, _: Map<String, Value>| Ok(json!({"rc": 0, "notes": [], "lines": [std::fs::read_to_string(&board).map_err(|e| e.to_string())?]}))));
+        }
         let mut store = DecisionStore::new(global.clone(), chat.clone(), root.clone()).with_seat_verb(verb)
             .with_pane_questions({ let panes = Arc::clone(&panes); Arc::new(move || Ok(panes.lock().unwrap().clone())) })
             // One chosen leaves the window, as the seats duty has it.
@@ -229,6 +235,7 @@ impl Served {
             }))
             .with_global_root(global.clone())
             .with_decisions(decisions)
+            .with_live(live)
             .with_chat(Arc::new(ChatPage::with_settings_root(&chat, &root, &global)))
             .with_tailnet_name(HUB.into());
         let console = Arc::new(console);
@@ -897,7 +904,7 @@ fn the_signing_page_answers_on_one_screen() {
         let at = bottom(&mut p, what);
         assert!(at <= 844, "390 px: {what} ends at {at}, below the first screen");
     }
-    for tab in ["", "?tab=agents", "?tab=landed", "?tab=proves", "?tab=keys", "?tab=rules", "?tab=log"] {
+    for tab in ["", "?tab=agents", "?tab=proves", "?tab=keys", "?tab=rules", "?tab=log"] {
         p.open(&s.url(&format!("/signing{tab}")));
         assert_eq!(p.js("document.documentElement.scrollWidth"), json!(390), "390 px: {tab} runs off the side");
     }
@@ -1008,10 +1015,79 @@ fn the_lane_labels_every_card_by_who_said_it() {
     assert!(cards[0].starts_with("turn mine asked typed ~ You, typed in its terminal") && !cards[0].contains("seat-one"), "his question reads as his, not under the agent's name: {text}");
     assert!(p.is("getComputedStyle(document.querySelector('section.exchanges article')).borderLeftColor === getComputedStyle(document.querySelector('#rows article.mine')).borderLeftColor"), "the blue edge is the one his chat message has: {text}");
     // Only the last answer is the newest; the older one says so.
-    assert!(cards[1].contains("an answer in its own session") && !cards[1].contains("newest"), "the older answer is not the newest: {text}");
+    assert!(cards[1].starts_with("turn ~ seat-one") && !cards[1].contains("newest") && p.is("!!document.querySelector('details.turns:not([open]) article')"), "the older one is a remark, folded: {text}");
     assert!(cards[2].contains("newest answer") && p.is("!!document.querySelectorAll('section.exchanges article:last-of-type .reply').length"), "the newest keeps Reply: {text}");
     assert!(text.matches("newest answer").count() == 1, "only the last answer is the newest: {text}");
-    assert!(p.js("document.querySelector('section.exchanges .turns-note').textContent").as_str().unwrap().contains("labelled You"), "the note names whose words stand here: {text}");
+}
+
+/// danger: lost-data: what he half wrote, or has marked, is gone when the lane draws itself again.
+/// An open lane follows its agent's own session: what the agent writes comes onto the page by itself. What he has open, half
+/// written, marked or scrolled to stays as it is.
+#[test]
+fn an_open_lane_follows_its_agent_and_keeps_what_he_has_in_hand() {
+    // skip-vacuity-allow: as above, the land gate's node has the browser
+    let Some(mut p) = Page::launch("an_open_lane_follows_its_agent_and_keeps_what_he_has_in_hand") else { return };
+    let s = estate("follow");
+    agent(&s, "seat-one", "The first of all.");
+    let session = s.root.join("homes/seat-one/projects/-srv-x/sess-seat-one.jsonl");
+    // Each turn has a time of its own, as in a session.
+    let (began, turn) = (fleetd_infra::time::UtcTimestamp::now().unwrap().unix_parts().0, std::cell::Cell::new(0));
+    let now = || { turn.set(turn.get() + 1); fleetd_infra::time::UtcTimestamp::from_unix_parts(began + turn.get(), 0).unwrap().format_utc_seconds() };
+    let write = |rec: Value| writeln!(std::fs::OpenOptions::new().append(true).open(&session).unwrap(), "{rec}").unwrap();
+    let said = |text: &str, stop: &str| write(json!({"type": "assistant", "timestamp": now(), "message": {"role": "assistant", "stop_reason": stop, "content": [{"type": "text", "text": text}]}}));
+    let asked = |text: &str| write(json!({"type": "user", "timestamp": now(), "origin": {"kind": "human"}, "message": {"role": "user", "content": text}}));
+    let picture = |p: &mut Page, name: &str| if let Some(dir) = std::env::var_os("CONV_PICTURES") { p.picture(&PathBuf::from(dir).join(name)); };
+    asked("Move the backup to the second disk, and say when it is safe to take the old one out.");
+    said("I look at what is on both disks first.", "tool_use");
+    said("The second disk has room; the copy runs.", "tool_use");
+    said(&"The backup is on the second disk and read back whole. You can take the old one out.\n\nWhat I checked: every file of the old disk is on the new one, and the last night's run wrote there.\n\n".repeat(6), "end_turn");
+    asked("Good. Now the same for the pictures.");
+    said("I count the pictures.", "tool_use");
+    write(json!({"type": "attachment", "timestamp": now(), "attachment": {"type": "queued_command", "prompt": "a program's line", "commandMode": "prompt", "origin": {"kind": "peer"}, "isMeta": true}}));
+    said("The copy of the pictures runs; about ten minutes.", "tool_use");
+    s.sign_in(&mut p);
+    let lane = s.url(&format!("/chat/{}", fleetd_chat::store::dm_room("seat-one")));
+    p.size(960, 900);
+    p.open(&lane);
+    picture(&mut p, "conv-after-960.png");
+    p.size(390, 844);
+    p.open(&lane);
+    assert!(p.within(STEP, "document.querySelector('.now')?.textContent.includes('about ten minutes')"), "{}", p.js("document.querySelector('#rows').innerHTML"));
+    const FOOT: &str = "(() => { const r = document.querySelector('#rows'); return r.scrollHeight - r.scrollTop - r.clientHeight < 40; })()";
+    assert!(p.is(FOOT) && p.is("document.documentElement.scrollWidth === 390"), "the newest stands beside the box");
+    // While it has no answer to his newest words, the answer before them stands too, whole.
+    assert!(p.is("document.querySelectorAll('.exchanges > .last').length === 1 && !document.querySelector('.exchanges > .long:not(.mine)')"));
+    picture(&mut p, "conv-after-390-working.png");
+    // Half-typed words, an open fold and his place in the box, over an answer that comes by itself.
+    assert!(p.mouse("form.post textarea", true));
+    p.type_text("half a thought");
+    p.js("document.querySelector('form.post textarea').setSelectionRange(4, 4); [...document.querySelectorAll('.exchanges > details.turns')].pop().open = true; 0");
+    let wrote = std::time::Instant::now();
+    said("The pictures are on the second disk too.", "end_turn");
+    assert!(p.within(STEP, "document.querySelector('.exchanges > .last:last-of-type')?.textContent.includes('too.')"), "{}", p.js("document.querySelector('#rows').innerHTML"));
+    eprintln!("MEASURE a line in the session stands on the open page after {:?}", wrote.elapsed());
+    assert!(p.is("(t => t.value === 'half a thought' && t.selectionStart === 4 && document.activeElement === t)(document.querySelector('form.post textarea'))"), "his draft and the cursor stay");
+    assert!(p.is("[...document.querySelectorAll('.exchanges > details.turns')].pop().open") && p.is(FOOT), "his fold stays open");
+    picture(&mut p, "conv-after-390.png");
+    // Words he marks are not taken from under him: the page is drawn again when he lets go.
+    const DRAWS: &str = "performance.getEntriesByType('resource').filter(e => e.initiatorType === 'fetch').length";
+    p.js("(() => { const t = document.querySelector('.exchanges > .last:last-of-type .txt').firstChild; getSelection().setBaseAndExtent(t, 4, t, 12); })()");
+    let drawn = p.js(DRAWS);
+    said(&"One more word on that, and it is a long one.\n\n".repeat(30), "end_turn");
+    assert!(p.within(STEP, &format!("{DRAWS} > {drawn}")));
+    assert_eq!(p.js("getSelection().toString()"), json!("pictures"), "his mark stays");
+    p.js("getSelection().removeAllRanges(); 0");
+    assert!(p.within(STEP, "document.querySelector('#rows').textContent.includes('One more word')"), "it comes when he lets go");
+    // Scrolled up, nothing moves; the press at the foot says there is a new answer.
+    p.js("document.querySelector('#rows').scrollTop = 200; 0");
+    assert!(p.within(STEP, "document.querySelector('.jump:not([hidden])')"));
+    const PLACE: &str = "(a => [Math.round(a.getBoundingClientRect().top / 20), a.matches('.long:not(.open)'), a.querySelector('.txt').textContent.length].join())([...document.querySelectorAll('.exchanges .turn')].find(a => a.textContent.includes('a long one')))";
+    let place = p.js(PLACE);
+    said("And the last of it.", "end_turn");
+    assert!(p.within(STEP, "document.querySelector('.jump:not([hidden])')?.textContent === 'New answer'"), "{}", p.js("document.querySelector('.jump').outerHTML"));
+    assert_eq!(p.js(PLACE), place, "his place stays");
+    picture(&mut p, "conv-after-390-scrolled.png");
+    assert!(p.mouse(".jump", true) && p.within(STEP, FOOT) && p.within(STEP, "document.querySelector('.jump').hidden"));
 }
 
 /// 442 of his 1,759 prompts of two weeks quoted a line of the agent's own words, and the chat's Reply took only the first
@@ -1053,6 +1129,8 @@ fn the_words_he_marks_go_into_the_box_as_a_quote() {
             assert!(p.within(STEP, SHOWN) && p.mouse("#quote", true));
             assert_eq!(p.js(BOX), json!("> The gate ran twice.\n> It is green on both boxes.\nwhich boxes?\n> First line of it.\n"), "{w} px {path}: a second quote goes below what he wrote");
             assert_eq!(p.js("document.documentElement.scrollWidth"), json!(w), "{w} px {path}: nothing sideways");
+            // What he leaves in a lane's box would wait there for the next width.
+            p.js("document.querySelector('form[data-write] textarea').value = ''; 0");
         }
     }
     p.size(1440, 900);
@@ -1068,6 +1146,11 @@ fn the_words_he_marks_go_into_the_box_as_a_quote() {
     // Marks that end leave no button behind, and a reader without a box gets none.
     mark(&mut p, "article[data-id=a00000000027] .txt", "which day", "move?");
     assert!(p.within(STEP, SHOWN));
+    // A message that comes in draws the room again, and his mark stands: he was reading, not they.
+    s.append("alpha", &row(61, "seat-two", "somebody else meanwhile"));
+    assert!(p.within(STEP, "[...document.querySelectorAll('#rows article')].some(a => a.textContent.includes('somebody else meanwhile'))"));
+    assert_eq!(p.js("getSelection().toString()"), json!("which day for the move?"), "a message that came in took his mark");
+    assert!(p.is(SHOWN));
     p.js("getSelection().removeAllRanges(); 0");
     assert!(p.within(STEP, "document.querySelector('#quote').hidden"));
 }
@@ -1257,7 +1340,7 @@ fn the_nodes_page_fits_every_width_and_its_charts_answer_the_pointer() {
                 }
             }
         }
-        for tab in ["queue", "land", "readings"] {
+        for tab in ["queue", "readings"] {
             p.open(&s.url(&format!("/nodes?tab={tab}")));
             assert!(p.is("document.documentElement.scrollWidth <= innerWidth"), "{w} px {tab}: nothing sideways");
         }
@@ -1657,6 +1740,119 @@ fn a_walks_press_names_the_dead_and_writes_nothing() {
     let (mut found, p) = (Vec::new(), Page::launch("the bound").unwrap());
     let done = presses::press_pages(Ok((p._browser, p.port)), port, 1440, &["/plant"], presses::Bound { a_page: 2, whole: STEP }, &mut found);
     assert!(done["past_bound"] == 13 && found.iter().any(|f| f["rule"] == "press-unfinished"), "{done} {found:?}");
+}
+
+// danger: reached-people: the limit stands where he does not look and free places stand idle unchanged
+#[test]
+fn a_limit_is_changed_where_the_helpers_are_read() {
+    // skip-vacuity-allow: as above, the land gate's node has the browser
+    let Some(mut p) = Page::launch("a_limit_is_changed_where_the_helpers_are_read") else { return };
+    let s = estate("limit");
+    agent(&s, "worker-one", "The gate is green on both machines. I land it next.");
+    let at = s.root.join("seats/worker-one.json");
+    let mut record: Value = serde_json::from_str(&std::fs::read_to_string(&at).unwrap()).unwrap();
+    (record["running"], record["cap"], record["family"]) = (json!(5), json!(8), json!("claude"));
+    std::fs::write(&at, record.to_string()).unwrap();
+    p.open(&s.url("/seats?seat=worker-one&cap=worker-one"));
+    assert!(p.is("!document.querySelector('#form') && !document.querySelector('a[href*=\"cap=\"]')"), "without a sign-in there is nothing to press");
+    s.sign_in(&mut p);
+    let pages = [("now", "/seats"), ("agent", "/seats?seat=worker-one")];
+    // Every picture is taken before the first check, so a run that fails still shows what stood.
+    if let Some(out) = std::env::var_os("LIMIT_PICTURES").map(PathBuf::from) {
+        std::fs::create_dir_all(&out).unwrap();
+        for w in [390, 960] {
+            p.size(w, 844);
+            for (name, path) in pages.into_iter().chain([("family", "/capacity?tab=seats&family-cap=claude"), ("form", "/seats?seat=worker-one&cap=worker-one")]) {
+                p.open(&s.url(path));
+                p.js("new Promise(drawn => requestAnimationFrame(() => requestAnimationFrame(() => drawn(1))))");
+                p.picture(&out.join(format!("limit-{name}-{w}.png")));
+            }
+        }
+    }
+    let change = r#"a[href*="cap=worker-one"]"#;
+    for w in [390, 960] {
+        p.size(w, 844);
+        for (name, path) in pages {
+            p.open(&s.url(path));
+            assert!(p.is("[...document.querySelectorAll('.hp, .ph small')].some(e => e.checkVisibility() && e.textContent.includes('5 of 8 helpers'))"), "{name} {w}: the helpers read: {}", p.js("document.querySelector('main').textContent"));
+            assert!(p.mouse(change, true) && p.within(STEP, "document.querySelector('#form input[name=n]')"), "{name} {w}: Change opens the form");
+            assert!(p.is("location.pathname === '/seats' && document.documentElement.scrollWidth <= innerWidth"), "{name} {w}: on the page he was on");
+            p.js("document.querySelector('#form input[name=n]').value = '3'");
+            assert!(p.mouse("#form form button", true) && p.within(STEP, "document.querySelector('#form output')?.textContent.trim()"), "{name} {w}: the press answers in its form");
+            assert!(p.is("!document.querySelector('#form output').classList.contains('bad') && location.pathname === '/seats'"), "{name} {w}: {}", p.js("document.querySelector('#form').textContent"));
+            let back = p.js("document.querySelector('#form > p.sub a').getAttribute('href')");
+            assert_eq!(back, json!(path), "{name} {w}: Close goes back where he was");
+        }
+    }
+    assert!(std::fs::read_to_string(s.root.join("_global/settings.json")).unwrap().contains("worker-one=3"), "the limit is his now");
+}
+
+// danger: reached-people: free places stand idle beside waiting tasks and no page says so
+#[test]
+fn why_places_stand_free_is_read_beside_the_helpers() {
+    // skip-vacuity-allow: as above, the land gate's node has the browser
+    let Some(mut p) = Page::launch("why_places_stand_free_is_read_beside_the_helpers") else { return };
+    let root = new_root("idle");
+    std::fs::create_dir_all(&root).unwrap();
+    let soon = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64() + 3.0 * 86_400.0;
+    let row = |seat: &str, places: Value| json!({"seat": seat, "live": "Working", "running": 2, "cap": 8, "free_places": places});
+    let board = json!({"at": 1.0, "projects": {"alpha": {"seats": [
+        row("worker-waits", json!({"running": 2, "free": 6, "tasks": 9, "start": 4, "idle": true, "held": null})),
+        row("worker-done", json!({"running": 2, "free": 6, "tasks": 0, "start": 0, "idle": false, "held": null})),
+        row("worker-held", json!({"running": 2, "free": 0, "tasks": 3, "start": 3, "idle": false, "held": {"places": 6, "why": "empty", "until": soon, "most": 1}})),
+        row("worker-paced", json!({"running": 2, "parked": 1, "free": 2, "tasks": 0, "start": 0, "idle": false, "held": {"places": 4, "why": "pace", "until": null, "most": 4}})),
+        row("worker-unread", json!({"unread": "the pace of its account"})),
+    ]}}});
+    std::fs::write(root.join("board.json"), board.to_string()).unwrap();
+    let s = estate_over(root);
+    let names = ["worker-waits", "worker-done", "worker-held", "worker-paced", "worker-unread"];
+    for seat in names {
+        agent(&s, seat, "The gate is green on both machines. I land it next.");
+        let at = s.root.join(format!("seats/{seat}.json"));
+        let mut record: Value = serde_json::from_str(&std::fs::read_to_string(&at).unwrap()).unwrap();
+        (record["running"], record["cap"], record["family"]) = (json!(2), json!(8), json!("claude"));
+        std::fs::write(&at, record.to_string()).unwrap();
+    }
+    // Two draws, so that a board asked for by the first would stand on the second.
+    for _ in 0..2 {
+        p.open(&s.url("/seats"));
+        assert!(p.is("!!document.querySelector('.hp') && !/free|account/.test(document.querySelector('main').textContent)"), "signed out it says no more: {}", p.js("document.querySelector('main').textContent"));
+    }
+    s.sign_in(&mut p);
+    // The first draw never waits for the board; it is read behind it.
+    let told = (0..200).any(|_| { p.open(&s.url("/seats")); p.is("!!document.querySelector('.fp')") });
+    assert!(told, "the board never arrived: {}", p.js("document.querySelector('main').textContent"));
+    if let Some(out) = std::env::var_os("IDLE_PICTURES").map(PathBuf::from) {
+        std::fs::create_dir_all(&out).unwrap();
+        for w in [390, 960, 1440] {
+            p.size(w, 844);
+            for (name, path) in [("now".to_owned(), "/seats".to_owned()), ("home".to_owned(), "/".to_owned())].into_iter().chain(names.map(|n| (n.to_owned(), format!("/seats?seat={n}")))) {
+                p.open(&s.url(&path));
+                p.js("new Promise(drawn => requestAnimationFrame(() => requestAnimationFrame(() => drawn(1))))");
+                p.picture(&out.join(format!("idle-{name}-{w}.png")));
+            }
+        }
+    }
+    for w in [390, 960, 1440] {
+        p.size(w, 844);
+        p.open(&s.url("/seats"));
+        let cell = |p: &mut Page, seat: &str| p.js(&format!("document.querySelector('.nr[data-seat=\"{seat}\"] .hp').innerText")).as_str().unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(cell(&mut p, "worker-waits").contains("6 places free, 4 tasks waiting"), "{w}: {}", cell(&mut p, "worker-waits"));
+        assert!(p.is("document.querySelectorAll('.fp.warn').length === 1 && document.documentElement.scrollWidth <= innerWidth"), "{w}: only work that waits warns, and nothing runs off the side");
+        assert!(cell(&mut p, "worker-done").contains("6 places free, no task waiting"), "{w}: {}", cell(&mut p, "worker-done"));
+        assert!(cell(&mut p, "worker-held").contains("6 places held: its account is empty until ") && !cell(&mut p, "worker-held").contains("at most"), "{w}: {}", cell(&mut p, "worker-held"));
+        assert!(cell(&mut p, "worker-paced").contains("2 places free now, no task waiting"), "{w}: {}", cell(&mut p, "worker-paced"));
+        assert!(!cell(&mut p, "worker-unread").contains("free"), "{w}: not read is no claim on the row: {}", cell(&mut p, "worker-unread"));
+        for (seat, says) in [("worker-waits", "6 places free, 4 tasks waiting"), ("worker-paced", "4 more held: its account must last until it refills, 4 helpers at most now, 1 of its helpers only waits for a machine and takes no place"), ("worker-unread", "free places not read: the pace of its account did not read")] {
+            p.open(&s.url(&format!("/seats?seat={seat}")));
+            assert!(p.is(&format!("document.querySelector('.ph').textContent.includes({says:?})")), "{w} {seat}: {}", p.js("document.querySelector('.ph').textContent"));
+        }
+        p.open(&s.url("/"));
+        let home = p.js("document.querySelector('.going')?.innerText ?? ''");
+        let home = home.as_str().unwrap();
+        assert!(!home.contains("no task waiting") && !home.contains("held:"), "{w}: Home tells only of work that waits: {home}");
+        if home.contains("worker-waits") { assert!(home.contains("6 places free, 4 tasks waiting"), "{w}: {home}"); }
+    }
 }
 
 /// Pictures for a person's eyes, over the fixture or a copied estate.

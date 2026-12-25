@@ -665,6 +665,8 @@ fn meter_draws(seat: &RosterSeat, pool: &Pool) -> Option<bool> {
 /// The meter catalog's pool word for a free meter (meters.json `"pool": "free"`).
 pub const FREE_METER: &str = "free";
 
+const FREE_SHARE_WINDOW_S: f64 = 24.0 * HOUR;
+
 pub const AGY_UNBOUND_WHY: &str =
     "Antigravity ceiling UNKNOWN: no one pool the seat is proven to draw (its model group, account or a pool naming it)";
 
@@ -1019,7 +1021,17 @@ fn weekly_marginal_burn(rooms: &[&Pool], lane_samples: &[(f64, f64)], s: &Settin
         earliest = earliest.max(pts[0].0);
         let acct = p.room.get("account").and_then(Value::as_str);
         let fam = p.provider.as_deref().unwrap_or(&p.family);
-        let breaks = multiplier_ends(s, fam, acct, acct, None);
+        let mut breaks = multiplier_ends(s, fam, acct, acct, None);
+        for member in &p.members {
+            breaks.extend(multiplier_ends(s, fam, Some(member), Some(member), None));
+        }
+        if let Some(digests) = p.room.get("login_digests").and_then(Value::as_array) {
+            for d in digests.iter().filter_map(Value::as_str) {
+                breaks.extend(multiplier_ends(s, fam, acct, acct, Some(d)));
+            }
+        }
+        breaks.sort_by(f64::total_cmp);
+        breaks.dedup();
         histories.push((pts, breaks));
     }
     let mut lanes: Vec<(f64, f64)> = lane_samples
@@ -1204,6 +1216,95 @@ fn window_avg_lanes(samples: &[(f64, f64)], end: f64, win_s: f64) -> Option<Wind
     (avg.is_finite() && avg >= 0.0).then_some(WindowLanes { avg, samples: inside.len() })
 }
 
+/// A free meter's measured share of an hour: the minutes of the last `win_s` its walls left the seat to work, and the
+/// instants its walls began (`H:MM` UTC). See [`free_meter_share`].
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct FreeShare {
+    /// Minutes of the window not under a wall, clamped to the window.
+    pub worked_min: i64,
+    /// The window the minutes are measured over, in seconds.
+    pub win_s: f64,
+    /// Each wall's start, `HH:MM` UTC, oldest first.
+    pub walls: Vec<String>,
+    /// Each wall's own start as an epoch second, oldest first — the instants [`free_lanes`] counts, beside the words the
+    /// board prints.
+    pub walls_at: Vec<f64>,
+}
+
+impl FreeShare {
+    /// The board's words: what a free limit really gives, beside the place count.
+    pub fn said(&self) -> String {
+        let walls = if self.walls.is_empty() { "none".to_owned() } else { self.walls.join(", ") };
+        format!("  worked {} of the last {} minutes, walls at {walls}", self.worked_min, (self.win_s / 60.0).round() as i64)
+    }
+}
+
+/// What a free meter really gives, in minutes of work an hour, from the seat rest records — THE RECORD THAT KEEPS PAST
+/// ONES: the wall door (`fleetd_seats::walldoor`) marks a seat's rest there and ends it there, so a seat's walls stand in
+/// its own record and no second wall store is read.
+///
+/// A free limit is a wall that is up or down, never a share of anything (`fleetd_console::capacity_page`: "Its meter is a
+/// wall that is up or down (Devin's free limit), not a share of anything: no speed can be read off it"), so a place count
+/// alone overstates it: a seat reading "3 places" believes it has three lanes of work an hour. The measured share is the
+/// minutes of the window no wall held. A wall still standing counts to `now` (its end is not known yet).
+///
+/// A record that will not read is None — UNKNOWN, never a wall and never a clean hour. `dir` is the rest folder itself
+/// (`fleetd_seats::lifecycle::rest_dir_at`), not the root it lies under.
+pub fn free_meter_share(dir: &std::path::Path, seats: &[String], end: f64, win_s: f64) -> Option<FreeShare> {
+    if !(win_s > 0.0 && win_s.is_finite() && end.is_finite()) { return None; }
+    let start = end - win_s;
+    // Each wall the record names, clamped to the window: a wall that began before it and let go inside counts its part.
+    let mut spans: Vec<(f64, f64)> = Vec::new();
+    for seat in seats {
+        match fleetd_seats::wake::read::rest_record_in(dir, seat) {
+            fleetd_seats::wake::Reader::Read(rec) => {
+                // Only the wall door's own derived rest is the meter's wall: an owner's pause is a hand's act.
+                if rec.by != fleetd_seats::walldoor::BY || rec.role.as_deref() != Some(fleetd_seats::walldoor::ROLE) { continue; }
+                if !rec.at.is_finite() || rec.at > end { continue; }
+                let ended = rec.ended.as_ref().map(|e| e.at).filter(|t| t.is_finite()).unwrap_or(end);
+                if ended <= start { continue; }
+                spans.push((rec.at.max(start), ended.min(end)));
+            }
+            // A seat with no rest record at all has never been walled: that is a clean seat, not an unread one. Only a
+            // record that EXISTS and will not read leaves the share UNKNOWN.
+            fleetd_seats::wake::Reader::Absent => continue,
+            _ => return None,
+        }
+    }
+    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // What the window holds: the walls' own span, clamped to `[start, end]` and merged where they touch.
+    let mut walled = 0.0;
+    let mut held: Option<(f64, f64)> = None;
+    for (from, to) in &spans {
+        held = match held {
+            Some((a, b)) if *from <= b => Some((a, b.max(*to))),
+            Some((a, b)) => { walled += b - a; Some(((*from).max(a), (*to).max(*from))) }
+            None => Some((*from, *to)),
+        };
+    }
+    if let Some((a, b)) = held { walled += b - a; }
+    let worked = (win_s - walled.max(0.0)).clamp(0.0, win_s);
+    // Each wall's own start, `HH:MM` UTC: a wall that began before the window still says when it began.
+    let walls = spans.iter()
+        .map(|(from, _)| stamp(*from).get(11..16).unwrap_or_default().to_owned())
+        .collect();
+    let walls_at = spans.iter().map(|(from, _)| *from).collect();
+    Some(FreeShare { worked_min: (worked / 60.0).round() as i64, win_s, walls, walls_at })
+}
+
+/// ONE MECHANISM, not two counters: a wall of the last hour takes a lane, and as each wall ages past the hour it leaves
+/// the window and its lane comes back. That is the whole rule, and it is what "rises by one after a full hour without"
+/// names — the wall that walled the count an hour ago is the one that lets it back. Two counters (a lane taken per wall,
+/// a lane given back per clear hour) would give a wall two hours old two lanes back, above the plan constant it started
+/// from. None when no count was stated to move.
+pub fn free_lanes_step(share: &FreeShare, lanes: i64, now: f64) -> Option<i64> {
+    // A wall of the last hour takes a lane; as each ages past the hour it leaves the window and the lane comes back.
+    let walls = share.walls_at.iter()
+        .filter(|t| now - **t <= HOUR)
+        .count() as i64;
+    Some((lanes - walls).max(0))
+}
+
 /// Whether `p`'s pane-host `fold` is a fresh reading of the SAME account/weekly meter as `weekly_meter`:
 /// - `fold.readings_at >= read` (not older than the agy meter's sample),
 /// - its reset time (when present on `fold.next_reset.at` or `p.reset_h`) agrees with `weekly_meter.reset`
@@ -1297,8 +1398,6 @@ pub(crate) fn weekly_budget(rooms: &[&Pool], s: &Settings, now: f64) -> Option<P
         let bucket = crate::publisher::kernel::window(&json!("weekly"), Some(100.0 - remaining), on, None, None);
         rows.push((json!({"key":name, "label":name}), bucket));
     }
-    // The publisher walks resets in date order, consuming expiring room first. An account resets
-    // to capacity, not by capacity, and supply after a dry interval cannot finance that interval.
     let walk = crate::publisher::kernel::forecast(&rows, &sizes, Some(burn), now, week_h, 0.0, 0.0, None, None, &[], &[]);
     let mut pool = crate::pools::from_room(&json!({
         "name": format!("{group} weekly"), "family": "antigravity", "scope": "shared", "members": members,
@@ -1309,6 +1408,8 @@ pub(crate) fn weekly_budget(rooms: &[&Pool], s: &Settings, now: f64) -> Option<P
     pool.burn_window = Some(word.to_owned());
     pool.room.insert("weekly_even_used".into(), json!(even_used));
     pool.room.insert("refills_first".into(), json!(who));
+    // Its dry point counts to the next refill only (below): a burn with none before it is no overspend either.
+    pool.room.insert("dry_to_next_refill".into(), json!(true));
     // Each login is a member of one week's size, keyed by its name; a promise naming its login joins it by digest
     // (member_logins, as the publisher's pools carry it), and the walk's own refills are each member's dated refill.
     let names: Vec<&str> = logins.iter().map(|l| l.0).collect();
@@ -1316,8 +1417,10 @@ pub(crate) fn weekly_budget(rooms: &[&Pool], s: &Settings, now: f64) -> Option<P
                                                  "measured": names, "estimated": []}));
     pool.room.insert("member_logins".into(), Value::Object(member_logins));
     pool.room.insert("reset_walk".into(), walk.clone());
+    let short_wall = s.number("capacity.mode.short_wall_h").unwrap_or(0.0).max(0.0) * HOUR;
     pool.forecast = crate::pools::Forecast {
-        known: true, through: Some(num(&walk["through"])?), dry_at: num(&walk["dry_at"]),
+        known: true, through: Some(num(&walk["through"])?),
+        dry_at: num(&walk["dry_at"]).filter(|dry| *dry < reset && reset - *dry > short_wall),
         break_even: Some(num(&walk["break_even_pct_per_h"])?), ..Default::default()
     };
     Some(pool)
@@ -1437,6 +1540,9 @@ pub struct Mode {
     pub pace: Option<f64>,
     pub window_lanes: Option<i64>,
     pub per_lane: Option<f64>,
+    /// A free meter's measured share of the last hour ([`free_meter_share`]): what a free limit really gives, in minutes of
+    /// work, beside the place count. None on a paid pool, or when the wall record did not read.
+    pub free_share: Option<FreeShare>,
     pub reading: Option<f64>,
     pub source: Option<String>,
     pub read_at: Option<f64>,
@@ -1853,7 +1959,8 @@ impl Mode {
             room = format!("  room {left} ({})", parts.join(" "));
         }
         let lead = self.lead_model.as_deref().map_or_else(String::new, |m| format!("  lead model {m}"));
-        format!("  mode {:<10} {:<7} {} since {}{}  why: {}{room}{}  lanes {lanes}/{used}{stated}{lead}  last: {last}{}",
+        let free = self.free_share.as_ref().map_or_else(String::new, FreeShare::said);
+        format!("  mode {:<10} {:<7} {} since {}{}  why: {}{room}{}  lanes {lanes}/{used}{stated}{lead}{free}  last: {last}{}",
                 self.family, self.mode, if self.auto { "auto" } else { "override" }, stamp(self.since), self.meters_clause(),
                 self.why, self.ends(), self.split_clause())
     }
@@ -1942,6 +2049,7 @@ impl Mode {
                "aged_drawn_pct": self.aged_drawn_pct, "aged_drawn_why": self.aged_drawn_why, "lead_model": self.lead_model,
                "events": self.events.iter().map(|(k, w)| json!({"kind": k, "why": w})).collect::<Vec<_>>(),
                "by_pool": self.by_pool.iter().map(|(n, v)| (n.clone(), v.to_json())).collect::<Map<String, Value>>(),
+               "free_share": self.free_share.as_ref().map(|f| json!({"worked_min": f.worked_min, "win_s": f.win_s, "walls": f.walls, "walls_at": f.walls_at})),
                "unproven": self.unproven,
                "main_pace": self.paces.iter().map(MainPace::to_json).collect::<Vec<_>>(), "pool_view": self.pool_view,
                "pending_since": self.pending_since, "lanes_since": self.lanes_since,
@@ -2231,13 +2339,14 @@ impl Ctx<'_> {
                     (Some(a), Some(b)) => (a - b).abs() <= 1e-9,
                     _ => false,
                 });
-            pool.forecast = own_fold.map_or_else(
+            let (fc, walk) = own_fold.map_or_else(
                 || {
-                    crate::pools::single_meter_credit(p, &Value::Null, self.now, promised)
+                    let fc = crate::pools::single_meter_credit(p, &Value::Null, self.now, promised)
                         .filter(|_| debit == 0.0 && !drop.unwalked)
                         .unwrap_or_else(|| crate::pools::Forecast {
                             adjustment_unread: true, why: Some("dated refill inputs for quota adjustments unread".into()),
-                            ..crate::pools::Forecast::default() })
+                            ..crate::pools::Forecast::default() });
+                    (fc, None)
                 },
                 |fig| {
                     // The aged draw is the base member's; with no base named its debit matches no member, so the walk
@@ -2249,6 +2358,12 @@ impl Ctx<'_> {
                     }
                     crate::publisher::fold::adjusted_forecast(fig, self.now, p.burn_pct_h, promised, &debits)
                 });
+            pool.forecast = fc;
+            if let Some(walk) = walk {
+                // Keep the replayed walk separate from the published `reset_walk` so `account_need_floor` reads
+                // post-debit account levels without synthesizing `soonest_waste` / `Mode::ends` on a fold-only pool.
+                pool.room.insert("adjusted_reset_walk".into(), walk);
+            }
         } else if (sib.immediate != 0.0 || sib.refill != 0.0) && p.remaining_pct.is_some() {
             pool.remaining_pct = p.remaining_pct.map(|l| l + sib.immediate);
             if let Some(fc) = sib.forecast {
@@ -2310,7 +2425,9 @@ impl Ctx<'_> {
             for a in accounts.iter().filter(|a| crate::publisher::fold::drawable(a)) {
                 let label = a["label"].as_str().unwrap_or_default();
                 let key = a["key"].as_str().filter(|k| !k.is_empty()).unwrap_or(label).to_owned();
-                let named = m.member.as_deref().is_none_or(|want| want == key || want == label || member_key(p, want) == key);
+                let named = m.member.as_deref().is_none_or(|want| {
+                    want == key || want == label || member_key(p, want) == key || crate::publisher::measured_key(want) == key
+                });
                 let Some(left) = num(&a["left_pct"]).filter(|_| named && !out.debits.contains_key(&key)) else { continue };
                 if let Some(at) = num(&a["next_reset_at"]).filter(|at| *at <= m.end) {
                     kept.push(format!("{label} refills at {} first", stamp(at)));
@@ -2424,8 +2541,10 @@ impl Ctx<'_> {
         let f = |k: &str| room.get(k).and_then(num);
         let name = room.get("name").and_then(Value::as_str).filter(|n| !n.is_empty())
             .or_else(|| room.get("pool_id").and_then(Value::as_str)).unwrap_or("None").to_owned();
-        let (left, cap, credit) = (f("left_pct"), f("capacity_pct"), f("credit_pct").unwrap_or(0.0));
-        let known = room.get("quota_known") == Some(&Value::Bool(true));
+        // Read as `sense_state` recorded the last reading: an account pool carries these on itself, not in its room.
+        let read = sense_state(p, now);
+        let (left, cap, credit) = (num(&read["left_pct"]), num(&read["capacity_pct"]), f("credit_pct").unwrap_or(0.0));
+        let known = read["quota_known"] == true;
         let walled = walled_count(room);
         let prev = prev.filter(|v| v.as_object().is_some_and(|o| !o.is_empty()));
         let mut out: Vec<(String, String)> = Vec::new();
@@ -2445,24 +2564,51 @@ impl Ctx<'_> {
             say("restriction", format!("{name}: nothing drawable ({}% left + {}% credit)", pct0(l), pct0(credit)));
         }
         let tol = self.num("capacity.mode.band_tol_pct");
-        if let (Some(v), true, true, Some(left)) = (prev, known, p_known, left) {
-            let (p_left, p_cap, p_at) = (num(&v["left_pct"]), num(&v["capacity_pct"]), num(&v["at"]));
+        if let (Some(v), true, Some(left)) = (prev, known, left) {
+            let p_left = num(&v[if p_known { "left_pct" } else { "seen_left" }]);
+            let p_cap = num(&v[if p_known { "capacity_pct" } else { "seen_capacity" }]);
+            let p_count = v[if p_known { "account_count" } else { "seen_account_count" }].as_u64();
+            let count = read["account_count"].as_u64();
+            let p_at = num(&v["at"]);
             let no_reset = num(&v["reset_at"]).is_none_or(|r| now < r);
             let best = room.get("best_account").filter(|b| truthy(b));
             let p_best = Some(&v["best_account"]).filter(|b| truthy(b));
             if let (Some(p_left), Some(p_at)) = (p_left, p_at.filter(|t| now > *t)) {
                 let (rise, burn) = (left - p_left, f("burn_pct_h"));
-                let grew = matches!((cap, p_cap), (Some(c), Some(pc)) if c - pc > tol);
+                let cap_changed = matches!((cap, p_cap), (Some(c), Some(pc)) if (c - pc).abs() > tol);
+                let count_changed = matches!((count, p_count), (Some(c), Some(pc)) if c != pc);
+                let p_accts = v[if p_known { "accounts" } else { "seen_accounts" }].as_object();
+                let c_accts = read["accounts"].as_object();
+                let set_swapped = match (p_accts, c_accts) {
+                    (Some(pa), Some(ca)) if !pa.is_empty() && !ca.is_empty() => {
+                        pa.keys().any(|k| !ca.contains_key(k)) && ca.keys().any(|k| !pa.contains_key(k))
+                    }
+                    _ => false,
+                };
+                let membership_changed = count_changed || cap_changed || set_swapped;
                 if let Some((b, pb)) = best.zip(p_best).filter(|(b, pb)| b != pb) {
                     let w = |x: &Value| x.as_str().map_or_else(|| x.to_string(), str::to_owned);
                     say("account", format!("{name}: best account {} -> {}, {}% left (was {}%)", w(pb), w(b), pct0(left), pct0(p_left)));
-                } else if no_reset && (rise > tol || grew) {
-                    let more = if grew { format!(", capacity {}% (was {}%)", pct0(cap.unwrap_or_default()), pct0(p_cap.unwrap_or_default())) } else { String::new() };
-                    say("windfall", format!("{name}: {}% left (was {}%){more} with no dated reset passed", pct0(left), pct0(p_left)));
-                } else if let Some(burn) = burn {
-                    let expect = p_left - burn * (now - p_at) / HOUR;
-                    if (left - expect).abs() > tol && rise <= tol {
-                        say("band", format!("{name}: {}% left where its last reading and pace predict {}%", pct0(left), pct0(expect)));
+                } else if no_reset && membership_changed {
+                    // An account added, removed, swapped or resized is no refill: only an account present in both
+                    // readings whose own week rose past `tol` counts as a refill.
+                    if let (Some(pa), Some(ca)) = (p_accts, c_accts) {
+                        let risen: Vec<String> = ca.iter().filter_map(|(label, cur)| {
+                            let (c, p) = (num(cur)?, num(pa.get(label)?)?);
+                            (c - p > tol).then(|| format!("{label} {}% left (was {}%)", pct0(c), pct0(p)))
+                        }).collect();
+                        if !risen.is_empty() {
+                            say("windfall", format!("{name}: {} refilled with no dated reset passed", risen.join(", ")));
+                        }
+                    }
+                } else if no_reset && rise > tol {
+                    say("windfall", format!("{name}: {}% left (was {}%) with no dated reset passed", pct0(left), pct0(p_left)));
+                } else if !membership_changed {
+                    if let Some(burn) = burn.filter(|_| p_known) {
+                        let expect = p_left - burn * (now - p_at) / HOUR;
+                        if (left - expect).abs() > tol && rise <= tol {
+                            say("band", format!("{name}: {}% left where its last reading and pace predict {}%", pct0(left), pct0(expect)));
+                        }
                     }
                 }
             }
@@ -2472,7 +2618,8 @@ impl Ctx<'_> {
 
     fn overspend(&self, p: &Pool) -> Option<String> {
         // A floor's break-even is a floor too: a pace past it proves no overspend.
-        if p.floor().is_some() {
+        // A joint week with no dry point before its next refill (`weekly_budget`) is judged again when it gets there.
+        if p.floor().is_some() || (p.room.contains_key("dry_to_next_refill") && p.forecast.dry_at.is_none()) {
             return None;
         }
         let (left, burn, even) = (p.remaining_pct?, p.burn_pct_h?, p.forecast.break_even?);
@@ -2546,7 +2693,14 @@ impl Ctx<'_> {
                 }
                 (need, format!("spend the {}% the held resets need before {} lapses", pct0(spendable), stamp(l.at)))
             });
-        if let Some((need, why)) = lapse_floor.as_ref().filter(|(need, _)| land.is_some() && *need > rate) {
+        let spendable_cap = hard_floor.map_or((left + credit).max(0.0), |hard| (left + credit - hard).max(0.0));
+        let first_refill_cap = refills_first.map(|hours| (left + credit).max(0.0) / hours);
+        let account_floor = self.account_need_floor(p, spendable_cap, first_refill_cap);
+        let floor = match (lapse_floor, account_floor) {
+            (Some(a), Some(b)) => Some(if a.0 >= b.0 { a } else { b }),
+            (a, b) => a.or(b),
+        };
+        if let Some((need, why)) = floor.as_ref().filter(|(need, _)| land.is_some() && *need > rate) {
             return (Some(*need), why.clone());
         }
         if land.is_some() {
@@ -2554,12 +2708,68 @@ impl Ctx<'_> {
                                          over {}h (capacity.mode.land_margin_pct)", pct0(reserve), pct0(horizon)));
         }
         let pace = rate * row.share;
-        if let Some((need, why)) = lapse_floor.filter(|(need, _)| *need > pace) {
+        if let Some((need, why)) = floor.filter(|(need, _)| *need > pace) {
             return (Some(need), why);
         }
         let share = if row.share == 1.0 { String::new() } else { format!("{}% of the ", pct0(100.0 * row.share)) };
         (Some(pace), format!("{share}whole-pool forecast: lane-policy break-even {even:.2}%/h less the {}% reserve over {}h",
                              pct0(reserve), pct0(horizon)))
+    }
+
+    fn account_need_floor(&self, p: &Pool, spendable_cap: f64, first_refill_cap: Option<f64>) -> Option<(f64, String)> {
+        let accounts: Vec<(String, f64, f64)> = if let Some(arr) = p.room.get("adjusted_reset_walk")
+            .or_else(|| p.room.get("reset_walk"))
+            .and_then(|w| w["accounts"].as_array()).filter(|a| !a.is_empty())
+        {
+            if arr.len() < 2 {
+                return None;
+            }
+            arr.iter().filter_map(|a| {
+                let label = a["label"].as_str().filter(|l| !l.is_empty())?.to_owned();
+                let used = num(&a["used_pct"])?;
+                let reset = num(&a["reset_at"]).filter(|t| *t > self.now)?;
+                let size = num(&a["size"]).filter(|s| *s > 0.0).unwrap_or(1.0);
+                let left = (100.0 - used).max(0.0) * size;
+                (left > 0.0).then_some((label, left, reset))
+            }).collect()
+        } else {
+            let arr = p.room.get("fold").and_then(|f| f["accounts"].as_array())?;
+            let draw: Vec<&Value> = arr.iter().filter(|a| crate::publisher::fold::drawable(a)).collect();
+            if draw.len() < 2 {
+                return None;
+            }
+            draw.into_iter().filter_map(|a| {
+                let label = a["label"].as_str().filter(|l| !l.is_empty())?.to_owned();
+                let left = num(&a["left_pct"]).filter(|l| *l > 0.0)?;
+                let reset = num(&a["next_reset_at"]).filter(|t| *t > self.now)?;
+                let size = num(&a["size"]).filter(|s| *s > 0.0).unwrap_or(1.0);
+                Some((label, left * size, reset))
+            }).collect()
+        };
+        let mut best: Option<(f64, f64, String, f64, f64)> = None;
+        for (label, acct_left, reset) in accounts {
+            let spendable = acct_left.min(spendable_cap);
+            if spendable <= 0.0 {
+                continue;
+            }
+            let h = ((reset - self.now) / HOUR).max(1.0 / 60.0);
+            let mut need = spendable / h;
+            if let Some(cap_rate) = first_refill_cap {
+                need = need.min(cap_rate);
+            }
+            if need <= 0.0 || !need.is_finite() {
+                continue;
+            }
+            let better = best.as_ref().is_none_or(|b| {
+                need > b.0 + 1e-12 || ((need - b.0).abs() <= 1e-12 && (reset < b.1 || (reset == b.1 && label < b.2)))
+            });
+            if better {
+                best = Some((need, reset, label, spendable, h));
+            }
+        }
+        best.map(|(need, _, label, spendable, h)| {
+            (need, format!("account floor: {label} needs {need:.2}%/h ({}% left over {} to its reset)", pct0(spendable), hours(h)))
+        })
     }
 
     fn per_lane(&self, p: &Pool, running: Option<i64>, spenders: i64, window_avg: Option<(WindowLanes, &str)>) -> (f64, String) {
@@ -2912,13 +3122,58 @@ pub fn sense_state(p: &Pool, now: f64) -> Value {
         "best_account": room.get("best_account").cloned().unwrap_or(Value::Null),
         "reset_at": reset_h.map(|h| now + h * HOUR),
         "accounts": account_lefts(room).into_iter().map(|(label, left)| (label, json!(left))).collect::<Map<String, Value>>(),
+        "account_count": account_count(p),
     })
 }
 
+/// [`sense_state`], keeping the last room read (`seen_left`), capacity, account count, account readings and reset over
+/// passes that do not read, so a refill that lands while a meter is silent is still seen without confusing an account
+/// count change for a refill.
+fn carried_state(p: &Pool, prev: Option<&Value>, now: f64) -> Value {
+    let mut state = sense_state(p, now);
+    if state["quota_known"] != true || state["left_pct"].is_null() {
+        if let Some(prev) = prev {
+            let known = prev["quota_known"] == true;
+            state["seen_left"] = prev[if known { "left_pct" } else { "seen_left" }].clone();
+            state["seen_capacity"] = prev[if known { "capacity_pct" } else { "seen_capacity" }].clone();
+            state["seen_account_count"] = prev[if known { "account_count" } else { "seen_account_count" }].clone();
+            state["seen_accounts"] = prev[if known { "accounts" } else { "seen_accounts" }].clone();
+            state["reset_at"] = prev["reset_at"].clone();
+        }
+    }
+    state
+}
+
+/// How many accounts the pool counts in this reading (drawable fold accounts, else reset_walk accounts, else members,
+/// else the room's integer count).
+fn account_count(p: &Pool) -> Option<usize> {
+    if let Some(arr) = p.room.get("fold").and_then(|f| f["accounts"].as_array()).filter(|a| !a.is_empty()) {
+        return Some(arr.iter().filter(|a| crate::publisher::fold::drawable(a)).count());
+    }
+    if let Some(arr) = p.room.get("reset_walk").and_then(|w| w["accounts"].as_array()).filter(|a| !a.is_empty()) {
+        return Some(arr.len());
+    }
+    if !p.members.is_empty() {
+        return Some(p.members.len());
+    }
+    p.room.get("accounts").and_then(Value::as_u64).map(|n| n as usize)
+}
+
 /// Each account row's own week left, by its label (the pool's `members` are those labels): what a later reading compares
-/// to say which account refilled.
+/// to say which account refilled. Includes walled (0%) accounts and falls back to drawable fold accounts.
 fn account_lefts(room: &Map<String, Value>) -> Vec<(String, f64)> {
-    room.get("account_rows").and_then(Value::as_array).into_iter().flatten()
+    let rows: Vec<(String, f64)> = room.get("account_rows").and_then(Value::as_array).into_iter().flatten()
+        .filter_map(|a| {
+            let label = a["label"].as_str().filter(|l| !l.is_empty())?.to_owned();
+            let left = num(&a["left_pct"]).or_else(|| num(&a["weekly_used_pct"]).map(|u| (100.0 - u).max(0.0)))?;
+            Some((label, left))
+        })
+        .collect();
+    if !rows.is_empty() {
+        return rows;
+    }
+    room.get("fold").and_then(|f| f["accounts"].as_array()).into_iter().flatten()
+        .filter(|a| crate::publisher::fold::drawable(a))
         .filter_map(|a| Some((a["label"].as_str().filter(|l| !l.is_empty())?.to_owned(), num(&a["left_pct"])?)))
         .collect()
 }
@@ -2927,7 +3182,10 @@ fn account_lefts(room: &Map<String, Value>) -> Vec<(String, f64)> {
 /// whose left rose past `tol` over its last reading. A pool of one member names that member, the pool's windfall being its
 /// own. None when no account reading attributes the refill.
 fn refilled_members(p: &Pool, prev: Option<&Value>, tol: f64) -> Vec<String> {
-    let before = prev.and_then(|v| v["accounts"].as_object());
+    let before = prev.and_then(|v| {
+        let key = if v["quota_known"] == true { "accounts" } else { "seen_accounts" };
+        v[key].as_object()
+    });
     let rose: Vec<String> = account_lefts(&p.room).into_iter()
         .filter(|(label, left)| before.and_then(|b| b.get(label)).and_then(num).is_some_and(|was| left - was > tol))
         .map(|(label, _)| label)
@@ -3027,26 +3285,27 @@ pub fn has_multi_pool(pools: &[Pool], s: &Settings) -> bool {
     false
 }
 
-pub fn modes(pools: &[Pool], seats: &[Spender], prev: Result<&BTreeMap<String, Value>, &str>, budgets: &BTreeMap<String, Budget>,
-             s: &Settings, now: f64) -> BTreeMap<String, Mode> {
-    modes_with_roster(pools, seats, None, prev, budgets, s, now)
-}
-
-pub fn modes_with_roster(pools: &[Pool], seats: &[Spender], roster: Option<&[RosterSeat]>,
-                         prev: Result<&BTreeMap<String, Value>, &str>, budgets: &BTreeMap<String, Budget>,
-                         s: &Settings, now: f64) -> BTreeMap<String, Mode> {
-    modes_with_lanes(pools, seats, roster, prev, budgets, None, s, now)
+pub fn modes(root: &std::path::Path, pools: &[Pool], seats: &[Spender], prev: Result<&BTreeMap<String, Value>, &str>,
+             budgets: &BTreeMap<String, Budget>, s: &Settings, now: f64) -> BTreeMap<String, Mode> {
+    modes_with_roster(root, pools, seats, None, prev, budgets, s, now)
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn modes_with_lanes(pools: &[Pool], seats: &[Spender], roster: Option<&[RosterSeat]>,
+pub fn modes_with_roster(root: &std::path::Path, pools: &[Pool], seats: &[Spender], roster: Option<&[RosterSeat]>,
+                         prev: Result<&BTreeMap<String, Value>, &str>, budgets: &BTreeMap<String, Budget>,
+                         s: &Settings, now: f64) -> BTreeMap<String, Mode> {
+    modes_with_lanes(root, pools, seats, roster, prev, budgets, None, s, now)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn modes_with_lanes(root: &std::path::Path, pools: &[Pool], seats: &[Spender], roster: Option<&[RosterSeat]>,
                                prev: Result<&BTreeMap<String, Value>, &str>, budgets: &BTreeMap<String, Budget>,
                                lane_samples: Option<&crate::reading::FamilyLaneSamples>,
                                s: &Settings, now: f64) -> BTreeMap<String, Mode> {
     EVALUATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let next = thread_evaluations() + 1;
     THREAD_EVALUATIONS.with(|n| n.set(next));
-    judge_with_lanes(pools, seats, roster, prev, budgets, lane_samples, s, now, None)
+    judge_with_lanes(root, pools, seats, roster, prev, budgets, lane_samples, s, now, None)
 }
 
 /// The measured room baseline held at the last mode edge (`hold_room`), or `None` when absent or synthetic.
@@ -3061,14 +3320,28 @@ pub(crate) fn edge_hold_room(row: &Value) -> Option<f64> {
 
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-fn judge(pools: &[Pool], seats: &[Spender], roster: Option<&[RosterSeat]>,
+fn judge(root: &std::path::Path, pools: &[Pool], seats: &[Spender], roster: Option<&[RosterSeat]>,
          prev: Result<&BTreeMap<String, Value>, &str>, budgets: &BTreeMap<String, Budget>,
          s: &Settings, now: f64, unread: Option<&mut BTreeMap<String, f64>>) -> BTreeMap<String, Mode> {
-    judge_with_lanes(pools, seats, roster, prev, budgets, None, s, now, unread)
+    judge_with_lanes(root, pools, seats, roster, prev, budgets, None, s, now, unread)
+}
+
+/// A free meter's measured share of an hour for a family's pools, or None: a pool whose meter is paid has a speed and
+/// needs no wall reading, and a seat whose rest record did not read leaves the share UNKNOWN (never a clean hour).
+fn free_share_of(rooms: &[&Pool], mine: &[&Spender], root: &std::path::Path, s: &Settings, now: f64) -> Option<FreeShare> {
+    let mut free = rooms.iter().filter(|p| p.room.get("meter").and_then(Value::as_str) == Some(FREE_METER)).peekable();
+    // Every family is judged on every tick: one with no free meter reads nothing, and the folder's setting is the held one.
+    free.peek()?;
+    let dir = fleetd_seats::lifecycle::rest_dir_at(root, s.get(fleetd_seats::lifecycle::REST_DIR_KEY).as_str());
+    let seats: Vec<String> = mine.iter().map(|x| x.name.to_owned()).collect();
+    free.find_map(|p| {
+        let (win_s, _) = burn_window_spec(p, s);
+        free_meter_share(&dir, &seats, now, win_s.min(FREE_SHARE_WINDOW_S))
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn judge_with_lanes(pools: &[Pool], seats: &[Spender], roster: Option<&[RosterSeat]>,
+pub(crate) fn judge_with_lanes(root: &std::path::Path, pools: &[Pool], seats: &[Spender], roster: Option<&[RosterSeat]>,
                                prev: Result<&BTreeMap<String, Value>, &str>, budgets: &BTreeMap<String, Budget>,
                                lane_samples: Option<&crate::reading::FamilyLaneSamples>,
                                s: &Settings, now: f64, mut unread: Option<&mut BTreeMap<String, f64>>) -> BTreeMap<String, Mode> {
@@ -3115,6 +3388,7 @@ pub(crate) fn judge_with_lanes(pools: &[Pool], seats: &[Spender], roster: Option
             })
         });
         let incomplete_week = weekly_group.is_some() && weekly.is_none();
+        let accounts = rooms;
         let shared = weekly.as_ref().map(|pool| [pool]);
         let rooms = shared.as_ref().map_or(rooms.as_slice(), |p| p.as_slice());
         let mut members: Vec<String> = rooms.iter().flat_map(|r| r.members.clone()).collect();
@@ -3125,6 +3399,7 @@ pub(crate) fn judge_with_lanes(pools: &[Pool], seats: &[Spender], roster: Option
         let used = (!counts.is_empty()).then(|| counts.iter().copied().fold(0i64, i64::saturating_add));
         let spenders = mine.len() as i64;
         let refused: Vec<(String, String)> = mine.iter().filter_map(|x| x.refused.map(|r| (x.name.to_owned(), r.to_owned()))).collect();
+        let free_share = free_share_of(rooms, &mine, root, s, now);
         let last_row = prev.ok().and_then(|p| p.get(family)).cloned().unwrap_or(Value::Null);
         let last_states: Vec<Option<&Value>> = rooms.iter().map(|p| {
             last_row["states"].get(&p.name).filter(|v| truthy(v))
@@ -3176,8 +3451,19 @@ pub(crate) fn judge_with_lanes(pools: &[Pool], seats: &[Spender], roster: Option
         let paced: Vec<(&Pool, &str, &Pool)> = judged.iter().map(|j| (*j.1, j.2.as_str(), &j.6.pool)).collect();
         let paces = cx.main_paces(rooms, &paced, &mine, fam_roster.as_deref());
         let mut events: Vec<(String, String)> = judged.iter().flat_map(|j| j.7.clone()).collect();
-        let states: Map<String, Value> = judged.iter().map(|j| (j.1.name.clone(), sense_state(j.1, now))).collect();
+        let held = |name: &str| last_row["states"].get(name).filter(|v| truthy(v));
+        let mut states: Map<String, Value> = judged.iter()
+            .map(|j| (j.1.name.clone(), carried_state(j.1, held(&j.1.name), now))).collect();
         let pool_names: Vec<String> = judged.iter().map(|j| j.1.name.clone()).collect();
+        // A refill is each account's own, whether or not the accounts read as one week this pass: the joint pool's rise is
+        // those accounts' said again.
+        if weekly.is_some() {
+            events.retain(|e| e.0 != "windfall");
+            for p in accounts {
+                events.extend(cx.reading_events(p, held(&p.name)).into_iter().filter(|e| e.0 == "windfall"));
+                states.insert(p.name.clone(), carried_state(p, held(&p.name), now));
+            }
+        }
         let (_, room, mode, mut why, auto, lanes, seen, _, until, pace, per_lane) = judged[bound_idx].clone();
         // Each pool judges the same family declarations. Report the notes we actually publish, once per promise.
         events.extend(seen.notes.iter()
@@ -3199,6 +3485,11 @@ pub(crate) fn judge_with_lanes(pools: &[Pool], seats: &[Spender], roster: Option
         let (n, basis, lwhy, missing) = &lanes;
         let (stated, stated_why) = cx.stated(family, &members, &mode, (*n, basis, lwhy, missing.as_deref()), budgets, age);
         let (stated, stated_why) = cx.plan_filled(room, &mode, stated, stated_why);
+        let stated = match (free_share.as_ref(), stated) {
+            (Some(share), Some(n)) if room.room.get("meter").and_then(Value::as_str) == Some(FREE_METER) =>
+                free_lanes_step(share, n, now),
+            _ => stated,
+        };
         let since = match last_row["since"].as_f64() {
             Some(t) if last_row["mode"].as_str() == Some(mode.as_str()) => t,
             _ => now,
@@ -3234,6 +3525,7 @@ pub(crate) fn judge_with_lanes(pools: &[Pool], seats: &[Spender], roster: Option
                          dry_at: seen.pool.forecast.dry_at, dry_known: seen.pool.forecast.known,
                          reset_at: room.reset_h.or(room.pace_reset_h).map(|h| now + h * HOUR), by_pool, unproven, paces, pool_view: None,
                          pending_since: None, lanes_since: None, lanes_asking: None, lanes_asking_since: None,
+                         free_share,
                          waste: soonest_waste(&seen.pool) };
         let waste = cx.refill_waste(&row, &seen.pool);
         let last = match prev {
@@ -3304,6 +3596,9 @@ pub(crate) fn judge_with_lanes(pools: &[Pool], seats: &[Spender], roster: Option
             .and_then(|_| hold_room.zip(reading))
             .filter(|(h, r)| escape > 0.0 && (r - h).abs() > escape)
             .map(|(h, r)| format!("the room moved {}% -> {}% since the last edge, past capacity.mode.min_hold_escape_pct {}", pct0(h), pct0(r), pct0(escape)));
+        // A refill holds no clock: the mode and the lanes are worked out again from the new number at once.
+        let refill = row.events.iter().find(|e| e.0 == "windfall").map(|e| format!("a refill: {}", e.1));
+        let escaped = escaped.or_else(|| refill.clone().filter(|_| !involves_unknown));
         // Lanes skip their step only on a refill: the room ROSE past the escape since the family's last row (a reset, a
         // refill). A room that drained since the last mode edge is the pace the step bounds, never a jump.
         let refilled = match (last["read_pct"].as_f64().filter(|_| last_mode != Some("UNKNOWN")), read_pct) {
@@ -3311,7 +3606,7 @@ pub(crate) fn judge_with_lanes(pools: &[Pool], seats: &[Spender], roster: Option
                 "the room rose {}% -> {}% since the last row (a refill or a reset), past capacity.mode.min_hold_escape_pct {}",
                 pct0(was), pct0(left), pct0(escape))),
             _ => None,
-        };
+        }.or(refill);
         let since = last["since"].as_f64();
         let mut row = row;
         if let (Some(m), Some(since)) = (last_mode, since) {
@@ -3484,7 +3779,7 @@ mod reserve_unread_holds {
         let mut unread: BTreeMap<String, f64> = unread_since.map(|t| ("zai".to_owned(), t)).into_iter().collect();
         let seats = [Spender { name: "demo-glm", family: Some("zai"), project: Some("fleet-main"), running: Some(0),
                                refused: None }];
-        let out = judge(&[pool], &seats, None, Ok(&prev), &BTreeMap::new(), &s, NOW, Some(&mut unread));
+        let out = judge(std::path::Path::new(""), &[pool], &seats, None, Ok(&prev), &BTreeMap::new(), &s, NOW, Some(&mut unread));
         out.get("zai").cloned().expect("zai judged")
     }
 
@@ -3519,7 +3814,7 @@ mod reserve_unread_holds {
             Spender { name: "seat-2", family: Some("zai"), project: Some("p"), running: Some(2), refused: None },
         ];
         let prev = BTreeMap::new();
-        let out = judge(&[pool], &seats, None, Ok(&prev), &BTreeMap::new(), &s, NOW, None);
+        let out = judge(std::path::Path::new(""), &[pool], &seats, None, Ok(&prev), &BTreeMap::new(), &s, NOW, None);
         let m = out.get("zai").expect("zai judged");
         assert_eq!(m.used, Some(i64::MAX));
     }
@@ -3559,7 +3854,7 @@ mod floor_holds {
                                                 "why": "whole pool dry in 3d08h at its pace, 34.2h before the forecast's last refill"}));
         let mut unread: BTreeMap<String, f64> = [("claude".to_owned(), unread_since)].into_iter().collect();
         let seats = [Spender { name: "cred-steward-seat-next", family: Some("claude"), project: Some("dev"), running: Some(9), refused: None }];
-        let out = judge(&[pool], &seats, None, Ok(&prev), &BTreeMap::new(), &s, NOW, Some(&mut unread));
+        let out = judge(std::path::Path::new(""), &[pool], &seats, None, Ok(&prev), &BTreeMap::new(), &s, NOW, Some(&mut unread));
         out.get("claude").cloned().expect("claude judged")
     }
 
@@ -3611,6 +3906,34 @@ mod usage_multiplier;
 #[cfg(test)]
 #[path = "modes_lapse_join_tests.rs"]
 mod lapse_join;
+
+/// The lanes a free meter offers move with its walls: one lane back at each wall of the last hour, one lane back for each
+/// full hour a wall let go (`free_lanes_step`). RED BEFORE: the offered count came from the mode judge (window_lanes / pace
+/// cuts) and the wall record was read for the minutes only.
+#[cfg(test)]
+mod free_lanes {
+    use super::*;
+
+    #[test]
+    fn a_wall_of_the_last_hour_takes_a_lane_and_an_hour_without_one_gives_one_back() {
+        let now = 1798165121.0;
+        let walls = |ats: &[f64]| FreeShare { worked_min: 0, win_s: HOUR, walls: vec![], walls_at: ats.to_vec() };
+        // The count fell by one and has not risen back.
+        assert_eq!(free_lanes_step(&walls(&[now - HOUR]), 7, now), Some(6));
+        // Half an hour ago: still one back, and not two.
+        assert_eq!(free_lanes_step(&walls(&[now - 0.5 * HOUR]), 7, now), Some(6));
+        // Two hours ago: the wall left the window, so the lane came back.
+        assert_eq!(free_lanes_step(&walls(&[now - 2.0 * HOUR]), 7, now), Some(7));
+        // Two walls of the last hour: two back. At the floor nothing is left to take.
+        let two = walls(&[now - 0.5 * HOUR, now - 20.0 * 60.0]);
+        assert_eq!(free_lanes_step(&two, 7, now), Some(5));
+        assert_eq!(free_lanes_step(&two, 1, now), Some(0));
+        // A clean hour: no walls, the count climbs one lane and no more, never past the plan constant.
+        let clean = FreeShare { worked_min: 60, win_s: HOUR, walls: vec![], walls_at: vec![] };
+        assert_eq!(free_lanes_step(&clean, 7, now), Some(7));
+        assert_eq!(free_lanes_step(&clean, 8, now), Some(8));
+    }
+}
 
 /// The pace answers a burn past its ratio with a lane cut first, and rests only when the wall lands before the refill even
 /// at the floor lanes (`MainPace::verdict`).
@@ -3796,7 +4119,7 @@ mod spend_override_width {
         let p = json!({"name": "zai pool", "pool_id": "zai pool", "family": "zai", "scope": "shared", "capacity_pct": 100.0,
                        "state": "AHEAD", "quota_known": true, "remaining_pct": 80.0, "next_reset_at": NOW + 37.0 * 3600.0});
         let seats = [Spender { name: "demo-glm", family: Some("zai"), project: Some("fleet-main"), running: Some(47), refused: None }];
-        judge(&[Pool::of(&p, NOW, None, None)], &seats, None, Ok(&BTreeMap::new()), &BTreeMap::new(), &s, NOW, None)
+        judge(std::path::Path::new(""), &[Pool::of(&p, NOW, None, None)], &seats, None, Ok(&BTreeMap::new()), &BTreeMap::new(), &s, NOW, None)
     }
 
     fn width(modes: &BTreeMap<String, Mode>) -> (Option<i64>, String, Option<String>) {
@@ -3838,7 +4161,7 @@ mod spend_override_width {
             "lanes": 6, "lanes_since": NOW - 7200.0, "read_pct": 20.0, "pool": "codex pool",
             "why": "override until 2026-12-28T04:00:00Z", "basis": "measured over 2 running"
         }))]);
-        let seats = [Spender { name: "fleet-demoqb-codex", family: Some("codex"), project: Some("fleet-main"), running: Some(2), refused: None }];
+        let seats = [Spender { name: "fleet-demorb-codex", family: Some("codex"), project: Some("fleet-main"), running: Some(2), refused: None }];
         let empty = Pool::of(&json!({
             "name": "codex pool", "pool_id": "codex pool", "family": "codex", "scope": "shared", "capacity_pct": 100.0,
             "state": "WALL", "quota_known": true, "remaining_pct": 0.0, "burn_pct_h": 4.0,
@@ -3849,7 +4172,7 @@ mod spend_override_width {
             "left_pct": 0.0, "burn_pct_h": 4.0, "reset_at": NOW + 37.0 * 3600.0
         }), NOW).unwrap();
         for (label, pool) in [("unmeasured burn at 0%", empty), ("measured burn at 0%", measured)] {
-            let out = judge(&[pool], &seats, None, Ok(&prev), &BTreeMap::new(), &s, NOW, None);
+            let out = judge(std::path::Path::new(""), &[pool], &seats, None, Ok(&prev), &BTreeMap::new(), &s, NOW, None);
             let m = out.get("codex").expect("codex judged");
             assert_eq!(m.lanes, Some(0), "{label}: 0% pool under standing BURN override held non-zero lanes: {} ({m:?})", m.lanes_why);
             assert_eq!(m.lanes_asking, None, "{label}: 0% wall must not arm a pending step: {m:?}");

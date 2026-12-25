@@ -844,7 +844,7 @@ impl Beacons {
                 if let Some(((o, room), newest)) = self.inbox_offer(seat) {
                     let status = self.wake(side, seat, &o, room.as_deref()).map(|s| s.0);
                     let covered = matches!(status, Some("sent" | "queued" | "already"))
-                        || (status == Some("cooldown") && !self.seats.guest(seat));
+                        || (status == Some("cooldown") && !self.seats.guest(seat) && o.owner_line.is_none());
                     if covered {
                         self.mark_seen(seat, newest);
                     }
@@ -859,8 +859,11 @@ impl Beacons {
                 if let Some(((o, room), newest)) = offer.clone() {
                     let status = self.wake(side, seat, &o, room.as_deref()).map(|s| s.0);
                     // "already" is this row in the waker's ledger; "cooldown" a line typed inside the busy window, which
-                    // covers this offer. Anything else is retried, and the nag below may carry it.
-                    if matches!(status, Some("sent" | "queued" | "cooldown" | "already")) {
+                    // covers peer read pointers (not an untyped proven console owner row). Anything else is retried, and
+                    // the nag below may carry it.
+                    let covered = matches!(status, Some("sent" | "queued" | "already"))
+                        || (status == Some("cooldown") && o.owner_line.is_none());
+                    if covered {
                         self.mark_seen(seat, newest);
                         offer = None;
                     }

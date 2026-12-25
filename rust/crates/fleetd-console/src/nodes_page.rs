@@ -11,6 +11,7 @@ use crate::node_history::{History, Hold, Job, Window};
 use crate::pages_b2::{arr_field, fopt, qenc, qv, sopt, sv, uopt};
 use crate::render::esc;
 use crate::settings::ConsoleSettings;
+use crate::signed::{self, Column, SIGN_IN};
 use fleetd_infra::time::{age_hm, Zone};
 use serde_json::{Map, Value};
 use std::cmp::Ordering;
@@ -18,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 const ROUTE: &str = "/nodes";
-pub(crate) const TABS: [(&str, &str); 5] = [("boxes", "Boxes"), ("queue", "Queue"), ("holds", "Holds"), ("land", "Land checks"), ("readings", "Readings")];
+pub(crate) const TABS: [(&str, &str); 4] = [("boxes", "Boxes"), ("queue", "Queue"), ("holds", "Holds"), ("readings", "Readings")];
 const RANGES: [(&str, f64); 4] = [("6h", 21_600.0), ("24h", 86_400.0), ("3d", 259_200.0), ("7d", 604_800.0)];
 /// The range of a bare address, an index into RANGES.
 const RANGE_FIRST: usize = 1;
@@ -54,6 +55,8 @@ struct View {
     by: usize,
     show: [bool; 4],
     hide: Vec<String>,
+    /// Whether the reader has a session: the history's reasons are no page data, so crate::signed never passes them.
+    signed_in: bool,
 }
 
 impl View {
@@ -78,6 +81,7 @@ impl View {
             by: place("by", &GROUPS, 0),
             show: if show.contains(&true) { show } else { [true; 4] },
             hide: boxes("hide"),
+            signed_in: false,
         }
     }
 
@@ -236,11 +240,14 @@ fn line(label: &str, said: String, color: &'static str, ink: Ink, values: Vec<Op
 fn last(values: &[Option<f64>]) -> Option<f64> { values.iter().rev().copied().flatten().next() }
 fn total(layers: &[Layer], i: usize) -> f64 { layers.iter().filter_map(|l| l.values.get(i).copied().flatten()).sum() }
 
-fn bands(h: &History, w: &Window, name: &str) -> Vec<Band> {
+/// Why a box was held, which is somebody's words: only a session reads it.
+fn past_reason(x: &Hold, signed_in: bool) -> Option<&str> { (!x.reason.is_empty()).then_some(if signed_in { x.reason.as_str() } else { SIGN_IN }) }
+
+fn bands(h: &History, w: &Window, name: &str, signed_in: bool) -> Vec<Band> {
     let place = |t: f64| ((t - w.from) / (w.to - w.from)).clamp(0.0, 1.0);
     let of = |list: &[Hold], idle: bool| -> Vec<Band> {
         list.iter().filter(|x| x.node == name && w.overlap(x.start, x.end) > 0.0)
-            .map(|x| Band { from: place(x.start), to: place(x.end), idle, why: format!("{}held by {}: {}", if idle { "idle while " } else { "" }, x.holder, x.reason) }).collect()
+            .map(|x| Band { from: place(x.start), to: place(x.end), idle, why: format!("{}held by {}: {}", if idle { "idle while " } else { "" }, x.holder, past_reason(x, signed_in).unwrap_or("no reason given")) }).collect()
     };
     let mut out = of(&h.holds, false);
     out.extend(of(&h.held_idle, true));
@@ -248,18 +255,18 @@ fn bands(h: &History, w: &Window, name: &str) -> Vec<Band> {
 }
 
 /// The row's small chart: cores claimed under the capacity, and what the jobs used.
-fn spark(h: &History, w: &Window, name: &str, c: &Colouring, budget: Option<f64>) -> String {
+fn spark(h: &History, w: &Window, name: &str, c: &Colouring, budget: Option<f64>, signed_in: bool) -> String {
     let jobs: Vec<&Job> = h.jobs_of(name).iter().filter(|j| w.overlap(j.start, j.end) > 0.0).collect();
     let mut layers = fills(h, w, &jobs, c, |j| j.claimed);
     layers.push(line("used", String::new(), "var(--fg)", Ink::Line, h.sampled(w, name, |s| s.used_cores)));
     if layers.iter().all(|l| l.values.iter().all(Option::is_none)) { return "<em>no reading in this range</em>".into(); }
-    look::spark(&Track { name: "Cores claimed and used", top: budget.unwrap_or(1.0), from: w.from, to: w.to, layers: &layers, bands: &bands(h, w, name) })
+    look::spark(&Track { name: "Cores claimed and used", top: budget.unwrap_or(1.0), from: w.from, to: w.to, layers: &layers, bands: &bands(h, w, name, signed_in) })
 }
 
 /// The four tracks of an opened box under one line of facts.
 fn opened(n: &Node, name: &str, guessed: bool, h: &History, w: &Window, c: &Colouring, view: &View) -> String {
     let jobs: Vec<&Job> = h.jobs_of(name).iter().filter(|j| w.overlap(j.start, j.end) > 0.0).collect();
-    let bands = bands(h, w, name);
+    let bands = bands(h, w, name, view.signed_in);
     let mut tracks = String::new();
     let mut draw = |name: &str, top: f64, layers: &[Layer]| {
         tracks.push_str(&if layers.iter().all(|l| l.values.iter().all(Option::is_none)) {
@@ -338,8 +345,8 @@ fn figures(nodes: &[Node], doc: &Value, view: &View) -> String {
     if let Some((n, pct)) = up.iter().filter_map(|n| Some((n, n.load_pct()?))).max_by(|a, b| a.1.total_cmp(&b.1)) {
         let _ = write!(out, "<span>busiest {} <b{}>{pct:.0}%</b></span>", esc(n.name), if pct > 100.0 { " class=\"hot\"" } else { "" });
     }
-    let held: Vec<&str> = nodes.iter().filter(|n| !n.up() && !n.holds().is_empty()).map(|n| n.name).collect();
-    if !held.is_empty() { let _ = write!(out, "<span><b class=\"hot\">{}</b> held: {}</span>", held.len(), esc(&held.join(", "))); }
+    let held: Vec<&str> = nodes.iter().filter(|n| n.state == "MAINT").map(|n| n.name).collect();
+    if !held.is_empty() { let _ = write!(out, "<span><b class=\"hot\">{}</b> in maintenance: {}</span>", held.len(), esc(&held.join(", "))); }
     out + "</p>"
 }
 
@@ -429,7 +436,7 @@ fn row(n: &Node, view: &View, chart: &str, press: bool) -> String {
     let gpu = if cards.is_empty() { "<em>none read</em>".into() } else {
         cards.iter().map(|c| format!("<span title=\"{}\">{}% <small>{} of {} GB</small></span>", esc(sv(c, "name")), said(fopt(c, "busy_pct")), said(fopt(c, "mem_used_mb").map(|m| m / 1024.0)), said(fopt(c, "mem_total_mb").map(|m| m / 1024.0)))).collect::<Vec<_>>().join("<br>")
     };
-    let mut note: Vec<String> = n.holds().iter().map(|x| format!("<span class=\"one\" title=\"{0}\">{0}</span><small>{1}</small>", esc(sv(x, "reason")), until(x))).collect();
+    let mut note: Vec<String> = n.holds().iter().map(|x| format!("<span class=\"one\" title=\"{0}\">{0}</span><small>{1}</small>", esc(said_here(view, x)), until(x))).collect();
     if let Some(e) = sopt(n.row, "probe_error") { note.insert(0, format!("<span class=\"one hot\" title=\"{0}\">{0}</span>", esc(e))); }
     let cell = |label: &str, class: &str, body: &str| format!("<td data-l=\"{label}\" class=\"{class}\">{body}</td>");
     let presses = if press { format!("<td data-l=\"Press\" class=\"presses\">{}</td>", node_press(n)) } else { String::new() };
@@ -442,6 +449,9 @@ fn row(n: &Node, view: &View, chart: &str, press: bool) -> String {
         presses
     )
 }
+
+/// The reason a hold or a waiting job gives in fab's own answer.
+fn said_here<'a>(view: &View, row: &'a Value) -> &'a str { signed::said(!view.signed_in, row, &["reason"]).unwrap_or("no reason given") }
 
 fn until(hold: &Value) -> String { fopt(hold, "expires_at").map_or_else(|| "no end said".into(), |t| format!("until {}", esc(&look::moment(t)))) }
 
@@ -473,7 +483,7 @@ fn boxes(doc: &Value, view: &View, history: &Result<std::sync::Arc<History>, Str
     let span = if press { 11 } else { 10 };
     for n in in_order(&nodes, view).iter().filter(|n| !view.hide.iter().any(|h| h == n.name)) {
         let past = history.as_ref().ok().zip(colours.as_ref()).map(|(h, c)| (h, c, history_name(n, &nodes, h)));
-        let chart = match &past { None => unread(), Some((_, _, None)) => "<em>not in the history</em>".into(), Some((h, c, Some((name, _)))) => spark(h, &small, name, c, n.budget()) };
+        let chart = match &past { None => unread(), Some((_, _, None)) => "<em>not in the history</em>".into(), Some((h, c, Some((name, _)))) => spark(h, &small, name, c, n.budget(), view.signed_in) };
         out.push_str(&row(n, view, &chart, press));
         if view.open.iter().any(|o| o == n.name) {
             let body = match &past {
@@ -503,7 +513,7 @@ fn table(heads: &[&str], rows: Vec<Vec<String>>) -> String {
 
 fn more(all: usize) -> String { if all > ROWS_MAX { format!("<p class=\"sub\">…and {} more; a shorter range shows fewer.</p>", all - ROWS_MAX) } else { String::new() } }
 
-fn queue(doc: &Value) -> String {
+fn queue(doc: &Value, view: &View) -> String {
     let q = &doc["queue"];
     let mut out = format!("<h2>Queued <small>{}</small></h2>", esc(&crate::pages_b2::queue_count_words(q)));
     if q["state"] != "ok" { let _ = write!(out, "<p class=\"notice warn\">UNKNOWN: {}</p>", esc(sopt(q, "why").unwrap_or("fab's queue was not read"))); }
@@ -518,19 +528,33 @@ fn queue(doc: &Value) -> String {
         None => out.push_str("<p class=\"sub\">fab sent no list of the waiting jobs.</p>"),
         Some(rows) if rows.is_empty() => out.push_str("<p class=\"sub\">No waiting job that this console may read. The count above covers every project.</p>"),
         Some(rows) => {
-            out.push_str(&table(&["Job", "Cores", "Waited", "Why"], rows.iter().map(|r| vec![format!("<code>{}</code>", esc(sv(r, "job_id"))), said(fopt(r, "cores")), fopt(r, "waited_s").map_or_else(unread, age_hm), esc(sv(r, "reason"))]).collect()));
+            let why = Column::of("Why", rows.iter().map(|r| Some(said_here(view, r))));
+            out.push_str(&why.line());
+            out.push_str(&table(&why.row(vec!["Job", "Cores", "Waited", "Why"], 3), rows.iter().map(|r| why.row(vec![format!("<code>{}</code>", esc(sv(r, "job_id"))), said(fopt(r, "cores")), fopt(r, "waited_s").map_or_else(unread, age_hm), esc(said_here(view, r))], 3)).collect()));
             out.push_str("<p class=\"sub\">Only the jobs this console may read; the count above covers every project.</p>");
         }
     }
     out
 }
 
+/// Who holds a box: the name fab sends beside an account's id, the id then on hover. An answer with no name (an older
+/// fab, and the history's past holds) leaves an account's id, after words that say so. A visitor who is not signed in gets
+/// no account's name: crate::signed takes it off.
+fn holder_said(view: &View, holder: &str, name: Option<&str>) -> String {
+    if let Some(name) = name { return format!("<code title=\"{}\">{}</code>", esc(holder), esc(name)); }
+    if holder.starts_with("prn_") { format!("an account{} <small><code>{}</code></small>", if view.signed_in { " with no name here" } else { "" }, esc(holder)) } else { format!("<code>{}</code>", esc(holder)) }
+}
+
+/// Why a box is held, in words; a kind this does not know is shown as it is.
+pub(crate) fn hold_kind(kind: &str) -> &str { match kind { "maint" => "in maintenance", "book" => "booked", "red" => "failing its checks", other => other } }
+
 fn holds(doc: &Value, view: &View, history: &Result<std::sync::Arc<History>, String>) -> String {
+    let why = &Column::of("Why", arr_field(doc, "nodes").iter().flat_map(|n| arr_field(n, "holds")).map(|h| Some(said_here(view, h))));
     let now_held: Vec<Vec<String>> = arr_field(doc, "nodes").iter().flat_map(|n| arr_field(n, "holds").iter().map(move |h| {
-        vec![esc(sv(n, "host")), esc(sv(h, "reason")), format!("<code>{}</code>", esc(sv(h, "holder"))), esc(sv(h, "source")), fopt(h, "cores").map_or_else(unread, |c| if c > 0.0 { nice(c) } else { "none".into() }), until(h)]
+        why.row(vec![esc(sv(n, "host")), esc(said_here(view, h)), holder_said(view, sv(h, "holder"), sopt(h, "holder_name")), esc(hold_kind(sv(h, "source"))), fopt(h, "cores").map_or_else(unread, |c| if c > 0.0 { nice(c) } else { "none".into() }), until(h)], 1)
     })).collect();
     let mut out = String::from("<h2>Held now</h2>");
-    out.push_str(&if now_held.is_empty() { "<p class=\"sub\">Nothing is held.</p>".into() } else { table(&["Box", "Why", "Who", "Kind", "Cores", "Ends"], now_held) });
+    out.push_str(&if now_held.is_empty() { "<p class=\"sub\">Nothing is held.</p>".into() } else { why.line() + &table(&why.row(vec!["Box", "Why", "Who", "Kind", "Cores", "Ends"], 1), now_held) });
     out.push_str("<h2>Held in the range</h2>");
     out.push_str(&controls_range(view));
     match history {
@@ -540,9 +564,11 @@ fn holds(doc: &Value, view: &View, history: &Result<std::sync::Arc<History>, Str
             let mut past: Vec<&Hold> = h.holds.iter().filter(|x| w.overlap(x.start, x.end) > 0.0).collect();
             past.sort_by(|a, b| b.start.total_cmp(&a.start));
             if past.is_empty() { return out + "<p class=\"sub\">No hold recorded in this range.</p>"; }
-            out.push_str(&table(&["Box", "Why", "Who", "Kind", "Since", "Held", "Idle"], past.iter().take(ROWS_MAX).map(|x| {
+            let why = Column::of("Why", past.iter().take(ROWS_MAX).map(|x| past_reason(x, view.signed_in)));
+            out.push_str(&why.line());
+            out.push_str(&table(&why.row(vec!["Box", "Why", "Who", "Kind", "Since", "Held", "Idle"], 1), past.iter().take(ROWS_MAX).map(|x| {
                 let idle: f64 = h.held_idle.iter().filter(|i| i.node == x.node && i.holder == x.holder).map(|i| (i.end.min(x.end) - i.start.max(x.start)).max(0.0)).sum();
-                vec![esc(&x.node), esc(&x.reason), format!("<code>{}</code>", esc(&x.holder)), esc(&x.kind), esc(&look::moment(x.start)), age_hm(x.end - x.start), if idle > 0.0 { age_hm(idle) } else { "none".into() }]
+                why.row(vec![esc(&x.node), esc(past_reason(x, view.signed_in).unwrap_or("no reason given")), holder_said(view, &x.holder, None), esc(hold_kind(&x.kind)), esc(&look::moment(x.start)), age_hm(x.end - x.start), if idle > 0.0 { age_hm(idle) } else { "none".into() }], 1)
             }).collect()));
             out.push_str(&more(past.len()));
         }
@@ -559,35 +585,21 @@ fn controls_range(view: &View) -> String {
     out + "</span></div>"
 }
 
-/// The land's own pre-push checks: what each was granted and what it used of it.
-fn land(view: &View, history: &Result<std::sync::Arc<History>, String>) -> String {
-    let mut out = String::from("<h2>Land checks <small>each push's test before it lands: cores granted and used</small></h2>");
-    out.push_str(&controls_range(view));
-    let h = match history { Ok(h) => h, Err(why) => { let _ = write!(out, "<p class=\"notice warn\">UNKNOWN: {}</p>", esc(why)); return out; } };
-    let w = view.window(h.generated, 1);
-    let mut checks: Vec<(&str, &Job)> = h.jobs.iter().flat_map(|(n, list)| list.iter().map(move |j| (n.as_str(), j))).filter(|(_, j)| j.land_check && w.overlap(j.start, j.end) > 0.0).collect();
-    if checks.is_empty() { return out + "<p>None recorded in this range.</p>"; }
-    checks.sort_by(|a, b| b.1.start.total_cmp(&a.1.start));
-    let mut walls: Vec<f64> = checks.iter().map(|(_, j)| j.end - j.start).collect();
-    walls.sort_by(f64::total_cmp);
-    let pegged = checks.iter().filter(|(_, j)| j.used_cores.is_some_and(|u| u >= 0.9 * j.granted)).count();
-    let _ = write!(out, "<p><b>{}</b> checks, median {}, <b{}>{pegged}</b> used 90% or more of their cores.</p>", checks.len(), age_hm(walls[walls.len() / 2]), if pegged > 0 { " class=\"hot\"" } else { "" });
-    out.push_str(&table(&["Box", "Project", "Started", "Took", "Granted", "Used", "Ended"], checks.iter().take(ROWS_MAX).map(|(n, j)| {
-        vec![esc(n), esc(h.projects.get(usize::from(j.project)).map_or("", String::as_str)), esc(&look::moment(j.start)), age_hm(j.end - j.start), nice(j.granted), j.used_cores.map_or_else(|| "not metered".into(), |u| format!("{} ({:.0}%)", nice(u), pct(u, j.granted))),
-             if j.running { "running".into() } else { j.exit.map_or_else(unread, |e| format!("exit {e}")) }]
-    }).collect()));
-    out + &more(checks.len())
-}
+/// Where a reading comes from, by its file's name: the folders it lies in are the builders' matter.
+fn file_of(path: &str) -> String { crate::pages_b1::code_path(std::path::Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path)) }
 
 fn readings(data: &PageData, doc: &Value, history: &Result<std::sync::Arc<History>, String>, settings: &ConsoleSettings) -> String {
     let mut rows: Vec<Vec<String>> = data.sources.iter().map(|s| {
         let at = match s.name.as_str() { "vitals" => fopt(doc, "vitals_at"), "fab capacity" if sv(doc, "basis") != "fab" => None, _ => fopt(doc, "at") };
         let gives = match s.name.as_str() { "vitals" => "memory and graphics cards", "fab capacity" => "state, cores, load, jobs, holds, the queue", _ => "the boxes, when fab does not answer" };
-        vec![esc(&s.name), gives.into(), if s.state == "ok" { age(at) } else { unread() }, crate::pages_b1::code_path(&s.path), esc(s.why.as_deref().unwrap_or(""))]
+        vec![esc(&s.name), gives.into(), if s.state == "ok" { age(at) } else { unread() }, file_of(&s.path)]
     }).collect();
-    rows.push(vec!["history".into(), "every chart, past holds, land checks".into(), history.as_ref().map_or_else(|_| unread(), |h| age(Some(h.generated))), crate::pages_b1::code_path(&crate::node_history::data_path(settings).display().to_string()), history.as_ref().err().map(|w| esc(w)).unwrap_or_default()]);
+    let whys: Vec<Option<String>> = data.sources.iter().map(|s| s.why.clone()).chain([history.as_ref().err().cloned()]).collect();
+    rows.push(vec!["history".into(), "every chart, past holds".into(), history.as_ref().map_or_else(|_| unread(), |h| age(Some(h.generated))), file_of(&crate::node_history::data_path(settings).display().to_string())]);
     let mut out = String::from("<h2>Readings <small>where each number comes from and how old it is</small></h2>");
-    out.push_str(&table(&["Source", "Gives", "Age", "Read from", "Why not"], rows));
+    let col = Column::of("Why not", whys.iter().map(|w| w.as_deref()));
+    let rows = rows.into_iter().zip(&whys).map(|(mut cells, why)| { cells.push(esc(why.as_deref().unwrap_or("it was read"))); col.row(cells, 4) }).collect();
+    out.push_str(&table(&col.row(vec!["Source", "Gives", "Age", "Read from", "Why not"], 4), rows));
     if let Ok(h) = history {
         let shown: Vec<&str> = arr_field(doc, "nodes").iter().map(|n| sv(n, "host")).collect();
         let beyond: Vec<&str> = h.nodes.keys().map(String::as_str).filter(|n| !shown.contains(n)).collect();
@@ -605,15 +617,15 @@ fn readings(data: &PageData, doc: &Value, history: &Result<std::sync::Arc<Histor
 
 /// The page under the address's own view. `press` is whether this draw may offer the box writes (the owner's loopback
 /// page with write routes admitted); without it the boxes table is read-only as it always was.
-pub(crate) fn draw(data: &PageData, settings: &ConsoleSettings, query: &Map<String, Value>, press: bool) -> String {
+pub(crate) fn draw(data: &PageData, settings: &ConsoleSettings, query: &Map<String, Value>, press: bool, signed_in: bool) -> String {
     let doc = data.facts.get("document").unwrap_or(&Value::Null);
     let names: Vec<&str> = arr_field(doc, "nodes").iter().map(|n| sv(n, "host")).collect();
-    let view = View::read(query, &names, now());
+    let view = View { signed_in, ..View::read(query, &names, now()) };
     let history = crate::node_history::load(settings);
     let body = match view.tab {
-        "queue" if data.state != "unknown" => queue(doc),
+        _ if sopt(doc, "off").is_some() => format!("<p class=\"sub\">{}.</p>", esc(sv(doc, "off"))),
+        "queue" if data.state != "unknown" => queue(doc, &view),
         "holds" => holds(doc, &view, &history),
-        "land" => land(&view, &history),
         "readings" => readings(data, doc, &history, settings),
         _ if data.state == "unknown" => format!("<p class=\"notice warn\">UNKNOWN: {}</p>", esc(&crate::pages_b1::unread_why(data))),
         _ => boxes(doc, &view, &history, settings, press),

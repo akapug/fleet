@@ -78,6 +78,7 @@ func TestCallRefused(t *testing.T) {
 }
 
 func TestCallUnreachableDeadSocket(t *testing.T) {
+	shrinkDrain(t, 5*time.Millisecond)
 	b := &Binding{Socket: filepath.Join(t.TempDir(), "nope.sock"), Token: ptr("x")}
 	_, err := Call(b, proto.Request{Op: "whoami"}, "", 0)
 	var un *Unreachable

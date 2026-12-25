@@ -483,6 +483,9 @@ pub fn start(record: &Map<String, Value>, setting: Setting<'_>, proc_root: &Path
         }
         return Ok("already running".to_owned());
     }
+    if !fleetd_infra::parts::own_proxy(setting(fleetd_infra::parts::PROXY).as_ref().and_then(Value::as_str)) {
+        return Err(format!("{seat}: fleet starts no proxy (proxy.provider is theirs or none) and no process holds {config}; start your own, or set proxy.provider to ours"));
+    }
     if !Path::new(&config).is_file() {
         return Err(format!("{seat} has no config.yaml at {config}: nothing names its proxy"));
     }

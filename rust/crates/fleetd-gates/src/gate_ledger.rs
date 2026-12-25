@@ -682,29 +682,6 @@ fn archive_legacy_rows(path: &Path) -> Result<Value, String> {
     }))
 }
 
-pub(crate) fn tree_named(fab_home: &Path, tree: &str) -> Option<bool> {
-    if !is_full_commit_sha(tree) {
-        return None;
-    }
-    let state = load_tree_index(&ledger_path(fab_home)).ok()?;
-    if state.get("ledger").is_none_or(Value::is_null) && state.get("archive").is_none_or(Value::is_null) {
-        return Some(false);
-    }
-    let named = |key: &str| {
-        state
-            .get(key)
-            .and_then(Value::as_object)
-            .is_some_and(|m| m.contains_key(tree))
-    };
-    if named("trees") || named("archive_trees") || named("ledger_fragment_trees") {
-        return Some(true);
-    }
-    if state.get("ledger_error_offset").and_then(Value::as_i64).unwrap_or(-1) >= 0 {
-        return None;
-    }
-    Some(false)
-}
-
 fn qualifying(rows: &[Value], tree: &str, head: Option<&str>) -> Option<Value> {
     rows.iter()
         .find(|r| {

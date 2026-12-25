@@ -263,7 +263,7 @@ fn custody(path: &Path, phantom: bool) -> Result<(), Keep> {
     }
     match retire::occupants(path) {
         Err(_) => Err(Keep::Unknown("occupancy UNKNOWN".into())),
-        Ok(pids) if !pids.is_empty() => Err(Keep::Unknown(format!("OCCUPIED by cwd pid(s) {}", pids.join(",")))),
+        Ok(pids) if !pids.is_empty() => Err(Keep::Unknown(format!("OCCUPIED by pid(s) {}", pids.join(",")))),
         Ok(_) => Ok(()),
     }
 }

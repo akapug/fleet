@@ -22,7 +22,7 @@ pub fn run(args: &[String]) -> i32 {
 }
 
 const LAND_DOOR_USAGE: &str = "\
-usage: fleetd land-door <merge-file|push-hook|report-fab-home> [args...]";
+usage: fleetd land-door <merge-file|push-hook> [args...]";
 
 /// Execute a `land-door` subcommand with explicit I/O streams.
 pub fn run_with_io(
@@ -40,7 +40,6 @@ pub fn run_with_io(
             .map(|()| 0)
             .map_err(|e| CliErr::runtime(format!("stdout write failed: {e}"))),
         "merge-file" => cmd_merge_file(rest, stdout, stderr),
-        "report-fab-home" => cmd_report_fab_home(rest, stdout),
         "push-hook" => crate::pushhook::cli_dispatch(rest, stdin, stdout).map_err(CliErr::runtime),
         other => Err(CliErr::usage(format!("unknown subcommand {other:?}"))),
     };
@@ -85,18 +84,6 @@ fn write_json(out: &mut dyn Write, val: &Value) -> Result<(), CliErr> {
     let encoded = serde_json::to_string(val)
         .map_err(|e| CliErr::runtime(format!("json encode failed: {e}")))?;
     writeln!(out, "{encoded}").map_err(|e| CliErr::runtime(format!("stdout write failed: {e}")))
-}
-
-fn cmd_report_fab_home(args: &[String], out: &mut dyn Write) -> Result<i32, CliErr> {
-    if !args.is_empty() {
-        return Err(CliErr::usage("report-fab-home takes no arguments"));
-    }
-    let home = fleetd_infra::fabhome::fab_home()
-        .filter(|path| path.is_absolute())
-        .ok_or_else(|| CliErr::runtime("cannot resolve an absolute Fab home"))?;
-    let text = home.to_str().ok_or_else(|| CliErr::runtime("Fab home is not UTF-8"))?;
-    write_json(out, &json!(text))?;
-    Ok(0)
 }
 
 fn read_required_utf8(path: &Path) -> Result<String, CliErr> {

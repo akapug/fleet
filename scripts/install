@@ -220,7 +220,7 @@ elif [ "$already" = 0 ] && [ "$is_prebuilt" = 1 ]; then
 elif [ "$already" = 0 ]; then
     mkdir -p "$runtime/releases" "$runtime/build"
     printf 'install: building fleetd, fabd and the client (a first build takes a few minutes)...\n'
-    ( cd "$root/rust" && CARGO_TARGET_DIR="$runtime/build/target" cargo build --locked --features fleetd-infra/text-compiled-in -p fleetd-front --bin fleetd -p fleetd-fab --bin fabd ) >&2
+    ( cd "$root/rust" && CARGO_TARGET_DIR="$runtime/build/target" cargo build --locked --features fleetd-infra/text-compiled-in -p fleetd-front --bin fleetd -p fleetd-fab --bin fabd -p fleetd-gates --bin fleet-land ) >&2
     built_fleetd="$runtime/build/target/debug/fleetd"
     built_fabd="$runtime/build/target/debug/fabd"
     [ -x "$built_fleetd" ] && [ -x "$built_fabd" ] || { printf 'install: the build finished without fleetd or fabd\n' >&2; exit 1; }

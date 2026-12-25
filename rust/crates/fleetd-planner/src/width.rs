@@ -134,7 +134,8 @@ fn asked_line(helper: &Value, now: f64) -> Option<(String, String)> {
     let min = ((now - num(&helper["since"])?) / 60.0) as u64;
     Some((format!("asked/{id}/{}", helper["eval"].as_str()?),
           format!("your helper {id}{} has stood for {min} min at a permission question that nobody is shown and fleet does not answer{}: \
-                   TaskStop {id}, and start it again with a form of the command that asks nothing", said("label", "(", ")"), said("cmd", "(`", "`)"))))
+                   look at its transcript first; stop it (TaskStop {id}) only if nothing of it runs, then start it again with a form of the command that asks nothing",
+                  said("label", "(", ")"), said("cmd", "(`", "`)"))))
 }
 
 /// A silent background task as its seat is told it: whose, what it runs, how long it has printed nothing and run, and the stop.
@@ -319,7 +320,21 @@ impl Reader {
     }
 
     pub fn reading(&self, seat: &str, now: f64, s: &Settings, union: &Fold) -> Reading {
-        let mut doc = self.raw(seat, now, s, union);
+        let mut pass = crate::board::StartablePass::new(&self.root);
+        let mut leads = HashMap::new();
+        self.reading_in_pass(seat, now, s, union, &mut pass, &mut leads)
+    }
+
+    fn reading_in_pass(
+        &self,
+        seat: &str,
+        now: f64,
+        s: &Settings,
+        union: &Fold,
+        pass: &mut crate::board::StartablePass<'_>,
+        leads: &mut HashMap<String, Result<Option<String>, String>>,
+    ) -> Reading {
+        let mut doc = self.raw_in_pass(seat, now, s, union, pass, leads);
         if doc.under == Some(true) {
             let lock = safe_duration(s.number("planner.settings_lock_wait_s").unwrap_or_default(), 3600.0);
             let input = lanes::ContinuityInput { seat, under: true, project: doc.project.as_deref(), resource: doc.resource.as_deref(),
@@ -333,6 +348,20 @@ impl Reader {
     }
 
     fn raw(&self, seat: &str, now: f64, s: &Settings, union: &Fold) -> Reading {
+        let mut pass = crate::board::StartablePass::new(&self.root);
+        let mut leads = HashMap::new();
+        self.raw_in_pass(seat, now, s, union, &mut pass, &mut leads)
+    }
+
+    fn raw_in_pass(
+        &self,
+        seat: &str,
+        now: f64,
+        s: &Settings,
+        union: &Fold,
+        pass: &mut crate::board::StartablePass<'_>,
+        leads: &mut HashMap<String, Result<Option<String>, String>>,
+    ) -> Reading {
         let mut doc = Reading { seat: seat.to_owned(), ..Reading::default() };
         // A resting seat's free lanes are no capacity: it owes no row and is under no width, so no obligation opens on it
         // and nothing is paged to its lead in its name.
@@ -371,15 +400,18 @@ impl Reader {
         }
         doc.alive_limit = doc.effective.map(|e| crate::ceilings::alive_limit(e, px));
         let label = memo["project"].as_str().filter(|l| !l.is_empty());
-        let project = label.and_then(|l| fleetd_tasks::custodyserve::project_key(&self.root, Some(l)));
+        let project = label.and_then(|l| pass.resolve(l));
         let lead = match &project {
-            Some(p) => match self.lead(p) {
-                Ok(l) => l,
-                Err(why) => {
-                    doc.why = Some(why.clone());
-                    return deficit(doc, s, Err(format!("held rows unread ({why})")));
+            Some(p) => {
+                let got = leads.entry(p.clone()).or_insert_with(|| self.lead(p)).clone();
+                match got {
+                    Ok(l) => l,
+                    Err(why) => {
+                        doc.why = Some(why.clone());
+                        return deficit(doc, s, Err(format!("held rows unread ({why})")));
+                    }
                 }
-            },
+            }
             None => None,
         };
         (doc.project, doc.lead) = (project.clone(), lead.clone());
@@ -403,13 +435,12 @@ impl Reader {
         };
         let standdown = s.flag("capacity.width_hold_standdown")
             .then(|| s.number("tasks.standdown.principal_lift_max_h").unwrap_or_default() * 3600.0);
-        let seat_aliases = fleetd_seats::record::current_names(&self.root);
+        let seat_aliases = pass.seat_aliases();
         let holds = Holds { root: &self.root, project: &project, seat_aliases, settings: s, states: s.words("capacity.width_hold_states"), umbrellas, standdown, now };
         let rows: Vec<(&String, &Row)> = mine.iter().filter_map(|id| union.rows.get_key_value(id)).map(|(k, r)| (k, &**r)).collect();
-        let mut resolver = ProjectResolver::new(&self.root, &union.routed.homes);
         let is_lead = lead.as_deref().is_some_and(|l| fold(l) == fold(seat));
         let queue = s.words("capacity.lead_queue_statuses");
-        let held = held_row_list(&mut resolver, &rows, seat, &project, is_lead, &queue);
+        let held = held_row_list(pass, &union.routed.homes, &rows, seat, &project, is_lead, &queue);
         doc.held = Some(held.len() as i64);
         // A seat whose helpers mostly wait owes no lane and is under no width: every line that asks for one more is silent.
         if let Some(said) = crate::board::finish_first(doc.running, doc.helpers_waiting, s) {
@@ -428,17 +459,19 @@ impl Reader {
             return doc;
         }
         let skip: &[String] = if is_lead { &queue } else { &[] };
-        let mut ready_rows: Vec<(String, f64, String)> = rows.iter().filter(|(id, row)| {
+        let mut ready_rows: Vec<(String, f64, String)> = Vec::new();
+        for (id, row) in &rows {
             let status = fleetd_tasks::record::work_status(row).unwrap_or_default();
-            ready_statuses.iter().any(|w| w == status) && !skip.iter().any(|w| w == status)
-                && row.get("owner").is_some_and(|o| fold(&py(o)) == fold(seat))
-                && resolver.matches(row, id, &project)
-                && holds.reason(id, row, seat).is_none()
-        }).map(|(id, row)| {
+            if skip.iter().any(|w| w == status)
+                || !pass.is_startable_map(row, seat, &project, &ready_statuses)
+                || holds.reason(id, row, seat).is_some()
+            {
+                continue;
+            }
             let priority = row.get("priority").map(py).filter(|p| !p.is_empty()).unwrap_or_else(|| "~".into());
             let filed = fleetd_tasks::custodyserve::filed_epoch(&Value::Object((*row).clone())).unwrap_or(f64::MAX);
-            (priority, filed, fleetd_tasks::record::normalize_id(id).unwrap_or_else(|| (*id).clone()))
-        }).collect();
+            ready_rows.push((priority, filed, fleetd_tasks::record::normalize_id(id).unwrap_or_else(|| (*id).clone())));
+        }
         let ready = ready_rows.len() as i64;
         (doc.ready, doc.waiting) = (Some(ready), Some(ready));
         ready_rows.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
@@ -591,47 +624,37 @@ fn plan_instant(text: &str) -> Option<f64> {
     fleetd_infra::time::UtcTimestamp::parse_iso_utc(&format!("{}:00Z", &text[..16])).map(|t| t.as_unix_f64())
 }
 
-/// Per-pass canonicalizer joining a row's project (its own field, else the union's home) to the seat's canonical
-/// registry project id, caching one lookup per distinct raw label.
-struct ProjectResolver<'a> {
-    root: &'a Path,
-    homes: &'a BTreeMap<String, String>,
-    cache: HashMap<String, String>,
-}
-
-impl<'a> ProjectResolver<'a> {
-    fn new(root: &'a Path, homes: &'a BTreeMap<String, String>) -> Self {
-        Self { root, homes, cache: HashMap::new() }
-    }
-
-    fn matches(&mut self, row: &Row, id: &str, want: &str) -> bool {
+fn held_row_list<'a>(
+    pass: &mut crate::board::StartablePass<'_>,
+    homes: &BTreeMap<String, String>,
+    rows: &[(&'a String, &'a Row)],
+    seat: &str,
+    project: &str,
+    lead: bool,
+    queue: &[String],
+) -> Vec<(&'a String, &'a Row)> {
+    rows.iter().copied().filter(|(id, row)| {
+        let status = row.get("status").and_then(Value::as_str).unwrap_or_default();
+        if !OPEN_STATUSES.contains(&status)
+            || (lead && queue.iter().any(|q| q == status))
+            || !row.get("owner").is_some_and(|o| fold(&py(o)) == fold(seat))
+        {
+            return false;
+        }
         let Some(raw) = row
             .get("project")
             .and_then(Value::as_str)
             .filter(|p| !p.is_empty())
-            .or_else(|| self.homes.get(id).map(String::as_str))
+            .or_else(|| homes.get(*id).map(String::as_str))
         else {
             return false;
         };
-        let resolved = self.cache.entry(raw.to_owned()).or_insert_with(|| {
-            fleetd_tasks::custodyserve::project_key(self.root, Some(raw)).unwrap_or_else(|| raw.to_owned())
-        });
-        resolved.as_str() == want
-    }
-}
-
-fn held_row_list<'a>(resolver: &mut ProjectResolver<'_>, rows: &[(&'a String, &'a Row)], seat: &str, project: &str, lead: bool,
-                     queue: &[String]) -> Vec<(&'a String, &'a Row)> {
-    rows.iter().copied().filter(|(id, row)| {
-        let status = row.get("status").and_then(Value::as_str).unwrap_or_default();
-        OPEN_STATUSES.contains(&status) && !(lead && queue.iter().any(|q| q == status))
-            && row.get("owner").is_some_and(|o| fold(&py(o)) == fold(seat))
-            && resolver.matches(row, id, project)
+        pass.canonical(raw) == project
     }).collect()
 }
 
 fn reason(row: &Row, seat: &str) -> Option<(String, bool)> {
-    match fleetd_tasks::actuator::row_reason(&Value::Object(row.clone()), seat) {
+    match fleetd_tasks::actuator::row_reason_map(row, seat) {
         Ok(got) => got,
         Err(why) => Some((why.into(), true)),
     }
@@ -1149,9 +1172,11 @@ pub fn produce(w: &Width, ctx: &mut Ctx) -> Outcome {
         };
         let (now, union) = (secs(ctx.now), w.reader.union());
         w.look_at_lanes(now);
+        let mut pass = crate::board::StartablePass::new(&w.root);
+        let mut leads = HashMap::new();
         let mut moved = false;
         for seat in &names {
-            let doc = w.reader.reading(seat, now, &s, &union);
+            let doc = w.reader.reading_in_pass(seat, now, &s, &union, &mut pass, &mut leads);
             w.tell_asked(seat, &doc.asked);
             let data = doc.event();
             if w.news(seat, &data) {

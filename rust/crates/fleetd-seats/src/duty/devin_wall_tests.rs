@@ -5,8 +5,7 @@
 
 use super::*;
 use crate::host::{Draft, DraftState, HostError, Pane, PaneHost, Start};
-use crate::lifecycle::PARK_FIELD;
-use crate::wallturn::Waker;
+use crate::walldoor::{Door, Waker};
 use crate::wake::rebind::PaneInfo;
 use std::cell::RefCell;
 use std::fs;
@@ -78,7 +77,7 @@ impl World {
             fs::create_dir_all(dir).unwrap();
         }
         fs::write(global.join("settings.json"), json!({
-            "seats.wall_park_enabled": true, "seats.integrator_seat": "operator", "seats.pane_host": "headless",
+            "bones.seathealth.wall_door": true, "seats.integrator_seat": "operator", "seats.pane_host": "headless",
             // No limit word of its own: a live estate sets none, so the pane is read by the shipped one.
             "seats.pane_tail_lines": 40, "seats.wall_regex": "",
             "seats.wall_regex_by_harness": [], "seats.hook_recent_s": 300, "seats.pane_list_max_age_s": 0,
@@ -109,30 +108,25 @@ impl World {
     }
     /// The seat's facts as the park's guard reads them, for a failure message.
     fn facts(&self) -> String { format!("{:?}", self.duty.verdict_with(SEAT, &self.duty.walk_census(), &self.duty.proc_root)) }
-    fn park(&self) -> Value { self.duty.register().get_map(SEAT).unwrap().unwrap().get(PARK_FIELD).cloned().unwrap_or(Value::Null) }
+    fn entry(&self) -> Value { Door::new(&self.duty.global_dir).held().unwrap_or_default().get(SEAT).cloned().unwrap_or(Value::Null) }
     fn pass(&self, now: f64) -> Vec<String> {
         let free = || Some(false);
         self.duty.wall_turns(now, None, Some(&free))
     }
-    /// The wall-park actuator's due pass with `host` as its pane waker (wall_turns' `wall_park_due`).
-    fn wake(&self, host: &TypingHost, now: f64) -> Option<String> {
-        let register = self.duty.register();
-        let settings = DutyRecipeSettings { global: &self.duty.global_dir };
-        let waker = DutyWaker { duty: &self.duty, register: &register, host_name: "headless", host, settings: &settings, now, waking: None, asking: None };
-        let free = || Some(false);
-        let seams = ParkSeams::new(&self.duty, &register, Some(&free), Some(waker), None, now);
-        self.duty.wall_park_due(&seams, SEAT, &register.get_map(SEAT).unwrap().unwrap(), now)
+    /// One `walldoor` tick with `host` as its pane waker.
+    fn wake(&self, host: &TypingHost, now: f64) -> Vec<String> {
+        self.duty.tick_door_with_host(&self.duty.register(), "headless", host, now)
     }
-    /// The typed-line wall gate at `now` (hold_episode's own read takes the real clock).
+    /// The typed-line wall gate at `now`.
     fn gate(&self, now: f64) -> Option<(String, String)> {
         let register = self.duty.register();
-        let holds = DutyHolds { duty: &self.duty, register: &register, waking: None, asking: None };
+        let holds = DutyHolds { duty: &self.duty, register: &register, now: Some(now), asking: None };
         holds.pane_wall_hold(SEAT, &register.get_map(SEAT).unwrap().unwrap(), now)
     }
     fn ordinary(&self, host: &TypingHost, now: f64) -> String {
         let register = self.duty.register();
         let settings = DutyRecipeSettings { global: &self.duty.global_dir };
-        let waker = DutyWaker { duty: &self.duty, register: &register, host_name: "headless", host, settings: &settings, now, waking: None, asking: None };
+        let waker = DutyWaker { duty: &self.duty, register: &register, host_name: "headless", host, settings: &settings, now, asking: None };
         waker.resume(SEAT, "[from beacons] [reach] a row", "ordinary").unwrap().map(|(s, _)| s).unwrap_or_default()
     }
 }
@@ -158,21 +152,23 @@ fn a_devin_rate_limit_wall_parks_until_its_utc_clock_and_wakes_once() {
     assert!(gate.1.starts_with("pane-wall:"), "{gate:?}");
     let lines = world.pass(now);
     let at = crate::health::clock_hm(reset);
-    assert!(lines.iter().any(|l| l.contains(&format!("a stated wall owes its turn at {at}"))), "{lines:?}");
-    let park = world.park();
-    assert_eq!(park["phase"], json!("parked"), "{lines:?} {park} {}", world.facts());
-    assert_eq!(park["reset_at"], json!(reset), "{park}");
-    assert_eq!(park["hold"], json!("watch"), "a Devin seat with no resumable session is watched, never stopped onto a fresh conversation: {park}");
+    assert!(lines.iter().any(|l| l.contains(&format!("wall door watched until {at}"))), "{lines:?}");
+    let entry = world.entry();
+    assert!(entry["resumed"].is_null() && entry["released"].is_null(), "{lines:?} {entry} {}", world.facts());
+    assert_eq!(entry["until"], json!(reset), "{entry}");
+    assert_eq!(entry["hold"], json!("watch"), "a Devin seat is watched, never stopped onto a fresh conversation: {entry}");
+    assert_eq!(entry["watch_only"], json!(true), "{entry}");
+    assert!(world.duty.register().get_map(SEAT).unwrap().unwrap().get("wall_park").is_none(), "no legacy wall_park written");
     let host = TypingHost { sends: RefCell::new(Vec::new()) };
     assert!(world.gate(reset - 5.0).is_some(), "the read wall still holds just before its reset");
-    assert!(world.wake(&host, reset - 5.0).is_none(), "nothing wakes before the reset");
+    assert!(world.wake(&host, reset - 5.0).is_empty(), "nothing wakes before the reset");
     assert!(host.sends.borrow().is_empty(), "no line before the reset");
-    let woke = world.wake(&host, reset + 40.0).expect("the reset wakes the park");
-    assert!(woke.contains("-> woken (sent:"), "{woke}");
+    let woke = world.wake(&host, reset + 40.0);
+    assert!(woke.iter().any(|l| l.contains("typed its first line") || l.contains("resumed")), "{woke:?}");
     let sends = host.sends.borrow().clone();
     assert_eq!(sends.len(), 1, "exactly one line after the reset: {sends:?}");
-    assert!(sends[0].starts_with(&format!("[fleet wall-wake] your wall reset at {at}")), "{sends:?}");
-    assert!(world.wake(&host, reset + 400.0).is_none(), "a woken park types nothing again");
+    assert!(world.entry()["resumed"].is_number(), "resumed entry: {}", world.entry());
+    assert!(world.wake(&host, reset + 400.0).is_empty(), "a resumed door entry types nothing again");
     assert_eq!(host.sends.borrow().len(), 1);
     assert_eq!(world.gate(reset + 60.0), None, "past its reset the read wall holds nothing, the card still drawn");
 }
@@ -185,10 +181,10 @@ fn a_devin_seat_whose_record_names_its_session_is_still_woken_off_its_screen() {
     let world = World::new(&pane, None);
     world.duty.register().update_map(SEAT, |r| { r.insert("session".into(), json!("mossy-lantern")); true }).unwrap();
     let lines = world.pass(now);
-    assert_eq!(world.park()["phase"], json!("parked"), "{lines:?} {}", world.facts());
+    assert!(world.entry()["resumed"].is_null() && world.entry()["until"] == json!(reset), "{lines:?} {}", world.facts());
     let host = TypingHost { sends: RefCell::new(Vec::new()) };
-    let woke = world.wake(&host, reset + 40.0).expect("the reset wakes the park");
-    assert!(woke.contains("-> woken (sent:"), "{woke}");
+    let woke = world.wake(&host, reset + 40.0);
+    assert!(woke.iter().any(|l| l.contains("typed its first line") || l.contains("resumed")), "{woke:?}");
     assert_eq!(host.sends.borrow().len(), 1, "exactly one line after the reset");
 }
 
@@ -208,7 +204,7 @@ fn a_claude_seat_at_its_limit_dialog_is_never_held_by_the_read_wall() {
     let dialog = "You've hit your 5-hour limit · resets 1:10am (America/Los_Angeles)\n";
     let line = crate::health::pane_line_state(&record, &DutyRecipeSettings { global: &world.duty.global_dir }, dialog, T0);
     assert_eq!(line.0, crate::state::LINE_REFUSING, "{line:?}");
-    let holds = DutyHolds { duty: &world.duty, register: &register, waking: None, asking: None };
+    let holds = DutyHolds { duty: &world.duty, register: &register, now: Some(T0), asking: None };
     assert_eq!(holds.pane_wall_hold(SEAT, &record, T0), None);
     match crate::host::Holds::hold_episode(&holds, SEAT) {
         Ok((None, None)) => {}
@@ -273,7 +269,6 @@ fn timeless_devin_page_rests_on_its_spent_meter_and_only_the_door_wakes_it() {
     // Simulate a front restart once the money reader is stale: the door still owns this wake.
     world.duty.walls.lock().unwrap().notified.clear();
     world.pass(T0 + 4000.0);
-    assert_eq!(world.park(), Value::Null);
     assert!(!Door::new(global).owed().unwrap().contains_key(SEAT));
     let door = Door::new(global);
     let entry = door.held().unwrap()[SEAT].clone();
@@ -283,7 +278,7 @@ fn timeless_devin_page_rests_on_its_spent_meter_and_only_the_door_wakes_it() {
     let host = TypingHost { sends: RefCell::default() };
     let register = world.duty.register();
     let settings = DutyRecipeSettings { global };
-    let waker = DutyWaker { duty: &world.duty, register: &register, host_name: "headless", host: &host, settings: &settings, now: until, waking: None, asking: None };
+    let waker = DutyWaker { duty: &world.duty, register: &register, host_name: "headless", host: &host, settings: &settings, now: until, asking: None };
     let seams = Seams { lanes: &|_| (vec![], None), tickets: &|_| (Some(vec![]), None), stop: None, resume: None,
         waker: Some(&waker), quiet: None, tell: &|_, _, _| {}, hands: None };
     let tick = |now| world.duty.wall_door_turn(&door, &seams, &|_| None,
@@ -320,7 +315,7 @@ fn timeless_devin_rest_requires_one_fresh_owned_measured_spent_window() {
         let world = World::new(DSFLASH, Some(snapshot));
         configure(&world, "moneyread.interval_s", json!(60));
         let lines = world.pass(T0);
-        assert_eq!(world.park(), Value::Null, "{key}: {lines:?}");
+        assert_eq!(world.entry(), Value::Null, "{key}: {lines:?}");
         assert!(!crate::walldoor::Door::new(&world.duty.global_dir).owed().unwrap().contains_key(SEAT), "{key}");
         assert!(matches!(crate::wake::read::rest_record(&world.duty.global_dir, SEAT), crate::wake::Reader::Absent), "{key}: {lines:?}");
     }
@@ -338,7 +333,7 @@ fn timeless_devin_retries_the_same_page_after_the_meter_or_door_recovers() {
         if !stale { fs::write(&ledger, "unreadable").unwrap(); }
         world.pass(T0);
         assert!(matches!(read::rest_record(global, SEAT), Reader::Absent));
-        assert_eq!(world.park(), Value::Null);
+        assert_eq!(world.entry(), Value::Null);
         if stale {
             fs::write(global.join(".state/money-readers.json"), fresh_daily().to_string()).unwrap();
         } else {
@@ -357,13 +352,16 @@ fn timeless_devin_page_respects_manual_rest_and_door_policy() {
     rest::mark(global, SEAT, "manual", "operator", "owner", None, T0 - 1.0).unwrap();
     world.pass(T0);
     assert!(matches!(read::rest_record(global, SEAT), Reader::Read(r) if r.by == "operator"));
-    for (key, value) in [(walldoor::ENABLED_KEY, json!(false)), (walldoor::MIN_KEY, json!(86400))] {
-        let world = World::new(DSFLASH, Some(fresh_daily()));
-        configure(&world, key, value);
-        let lines = world.pass(T0);
-        assert!(matches!(read::rest_record(&world.duty.global_dir, SEAT), Reader::Absent), "{key}: {lines:?}");
-        assert_eq!(world.park()["phase"], json!("parked"), "{lines:?}");
-    }
+    let disabled = World::new(DSFLASH, Some(fresh_daily()));
+    configure(&disabled, walldoor::ENABLED_KEY, json!(false));
+    let lines = disabled.pass(T0);
+    assert!(matches!(read::rest_record(&disabled.duty.global_dir, SEAT), Reader::Absent), "wall_door=false: {lines:?}");
+    assert!(disabled.entry().is_null() || disabled.entry().get("owed_turn").is_some(), "{lines:?}");
+
+    let high_min = World::new(DSFLASH, Some(fresh_daily()));
+    configure(&high_min, walldoor::MIN_KEY, json!(86400));
+    let lines = high_min.pass(T0);
+    assert_eq!(high_min.entry()["hold"], json!("watch"), "below min_s enters watch-only without cover/reroute: {lines:?}");
 }
 
 /// (3b) The timeless daily quota wall parks on the meter's reset, and only on it.
@@ -371,20 +369,21 @@ fn timeless_devin_page_respects_manual_rest_and_door_policy() {
 fn a_devin_quota_wall_parks_on_the_meter_reset_and_never_on_a_guess() {
     let world = World::new(DSFLASH, Some(money(&["devin-other-swe2f", "devin-shared"], DAILY_0800)));
     let lines = world.pass(T0);
-    assert!(lines.iter().any(|l| l.contains("a stated wall owes its turn at 08:00Z")), "{lines:?}");
-    assert_eq!(world.park()["phase"], json!("parked"), "{lines:?} {}", world.facts());
-    assert_eq!(world.park()["reset_at"], json!(DAILY_0800));
+    assert!(lines.iter().any(|l| l.contains("08:00") || l.contains("RESTING")), "{lines:?}");
+    let entry = world.entry();
+    assert!(entry["resumed"].is_null() && entry["released"].is_null(), "{lines:?} {entry} {}", world.facts());
+    assert!(entry["until"].as_f64().is_some_and(|u| u >= DAILY_0800), "{entry}");
     let host = TypingHost { sends: RefCell::new(Vec::new()) };
-    let woke = world.wake(&host, DAILY_0800 + 40.0).expect("the meter's reset wakes the park");
-    assert!(woke.contains("-> woken (sent:"), "{woke}");
+    let woke = world.wake(&host, DAILY_0800 + 120.0);
+    assert!(woke.iter().any(|l| l.contains("typed its first line") || l.contains("resumed")), "{woke:?}");
     assert_eq!(host.sends.borrow().len(), 1);
 
     // UNKNOWN: no snapshot, or a reading for another account's credential: no park, no date.
     for money in [None, Some(money(&["someone-else"], DAILY_0800))] {
         let blind = World::new(DSFLASH, money);
         let lines = blind.pass(T0);
-        assert!(!lines.iter().any(|l| l.contains("owes its turn")), "{lines:?}");
-        assert_eq!(blind.park(), Value::Null, "{lines:?}");
+        assert!(!lines.iter().any(|l| l.contains("watched until") || l.contains("owes its turn")), "{lines:?}");
+        assert_eq!(blind.entry(), Value::Null, "{lines:?}");
     }
 }
 
@@ -408,11 +407,11 @@ fn wall_park_posts_one_fyi_notice_to_project_room_per_episode() {
         }));
         world.duty.register().update_map(SEAT, |r| { r.insert("project".into(), json!("fleet")); true }).unwrap();
 
-        // Tick 1: seat parks and posts ONE [FYI] row to its project room.
+        // Tick 1: seat enters walldoor watch and posts ONE [FYI] row to its project room.
         let lines = world.pass(now);
-        let park = world.park();
-        assert_eq!(park["phase"], json!("parked"), "{tag}: {lines:?} {park} {}", world.facts());
-        let ep_id = park["id"].as_str().expect("episode id").to_owned();
+        let entry = world.entry();
+        assert!(entry["resumed"].is_null() && entry["released"].is_null() && entry["until"] == json!(reset), "{tag}: {lines:?} {entry} {}", world.facts());
+        let ep_id = Door::episode_id_of(SEAT, entry.as_object().unwrap());
         let rows = posted.lock().unwrap().clone();
         assert_eq!(rows.len(), 1, "{tag}: expected exactly one project-room notice on park: {rows:?} {lines:?}");
         assert_eq!(rows[0].0, "fleet", "{tag}: must post to the seat's project room: {rows:?}");
@@ -450,6 +449,56 @@ fn wall_park_posts_one_fyi_notice_to_project_room_per_episode() {
         Ok(())
     }));
     let _ = no_proj.pass(narrow_now);
-    assert_eq!(no_proj.park()["phase"], json!("parked"));
+    assert!(no_proj.entry()["resumed"].is_null() && no_proj.entry()["until"].is_number());
     assert!(np_posted.lock().unwrap().is_empty(), "no project room -> no room post");
+}
+
+/// The five-second pass wakes a due watch. It holds no lane ledger and no reader of a home's login, so what the wall door
+/// owes any OTHER seat (its lanes offered on, its home's move) waits for the door's own tick, which holds both.
+// danger: lost-data: a walled seat's lanes are marked offered while nothing was posted.
+#[test]
+fn a_due_watch_leaves_another_seats_cover_and_wake_to_the_doors_own_tick() {
+    let world = World::new("idle\n", None);
+    let global = world.duty.global().to_owned();
+    let (now, end) = (T0, T0 + 86_400.0);
+    let rested = crate::wake::rest::mark(&global, "claude-a", "walled", crate::walldoor::BY, crate::walldoor::ROLE, Some(end), now - 900.0).unwrap();
+    let watched = crate::wake::rest::mark(&global, SEAT, "walled", crate::walldoor::BY, crate::walldoor::ROLE, Some(now - 60.0), now - 3600.0).unwrap();
+    fs::write(global.join(".state/wall-door.json"), json!({
+        "claude-a": {"until": end, "resume_at": end, "since": now - 900.0, "rest_at": rested.at, "cover_at": now - 600.0, "stopped": true, "resumed": null, "released": null},
+        SEAT: {"until": now - 60.0, "resume_at": now - 60.0, "since": now - 3600.0, "rest_at": watched.at, "watch_only": true, "stopped": false, "resumed": null, "released": null},
+    }).to_string()).unwrap();
+    let lines = world.pass(now);
+    assert!(lines.iter().any(|l| l.starts_with(SEAT)), "control: the due watch was woken: {lines:?}");
+    let other = Door::new(&global).held().unwrap()["claude-a"].clone();
+    assert_eq!(other["cover_at"], json!(now - 600.0), "its cover is still owed: {other} {lines:?}");
+    assert!(other.get("lanes_why").is_none(), "{other}");
+}
+
+/// `fleet seat park` on a seat a person rested, or put down, changes nothing: the door's rest would end by itself at its
+/// date and bring back a seat its owner had paused.
+// danger: reached-people: an owner's open-ended pause replaced by a dated wall rest.
+#[test]
+fn park_never_replaces_a_persons_rest_or_a_seat_put_down() {
+    struct Open;
+    impl fleetd_infra::duty::Roster for Open { fn known(&self, _: &str) -> Option<bool> { None } }
+    for down in [false, true] {
+        let world = World::new("idle\n", None);
+        let global = world.duty.global().to_owned();
+        world.duty.register().update_map(SEAT, |r| {
+            r.insert("harness".into(), json!("claude-native"));
+            if down { r.insert("desired_down".into(), json!({"by": "operator"})); }
+            true
+        }).unwrap();
+        if !down { crate::wake::rest::mark(&global, SEAT, "paused", "operator", "owner", None, T0 - 60.0).unwrap(); }
+        let caller = json!({"name": "a-lead", "capabilities": ["seats.manage"]});
+        let request = Map::from_iter([("op".into(), json!(WORDS_OP)), ("words".into(), json!(["seat", "park", SEAT]))]);
+        let call = Call { op: WORDS_OP, request: &request, caller: Some(&caller), roster: &Open, deadline: std::time::Instant::now() + std::time::Duration::from_secs(30) };
+        let ans = world.duty.seat_park_at(&call, "park", &[SEAT.to_owned(), "--until".into(), "6h".into()], T0);
+        assert_ne!(ans.rc, 0, "down {down}: {ans:?}");
+        assert!(world.entry().is_null(), "down {down}: {}", world.entry());
+        match crate::wake::read::rest_record(&global, SEAT) {
+            crate::wake::Reader::Read(r) => assert!(!down && r.by == "operator" && r.until.is_none() && r.ended.is_none(), "{r:?}"),
+            other => assert!(down, "{other:?}"),
+        }
+    }
 }

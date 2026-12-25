@@ -41,7 +41,6 @@ const UNTIL_GRANDFATHERED: &[(&str, &str)] = &[
     ("relevance.observe_fires", "2026-12-15"),
     ("seats.front_pilots", "2026-12-31"),
     ("seats.sandbox_mode", "2026-12-15"),
-    ("seats.wall_park_enabled", "2026-12-15"),
     ("seats.wall_regex", "2026-12-15"),
     ("service:admit.allow_overcommit", "2026-12-15"),
     ("service:fab.learn_clamp_lists", "2026-12-15"),
@@ -77,10 +76,48 @@ pub struct OffSwitch {
     pub since: ReadySince,
 }
 
+/// The setting that says a box builds fleet: the checkout its releases are built from. No other fact says it as safely:
+/// the shipped `land.next.projects` names fleet on every box, and rows leave a task ledger. This one cannot go quiet
+/// alone: a box that loses it gets no new release either.
+const BUILDS_FLEET: &str = "release.follow.repo";
+
+/// Whether the dates of the switches bind this box. They are the promises of those who build fleet, kept in their own
+/// task rows (`flip_row`); who installed it can settle none of them. A fact that did not read judges: an alarm that
+/// rests on a missing answer must not go quiet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Judged {
+    BuildsFleet,
+    Unread(String),
+    NotHere,
+}
+
+impl std::fmt::Display for Judged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Judged::BuildsFleet => f.write_str("judged: this box builds fleet"),
+            Judged::Unread(why) => write!(f, "judged: whether this box builds fleet did not read, {why}"),
+            Judged::NotHere => write!(f, "not judged here: this box does not build fleet, {BUILDS_FLEET} names no checkout"),
+        }
+    }
+}
+
+impl CensusReading {
+    /// The reading of a box the dates do not bind, a plain fact; None where they are judged. The stack's item and the
+    /// console's Rainbow Compact both ask here.
+    pub fn plain(&self) -> Option<String> {
+        (self.judged == Judged::NotHere)
+            .then(|| format!("{} switches ship off, {} still off here ({})", self.switches, self.off, self.judged))
+    }
+}
+
 /// One default-off census reading across the inspected catalogs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CensusReading {
     pub switches: u64,
+    /// The switches whose live value is not on (one that did not read counts: nothing says it is on).
+    pub off: u64,
+    /// Whose dates these are. Not this box's: `overdue` is empty and [`CensusReading::plain`] is the whole reading.
+    pub judged: Judged,
     /// Independent of calendar overdue: the goal clock starts on landing or a passing receipt.
     pub readiness: Vec<OffSwitch>,
     /// Only an observed on value can discharge a page; absence from readiness is not evidence.
@@ -266,6 +303,7 @@ pub fn evaluate_catalogs(
 ) -> Result<CensusReading, String> {
     let today = utc_today(now_s)?;
     let mut switches = 0u64;
+    let mut still = 0u64;
     let mut overdue = Vec::new();
     let mut readiness = Vec::new();
     let mut enabled = Vec::new();
@@ -278,6 +316,10 @@ pub fn evaluate_catalogs(
                 continue;
             }
             switches += 1;
+            let default = entry.get("default").unwrap_or(&Value::Null);
+            let current = live(product, key);
+            let off = current.as_ref().map(|v| still_off(v, default));
+            still += u64::from(off != Some(false));
             if record_error(key, entry).is_some() {
                 readiness.push(OffSwitch {
                     product: product.into(), key: key.clone(), word: None, flip_row: String::new(),
@@ -295,9 +337,6 @@ pub fn evaluate_catalogs(
             let flip_row = entry.get("flip_row").and_then(Value::as_str).unwrap_or("");
             let swept = grandfathered_until(key) == Some(until) && SWEEP_BY < until;
             let due = if swept { SWEEP_BY } else { until };
-            let default = entry.get("default").unwrap_or(&Value::Null);
-            let current = live(product, key);
-            let off = current.as_ref().map(|v| still_off(v, default));
             let mut record = |word: Option<String>, since| readiness.push(OffSwitch {
                 product: product.to_owned(), key: key.clone(), flip_row: flip_row.to_owned(), word, since,
             });
@@ -347,6 +386,8 @@ pub fn evaluate_catalogs(
     }
     Ok(CensusReading {
         switches,
+        off: still,
+        judged: Judged::BuildsFleet,
         readiness,
         live: enabled,
         overdue,
@@ -355,7 +396,8 @@ pub fn evaluate_catalogs(
     })
 }
 
-/// Evaluate the default-off census over the shipped `fleet` and `fab` catalogs against `duty`'s live fold.
+/// Evaluate the default-off census over the shipped `fleet` and `fab` catalogs against `duty`'s live fold, its dates
+/// judged only where they bind ([`Judged`]).
 pub fn evaluate_shipped(duty: &SettingsDuty, now_s: f64) -> Result<CensusReading, String> {
     let fleet_cat = Catalog::cached_fleet();
     let fab_cat = Catalog::cached_fab();
@@ -371,13 +413,24 @@ pub fn evaluate_shipped(duty: &SettingsDuty, now_s: f64) -> Result<CensusReading
         pair.and_then(|(p, layers)| p.lookup_with_layers(key, None, Some(layers), now_s))
             .map(|(v, _)| v)
     };
-    evaluate_catalogs(
+    let mut reading = evaluate_catalogs(
         &[("fleet", fleet_cat.as_ref()), ("fab", fab_cat.as_ref())],
         &live,
         now_s,
         "shipped_fleet.json + shipped_fab.json",
         "this binary's shipped catalogs",
-    )
+    )?;
+    let repo = fleet.as_ref().map(|(p, layers)| p.text_or_why(BUILDS_FLEET, layers, now_s));
+    reading.judged = match repo {
+        Some(Ok(repo)) if repo.is_empty() => Judged::NotHere,
+        Some(Ok(_)) => Judged::BuildsFleet,
+        Some(Err(why)) => Judged::Unread(why),
+        None => Judged::Unread("no fleet settings here".to_owned()),
+    };
+    if reading.judged == Judged::NotHere {
+        reading.overdue.clear();
+    }
+    Ok(reading)
 }
 
 #[cfg(test)]
@@ -490,12 +543,45 @@ mod tests {
         assert!(evaluate_catalogs(&[("fleet", &cat)], &|_, _| None, -1.0, "test", "a tree").is_err());
     }
 
+    // danger: false-green: the overdue switches go quiet on the box that builds fleet
+    #[test]
+    fn the_overdue_switches_are_the_debt_of_a_box_that_builds_fleet_alone() {
+        let global = std::env::temp_dir().join(format!("off-census-whose-debt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&global);
+        std::fs::create_dir_all(&global).unwrap();
+        let settings = global.join("settings.json");
+        let read = || evaluate_shipped(&SettingsDuty::with_homes(&global, None), 1_798_070_400.0).unwrap();
+        for (said, builds) in [
+            (r#"{"release.follow.repo":"~/src/fleet"}"#, "names its checkout"),
+            (r#"{"release.follow.repo":"~/src/fleet"}"#, "names it by the setting's old name"),
+            (r#"{"release.follow.repo":"~/src"#, "settings cut short"),
+            (r#"{"release.follow.repo":7}"#, "a word that is no path"),
+        ] {
+            std::fs::write(&settings, said).unwrap();
+            let reading = read();
+            assert!(!reading.overdue.is_empty() && reading.plain().is_none(), "{builds}: the alarm went quiet");
+            assert_eq!(reading.judged == Judged::BuildsFleet, said.contains("~/src/fleet"), "{builds}: {}", reading.judged);
+        }
+        // The file gone, its journal still there: settings were lost, this is no new install.
+        std::fs::remove_file(&settings).unwrap();
+        std::fs::write(global.join("settings-changes.jsonl"), "{}\n").unwrap();
+        assert!(!read().overdue.is_empty(), "lost settings: the alarm went quiet");
+        std::fs::remove_file(global.join("settings-changes.jsonl")).unwrap();
+        for new in [None, Some("{}"), Some(r#"{"release.follow.repo":""}"#)] {
+            if let Some(said) = new { std::fs::write(&settings, said).unwrap(); }
+            let reading = read();
+            assert_eq!(reading.overdue, [], "a new install ({new:?}) can decide none of these");
+            assert!(reading.plain().is_some_and(|s| s.contains(" still off here (not judged here: ")), "{new:?}: {reading:?}");
+        }
+        std::fs::remove_dir_all(global).unwrap();
+    }
+
     #[test]
     fn edit_clippy_is_overdue_only_without_the_site_opt_in() {
         let global = std::env::temp_dir().join(format!("off-census-clippy-{}", std::process::id()));
         let site = global.join("cultures/example");
         std::fs::create_dir_all(&site).unwrap();
-        std::fs::write(global.join("settings.json"), r#"{"fleet.culture":"example"}"#).unwrap();
+        std::fs::write(global.join("settings.json"), r#"{"fleet.culture":"example","release.follow.repo":"~/fleet"}"#).unwrap();
         let duty = SettingsDuty::with_homes(&global, None);
         // After the switch's decision date, postponing the deadline cannot satisfy both arms.
         let overdue = || evaluate_shipped(&duty, 1_797_724_800.0).unwrap().overdue.into_iter()
@@ -510,21 +596,24 @@ mod tests {
     fn hook_opt_ins_count_as_live_only_when_configured() {
         let keys = [
             "assistant.command", "judge.pa_equivalents", "classbrief.pa_angle",
-            "hub_cost.rewrite_grep_to_pa", "edit_check.command", "edit_check.extensions",
+            "hub_cost.rewrite_grep_to_pa", "edit_check.extensions",
         ];
+        // edit_check.command is NOT in this list: it ships "auto" (shipped_fleet.json, keys.edit_check.command),
+        // so it is no longer an off setting that waits for somebody, and the test below counts only keys
+        // that are still due at their shipped default.
         let global = std::env::temp_dir().join(format!("off-census-hooks-{}", std::process::id()));
         let site = global.join("cultures/example");
         std::fs::create_dir_all(&site).unwrap();
         let settings = global.join("settings.json");
-        std::fs::write(&settings, r#"{"fleet.culture":"example"}"#).unwrap();
+        std::fs::write(&settings, r#"{"fleet.culture":"example","release.follow.repo":"~/fleet"}"#).unwrap();
         let duty = SettingsDuty::with_homes(&global, None);
         let read = || evaluate_shipped(&duty, 1_797_724_800.0).unwrap();
         let before = read();
         std::fs::write(site.join("settings.json"), r#"{
             "adds":{"assistant.command":["checker","inspect"],"judge.pa_equivalents":["Grep=checker grep"]},
-            "edit_check.command":"checker check {file}","edit_check.extensions":["rs"]
+            "edit_check.extensions":["rs"]
         }"#).unwrap();
-        std::fs::write(&settings, r#"{"fleet.culture":"example","classbrief.pa_angle":"read: checker inspect",
+        std::fs::write(&settings, r#"{"fleet.culture":"example","release.follow.repo":"~/fleet","classbrief.pa_angle":"read: checker inspect",
             "hub_cost.rewrite_grep_to_pa":true}"#).unwrap();
         let after = read();
         for key in keys {
@@ -545,6 +634,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let global = dir.join("_global");
         std::fs::create_dir_all(&global).unwrap();
+        std::fs::write(global.join("settings.json"), r#"{"release.follow.repo": "~/fleet"}"#).unwrap();
         let now_s = 1_797_163_200.0;
         let duty_off = SettingsDuty::with_homes(&global, None);
         let before = evaluate_shipped(&duty_off, now_s).unwrap();
@@ -553,7 +643,7 @@ mod tests {
             before.overdue.iter().any(|r| r.key == "trash.reap_apply"),
             "trash.reap_apply should be overdue while off"
         );
-        std::fs::write(global.join("settings.json"), r#"{"trash.reap_apply": true}"#).unwrap();
+        std::fs::write(global.join("settings.json"), r#"{"release.follow.repo": "~/fleet", "trash.reap_apply": true}"#).unwrap();
         let after = evaluate_shipped(&duty_off, now_s).unwrap();
         assert!(
             !after.overdue.iter().any(|r| r.key == "trash.reap_apply"),
@@ -577,6 +667,7 @@ mod tests {
         std::fs::create_dir_all(&global).unwrap();
         let pad = "a".repeat(32 * 1024);
         let body = fleetd_infra::json::encode_compact_sorted(&serde_json::json!({
+            "release.follow.repo": "~/fleet",
             "trash.reap_apply": true,
             "unused.pad": pad,
         }))

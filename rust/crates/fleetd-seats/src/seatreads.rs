@@ -218,7 +218,7 @@ fn show_directive(doc: &Map<String, Value>, token: &str) -> CliAnswer {
     CliAnswer::out(0, lines)
 }
 
-const CHECK_USAGE: &str = "usage: fleet seat check <seat> [--json]   (each dot the /roster page draws for the seat, with its reason; exits 0 only when every dot is ok)";
+const CHECK_USAGE: &str = "usage: fleet seat check [<seat>] [--json]   (with <seat>: each dot the /roster page draws for it; with no seat: one line per live seat showing only what is not green; exits 0 only when every dot is ok)";
 
 pub(super) fn check(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
     let (words, flags) = match parse(rest, &["--json"]) {
@@ -226,7 +226,13 @@ pub(super) fn check(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
         Scan::Unknown(flag) => return not_served_flag(&flag),
         Scan::Words(words, flags) => (words, flags),
     };
+    if words.is_empty() {
+        return check_all(duty, flags.contains("--json"));
+    }
     let [seat] = &words[..] else { return CliAnswer::refuse(2, CHECK_USAGE.into()) };
+    if seat.trim().is_empty() {
+        return CliAnswer::refuse(2, CHECK_USAGE.into());
+    }
     let Some(reader) = duty.seat_check_reader() else {
         return CliAnswer::refuse(1, "fleet seat check: no console roster reader is bound to this front's duty 2".into());
     };
@@ -267,6 +273,162 @@ pub(super) fn check(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
         }
     }
     CliAnswer::out(if green { 0 } else { 1 }, lines)
+}
+
+fn check_all(duty: &SeatsDuty, as_json: bool) -> CliAnswer {
+    let Some(reader) = duty.seat_check_reader() else {
+        return CliAnswer::refuse(1, "fleet seat check: no console roster reader is bound to this front's duty 2".into());
+    };
+    let all = reader("");
+    let mut unread: Vec<(String, String, String)> = Vec::new();
+    let docs: Vec<(Option<String>, Value)> = match all.get("state").and_then(Value::as_str) {
+        Some("ok") if all.get("seats").and_then(Value::as_array).is_some() => all["seats"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|doc| {
+                let name = doc.get("seat").and_then(Value::as_str).map(str::to_owned);
+                (name, doc)
+            })
+            .collect(),
+        Some("unknown") => {
+            let names: Vec<String> = if let Some(dots_read) = duty.dots_reader() {
+                match dots_read() {
+                    Ok(rows) => rows
+                        .into_iter()
+                        .filter(|r| crate::seatdots::LIVE_SEAT_STATES.contains(&r.state.as_str()))
+                        .map(|r| r.seat)
+                        .collect(),
+                    Err(why) => {
+                        unread.push(("seats".to_owned(), "unread".to_owned(), why));
+                        Vec::new()
+                    }
+                }
+            } else {
+                match duty.register().names() {
+                    Ok(names) => names.into_iter().collect(),
+                    Err(why) => {
+                        unread.push(("seats".to_owned(), "unread".to_owned(), why.to_string()));
+                        Vec::new()
+                    }
+                }
+            };
+            if names.is_empty() && unread.is_empty() {
+                let why = all.get("why").and_then(Value::as_str).unwrap_or("not read");
+                if !why.starts_with("no seat named") {
+                    unread.push(("seats".to_owned(), "unknown".to_owned(), why.to_owned()));
+                }
+            }
+            names
+                .into_iter()
+                .map(|name| {
+                    let doc = reader(&name);
+                    (Some(name), doc)
+                })
+                .collect()
+        }
+        other => {
+            let state = other.unwrap_or("unread").to_owned();
+            let why = all.get("why").and_then(Value::as_str).unwrap_or("not read").to_owned();
+            unread.push(("seats".to_owned(), state, why));
+            Vec::new()
+        }
+    };
+
+    let mut live: Vec<(String, String, bool, Vec<Value>)> = Vec::new();
+    for (asked, doc) in docs {
+        if doc.get("state").and_then(Value::as_str) != Some("ok") {
+            let name = asked
+                .or_else(|| doc.get("seat").and_then(Value::as_str).map(str::to_owned))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "seats".to_owned());
+            let state = doc.get("state").and_then(Value::as_str).unwrap_or("unread").to_owned();
+            let why = doc.get("why").and_then(Value::as_str).unwrap_or("not read").to_owned();
+            unread.push((name, state, why));
+            continue;
+        }
+        let state = doc
+            .get("row")
+            .and_then(|r| r.get("state"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !state.is_empty() && !crate::seatdots::LIVE_SEAT_STATES.contains(&state) {
+            continue;
+        }
+        let seat = doc
+            .get("seat")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or(asked)
+            .unwrap_or_default();
+        if seat.is_empty() {
+            unread.push(("seats".to_owned(), "unread".to_owned(), "missing seat name".to_owned()));
+            continue;
+        }
+        let bad = doc.get("bad").and_then(Value::as_array).cloned().unwrap_or_default();
+        let green = doc.get("green").and_then(Value::as_bool) == Some(true) && bad.is_empty();
+        live.push((seat, state.to_owned(), green, bad));
+    }
+    live.sort_by(|a, b| a.0.cmp(&b.0));
+    unread.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let not_green_seats = live.iter().filter(|(_, _, green, _)| !*green).count();
+    let not_green_cells: usize = live.iter().map(|(_, _, _, bad)| bad.len()).sum();
+    let has_unread = !unread.is_empty();
+    let all_green = not_green_seats == 0 && !has_unread;
+    let rc = if has_unread { 3 } else if all_green { 0 } else { 1 };
+
+    if as_json {
+        let seats: Vec<Value> = live
+            .into_iter()
+            .map(|(seat, state, green, bad)| json!({"seat": seat, "state": state, "green": green, "bad": bad}))
+            .collect();
+        let unread_json: Vec<Value> = unread
+            .into_iter()
+            .map(|(seat, state, why)| json!({"seat": seat, "state": state, "why": why}))
+            .collect();
+        let doc = json!({
+            "state": if has_unread && seats.is_empty() { "unread" } else { "ok" },
+            "green": all_green,
+            "live": seats.len(),
+            "not_green_seats": not_green_seats,
+            "not_green_cells": not_green_cells,
+            "seats": seats,
+            "unread": unread_json,
+        });
+        let mut answer = json_answer(&doc);
+        answer.rc = rc;
+        return answer;
+    }
+
+    if live.is_empty() && unread.is_empty() {
+        return CliAnswer::out(0, vec!["no live seats".into()]);
+    }
+    let mut lines: Vec<String> = live
+        .into_iter()
+        .map(|(seat, _, green, bad)| {
+            if green {
+                format!("{seat:<24} green")
+            } else {
+                let items: Vec<String> = bad
+                    .iter()
+                    .map(|b| {
+                        let at = |i: usize| b.get(i).and_then(Value::as_str).unwrap_or("");
+                        let (key, color, reading) = (at(0), at(2), at(3));
+                        if reading.is_empty() {
+                            format!("{key}({color})")
+                        } else {
+                            format!("{key}({color}): {reading}")
+                        }
+                    })
+                    .collect();
+                format!("{seat:<24} {}", items.join(" | "))
+            }
+        })
+        .collect();
+    lines.extend(unread.into_iter().map(|(seat, _, why)| format!("{seat} unread: {why}")));
+    CliAnswer::out(rc, lines)
 }
 
 /// `fleet seat land-rate`'s usage.
@@ -378,8 +540,9 @@ mod tests {
         let got = check(&duty, &["ghost".to_owned()]);
         assert_eq!((got.rc, got.notes[0].as_str()), (3, "fleet seat check: unknown: no seat named ghost: a record, a roster row, a process or a pane would answer"), "{got:?}");
 
-        let got = check(&duty, &[]);
-        assert_eq!((got.rc, got.notes[0].starts_with("usage: fleet seat check <seat> [--json]")), (2, true), "{got:?}");
+        // usage refusals: extra positional args, and a flag the verb does not take.
+        let got = check(&duty, &["a".to_owned(), "b".to_owned()]);
+        assert_eq!((got.rc, got.notes[0].starts_with("usage: fleet seat check [<seat>] [--json]")), (2, true), "{got:?}");
         let got = check(&duty, &["--bogus".to_owned()]);
         assert_eq!((got.rc, got.notes[0].as_str()), (2, "--bogus is not served here"), "{got:?}");
 

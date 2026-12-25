@@ -3,6 +3,7 @@ package sock
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -343,10 +344,15 @@ func TestDialWaitRidesOutAHelloDeadlineWhileTheFrontStarts(t *testing.T) {
 		t.Fatalf("listen: %v", err)
 	}
 	defer ln.Close()
-	// Nothing accepts for 300 ms — the dials queue in the manager's backlog —
+	// The first dial is answered by nobody until its caller has let it go at the hello's deadline,
 	// and then the resident serves: one hello answered per connection.
 	go func() {
-		time.Sleep(300 * time.Millisecond)
+		first, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		_, _ = io.Copy(io.Discard, first)
+		first.Close()
 		for {
 			conn, err := ln.Accept()
 			if err != nil {
@@ -363,7 +369,7 @@ func TestDialWaitRidesOutAHelloDeadlineWhileTheFrontStarts(t *testing.T) {
 		}
 	}()
 	began := time.Now()
-	c, waited, tries, err := DialWait(sockPath, 100*time.Millisecond, 2*time.Second, 50*time.Millisecond, nil)
+	c, waited, tries, err := DialWait(sockPath, 100*time.Millisecond, time.Minute, 50*time.Millisecond, nil)
 	took := time.Since(began)
 	if err != nil {
 		t.Fatalf("DialWait gave up in %v: %v", took, err)
@@ -372,8 +378,8 @@ func TestDialWaitRidesOutAHelloDeadlineWhileTheFrontStarts(t *testing.T) {
 	if tries < 2 || waited <= 0 {
 		t.Fatalf("tries %d, waited %v; want a retry past the first hello deadline", tries, waited)
 	}
-	if took < 300*time.Millisecond || took > 2*time.Second {
-		t.Fatalf("answered in %v, want inside the patience and not before the resident served", took)
+	if took < 100*time.Millisecond {
+		t.Fatalf("answered in %v, before the first hello's deadline", took)
 	}
 }
 

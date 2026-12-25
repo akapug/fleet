@@ -130,6 +130,11 @@ fn members<'a>(value: &'a Value, depth: usize, out: &mut Vec<(&'a str, Option<&'
 }
 
 pub fn redaction(op: Option<&str>, fields: &Map<String, Value>, answer: &Value) -> Option<String> {
+    named_redaction(op, fields).or_else(|| value_redaction(op.unwrap_or_default(), fields, answer))
+}
+
+/// The same by the op, its verb, a setting's key and the request's own member names: all that a record without values holds.
+fn named_redaction(op: Option<&str>, fields: &Map<String, Value>) -> Option<String> {
     let p = patterns();
     let Some(op) = op else {
         return Some("the op's name says it handles a credential".into());
@@ -160,6 +165,14 @@ pub fn redaction(op: Option<&str>, fields: &Map<String, Value>, answer: &Value) 
             return Some("a setting named like a credential".into());
         }
     }
+    if fields.keys().any(|name| secret_name(name) && !(op == "chat.wait" && name == "token")) {
+        return Some("a request member named like a credential".into());
+    }
+    None
+}
+
+fn value_redaction(op: &str, fields: &Map<String, Value>, answer: &Value) -> Option<String> {
+    let p = patterns();
     let request = Value::Object(fields.clone());
     let wait_cursor = op == "chat.wait";
     for (side, doc) in [("request", &request), ("answer", answer)] {
@@ -211,6 +224,29 @@ fn normalize_str(s: &str, home: &str) -> String {
 
 fn canonical(value: &Value) -> Vec<u8> {
     serde_json::to_vec(value).unwrap_or_default()
+}
+
+/// How many bytes [`canonical`] would write.
+fn canonical_len(value: &Value) -> usize {
+    struct Count(usize);
+    impl Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, value).map_or(0, |()| count.0)
+}
+
+/// An answer's `ok`, the rest passed over unbuilt.
+#[derive(serde::Deserialize)]
+struct AnswerOk {
+    #[serde(default)]
+    ok: Option<Value>,
 }
 
 pub fn hour_of(epoch: f64) -> String {
@@ -671,22 +707,29 @@ impl Writer {
         self.tick_canary(now);
     }
 
+    /// Whether anything of this op's values is written: only then are they scanned and digested.
+    fn keeps_values(&self, op: &str) -> bool {
+        self.knobs.allow.iter().any(|pair| pair.strip_prefix(op).is_some_and(|rest| rest.starts_with(':')))
+    }
+
     fn allowed(&self, op: &str, member: &str) -> bool {
         self.knobs.allow.contains(&format!("{op}:{member}")) || (member != "answer" && self.knobs.allow.contains(&format!("{op}:*")))
     }
 
     fn record(&self, offer: Offer) -> Vec<(&'static str, PyJson)> {
-        let answer: Option<Value> = serde_json::from_slice(&offer.body).ok();
         let op = offer.op.as_deref();
-        let why = match &answer {
-            Some(answer) => redaction(op, &offer.fields, answer),
-            None => Some("the answer does not decode".to_owned()),
+        let whole = op.is_some_and(|op| self.keeps_values(op));
+        let answer: Option<Value> = if whole { serde_json::from_slice(&offer.body).ok() } else { None };
+        let answer_ok = serde_json::from_slice::<AnswerOk>(&offer.body).ok();
+        let why = match (&answer, &answer_ok) {
+            (Some(answer), _) => redaction(op, &offer.fields, answer),
+            (None, Some(_)) if !whole => named_redaction(op, &offer.fields),
+            _ => Some("the answer does not decode".to_owned()),
         };
         if let Some(why) = why {
             self.shared.bump(&format!("redacted: {why}"), 1);
             return vec![("op", PyJson::opt(op)), ("redacted", PyJson::Str(why))];
         }
-        let answer = answer.unwrap_or(Value::Null);
         let op = op.unwrap_or_default();
         let mut doc = vec![("op", PyJson::str(op))];
         if let Some(verb) = offer.verb.as_deref().filter(|v| !v.is_empty()) {
@@ -697,7 +740,7 @@ impl Writer {
             doc.push(("seat", PyJson::opt(seat.as_deref())));
         }
         let members = offer.fields.iter().filter(|(name, _)| name.as_str() != "op");
-        doc.push(("fields", PyJson::Object(members.clone().map(|(n, v)| (n.clone(), PyJson::int(canonical(v).len() as i64))).collect())));
+        doc.push(("fields", PyJson::Object(members.clone().map(|(n, v)| (n.clone(), PyJson::int(canonical_len(v) as i64))).collect())));
         let values: Vec<(String, PyJson)> = members
             .clone()
             .filter(|(name, _)| name.as_str() != STRIP && self.allowed(op, name))
@@ -725,10 +768,12 @@ impl Writer {
             doc.push(("syscalls", PyJson::int(io.syscalls as i64)));
         }
         doc.push(("answer_sha256", PyJson::Str(sha256_hex(&offer.body))));
-        doc.push(("answer_norm", PyJson::Str(sha256_hex(&canonical(&normalize(&answer, &self.anchor))))));
-        doc.push(("answer_ok", answer.get("ok").map_or(PyJson::Null, PyJson::from)));
-        if self.allowed(op, "answer") {
-            doc.push(("answer", PyJson::from(&answer)));
+        if let Some(answer) = &answer {
+            doc.push(("answer_norm", PyJson::Str(sha256_hex(&canonical(&normalize(answer, &self.anchor))))));
+        }
+        doc.push(("answer_ok", answer_ok.and_then(|a| a.ok).as_ref().map_or(PyJson::Null, PyJson::from)));
+        if let Some(answer) = answer.as_ref().filter(|_| self.allowed(op, "answer")) {
+            doc.push(("answer", PyJson::from(answer)));
         }
         doc.push(("touched", PyJson::Null));
         doc.push(("touched_why", PyJson::str(TOUCHED_WHY)));
@@ -1331,12 +1376,14 @@ mod tests {
 
     #[test]
     fn the_canary_cap_holds_until_the_full_day_is_on() {
-        let rig = rig("capday", serde_json::json!({DAY_BYTES_KEY: 1 << 20, CANARY_BYTES_KEY: 4096}));
+        let rig = rig("capday", serde_json::json!({DAY_BYTES_KEY: 1 << 20, CANARY_BYTES_KEY: 4096, FULL_DAY_KEY: false}));
         assert_eq!(Knobs::read(&rig.paths().settings).cap, 4096);
         fs::write(rig.dir.join(SETTINGS_FILE), full_day().to_string()).unwrap();
         assert_eq!(Knobs::read(&rig.paths().settings).cap, 1 << 20);
+        // No override at all: the shipped defaults decide, and fleetd.front_record_full_day now ships ON,
+        // so the cap is the full day's own bytes rather than the canary's 8 MiB.
         fs::write(rig.dir.join(SETTINGS_FILE), "{}").unwrap();
-        assert_eq!(Knobs::read(&rig.paths().settings).cap, 8388608);
+        assert_eq!(Knobs::read(&rig.paths().settings).cap, 268435456);
     }
 
     #[test]

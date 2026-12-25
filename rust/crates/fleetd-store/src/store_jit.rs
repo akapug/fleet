@@ -14,7 +14,7 @@ pub const RACY_S: f64 = 2.0;
 
 /// The racy window in seconds: `fleetd.stat_racy_s`, else `RACY_S`.
 pub fn racy_s(state_root: &Path) -> f64 {
-    crate::settings_ops::raw_setting_value(state_root, "fleetd.stat_racy_s")
+    crate::settings::products::host_setting(state_root, "fleetd.stat_racy_s")
         .and_then(|v| v.as_f64())
         .filter(|s| s.is_finite() && *s >= 0.0)
         .unwrap_or(RACY_S)
@@ -24,7 +24,7 @@ pub const DEFAULT_HELD_LENSES: usize = 8;
 
 /// The most lanes held at once: `store.held_lenses`, else `DEFAULT_HELD_LENSES`.
 pub fn held_lenses(state_root: &Path) -> usize {
-    crate::settings_ops::raw_setting_usize(state_root, "store.held_lenses")
+    crate::settings::products::host_setting_usize(state_root, "store.held_lenses")
         .filter(|n| (1..=64).contains(n))
         .unwrap_or(DEFAULT_HELD_LENSES)
 }
@@ -32,13 +32,15 @@ pub const DEFAULT_RESOLVE_CAP: usize = 4;
 
 /// Prompt resolution result cap: `store.resolve_prompt_cap`, else the catalog default 4.
 pub fn resolve_prompt_cap(state_root: &Path) -> usize {
-    crate::settings_ops::raw_setting_value(state_root, "store.resolve_prompt_cap")
+    crate::settings::products::host_setting(state_root, "store.resolve_prompt_cap")
         .and_then(|v| v.as_u64())
         .map(|n| n as usize)
         .filter(|n| *n >= 1 && *n <= 64)
         .unwrap_or(DEFAULT_RESOLVE_CAP)
 }
 
+/// Left as its own stamp on purpose: `exact_key` compares `mode` too, so a `chmod` on an unchanged file
+/// invalidates the lens — the canonical `FileStamp` does not carry `mode`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct StatMeta {
     len: u64,

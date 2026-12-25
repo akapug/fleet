@@ -275,6 +275,7 @@ pub fn devin(cfg: &Cfg, facts: &mut Facts, now: f64) -> Adapted {
             }).collect();
             let mut acct = bound_account(&row, &format!("devin {key}"), &key, wins, &name, usable, actionable, reason, json!({}), paid, None, Some(true),
                 evidence_until(cfg, &history, now, n(&rec["measured_at"]), cfg.max_age_s));
+            acct["observed_at"] = rec["measured_at"].clone();
             acct["refill_eligible"] = json!(ok && proven && status == "exhausted");
             if !paid_seats.is_empty() { acct["drawn_by"] = json!(paid_seats); }
             if split { acct["meter"] = json!("paid"); acct["meter_models"] = json!(meter_models); }
@@ -299,6 +300,7 @@ pub fn devin(cfg: &Cfg, facts: &mut Facts, now: f64) -> Adapted {
             let mut acct = bound_account(&row, &format!("devin {key} {DEVIN_FREE}"), &fkey, vec![window(&json!(DEVIN_FREE), fused, freset, frate, fwhy.or(fwall.clone()))],
                 &format!("{name} (free-limit meter)"), fusable, actionable, fwall, json!({}), families.into_iter().map(Value::from).collect(), None, Some(true),
                 evidence_until(cfg, &fpoints, now, n(&rec["measured_at"]), cfg.max_age_s));
+            acct["observed_at"] = rec["measured_at"].clone();
             acct["pace_hours"] = json!(1.0); acct["refill_eligible"] = json!(false);
             if !free_drawn.is_empty() { acct["drawn_by"] = json!(free_drawn); }
             acct["meter"] = json!(crate::modes::FREE_METER);
@@ -336,7 +338,9 @@ pub fn orca_readings(cfg: &Cfg, rec: &Value, now: f64) -> BTreeMap<String, Value
 pub fn longtail(cfg: &Cfg, facts: &mut Facts, now: f64, provider: &str) -> Adapted {
     let Some(rec) = facts.orca.clone() else { return (vec![], Some("pane host usage record absent (the reader has not run)".into())) };
     let reading = &rec["families"][provider];
-    if !reading.is_object() { return (vec![], Some(format!("pane host carries no {provider} reading"))); }
+    // The pane host answered and lists none of this provider: nothing is set up, unless a pool of it stood before
+    // (`none_set_up` in the caller), so no reason is given here.
+    if !reading.is_object() { return (vec![], None); }
     let age = orcaread::reading_age(Some(reading), n(&rec["at"]), now);
     let stale = orcaread::reading_why(Some(reading), age, cfg.orca_max_age_s, Some(now));
     let (observed, hours, mut out) = (n(&reading["updated_at"]), cfg.window_h(provider), Vec::new());
@@ -373,13 +377,13 @@ pub fn longtail(cfg: &Cfg, facts: &mut Facts, now: f64, provider: &str) -> Adapt
         out.push(acct);
     }
     if provider == "antigravity" {
-        out.extend(agy_accounts(cfg, facts, now));
+        out.extend(agy_accounts(cfg, facts, now, false));
     }
     (out, None)
 }
 
 /// Every agy account but the ambient one (the pane host reads that one) from the agy account meter's record (crate::agymeter, `autoswitch.agy_accounts`), each as its own pool `<group> pool <account>`, the name the meter's pools carry.
-fn agy_accounts(cfg: &Cfg, facts: &Facts, now: f64) -> Vec<Value> {
+pub fn agy_accounts(cfg: &Cfg, facts: &Facts, now: f64, ambient: bool) -> Vec<Value> {
     let Some(doc) = facts.agy.as_ref() else { return vec![] };
     let (Some(rows), Some(at)) = (doc["accounts"].as_array(), n(&doc["at"])) else { return vec![] };
     let max_age = cfg.settings.number("autoswitch.agy_usage_max_age_s").unwrap_or(1200.0);
@@ -387,7 +391,7 @@ fn agy_accounts(cfg: &Cfg, facts: &Facts, now: f64) -> Vec<Value> {
                                                      super::age_dh(now - at), max_age as i64));
     let groups = crate::agymeter::logins(&cfg.settings, doc);
     let leads: std::collections::BTreeSet<&str> = groups.iter().filter_map(|g| g.first().map(String::as_str)).collect();
-    rows.iter().filter(|r| r["ambient"] != true).filter_map(|r| {
+    rows.iter().filter(|r| ambient || r["ambient"] != true).filter_map(|r| {
         let acct = r["name"].as_str().filter(|a| !a.is_empty())?;
         if !leads.is_empty() && !leads.contains(acct) {
             return None;

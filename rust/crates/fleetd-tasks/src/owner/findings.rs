@@ -31,7 +31,7 @@ fn cited(lane: &str) -> Option<String> {
     (ids.len() == 1).then(|| format!("task/{}", ids.first().unwrap()))
 }
 
-fn inferred(row: &Value, st: &Settings, fab: &Path) -> Option<String> {
+fn inferred(row: &Value, st: &Settings) -> Option<String> {
     let repo = ["repo_root", "repo_id"].into_iter().find_map(|k| row[k].as_str().filter(|r| !r.is_empty()))?;
     let repo = Path::new(repo);
     if !repo.is_absolute() { return None; }
@@ -49,32 +49,7 @@ fn inferred(row: &Value, st: &Settings, fab: &Path) -> Option<String> {
             _ => {}
         }
     }
-    // A land can name a task even when the lane didn't. Only read the checkout's own bounded run tail.
-    let tip = row["tip"].as_str().filter(|s| !s.is_empty())?;
-    let (_, common) = crate::vcs::common_of(repo)?;
-    let root = common.parent()?;
-    let base = root.file_name()?.to_str()?;
-    let identity = fleetd_infra::routeread::project_identity(root);
-    let keyed = fab.join(format!("{base}-{}", &sha256_hex(identity.as_bytes())[..8]));
-    let dir = if keyed.is_dir() { keyed } else {
-        let legacy = fab.join(base);
-        match fleetd_infra::fs::read_no_follow(&legacy.join(".repo-id"), 4096, false) {
-            Ok((v, false)) if String::from_utf8_lossy(&v).trim() == identity => legacy,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => legacy,
-            _ => return None,
-        }
-    };
-    // Stat-keyed tail (filecache): an unchanged land record's repeat finding reads move 0 bytes.
-    let (bytes, start) = fleetd_infra::filecache::read_tail(&dir.join(".state/landfast/land_runs.jsonl"), 1 << 20).ok()?;
-    let cut = start > 0;
-    let tail = if cut { &bytes[bytes.iter().position(|&b| b == b'\n')? + 1..] } else { &bytes[..] };
-    tail.rsplit(|&b| b == b'\n').filter(|l| !l.is_empty()).take(400).find_map(|line| {
-        let run: Value = fleetd_infra::json::decode(line).ok()?;
-        if run["kind"] != "land" || !["head", "tip"].iter().any(|&k| run[k].as_str().is_some_and(|s| s.eq_ignore_ascii_case(tip))) {
-            return None;
-        }
-        run["landed"]["task"].as_str().map(str::to_owned)
-    })
+    None
 }
 
 type WriteChildren<'a> = dyn FnMut() -> Result<(), String> + 'a;
@@ -90,7 +65,7 @@ pub(super) fn file(
     if named.is_none() && row["repo_root"].as_str().or(row["repo_id"].as_str()).is_none() { return Ok(()); }
     let st = Settings::load(t.root())?;
     let fab = crate::union::Paths::of(&st)?.fab_home;
-    let Some(parent) = named.map(str::to_owned).or_else(|| inferred(row, &st, &fab)) else { return Ok(()) };
+    let Some(parent) = named.map(str::to_owned).or_else(|| inferred(row, &st)) else { return Ok(()) };
     let dispatch = row["id"].as_str().filter(|s| !s.is_empty()).ok_or("a finding needs a dispatch id")?;
     let holder = row["sender"].as_str().filter(|s| !s.is_empty()).unwrap_or(by);
     let texts = event["findings"].as_array().ok_or("findings must be a list")?;
@@ -249,28 +224,6 @@ mod tests {
                 assert_eq!(child["due"].as_f64().unwrap() - child["created"].as_f64().unwrap(), 7200.0);
                 Ok(())
             }).unwrap();
-        });
-    }
-
-    #[test]
-    fn a_land_record_must_bind_the_exact_tip() {
-        fixture(|t, mut row, mut ev| {
-            let repo = t.root().join("node-a");
-            fs::create_dir_all(repo.join(".git")).unwrap();
-            fs::write(repo.join(".git/config"), "").unwrap();
-            let dir = t.root().join("fab/node-a/.state/landfast");
-            fs::create_dir_all(&dir).unwrap();
-            let run = json!({"kind":"land", "head":"a".repeat(40), "landed":{"task":"task/1"}});
-            fs::write(dir.join("land_runs.jsonl"), format!("{run}\n")).unwrap();
-            row["task"] = Value::Null;
-            row["repo_root"] = json!(repo);
-            row["lane"] = json!("lane/node-a");
-            row["tip"] = json!("a".repeat(12));
-            file(t, &row, &mut ev, "seat-x", &mut |_, _| panic!("a prefix is not a match")).unwrap();
-            assert!(ev.get("finding_tasks").is_none());
-            row["tip"] = run["head"].clone();
-            file(t, &row, &mut ev, "seat-x", &mut |_, write| write()).unwrap();
-            assert_eq!(ev["finding_tasks"], json!(["task/9", "task/10"]));
         });
     }
 

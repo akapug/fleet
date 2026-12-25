@@ -22,7 +22,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Default virtual DM seat name for the fast voice front lane (`console.voice_front_seat`).
@@ -60,6 +60,13 @@ const REGISTRY_FILE_MAX_BYTES: u64 = 64 * 1024;
 /// Maximum seats included in the dynamic routing table prompt block.
 const MAX_ROUTING_TABLE_SEATS: usize = 24;
 
+/// How long after his last heard words an ask uses the status its warm-up was made with, so that both prompts begin with
+/// the same bytes; and the age at which that status is told no more, however long he speaks.
+const WARM_DIGEST_TTL: Duration = Duration::from_secs(30);
+const WARM_DIGEST_MAX_AGE: Duration = Duration::from_secs(180);
+/// How long a warm-up may take. Nobody waits for it, so the ask's own limit (`console.voice_front_timeout_s`) is not its.
+const WARM_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// TTL for in-memory live briefing snapshots so rapid voice turns avoid redundant reads.
 pub(crate) const BRIEFING_CACHE_TTL: Duration = Duration::from_secs(15);
 
@@ -68,6 +75,7 @@ You are the fast spoken triage front agent for Fleet. Keep every spoken reply pl
 ANSWER FIRST: You have a LIVE BRIEFING (landings on main, stack status, capacity load, lead headlines, open directives, top P0 tasks), a LIVE STATUS DIGEST, and a ROUTING TABLE.\n\
 - Answer status questions, 'what is X', 'who is doing Y', greetings, or conversational check-ins YOURSELF in 1-3 concrete spoken sentences grounded in the briefing/digest. Never say only 'Asking the lead' when you can give a useful answer, and read 'bar < N' accurately (values above N are high/over-budget, not low).\n\
 - Forward ONLY when the owner asks for new engineering work, a bug fix, a seat/config change, an investigation of facts missing from the briefing, or a decision/ruling to route. If the briefing lacks the fact needed to answer, ALWAYS forward rather than answering 'I cannot confirm'.\n\
+- This line hears him. Its loudness and how the call works are fleet's own matter, never his device's. If he says it is too quiet or broken, forward that as a fault; never claim you fixed it or cannot.\n\
 ROLE BOUNDARIES (when forwarding):\n\
 - The seats expert owns seat infrastructure: wall-detector bugs, client/pane untypable or stuck failures, idle-seat wake/dispatch disconnects, account resets/restarts, and capacity/ceiling mechanics.\n\
 - Named worker seats receive asks directly steering their own active lanes, free-day/billing runs, or duplicate/reassigned work.\n\
@@ -189,7 +197,18 @@ pub(crate) struct LiveDigest {
 impl LiveDigest {
     /// Render the live briefing, status digest, and dynamic routing table into a compact prompt block.
     fn format_prompt(&self) -> String {
-        let mut out = String::from("LIVE STATUS DIGEST:\n");
+        // What seldom changes stands first: the model's server keeps a prompt warm up to its first changed word, and the
+        // status changes at every ask.
+        let mut out = String::new();
+        if !self.routing_table.is_empty() {
+            out.push_str("ROUTING TABLE:\n");
+            for entry in &self.routing_table {
+                out.push_str("- ");
+                out.push_str(entry);
+                out.push('\n');
+            }
+        }
+        out.push_str("LIVE STATUS DIGEST:\n");
         if !self.scoreboard.is_empty() {
             out.push_str("Scoreboard: ");
             out.push_str(&self.scoreboard);
@@ -261,14 +280,6 @@ impl LiveDigest {
                 out.push('\n');
             }
         }
-        if !self.routing_table.is_empty() {
-            out.push_str("\nROUTING TABLE:\n");
-            for entry in &self.routing_table {
-                out.push_str("- ");
-                out.push_str(entry);
-                out.push('\n');
-            }
-        }
         out
     }
 }
@@ -303,6 +314,15 @@ pub(crate) struct VoiceFront {
     settings_root: PathBuf,
     active: Arc<AtomicUsize>,
     closing: Arc<AtomicBool>,
+    warming: Arc<AtomicUsize>,
+    warmed: Mutex<Option<WarmDigest>>,
+}
+
+/// The status a warm-up was made with, and until when an ask uses it.
+struct WarmDigest {
+    made: Instant,
+    until: Instant,
+    digest: LiveDigest,
 }
 
 impl Drop for VoiceFront {
@@ -327,6 +347,52 @@ impl VoiceFront {
             settings_root,
             active: Arc::new(AtomicUsize::new(0)),
             closing: Arc::new(AtomicBool::new(false)),
+            warming: Arc::new(AtomicUsize::new(0)),
+            warmed: Mutex::new(None),
+        }
+    }
+
+    /// Send the prompt, without his words, on a thread of its own when he begins to speak: the model's server then has it
+    /// read before his question comes. One at a time; a failure costs him nothing but the time it would have saved.
+    pub(crate) fn warm(&self, cfg: FrontConfig, digest: impl FnOnce(&FrontConfig) -> LiveDigest + Send + 'static) {
+        if self.warming.compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+            return;
+        }
+        let guard = WorkerGuard(Arc::clone(&self.warming));
+        let spawned = std::thread::Builder::new().name("voice-front-warm".into()).spawn(move || {
+            let _guard = guard;
+            fleetd_infra::dutyio::fold("voice-front", || {
+                let body = no_think_chat_body(&cfg.model, 1, front_messages(&digest(&cfg)));
+                if let Err(e) = fleetd_infra::http::post(&chat_completions_url(&cfg.url), &body.to_string(), &[], WARM_TIMEOUT) {
+                    eprintln!("fleetd-console: voice-front warm-up failed: {e}");
+                }
+            });
+        });
+        if let Err(e) = spawned {
+            eprintln!("fleetd-console: voice-front warm-up did not start: {e}");
+        }
+    }
+
+    /// The status for a prompt. A warm-up makes it new and keeps it; an ask soon after uses the kept one, and waits for one
+    /// still being made.
+    pub(crate) fn digest(&self, now: Instant, warm_up: bool, make: impl FnOnce() -> LiveDigest) -> LiveDigest {
+        let mut kept = self.warmed.lock().unwrap_or_else(|e| e.into_inner());
+        if warm_up {
+            let digest = make();
+            *kept = Some(WarmDigest { made: now, until: now + WARM_DIGEST_TTL, digest: digest.clone() });
+            return digest;
+        }
+        if let Some(warm) = kept.as_ref().filter(|warm| now < warm.until) {
+            return warm.digest.clone();
+        }
+        drop(kept);
+        make()
+    }
+
+    /// His words came in: the ask they belong to follows, so the warm-up's status holds from now on, up to its greatest age.
+    pub(crate) fn heard(&self, now: Instant) {
+        if let Some(warm) = self.warmed.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            warm.until = (now + WARM_DIGEST_TTL).min(warm.made + WARM_DIGEST_MAX_AGE);
         }
     }
 
@@ -1023,15 +1089,21 @@ fn no_think_chat_body(model: &str, max_tokens: usize, messages: Vec<Value>) -> V
     })
 }
 
-/// Call the configured OpenAI-compatible fast model with thinking suppressed,
-/// including up to the last 2 turns of DM history before the current user utterance.
-fn decide_with_model(utterance: &str, digest: &LiveDigest, cfg: &FrontConfig) -> FrontDecision {
+/// All of the prompt that is known before he speaks: the rules, the status and up to the last 2 turns of DM history.
+fn front_messages(digest: &LiveDigest) -> Vec<Value> {
     let system_prompt = format!("{FRONT_SYSTEM_RULES}\n\n{}", digest.format_prompt());
     let mut messages = Vec::with_capacity(2 + digest.dm_history.len());
     messages.push(json!({"role": "system", "content": system_prompt}));
     for (role, text) in &digest.dm_history {
         messages.push(json!({"role": role, "content": text}));
     }
+    messages
+}
+
+/// Call the configured OpenAI-compatible fast model with thinking suppressed. His words come last, after everything a
+/// warm-up has sent.
+fn decide_with_model(utterance: &str, digest: &LiveDigest, cfg: &FrontConfig) -> FrontDecision {
+    let mut messages = front_messages(digest);
     messages.push(json!({"role": "user", "content": utterance}));
     let body = no_think_chat_body(&cfg.model, cfg.max_tokens, messages);
     let endpoint = chat_completions_url(&cfg.url);
@@ -1299,20 +1371,20 @@ fn append_front_say(store: &ChatStore, front_seat: &str, text: &str) -> Result<(
         .map_err(|e| e.to_string())
 }
 
-/// File stamp `(dev, ino, size, mtime_sec, mtime_nsec)` used to skip unchanged room files without reading.
-type RoomStamp = (u64, u64, u64, i64, i64);
+/// File stamp used to skip unchanged room files without reading.
+type RoomStamp = fleetd_infra::filecache::FileStamp;
 
 fn room_file_stamp(store: &ChatStore, room: &str) -> Option<RoomStamp> {
     let meta = std::fs::symlink_metadata(store.room_path(room)).ok()?;
     if !meta.is_file() {
         return None;
     }
-    Some((meta.dev(), meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec()))
+    Some(fleetd_infra::filecache::FileStamp::from_meta(&meta))
 }
 
 // Do not mark a reply seen if it landed between the snapshot and the first stat.
 fn observed_stamp(read: Option<(u64, u64, u64)>, stamp: Option<RoomStamp>) -> Option<RoomStamp> {
-    stamp.filter(|&(dev, ino, len, _, _)| read == Some((dev, ino, len)))
+    stamp.filter(|s| read == Some((s.dev, s.ino, s.len)))
 }
 
 static VOICE_WATCH_WARNED: AtomicBool = AtomicBool::new(false);
@@ -1370,9 +1442,10 @@ fn watch_and_followup(
         last_stamp = now_stamp;
 
         let found = match (last_identity, now_stamp) {
-            (Some((prev_dev, prev_ino, _)), Some((dev, ino, len, _, _)))
-                if dev == prev_dev && ino == prev_ino && len > last_end =>
+            (Some((prev_dev, prev_ino, _)), Some(stamp))
+                if stamp.dev == prev_dev && stamp.ino == prev_ino && stamp.len > last_end =>
             {
+                let (dev, ino, len) = (stamp.dev, stamp.ino, stamp.len);
                 match read_appended_rows(store, room, last_end, (dev, ino, len)) {
                     Ok((tail_rows, advanced_end)) => {
                         last_end = advanced_end;
@@ -1566,12 +1639,15 @@ mod tests {
 
     #[test]
     fn reply_appended_before_first_stat_still_needs_reading() {
+        let stamp = |dev: u64, ino: u64, len: u64| fleetd_infra::filecache::FileStamp {
+            dev, ino, len, mtime: 0, mtime_nsec: 0, ctime: 0, ctime_nsec: 0,
+        };
         let snapshot = Some((1, 2, 100));
-        let unchanged = Some((1, 2, 100, 0, 0));
-        let appended = Some((1, 2, 160, 0, 0));
+        let unchanged = Some(stamp(1, 2, 100));
+        let appended = Some(stamp(1, 2, 160));
         assert_eq!(observed_stamp(snapshot, unchanged), unchanged);
         assert_ne!(observed_stamp(snapshot, appended), appended);
-        assert_eq!(observed_stamp(snapshot, Some((1, 3, 100, 0, 0))), None);
+        assert_eq!(observed_stamp(snapshot, Some(stamp(1, 3, 100))), None);
     }
 
     #[test]
@@ -1582,6 +1658,26 @@ mod tests {
             chat_completions_url("http://ear-host:8082/v1/chat/completions"),
             "http://ear-host:8082/v1/chat/completions"
         );
+    }
+
+    // danger: reached-people: a long question is answered over a second late, or from a status that is minutes old
+    #[test]
+    fn a_long_question_keeps_the_status_of_its_warm_up_for_three_minutes_at_most() {
+        let root = std::env::temp_dir().join(format!("fleetd-console-warm-digest-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("chat")).unwrap();
+        let page = crate::ChatPage::new(&root.join("chat"), &root);
+        let front = &page.voice_front;
+        let status = |now: &str| LiveDigest { loop_now: now.to_owned(), ..Default::default() };
+        let now = Instant::now();
+        let warm = front_messages(&front.digest(now - Duration::from_secs(40), true, || status("old")));
+        assert_ne!(front_messages(&front.digest(now, false, || status("new"))), warm, "nothing heard: 40 s is too old");
+        // His words come in after 40 s of speech, over the real transcription call (no server is set here).
+        assert_eq!(page.voice_stt(b"RIFF", "audio/wav", None).0, 503);
+        assert_eq!(front_messages(&front.digest(now, false, || status("new"))), warm, "the ask begins with the same bytes");
+        front.heard(now + Duration::from_secs(130));
+        assert_eq!(front.digest(now + Duration::from_secs(139), false, || status("new")).loop_now, "old");
+        assert_eq!(front.digest(now + Duration::from_secs(141), false, || status("new")).loop_now, "new", "never past three minutes");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

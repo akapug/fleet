@@ -108,7 +108,7 @@ impl Door<'_> {
         let Some(said) = said else { return Ok(opened) };
         let pending: Vec<Row> = opened.posts.iter().filter_map(|p| p.get("row").and_then(Value::as_object).cloned()).collect();
         let folded = if pending.is_empty() { None } else { Some(self.fold_room(&room, &pending)?) };
-        let mut got = self.standing_say(&room, &said, "YIELD", folded)?;
+        let mut got = self.standing_say(&room, &said, "YIELD", folded, None)?;
         if !pending.is_empty() { got.read = None; }
         opened.posts.extend(got.posts);
         opened.lines.extend(got.lines);
@@ -179,7 +179,7 @@ impl Door<'_> {
     }
 
     /// `_standing_say`: one row to the room's others; a guest leaves after its one exchange.
-    pub(super) fn standing_say(&self, room: &str, text: &str, marker: &str, folded: Option<(Vec<Row>, Standing)>) -> R<Answer> {
+    pub(super) fn standing_say(&self, room: &str, text: &str, marker: &str, folded: Option<(Vec<Row>, Standing)>, hold_why: Option<String>) -> R<Answer> {
         let (text, marker) = (text.trim_matches(py_space), marker.to_uppercase());
         if text.is_empty() { return Err(self.refuse("standing_empty", &[])); }
         if !marker.is_empty() && !MARKERS.contains(&marker.as_str()) { return Err(self.refuse("marker", &[])); }
@@ -187,7 +187,7 @@ impl Door<'_> {
         let (rows, got) = self.member(room, true, folded)?;
         let others: Vec<String> = got.members.iter().chain(&got.guests).filter(|x| cf(x) != cf(&self.seat)).cloned().collect();
         let body = if marker.is_empty() { text.to_string() } else { format!("{text} [{marker}]") };
-        let mut posts = vec![self.seal(room, &standing_row(&others, &body), (!marker.is_empty()).then_some(marker.as_str()))?];
+        let mut posts = vec![self.seal_hold_why(room, &standing_row(&others, &body), (!marker.is_empty()).then_some(marker.as_str()), hold_why)?];
         let woke = if others.is_empty() { t("nobody", &[]) } else { names(&others, ", ") };
         let mut lines = vec![t("standing_said", &[kv("room", room), kv("seat", safe(&self.seat)), kv("woke", woke)])];
         if has(&got.guests, &self.seat) {

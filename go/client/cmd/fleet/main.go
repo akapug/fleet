@@ -880,7 +880,7 @@ func isDomainVerb(verb string) bool {
 		"settings-version", "settings-set", "settings-revert",
 		"settings-snapshot", "settings-effective", "settings-explain",
 		"settings-stamped", "events-append", "events-tail",
-		"identity-add", "identity-grant", "identity-reconcile", "identity-revoke", "records-attest",
+		"identity-add", "identity-grant", "identity-reconcile", "identity-revoke",
 		"unit":
 		return true
 	}
@@ -927,8 +927,6 @@ func runDomain(verb string, args []string) {
 		runIdentityReconcile(args)
 	case "identity-revoke":
 		runIdentityRevoke(args)
-	case "records-attest":
-		runRecordsAttest(args)
 	}
 }
 
@@ -1816,6 +1814,7 @@ func frontRefusalErrText(resp proto.Response, text string) error {
 // on is still running in fleetd, and fleetd joins a later try to that run instead of starting the write again. A
 // fleetd from before attempts refuses the field, and then gets the call once more without it.
 func chatRetry(sockPath, keyFile string, timeout, patience time.Duration, req proto.Request) (proto.Response, error) {
+	patience = envMs("FLEET_CHAT_RETRY_PATIENCE_MS", patience)
 	return chatRetryUntil(sockPath, keyFile, timeout, time.Now().Add(patience), false, req)
 }
 
@@ -1833,7 +1832,7 @@ func jittered(d time.Duration) time.Duration {
 // an absolute deadline; `bounded` also holds every dial, hello and call to it (callBefore): a wait with a cutoff
 // owed acknowledges its ring inside that one cutoff, never on a budget of its own.
 func chatRetryUntil(sockPath, keyFile string, timeout time.Duration, deadline time.Time, bounded bool, req proto.Request) (proto.Response, error) {
-	backoff := 100 * time.Millisecond
+	backoff := envMs("FLEET_CHAT_RETRY_BACKOFF_MS", 100*time.Millisecond)
 	fields := make(map[string]any, len(req.Fields)+1)
 	for k, v := range req.Fields {
 		fields[k] = v
@@ -1961,6 +1960,7 @@ func runChatPost(verb string, args []string) {
 	if session := chatSession(); session != "" {
 		fields["session"] = session
 	}
+	chatStdinBody(&t, verb)
 	var bodyText *string
 	if body, given := chatBodyOrExit(t, verb); given {
 		fields["body"] = body
@@ -2129,6 +2129,31 @@ func chatBodyOrExit(t chatTransport, verb string) (string, bool) {
 		os.Exit(2)
 	}
 	return body, given
+}
+
+func chatStdinBody(t *chatTransport, verb string) {
+	if len(t.rest) != 1 || t.rest[0] != "-" {
+		return
+	}
+	t.rest = nil
+	t.stdin = true
+	st, err := os.Stdin.Stat()
+	if err != nil || st.Mode()&os.ModeCharDevice != 0 {
+		fmt.Fprintf(os.Stderr, "fleet chat %s: the whole message is only \"-\", so it asks for standard input, and nothing was on it — nothing was sent.\n"+
+			"  Give the text as arguments, pipe the body on stdin (`--stdin`), or use <<'EOF' with no text argument.\n", verb)
+		os.Exit(2)
+	}
+	body, given, err := chatBody(*t, verb)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "fleet chat:", err)
+		os.Exit(2)
+	}
+	if !given || body == "" {
+		fmt.Fprintf(os.Stderr, "fleet chat %s: the whole message is only \"-\", so it asks for standard input, and nothing was on it — nothing was sent.\n"+
+			"  Give the text as arguments, pipe the body on stdin (`--stdin`), or use <<'EOF' with no text argument.\n", verb)
+		os.Exit(2)
+	}
+	t.rest = []string{body}
 }
 
 // chatNoText says the line ends before a body starts: only flags, and the operand a reply or dm opens with.
@@ -2650,7 +2675,7 @@ func runChatWait(args []string) {
 			ackUntil, bounded := time.Now().Add(chatPatience), !carryUntil.IsZero()
 			if bounded && until.Before(ackUntil) {
 				// A carry owed bounds the acknowledgement by the loop's one cutoff, the earlier of the carry window and
-				// --timeout (fleet-demoqb-codex, meld-1795650172, meld-1795650609).
+				// --timeout (fleet-demorb-codex, meld-1795650172, meld-1795650609).
 				ackUntil = until
 			}
 			if *data.Ring == printed {

@@ -324,10 +324,12 @@ impl PushHub {
 
     // -- sending --------------------------------------------------------------------------------
 
-    /// The rows a card may go to now, from one settings read: none while `console.push_enabled` is off.
+    /// The rows a card may go to now, from one settings read: none while `console.push_enabled` is off or `notify.phone` leaves web out.
     fn card_rows(&self) -> Result<Vec<Row>, String> {
         let settings = self.live_settings()?;
-        if settings.get("console.push_enabled").and_then(Value::as_bool) != Some(true) {
+        if settings.get("console.push_enabled").and_then(Value::as_bool) != Some(true)
+            || !fleetd_infra::parts::phone_web(settings.get(fleetd_infra::parts::PHONE).and_then(Value::as_str))
+        {
             return Ok(Vec::new());
         }
         Ok(self.read_rows().into_iter().filter(|row| self.row_admitted(&settings, row)).collect())

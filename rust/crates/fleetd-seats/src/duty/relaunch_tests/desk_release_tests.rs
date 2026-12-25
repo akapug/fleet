@@ -321,3 +321,91 @@ fn the_daily_telling_judges_two_homes_a_look_and_nothing_between_two_tellings() 
     duty.watches.stop();
     let _ = fs::remove_dir_all(&root);
 }
+
+// danger: stuck: dead seats with worktrees starve live seats in desk_waits_at forever while waking /proc and settings every 30 s.
+#[test]
+fn dead_seats_do_not_starve_live_seats_in_desk_waits_and_judged_survives_release() {
+    let root = std::env::temp_dir().join(format!("t14093-desk-starve-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let (global, state_root, proc_root) = (root.join("_global"), root.join("_global/fleetd-front"), root.join("proc"));
+    for dir in [&global, &state_root, &state_root.join("seats"), &proc_root, &global.join(".state")] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::write(global.join("settings.json"), json!({"seats.desk_wait_tell_s": 86_400, "seats.launch_stale_behind_max": 2}).to_string()).unwrap();
+
+    let trunk = root.join("trunk");
+    fs::create_dir_all(&trunk).unwrap();
+    git(&trunk, &["init", "-q"]);
+    fs::write(trunk.join("a.txt"), "0").unwrap();
+    git(&trunk, &["add", "a.txt"]);
+    git(&trunk, &["commit", "-qm", "c0"]);
+
+    let reg = crate::duty::register_at(&global, &state_root);
+    // 10 dead seats sorting alphabetically BEFORE the live seat "z-live".
+    for i in 0..10 {
+        let seat = format!("a-dead-{i:02}");
+        let mut rec = Map::new();
+        rec.insert("v".into(), json!(2));
+        rec.insert("seat".into(), json!(seat.clone()));
+        rec.insert("harness".into(), json!("claude-native"));
+        rec.insert("worktree".into(), json!(root.join("missing").join(&seat).to_string_lossy()));
+        rec.insert("session".into(), json!(format!("sess-{seat}")));
+        let fds = proc_root.join((9000 + i).to_string()).join("fd");
+        fs::create_dir_all(&fds).unwrap();
+        std::os::unix::fs::symlink(root.join(format!("sess-{seat}.jsonl")), fds.join("3")).unwrap();
+        crate::record::put_map(&reg, &seat, &mut rec).unwrap();
+    }
+
+    let live_seat = "z-live";
+    let sess = "sess-z-live";
+    let home = root.join("homes").join(live_seat);
+    fs::create_dir_all(root.join("homes")).unwrap();
+    git(&root.join("homes"), &["clone", "-q", trunk.to_str().unwrap(), home.to_str().unwrap()]);
+    for n in 1..=3 {
+        fs::write(trunk.join("a.txt"), n.to_string()).unwrap();
+        git(&trunk, &["commit", "-qam", "c"]);
+    }
+    git(&home, &["fetch", "-q", "origin", "main:refs/remotes/origin/main"]);
+    fs::write(home.join("dirty.txt"), "work").unwrap();
+
+    let now = fleetd_infra::time::UtcTimestamp::now().unwrap().as_unix_f64();
+    let dir = global.join(".state/reflex-state").join(sess);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("counters.json"), json!({"call-at": now - 20.0, "turn-opened-at": now - 30.0, "turn-ended-at": now - 10.0}).to_string()).unwrap();
+    let mut rec = Map::new();
+    rec.insert("v".into(), json!(2));
+    rec.insert("seat".into(), json!(live_seat));
+    rec.insert("harness".into(), json!("claude-native"));
+    rec.insert("worktree".into(), json!(home.to_string_lossy()));
+    rec.insert("session".into(), json!(sess));
+    crate::record::put_map(&reg, live_seat, &mut rec).unwrap();
+
+    let mut census = Census::default();
+    census.rows.push(Row {
+        pid: 4242, ppid: 1, starttime: 777, comm: "claude".into(), kind: Kind::Anthropic, cli: "claude",
+        seat: Some(live_seat.into()), home: None, session: Some(sess.into()), session_via: None, attribution: "env",
+        family_env: None, session_shared: false, harness_pid: None, cwd: None, pane: None, leader: None,
+        parent_pid: None, headless: false, child: false,
+    });
+    census.by_seat.insert(live_seat.into(), vec![4242]);
+    let census = Arc::new(Mutex::new(census));
+    let read = Arc::clone(&census);
+    let mut duty = SeatsDuty::new(&global, &state_root, None)
+        .with_runtime(proc_root, Arc::new(move |_| read.lock().unwrap().clone()), Arc::new(|| Ok(Vec::new())));
+    let (tell, told) = inbox();
+    duty.seat_tell = Some(Arc::clone(&tell));
+
+    let said = duty.desk_waits_at(now);
+    assert_eq!(said.len(), 1, "live seat z-live must not be starved by 10 dead a-dead-* seats: {said:?}");
+    assert_eq!(told.lock().unwrap().len(), 1);
+    assert_eq!(told.lock().unwrap()[0].0, live_seat);
+
+    // Release convergence must preserve `judged` so live seats are not re-judged on every deploy.
+    let _ = crate::duty::desk::converge_desks_on(&duty, "rel-72", Instant::now() + Duration::from_secs(120), &tell);
+    let doc: Map<String, Value> = serde_json::from_slice(&fs::read(global.join(".state/desk-looks.json")).unwrap()).unwrap();
+    let judged_ts = doc.get("judged").and_then(Value::as_object).and_then(|j| j.get(live_seat)).and_then(crate::facts::num);
+    assert_eq!(judged_ts, Some(now), "converge_desks_on wiped `judged`: {doc:?}");
+
+    duty.watches.stop();
+    let _ = fs::remove_dir_all(&root);
+}

@@ -3,7 +3,6 @@
 //!   - `ArrivalKind::BgResult` (`BG_RESULT`) -> 0 bytes
 //!   - `ArrivalKind::PeerWake` -> passes when `inject.enabled` is true
 
-use crate::settings_ops;
 use crate::store_jit;
 use crate::store_model::StoreEntry;
 use serde::{Deserialize, Serialize};
@@ -83,7 +82,7 @@ pub fn estimate_tokens(text: &str) -> usize {
 /// Check zero-prose gates and build a budgeted dynamic prose block (`<= 200` tokens, `<= max_bytes`).
 pub fn build_inject(req: &InjectRequest<'_>) -> InjectResult {
     // Gate 1: `inject.enabled == false`
-    let enabled = settings_ops::raw_setting_bool(req.state_root, "inject.enabled").unwrap_or(true);
+    let enabled = crate::settings::products::host_setting_bool(req.state_root, "inject.enabled").unwrap_or(true);
     if !enabled {
         return blocked("inject.enabled=false");
     }
@@ -94,11 +93,11 @@ pub fn build_inject(req: &InjectRequest<'_>) -> InjectResult {
     }
 
     let max_tokens =
-        settings_ops::raw_setting_usize(req.state_root, "inject.frontier_prose_max_tokens")
+        crate::settings::products::host_setting_usize(req.state_root, "inject.frontier_prose_max_tokens")
             .unwrap_or(DYNAMIC_PROSE_MAX_TOKENS);
     let max_bytes = req
         .max_bytes_override
-        .or_else(|| settings_ops::raw_setting_usize(req.state_root, "inject.max_bytes"))
+        .or_else(|| crate::settings::products::host_setting_usize(req.state_root, "inject.max_bytes"))
         .unwrap_or(DEFAULT_INJECT_MAX_BYTES);
 
     let hits: Vec<StoreEntry> =

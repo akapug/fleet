@@ -4,19 +4,20 @@
 use super::boxes::Boxes;
 use super::duty::LandDuty;
 use super::stand::{self, Asks};
-use super::{alone, git, handed_in, shared_ff};
-use super::lander::{land_lead, now};
+use super::{alone, git, github, handed_in, shared_ff};
+use super::lead::{land_lead, leads};
+use super::shared::{lane_holder, now};
 use fleetd_infra::argv::asks_help;
 use fleetd_infra::child::{bounded, Bounded};
 use fleetd_infra::duty::{Call, CliAnswer};
 use fleetd_infra::{fabhome, proc};
 use fleetd_land::choose::{FromLog, Rules};
 use fleetd_land::engine::Named;
-use fleetd_land::enter::{Door, Limits, Others, PROOF_AGAIN_MS, ROAD_AFTER};
-use fleetd_land::kinds::{Answer, Because, ChangeId, Check, Commits, Entered, Fault, Oid, Place, Project, Proof, Readers, TestsBehind};
+use fleetd_land::enter::{Door, Limits, Others, PROOF_AGAIN_MS, PROOF_RETIRE_MS, ROAD_AFTER};
+use fleetd_land::kinds::{Answer, Because, ChangeId, Check, Commits, Entered, Fault, Oid, Place, Project, Proof, Readers, Request, TestsBehind};
 use fleetd_land::log::Rows;
 use fleetd_land::right::To;
-use fleetd_land::seams::{Ask, Enter, For, Run, Time};
+use fleetd_land::seams::{Ask, Enter, For, Run, Stands, Time};
 use fleetd_land::{desk, heads, log, pace, project, right, words};
 use fleetd_store::settings::{catalog::Catalog, products::Product, val};
 use serde_json::{Map, Value};
@@ -38,6 +39,7 @@ const OWN_WORDS: usize = 20_000;
 pub fn stack_pace(fleet_home: PathBuf, repo: PathBuf) -> fleetd_bones::stack_pass::layers::Read<fleetd_bones::stack_pass::layers::LandPace> {
     let reader = std::sync::Mutex::new(pace::Reader::default());
     fleetd_bones::stack_pass::layers::source(move |_, now| {
+        if repo.as_os_str().is_empty() { return Err(fleetd_bones::stack_pass::layers::NO_CHECKOUT_NAMED.into()); }
         let name = fleetd_infra::routeread::project_of(&repo, &fleet_home.join("_global/registry.json"))?
             .ok_or_else(|| format!("no source: {} is no registered project's folder", repo.display()))?;
         let log = desk::log_of(&fleet_home, &name);
@@ -58,7 +60,7 @@ pub fn stack_pace(fleet_home: PathBuf, repo: PathBuf) -> fleetd_bones::stack_pas
     })
 }
 
-struct Clock;
+pub(super) struct Clock;
 
 impl Time for Clock {
     fn now_ms(&self) -> u64 {
@@ -81,8 +83,8 @@ pub fn door_by(fab: PathBuf, project: &Project, store: &Path, log: Arc<Rows>) ->
 
 fn door_with(run: Arc<dyn Run>, beside: Option<Arc<dyn Run>>, project: &Project, store: &Path, log: Arc<Rows>) -> Result<Arc<dyn Enter>, Fault> {
     let others = Others { run, beside, choose: Arc::new(FromLog::new(Rules::default(), log.clone())), log, time: Arc::new(Clock) };
-    let limits = Limits { check_ms: DRY_WALL_MS, swaps: SWAPS, names: NAMES, checks_at_once: None, road_after: ROAD_AFTER, together: 0, proof_again_ms: PROOF_AGAIN_MS, red_flows: Default::default() };
-    Ok(Arc::new(Door::open(project.clone(), store, limits, others)?))
+    let limits = Limits { check_ms: DRY_WALL_MS, swaps: SWAPS, names: NAMES, checks_at_once: None, road_after: ROAD_AFTER, together: 0, proof_again_ms: PROOF_AGAIN_MS, proof_retire_ms: PROOF_RETIRE_MS, red_flows: Default::default() };
+    Ok(Arc::new(Door::open(project.clone(), store, limits, others)?.with_forge(github::of(project)?)?))
 }
 
 /// So often may main move under one change, and so many later landings are asked for the one a conflict is with.
@@ -116,7 +118,7 @@ pub(super) fn page(fleet: &Product, from: &Path) -> Result<Vec<String>, Fault> {
 
 impl LandDuty {
     pub(super) fn next_settings(&self) -> Product {
-        Product::fleet(&self.lander.fleet_home().join("_global"), Some(self.lander.fab_home()), Catalog::shipped_fleet_arc())
+        Product::fleet(&self.fleet_home().join("_global"), Some(self.fab_home()), Catalog::shipped_fleet_arc())
     }
 
     /// What a job of the in-process way in printed, for the words of a refusal.
@@ -125,17 +127,17 @@ impl LandDuty {
             if alone::is(project) || proof.job.starts_with('/') {
                 return (!proof.job.is_empty()).then(|| std::fs::read_to_string(&proof.job).ok()).flatten(); // fail-open-allow: no words is an answer
             }
-            let repo = desk::store_of(self.lander.fleet_home(), &project.name);
+            let repo = desk::store_of(self.fleet_home(), &project.name);
             let jobs = ByFab { fab: self.fab_client().ok()?, repo, project: project::fixed(project.clone()), over: Arc::default(), lost: Arc::default() }; // fail-open-allow: no words is an answer
             jobs.words(proof)
         }
     }
 
     /// The folder's project, if this caller may land in it or read it, with where a change goes held against the settings.
-    fn next_project(&self, to: To, folder: &Path, call: &Call<'_>, caller: &Value) -> Result<(right::Entry, Project), Fault> {
+    pub(super) fn next_project(&self, to: To, folder: &Path, call: &Call<'_>, caller: &Value) -> Result<(right::Entry, Project), Fault> {
         let (entry, project) = self.goes_to(self.may_do(to, folder, call, caller).map_err(Fault)?)?;
         // Which project it is, and so whom it lets read, is known only now.
-        if to != To::Land && project.readers != Readers::Fleet {
+        if matches!(to, To::Read(_)) && project.readers != Readers::Fleet {
             self.may_do(To::Read(project.readers), folder, call, caller).map_err(Fault)?;
         }
         Ok((entry, project))
@@ -147,7 +149,7 @@ impl LandDuty {
         };
         let rows = words_of(&self.next_settings(), project::PROJECTS)?;
         if !rows.iter().filter_map(|row| row.split_once('=')).any(|(named, _)| named.trim() == name) {
-            let project = self.facts(|facts| alone::project(name, &entry, self.lander.fleet_home(), facts))?;
+            let project = self.facts(|facts| alone::project(name, &entry, self.fleet_home(), facts))?;
             return Ok((entry, project));
         }
         let mut project = project::named(name, &rows)?;
@@ -157,7 +159,7 @@ impl LandDuty {
     }
 
     fn by_gate(&self, project: &Project, root: &Path, store: &Path) -> alone::ByGate {
-        alone::ByGate { root: root.to_owned(), store: store.to_owned(), fleet_home: self.lander.fleet_home().to_owned(), fab_home: self.lander.fab_home().to_owned(), url: project.url.clone() }
+        alone::ByGate { root: root.to_owned(), store: store.to_owned(), fleet_home: self.fleet_home().to_owned(), fab_home: self.fab_home().to_owned(), url: project.url.clone() }
     }
 
     /// What merges and checks a change of this project in this process.
@@ -165,7 +167,7 @@ impl LandDuty {
         if !alone::is(project) {
             return self.parts.clone();
         }
-        let gate = Arc::new(self.by_gate(project, root, &desk::store_of(self.lander.fleet_home(), &project.name)));
+        let gate = Arc::new(self.by_gate(project, root, &desk::store_of(self.fleet_home(), &project.name)));
         Arc::new(move |project: &Project, store: &Path, log: Arc<Rows>| door_with(gate.clone(), None, project, store, log))
     }
 
@@ -173,7 +175,7 @@ impl LandDuty {
         if asks_help(rest) {
             return CliAnswer::out(0, enter_usage().split('\n').map(String::from).collect());
         }
-        let Ok((dry, folder, because, message, tested)) = parse_enter_args(rest, call) else {
+        let Ok(Words { dry, read_first, folder, because, message, tested, request }) = parse_enter_args(rest, call) else {
             return CliAnswer::refuse(2, enter_usage());
         };
         if let Some(reason) = &because {
@@ -181,10 +183,47 @@ impl LandDuty {
                 return CliAnswer::refuse(2, "fleet land enter: --because needs a reason in words".into());
             }
         }
-        answer("enter", self.enter_or_dry(&folder, &tested.to_ascii_lowercase(), dry, (because.as_deref(), message.as_deref()), call, caller))
+        let tested = tested.to_ascii_lowercase();
+        answer("enter", match request {
+            Some(_) if dry || message.is_some() => Err(Fault("a request has its own words, and its checks run on its merge alone. Next: fleet land enter --request N, without --dry and --message".into())),
+            Some(number) => self.enter_request(number, &folder, &tested, (because.as_deref(), read_first), call, caller),
+            None => self.enter_or_dry(&folder, &tested, (dry, read_first), (because.as_deref(), message.as_deref()), call, caller),
+        })
     }
 
-    fn enter_or_dry(&self, folder: &Path, tested: &str, dry: bool, (because, message): (Option<&str>, Option<&Path>), call: &Call<'_>, caller: &Value) -> Result<(bool, Vec<String>), Fault> {
+    /// A pull request goes in as it stands now, when its author or the project's lead asks. Whose it is the claim of its branch
+    /// says, else the login that opened it.
+    fn enter_request(&self, number: u64, folder: &Path, tested: &str, (because, read_first): (Option<&str>, bool), call: &Call<'_>, caller: &Value) -> Result<(bool, Vec<String>), Fault> {
+        let (entry, project) = self.next_project(To::Land, folder, call, caller)?;
+        let forge = github::of(&project)?.ok_or_else(|| Fault(format!("{} takes no pull requests: its row has no \"requests\". Next: fleet land enter from the folder of the change", project.name)))?;
+        if let Some(said) = off(&self.next_settings(), &project.name)? {
+            return Err(Fault(said));
+        }
+        // GitHub can merge onto a main that moved after our last look. What is on main then is checked behind it, by an engine or by nobody.
+        if !self.requests_here && !stand::takes_orders(self.fleet_home(), &project.name) {
+            return Err(Fault(format!("no engine stands for {0}, and nobody would check what GitHub made main if it moved meanwhile, so no request is taken. Next: write its settings to {1} and keep fleet-land run {0} running, or fleet land enter from the folder of the change", project.name, self.fleet_home().join(desk::DIR).join(format!("{}.json", project.name)).display())));
+        }
+        let _leaves = alone::Leaves(&self.desk, &project);
+        let now_is = forge.pull(number)?;
+        if let Some(why) = now_is.unfit(&project.trunk).filter(|_| !matches!(now_is.stands, Stands::Merged(_))) {
+            return Err(Fault(why));
+        }
+        if !now_is.head.as_str().starts_with(tested) {
+            return Err(Fault(format!("{}{number} stands at {} and not at {tested}, so nothing is handed in. Next: read that commit and name it", words::REQUEST, now_is.head)));
+        }
+        let by = call.caller_text("name").unwrap_or("").to_owned();
+        let home = self.fleet_home();
+        let author = lane_holder(&entry.root, &now_is.branch, self.claims_file()).map_err(Fault)?.unwrap_or(now_is.author);
+        if !author.eq_ignore_ascii_case(&by) && !leads(home, self.fab_home(), &entry.root, &by) {
+            return Err(Fault(format!("{}{number} is {author}'s, and it lands when its author or the lead of {} asks. Next: ask one of them for fleet land enter --request {number} {}", words::REQUEST, project.name, now_is.head)));
+        }
+        let lines = handed_in::ask_request(&home.join("_global"), &entry, &now_is.branch, because, self.tasks().map(Arc::as_ref))?;
+        let author_family = self.family(&author, call, caller).unwrap_or_else(|| "unknown".into());
+        let asked = desk::Asked { from: project.url.clone().into(), branch: now_is.branch, tip: now_is.head, base: forge.onto(number)?, author, author_family, message: None, because: because.map(str::to_owned), request: Some(Request { number, by }), read_first };
+        self.goes(&entry, &project, asked, lines, call)
+    }
+
+    fn enter_or_dry(&self, folder: &Path, tested: &str, (dry, read_first): (bool, bool), (because, message): (Option<&str>, Option<&Path>), call: &Call<'_>, caller: &Value) -> Result<(bool, Vec<String>), Fault> {
         let (entry, project) = self.next_project(To::Land, folder, call, caller)?;
         let message = match message {
             Some(_) if project.commits != Commits::Squash => return Err(Fault(format!("a landing of {} is a merge, which has no words of the author's. Next: enter it without --message", project.name))),
@@ -197,13 +236,13 @@ impl LandDuty {
         if !place.commit.as_str().starts_with(tested) {
             return Err(Fault(format!("HEAD of {} is {} and not {tested}, so nothing is handed in. Next: test {} and enter it by that name, or enter {tested} from a folder that stands on it", entry.lane.display(), place.commit, place.commit)));
         }
-        let mut lines = handed_in::ask(&self.lander.fleet_home().join("_global"), &entry, &project, &branch, &place, because, self.lander.tasks().map(Arc::as_ref))?;
+        let mut lines = handed_in::ask(&self.fleet_home().join("_global"), &entry, &project, &branch, &place, because, self.tasks().map(Arc::as_ref))?;
         if loose > 0 {
             lines.push(format!("{loose} changed files of {} are not committed and stay here", entry.lane.display()));
         }
         if dry {
             let run: Box<dyn Run> = if alone::is(&project) {
-                Box::new(self.by_gate(&project, &entry.root, &desk::store_of(self.lander.fleet_home(), &project.name)))
+                Box::new(self.by_gate(&project, &entry.root, &desk::store_of(self.fleet_home(), &project.name)))
             } else {
                 Box::new(ByFab { fab: self.fab_client()?, repo: entry.lane, project: project::fixed(project.clone()), over: Arc::default(), lost: Arc::default() })
             };
@@ -214,48 +253,59 @@ impl LandDuty {
             lines.extend(proofs.iter().map(|p| format!("{}: {:?} ({} job {}, {} ms)", check_word(&p.check), p.answer, p.runner, p.job, p.ended_ms - p.started_ms)));
             return Ok((proofs.iter().all(|p| p.answer == Answer::Passed), lines));
         }
-        if let Some(said) = if alone::is(&project) { None } else { off(&self.next_settings(), &project.name)? } {
-            return Err(Fault(said));
-        }
-        let folder_of = entry.lane.clone();
+        let author = helpers_seat(&entry.lane, &branch, &place).unwrap_or_else(|| call.caller_text("name").unwrap_or("").to_owned());
         let asked = desk::Asked {
-            from: entry.lane,
+            from: entry.lane.clone(),
             branch,
             tip: place.commit,
             base: place.parent,
-            author: call.caller_text("name").unwrap_or("").to_owned(),
-            author_family: self.family(call.caller_text("name").unwrap_or(""), call, caller).unwrap_or_else(|| "unknown".into()),
+            author_family: self.family(&author, call, caller).unwrap_or_else(|| "unknown".into()),
+            author,
             message,
             because: because.map(str::to_owned),
+            request: None,
+            read_first,
         };
-        if let Some(said) = self.handed(&project, call, || Asks::Enter { project: project.name.clone(), asked: asked.clone() }) {
+        self.goes(&entry, &project, asked, lines, call)
+    }
+
+    /// Hands it to the process that stands for the project, else works on it in this one.
+    fn goes(&self, entry: &right::Entry, project: &Project, asked: desk::Asked, mut lines: Vec<String>, call: &Call<'_>) -> Result<(bool, Vec<String>), Fault> {
+        if let Some(said) = if alone::is(project) { None } else { off(&self.next_settings(), &project.name)? } {
+            return Err(Fault(said));
+        }
+        if let Some(said) = self.handed(project, call, || Asks::enter(project.name.clone(), asked.clone())) {
             let (landed, said) = said?;
             lines.extend(said);
             if landed {
-                self.tell_past(&project, &asked.from, &mut lines);
+                self.tell_past(project, &entry.lane, &mut lines);
             }
-            let room = landed.then(|| self.lander.room(&asked.from).ok()).flatten(); // fail-open-allow: the change has landed; without a room there is nothing to name
-            lines.extend(behind_room_line(&project, landed, room));
-            lines.extend(cure_line(self.lander.fleet_home(), &project.name, &asked.tip).filter(|_| !landed));
+            let room = landed.then(|| self.room(&entry.lane).ok()).flatten(); // fail-open-allow: the change has landed; without a room there is nothing to name
+            lines.extend(behind_room_line(project, landed, room));
+            lines.extend(cure_line(self.fleet_home(), &project.name, &asked.tip).filter(|_| !landed));
             return Ok((landed, lines));
         }
-        let (change, entered) = self.desk.enter(&project, asked, &*self.parts_in(&project, &entry.root), &Clock)?;
-        let (landed, said) = words::say(&project, &change, &entered, self.desk.took_ms(&change, Clock.now_ms())?, &self.job_words(&project));
+        let (change, entered) = self.desk.enter(project, asked, &*self.parts_in(project, &entry.root), &Clock)?;
+        let (landed, said) = words::say(project, &change, &entered, self.desk.took_ms(&change, Clock.now_ms())?, &self.job_words(project));
         // No standing process answered this one, so its marker is written here for the same close of [ACT] rows.
         if let Entered::Landed(l) = &entered {
-            let orders = self.lander.fleet_home().join(desk::DIR).join(format!("{}.orders", project.name));
+            let orders = self.fleet_home().join(desk::DIR).join(format!("{}.orders", project.name));
             drop(stand::note_landed(&orders, &change.id.0, l.place.commit.as_str())); // fail-open-allow: the change has landed; the close is the room's to miss
+            if l.unread && l.undoes.is_none() && !l.touched.dangers.is_empty() {
+                self.ask_flagged_read(&entry.lane, project, l, &change.tip);
+            }
         }
         lines.extend(said);
-        lines.extend(self.desk.guest(&project, &change, &entered, &|| self.facts(|facts| alone::may_read(&project, facts)), Clock.now_ms())?);
+        lines.extend(self.desk.guest(project, &change, &entered, &|| self.facts(|facts| alone::may_read(project, facts)), Clock.now_ms())?);
         lines.extend(self.desk.beside(&change, landed)?);
-        if alone::is(&project) {
-            let trusted_paths = alone::has_trusted_paths(&entry.root, self.lander.fleet_home(), self.lander.fab_home());
-            lines = alone::said(&project, &entered, trusted_paths, lines);
+        if alone::is(project) {
+            let trusted_paths = alone::has_trusted_paths(&entry.root, self.fleet_home(), self.fab_home());
+            lines = alone::said(project, &entered, trusted_paths, lines);
+            lines = self.own_words(project, &entry.root, &change, &entered, lines);
         }
-        lines.extend(cure_line(self.lander.fleet_home(), &project.name, &change.tip).filter(|_| !landed));
+        lines.extend(cure_line(self.fleet_home(), &project.name, &change.tip).filter(|_| !landed));
         if landed {
-            self.tell_past(&project, &folder_of, &mut lines);
+            self.tell_past(project, &entry.lane, &mut lines);
         }
         Ok((landed, lines))
     }
@@ -267,9 +317,41 @@ impl LandDuty {
             return;
         }
         let row = format!("fleet land enter, {}: {}", project.name, past.join(" "));
-        if let Err(why) = self.lander.tell_read(from, &row) {
+        if let Err(why) = self.tell_read(from, &row) {
             lines.push(format!("no room was told of the no: {why}"));
         }
+    }
+
+    /// Ask another family in the project's room to read a flagged unread landing, first rank (deletions on top).
+    /// Prefers `land.read.pairs`, round-robins across eligible seats by flagged-landing count, and names the lane's tip.
+    fn ask_flagged_read(&self, from: &Path, project: &Project, landed: &fleetd_land::kinds::Landed, tip: &Oid) {
+        let author = desk::seat_of(&landed.author);
+        let author_fam = self.facts(|facts| right::family_of(author, facts)).unwrap_or_else(|| project.family_of(author, fleetd_land::readers::UNKNOWN));
+        let seats = self.facts(|facts| alone::may_read(project, facts)).unwrap_or_default();
+        let fab = Product::fab(self.fab_home(), Some(&self.fleet_home().join("_global")), Catalog::shipped_fab());
+        let pairs = words_of(&fab, "land.read.pairs").unwrap_or_default();
+        let log_path = desk::log_of(self.fleet_home(), &project.name);
+        let turn = stand::with_lifecycle(&log_path, false, |rows| {
+            rows.iter()
+                .filter(|e| matches!(&e.event, fleetd_land::log::Event::Landed(l) if l.undoes.is_none() && l.unread && !l.touched.dangers.is_empty()))
+                .count()
+                .saturating_sub(1)
+        })
+        .unwrap_or(0);
+        let reader = stand::pick_flagged_reader(author, &author_fam, &seats, &pairs, turn);
+        let who = reader.map_or_else(String::new, |s| format!("@{s} "));
+        let dangers: Vec<String> = landed.touched.dangers.iter().map(|d| format!("{d:?}").to_lowercase()).collect();
+        let urgent = if landed.touched.dangers.iter().any(|d| d.veto_rank() == 0) { "URGENT " } else { "" };
+        let row = format!(
+            "[ACT] {who}{urgent}first-rank read, {}: {} (lane tip {}, landed {}) by {author} landed flagged unread ({}) — run: fleet land read {} WORDS",
+            project.name,
+            landed.change.0,
+            tip,
+            landed.place.commit,
+            dangers.join(", "),
+            tip
+        );
+        let _ = self.tell_read(from, &row); // fail-open-allow: the change has landed; the room ask is best-effort
     }
 
     /// The projects that take orders of the signed door now, each with its checkout, for whoever looks for changes that
@@ -277,13 +359,13 @@ impl LandDuty {
     pub fn taking_orders(&self) -> Result<Vec<(Project, PathBuf)>, Fault> {
         let fleet = self.next_settings();
         let (on, rows) = (words_of(&fleet, project::ON)?, words_of(&fleet, project::PROJECTS)?);
-        let stand = on.iter().map(|name| name.trim()).filter(|name| stand::takes_orders(self.lander.fleet_home(), name));
+        let stand = on.iter().map(|name| name.trim()).filter(|name| stand::takes_orders(self.fleet_home(), name));
         stand.map(|name| Ok((project::named(name, &rows)?, self.facts(|facts| right::checkout(name, facts)).map_err(Fault)?))).collect()
     }
 
     /// Of these tips the ones that were ever handed in to this project, by anybody, each with its answer if it has one.
     pub fn asked_of(&self, project: &str, tips: &[String]) -> Result<BTreeMap<String, Option<String>>, Fault> {
-        let home = self.lander.fleet_home();
+        let home = self.fleet_home();
         let mut asked = BTreeMap::new();
         // An order that waits for its process is not in the log yet. It is read first: one that is taken meanwhile is then there.
         for order in waiting(&home.join(desk::DIR).join(format!("{project}.orders")))? {
@@ -298,7 +380,7 @@ impl LandDuty {
             for tip in tips {
                 let of = |e: &log::Entry| if let log::Event::Asked(c) = &e.event { (c.tip.as_str() == tip).then(|| c.clone()) } else { None };
                 let Some(c) = rows.iter().rev().find_map(of) else { continue };
-                let ask = desk::Asked { from: PathBuf::new(), branch: desk::branch_of(&c.id).to_owned(), tip: c.tip, base: c.base, author: c.author, author_family: c.author_family, message: c.message, because: c.because };
+                let ask = desk::Asked::again(c, PathBuf::new());
                 let said = desk::answered(rows, &ask).map(|(change, entered)| match entered {
                     Entered::Landed(l) => format!("landed {} on {} of {project}: {}", l.place.commit, named.trunk, change.id.0),
                     refused => words::say(&named, &change, &refused, 0, &|_| None).1.join("; "),
@@ -332,17 +414,17 @@ impl LandDuty {
         if loose > 0 {
             return Ok(HandedIn::Not(format!("{loose} changed files are not committed")));
         }
-        let mut lines = match handed_in::ask(&self.lander.fleet_home().join("_global"), &entry, &project, &branch, &place, None, self.lander.tasks().map(Arc::as_ref)) {
+        let mut lines = match handed_in::ask(&self.fleet_home().join("_global"), &entry, &project, &branch, &place, None, self.tasks().map(Arc::as_ref)) {
             Ok(notes) => notes,
             Err(Fault(why)) => return Ok(HandedIn::Not(why)),
         };
-        let home = self.lander.fleet_home();
+        let home = self.fleet_home();
         if !stand::takes_orders(home, &project.name) {
             return Err(Fault(format!("no process stands for {}", project.name)));
         }
         let seal = self.seal.as_ref().ok_or_else(|| Fault("this front holds no key to sign an order with".into()))?;
         let family = self.facts(|facts| right::family_of(seat, facts)).unwrap_or_else(|| "unknown".into());
-        let asked = desk::Asked { from: entry.lane, branch, tip: place.commit, base: place.parent, author: seat.to_owned(), author_family: family, message: None, because: None };
+        let asked = desk::Asked { from: entry.lane, branch, tip: place.commit, base: place.parent, author: seat.to_owned(), author_family: family, message: None, because: None, request: None, read_first: false };
         let name = project.name.clone();
         let log = desk::log_of(home, &name);
         let next_name = if matches!(log.try_exists(), Ok(false)) {
@@ -352,7 +434,7 @@ impl LandDuty {
         };
         going(&next_name).map_err(Fault)?;
         // From here on the order may lie there, whatever is said.
-        Ok(match stand::hand_over(home, &name, Asks::Enter { project: project.name, asked }, &**seal, wait) {
+        Ok(match stand::hand_over(home, &name, Asks::enter(project.name, asked), &**seal, wait) {
             Ok((landed, said)) => {
                 lines.extend(said);
                 HandedIn::Answered(landed, lines)
@@ -364,7 +446,7 @@ impl LandDuty {
     /// The answer of the process that stands for this project, to the order of the one whose key is proved here. None: no
     /// process of its own, and the change is worked on in this one.
     fn handed(&self, project: &Project, call: &Call<'_>, ask: impl FnOnce() -> Asks) -> Option<Result<(bool, Vec<String>), Fault>> {
-        let home = self.lander.fleet_home();
+        let home = self.fleet_home();
         if !stand::takes_orders(home, &project.name) {
             return None;
         }
@@ -376,12 +458,12 @@ impl LandDuty {
 
     /// Tells the project's room each answer that nobody waits for any more. How many, or the first that was not told.
     pub fn tell_untaken(&self) -> Result<usize, String> {
-        let home = self.lander.fleet_home();
+        let home = self.fleet_home();
         let (mut told, mut failed) = (0, None);
         for u in stand::untaken(home) {
             // Like the door, by the homes of this front.
             let root = self.facts(|facts| right::checkout(&u.project, facts));
-            match root.and_then(|root| self.lander.tell_room(&root, &u.row, &u.key)) {
+            match root.and_then(|root| self.tell_room(&root, &u.row, &u.key)) {
                 Ok(_) => {
                     u.files.iter().for_each(|f| drop(std::fs::remove_file(f))); // fail-open-allow: the room takes the same key once
                     told += 1;
@@ -394,8 +476,8 @@ impl LandDuty {
         let mut moved = BTreeSet::new();
         for l in stand::landed(home) {
             let closed = self.facts(|facts| right::checkout(&l.project, facts))
-                .and_then(|root| self.lander.room(&root))
-                .and_then(|room| self.lander.close_acts(&room, &l.project, &l.lane, &l.sha));
+                .and_then(|root| self.room(&root))
+                .and_then(|room| self.close_acts(&room, &l.project, &l.lane, &l.sha));
             match closed {
                 Ok(()) => {
                     drop(std::fs::remove_file(&l.file)); // fail-open-allow: closed or nothing to close with
@@ -415,7 +497,7 @@ impl LandDuty {
     /// The old lander's last step, for a landing by `land enter`: the folder the registry names for the project moves to
     /// main. One that may not move is told to the project's room, once for each commit it stands at.
     fn follow(&self, name: &str) -> Result<(), String> {
-        let home = self.lander.fleet_home();
+        let home = self.fleet_home();
         let rows = words_of(&self.next_settings(), project::PROJECTS).map_err(|e| e.0)?;
         // No row, so no main is named for it (alone.rs).
         let Ok(named) = project::named(name, &rows) else { return Ok(()) };
@@ -423,7 +505,7 @@ impl LandDuty {
         let Some((at, line)) = shared_ff::follow(home, &root, &named.trunk)? else { return Ok(()) };
         let lead = land_lead(home, &fabhome::beside(home), &root, now()).map_or_else(String::new, |(seat, _)| format!("@{seat} "));
         let row = format!("{lead}fleet land, {name}: the shared folder stays behind main: {line}. Clear that there; the next landing moves it.");
-        self.lander.tell_room(&root, &row, &format!("folder-behind/{name}/{at}")).map(drop)
+        self.tell_room(&root, &row, &format!("folder-behind/{name}/{at}")).map(drop)
     }
 
     fn family(&self, seat: &str, call: &Call<'_>, caller: &Value) -> Option<String> {
@@ -466,7 +548,7 @@ impl LandDuty {
                 };
                 if done {
                     let row = format!("fleet land read --no, {}: {}", project.name, lines.join(" "));
-                    lines.push(match self.lander.tell_read(&entry.lane, &row) {
+                    lines.push(match self.tell_read(&entry.lane, &row) {
                         Ok(room) => format!("said in {room}"),
                         Err(why) => format!("the no holds, but no room was told: {why}"),
                     });
@@ -491,7 +573,7 @@ impl LandDuty {
                 let said: Vec<&str> = said.iter().map(|w| w.as_str()).collect();
                 let row = format!("fleet land read, {}: {}. {}", project.name, lines.join(" "), said.join(" "));
                 // The read stands whatever becomes of its row.
-                lines.push(match self.lander.tell_read(&entry.lane, row.trim_end()) {
+                lines.push(match self.tell_read(&entry.lane, row.trim_end()) {
                     Ok(room) => format!("said in {room}"),
                     Err(why) => format!("the read counts, but no room was told: {why}"),
                 });
@@ -511,12 +593,74 @@ impl LandDuty {
         }
         let Ok((folder, rest)) = folder(&rest.iter().collect::<Vec<_>>(), call) else { return CliAnswer::refuse(2, stand::UNREAD.into()) };
         let words: Vec<&str> = rest.iter().map(|w| w.as_str()).collect();
+        if let Some(target_rev) = parse_in_flag(&words) {
+            let target_rev = match target_rev {
+                Ok(rev) => rev,
+                Err(()) => return CliAnswer::refuse(2, stand::UNREAD.into()),
+            };
+            let asks = || {
+                let (entry, project) = self.next_project(To::Read(Readers::Fleet), &folder, call, caller)?;
+                self.unread_in(&entry, &project, &target_rev, call, caller)
+            };
+            return answer("unread", asks());
+        }
         let asks = || {
             let (_, project) = self.next_project(To::Read(Readers::Fleet), &folder, call, caller)?;
             let seal = self.seal.as_ref().ok_or_else(|| Fault("this front holds no key to sign an order with".into()))?;
-            stand::unread_signed(self.lander.fleet_home(), &project.name, call.caller_text("name").unwrap_or(""), &words, &**seal, waits(call))
+            stand::unread_signed(self.fleet_home(), &project.name, call.caller_text("name").unwrap_or(""), &words, &**seal, waits(call))
         };
         answer("unread", asks())
+    }
+
+    /// `fleet land unread --in SHA`: which flagged unread landings in `project`'s landing log are ancestors of `rev`
+    /// (and not undone in `rev`) that nobody of another family has read yet. Exit 0 when none, exit 1 when any exist.
+    fn unread_in(&self, entry: &right::Entry, project: &Project, rev: &str, call: &Call<'_>, caller: &Value) -> Result<(bool, Vec<String>), Fault> {
+        let store = desk::store_of(self.fleet_home(), &project.name);
+        let candidates = [store.as_path(), entry.lane.as_path(), entry.root.as_path()];
+        let (repo, target_oid) = candidates
+            .into_iter()
+            .filter(|p| p.exists())
+            .find_map(|dir| {
+                let ran = git::run(dir, &["rev-parse", "--verify", &format!("{rev}^{{commit}}")], GIT_BOUND, &[]);
+                if !ran.ok() {
+                    return None;
+                }
+                Oid::try_from(ran.out.trim().to_owned()).ok().map(|oid| (dir.to_path_buf(), oid))
+            })
+            .ok_or_else(|| Fault(format!("{rev:?} is not a commit in {}", project.name)))?;
+        let log_path = desk::log_of(self.fleet_home(), &project.name);
+        // Batch all ancestry checks into ONE `git rev-list <target_oid>` (called only when unread candidates exist).
+        let ancestors = |need: &[&Oid]| -> Result<std::collections::HashSet<Oid>, Fault> {
+            let wanted: std::collections::HashSet<&str> = need.iter().map(|o| o.as_str()).collect();
+            let ran = git::run(&repo, &["rev-list", target_oid.as_str()], GIT_BOUND, &[]);
+            if !ran.ok() {
+                return Err(Fault(format!("git rev-list {} failed in {}: {}", target_oid, project.name, ran.err.trim())));
+            }
+            let mut found = std::collections::HashSet::new();
+            for line in ran.out.lines() {
+                let s = line.trim();
+                if wanted.contains(s) {
+                    if let Ok(oid) = Oid::try_from(s.to_owned()) {
+                        found.insert(oid);
+                    }
+                }
+            }
+            Ok(found)
+        };
+        let family_of = |seat: &str| self.family(seat, call, caller);
+        let found = fleetd_land::unread::flagged_in_log(&log_path, &ancestors, &family_of, project)?;
+        if found.is_empty() {
+            return Ok((true, vec![format!("no unread flagged changes in {}", &target_oid.as_str()[..12])]));
+        }
+        let lines = found
+            .into_iter()
+            .map(|f| {
+                let dangers: Vec<String> = f.dangers.iter().map(|d| format!("{d:?}").to_lowercase()).collect();
+                let summary = if f.paths.is_empty() { String::new() } else { format!(" ({})", f.paths.join(", ")) };
+                format!("{} {} by {} [{}]{summary}", &f.commit.as_str()[..12], f.change.0, f.author, dangers.join(", "))
+            })
+            .collect();
+        Ok((false, lines))
     }
 
     /// Out of main at once, on a word. A project that is turned off may still have a change to take out.
@@ -526,33 +670,49 @@ impl LandDuty {
         }
         // `--repo` is an option only before a lone `--`.
         let (options, text) = rest.split_at(rest.iter().position(|w| w == "--").unwrap_or(rest.len()));
-        let Ok((folder, mut said)) = folder(&options.iter().collect::<Vec<_>>(), call) else { return CliAnswer::refuse(2, words::UNDO.into()) };
+        let withdraw = options.iter().any(|w| w == "--withdraw");
+        let Ok((folder, mut said)) = folder(&options.iter().filter(|w| *w != "--withdraw").collect::<Vec<_>>(), call) else { return CliAnswer::refuse(2, words::UNDO.into()) };
         said.extend(text);
         let Some((said, preview)) = stand::plain(&said.iter().map(|w| w.as_str()).collect::<Vec<_>>(), Some("--preview")) else { return CliAnswer::refuse(2, words::UNDO.into()) };
         let [name, why @ ..] = said.as_slice() else { return CliAnswer::refuse(2, words::UNDO.into()) };
         let why = why.join(" ");
-        if (!preview && why.trim().is_empty()) || name.starts_with('-') {
+        if withdraw && !preview && why.is_empty() && !name.starts_with('-') {
+            let ask = || {
+                let (_, project) = self.next_project(To::Land, &folder, call, caller)?;
+                let by = Named::try_from(call.caller_text("name").unwrap_or("").to_owned()).map_err(Fault)?;
+                if let Some(said) = self.handed(&project, call, || Asks::Withdraw { project: project.name.clone(), name: (*name).to_owned(), by: by.as_str().to_owned() }) {
+                    return said;
+                }
+                Ok((true, vec![self.desk.withdraw(&project, name, by.as_str(), &Clock)?]))
+            };
+            return answer("undo", ask());
+        }
+        if withdraw || (!preview && why.trim().is_empty()) || name.starts_with('-') {
             return CliAnswer::refuse(2, words::UNDO.into());
         }
         if preview {
             let look = || {
                 let (_, project) = self.next_project(To::Read(Readers::Fleet), &folder, call, caller)?;
-                Ok((true, stand::preview(self.lander.fleet_home(), &project, name)?))
+                Ok((true, stand::preview(self.fleet_home(), &project, name)?))
             };
             return answer("undo", look());
         }
         let asked_at = Clock.now_ms();
         let undo = || {
-            let (entry, project) = self.next_project(To::Land, &folder, call, caller)?;
+            let is_owner = fleetd_store::caller_is_owner(call);
+            let (entry, project) = self.next_project(if is_owner { To::OwnerUndo } else { To::Land }, &folder, call, caller)?;
             let _leaves = alone::Leaves(&self.desk, &project);
             let by = Named::try_from(call.caller_text("name").unwrap_or("").to_owned()).map_err(Fault)?;
-            let ask = || Asks::Undo(desk::Undo { project: project.name.clone(), name: (*name).to_owned(), by: by.as_str().to_owned(), why: why.clone() });
+            let ask = || Asks::Undo(desk::Undo { project: project.name.clone(), name: (*name).to_owned(), by: by.as_str().to_owned(), why: why.clone(), owner: is_owner });
             if let Some(said) = self.handed(&project, call, ask) {
                 return said;
             }
             let because = Because::Word { by: by.as_str().to_owned(), why };
             let (change, undone, with) = self.desk.undo(&project, name, &because, &*self.parts_in(&project, &entry.root), &Clock)?;
-            let said = words::say_undo(&project, &change, &undone, &with, Clock.now_ms().saturating_sub(asked_at), &self.job_words(&project));
+            let mut said = words::say_undo(&project, &change, &undone, &with, Clock.now_ms().saturating_sub(asked_at), &self.job_words(&project));
+            if let Entered::Landed(out) = &undone {
+                said.1.extend(self.desk.brought_back(&project, &out.place.commit)?);
+            }
             Ok(said)
         };
         answer("undo", undo())
@@ -565,7 +725,7 @@ impl LandDuty {
         }
         let whole = rest.iter().any(|w| w == "--whole-green");
         let rest: Vec<String> = rest.iter().filter(|w| w.as_str() != "--whole-green").cloned().collect();
-        let home = self.lander.fleet_home();
+        let home = self.fleet_home();
         let log = match rest.as_slice() {
             [log] if log.contains('/') => Ok(PathBuf::from(log)),
             [name] => Ok(heads::of(&home.join(desk::DIR), name)),
@@ -720,18 +880,30 @@ fn enter_usage() -> String {
     }
 }
 
-/// --dry, the folder, --because, --message and the commit its author tested.
-type EnterArgs = (bool, PathBuf, Option<String>, Option<PathBuf>, String);
+struct Words {
+    dry: bool,
+    read_first: bool,
+    folder: PathBuf,
+    because: Option<String>,
+    message: Option<PathBuf>,
+    /// The commit its author tested.
+    tested: String,
+    request: Option<u64>,
+}
 
-fn parse_enter_args(rest: &[String], call: &Call<'_>) -> Result<EnterArgs, ()> {
+fn parse_enter_args(rest: &[String], call: &Call<'_>) -> Result<Words, ()> {
     let here = cwd(call).ok_or(())?;
-    let (mut dry, mut repo, mut because, mut message, mut tested) = (false, None::<PathBuf>, None::<String>, None::<PathBuf>, None::<String>);
+    let (mut dry, mut read_first, mut repo, mut because, mut message, mut tested) = (false, false, None::<PathBuf>, None::<String>, None::<PathBuf>, None::<String>);
+    let mut request = None::<u64>;
+    let number = |w: &str| w.trim_start_matches('#').parse::<u64>().ok().filter(|n| *n > 0).ok_or(());
     let sha = |w: &str| (7..=40).contains(&w.len()) && w.bytes().all(|b| b.is_ascii_hexdigit());
     let mut i = 0;
     while i < rest.len() {
         let w = rest[i].as_str();
         if w == "--dry" {
             dry = true;
+        } else if w == "--read-first" {
+            read_first = true;
         } else if w == "--repo" {
             if repo.is_some() { return Err(()); }
             let dir = rest.get(i + 1).ok_or(())?;
@@ -748,6 +920,13 @@ fn parse_enter_args(rest: &[String], call: &Call<'_>) -> Result<EnterArgs, ()> {
         } else if let Some(val) = w.strip_prefix("--because=") {
             if because.is_some() { return Err(()); }
             because = Some(val.to_owned());
+        } else if w == "--request" {
+            if request.is_some() { return Err(()); }
+            request = Some(number(rest.get(i + 1).ok_or(())?)?);
+            i += 1;
+        } else if let Some(n) = w.strip_prefix("--request=") {
+            if request.is_some() { return Err(()); }
+            request = Some(number(n)?);
         } else if w == "--message" {
             if message.is_some() { return Err(()); }
             message = Some(here.join(rest.get(i + 1).ok_or(())?));
@@ -762,11 +941,24 @@ fn parse_enter_args(rest: &[String], call: &Call<'_>) -> Result<EnterArgs, ()> {
         }
         i += 1;
     }
-    Ok((dry, repo.unwrap_or_else(|| here.to_owned()), because, message, tested.unwrap_or_default()))
+    Ok(Words { dry, read_first, folder: repo.unwrap_or_else(|| here.to_owned()), because, message, tested: tested.unwrap_or_default(), request })
+}
+
+/// Parses `--in SHA` or `--in=SHA` from `fleet land unread` arguments. None when `--in` is absent.
+fn parse_in_flag(words: &[&str]) -> Option<Result<String, ()>> {
+    match words {
+        ["--in", rev] if !rev.is_empty() && !rev.starts_with('-') => Some(Ok((*rev).to_owned())),
+        [w] if w.starts_with("--in=") => {
+            let rev = w.trim_start_matches("--in=");
+            if !rev.is_empty() && !rev.starts_with('-') { Some(Ok(rev.to_owned())) } else { Some(Err(())) }
+        }
+        _ if words.iter().any(|w| *w == "--in" || w.starts_with("--in=")) => Some(Err(())),
+        _ => None,
+    }
 }
 
 /// The folder asked about (--repo DIR, else the caller's own) and the words left. Err: no folder is named.
-fn folder<'a>(rest: &[&'a String], call: &Call<'_>) -> Result<(PathBuf, Vec<&'a String>), ()> {
+pub(super) fn folder<'a>(rest: &[&'a String], call: &Call<'_>) -> Result<(PathBuf, Vec<&'a String>), ()> {
     let here = cwd(call).ok_or(())?;
     match rest.iter().position(|w| *w == "--repo") {
         None => Ok((here.to_owned(), rest.to_vec())),
@@ -778,6 +970,18 @@ fn folder<'a>(rest: &[&'a String], call: &Call<'_>) -> Result<(PathBuf, Vec<&'a 
 }
 
 /// The folder's branch, its commit and tree with the commit of main it stands on, and how many tracked files are changed.
+/// The seat whose change a lane `helper-SEAT-task-N` carries, whoever enters it. Only when every commit of its own names
+/// that seat: a commit of another may be the work of who enters, whose read must then not count.
+fn helpers_seat(lane: &Path, branch: &str, place: &Place) -> Option<String> {
+    let (seat, row) = branch.strip_prefix("lane/helper-")?.rsplit_once("-task-")?;
+    if row.is_empty() || !row.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let said = git::run(lane, &["log", "--no-merges", "--format=%x01%(trailers:key=Fleet-Seat,valueonly,separator=%x2C)", place.commit.as_str(), "--not", place.parent.as_str()], GIT_BOUND, &[]);
+    let by: Vec<&str> = said.out.split('\u{1}').skip(1).map(str::trim).collect();
+    (said.ok() && !by.is_empty() && by.iter().all(|s| s.eq_ignore_ascii_case(seat))).then(|| by[0].to_owned())
+}
+
 pub(super) fn folder_head(entry: &right::Entry) -> Result<(String, Place, usize), Fault> {
     let lane = entry.lane.as_path();
     let ask = |args: &[&str], next: &str| {
@@ -865,6 +1069,13 @@ pub(super) fn proof(ask: &Ask, answer: Answer) -> Proof {
 /// Reading what a job printed, a list of every test at the most.
 const OUTPUT_WALL: Duration = Duration::from_secs(120);
 
+/// Per-job tracking passed into [ByFab::command] when a job carries an input file and reports its job id as soon as accepted.
+pub(super) struct Tracked<'a> {
+    pub(super) file: &'a Path,
+    pub(super) job: &'a Mutex<String>,
+    pub(super) on_taken: Option<&'a (dyn Fn() + Sync)>,
+}
+
 impl ByFab {
     fn all(&self, asks: &[Ask], not_on: &BTreeSet<String>, off: &AtomicBool) -> Vec<Proof> {
         std::thread::scope(|s| {
@@ -935,7 +1146,7 @@ impl ByFab {
     /// Sends the job and waits for it. When the time is over, or the one who asks ends, the client is told to call its job off:
     /// not one that `stays` for the next one who asks. One whose answer came from elsewhere (`off`) stays for nobody.
     /// The job goes to `job` as soon as the client has named it.
-    fn until_over(&self, mut cmd: Command, wall: Duration, stays: bool, off: &[&AtomicBool], job: Option<&Mutex<String>>) -> std::io::Result<Bounded> {
+    fn until_over(&self, mut cmd: Command, wall: Duration, stays: bool, off: &[&AtomicBool], tracked: Option<&Tracked<'_>>) -> std::io::Result<Bounded> {
         let (over, off) = (|| self.over.load(Ordering::SeqCst), || off.iter().any(|o| o.load(Ordering::SeqCst)));
         if over() || off() {
             return Err(std::io::Error::other("whoever asked is ending"));
@@ -953,8 +1164,11 @@ impl ByFab {
         let mut told: Option<Instant> = None;
         let status = loop {
             for line in err.try_iter() {
-                if let (Some(job), Some(id)) = (job, sent_as(&String::from_utf8_lossy(&line))) {
-                    *job.lock().unwrap_or_else(PoisonError::into_inner) = id;
+                if let (Some(tracked), Some(id)) = (tracked, sent_as(&String::from_utf8_lossy(&line))) {
+                    *tracked.job.lock().unwrap_or_else(PoisonError::into_inner) = id;
+                    if let Some(notify) = tracked.on_taken {
+                        notify();
+                    }
                 }
                 err_text.extend(line);
             }
@@ -1007,7 +1221,7 @@ impl ByFab {
 
     /// One command as one job on the asked place, sent with these words, with a file for it to read and a place for the job's name, on
     /// none of the boxes in `hosts.not_on`, and softly avoiding the boxes in `hosts.avoid` (`FAB_AVOID_HOSTS`, which yields if no other box fits).
-    pub(super) fn command(&self, ask: &Ask, words: &[String], data: Option<(&Path, &Mutex<String>)>, command: &[String], hosts: Hosts<'_>, off: &[&AtomicBool]) -> Proof {
+    pub(super) fn command(&self, ask: &Ask, words: &[String], data: Option<Tracked<'_>>, command: &[String], hosts: Hosts<'_>, off: &[&AtomicBool]) -> Proof {
         let Hosts { not_on, avoid } = hosts;
         // The same check of the same files is one job, whoever asks: a process that starts again takes over what the one before
         // it asked, running or done. Not so the tests, where asked again is run again: a job with a file is the same one only when it
@@ -1017,8 +1231,8 @@ impl ByFab {
         let command: Vec<String> = command.iter().map(|w| w.replace(ask.place.commit.as_str(), at)).collect();
         let wall_min = ask.wall_ms.div_ceil(60_000).max(1).to_string();
         let key = same.is_some().then(|| fleetd_infra::crypto::sha256_hex(format!("{} {at} {wall_min} {words:?} {not_on:?} {command:?}", self.repo.display()).as_bytes())[..24].to_owned());
-        let (data, job) = (data.map(|d| d.0), data.map(|d| d.1));
-        let key = key.or_else(|| folder_key(data?));
+        let data_file = data.as_ref().map(|t| t.file);
+        let key = key.or_else(|| folder_key(data_file?));
         static ONCE: AtomicU64 = AtomicU64::new(0);
         let mut said = proof(ask, Answer::NotAnswered(String::new()));
         for _ in 0..KEPT_ENDS {
@@ -1043,17 +1257,17 @@ impl ByFab {
                 let all: Vec<&str> = avoid.iter().map(String::as_str).chain(kept.split(',').filter(|s| !s.trim().is_empty())).collect();
                 cmd.env("FAB_AVOID_HOSTS", all.join(","));
             }
-            if let Some(file) = data {
+            if let Some(file) = data_file {
                 cmd.arg("--input").arg(file);
             }
             cmd.arg("--").args(&command);
             for name in git::SELECTION_ENV {
                 cmd.env_remove(name);
             }
-            let ran = self.until_over(cmd, Duration::from_millis(ask.wall_ms), key.is_some(), off, job);
+            let ran = self.until_over(cmd, Duration::from_millis(ask.wall_ms), key.is_some(), off, data.as_ref());
             said.ended_ms = Clock.now_ms();
             // The client names its job when it is sent, so that one that is cut can still be read.
-            if let (Ok(ran), Some(_)) = (&ran, data) {
+            if let (Ok(ran), Some(_)) = (&ran, data_file) {
                 said.job = sent_as(&ran.err_text()).unwrap_or_default();
             }
             said.answer = match ran {
@@ -1071,7 +1285,7 @@ impl ByFab {
             let (Answer::NotAnswered(_), Some(key), false) = (&said.answer, &key, self.over.load(Ordering::SeqCst)) else { break };
             *self.lost.lock().unwrap_or_else(PoisonError::into_inner).entry(key.clone()).or_default() += 1;
             // One that was called off before this process asked says nothing of the box now: a new one is asked at once.
-            if data.is_some() || off.iter().any(|o| o.load(Ordering::SeqCst)) || said.job.is_empty() || said.started_ms >= asked_ms {
+            if data_file.is_some() || off.iter().any(|o| o.load(Ordering::SeqCst)) || said.job.is_empty() || said.started_ms >= asked_ms {
                 break;
             }
         }
@@ -1172,7 +1386,7 @@ mod incremental_log_tests {
         let file_len = std::fs::metadata(&log).unwrap().len();
         assert!(file_len > 800_000, "fixture must be >800 KB, got {file_len}");
 
-        let duty = LandDuty::with(crate::land::lander::Lander::new(&fleet, &fab));
+        let duty = LandDuty::with_homes(&fleet, &fab);
         let cold = duty.asked_of("shop", &[tip1.clone(), tip2.clone()]).unwrap();
         assert!(cold.get(&tip1).and_then(|v| v.as_deref()).is_some_and(|s| s.contains("landed")), "{cold:?}");
         assert!(!cold.contains_key(&tip2));

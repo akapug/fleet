@@ -486,6 +486,7 @@ pub(crate) fn read_live_draft(
         DraftState::Null => "null",
         DraftState::NonString => "non-string",
         DraftState::Unknown => "unknown",
+        DraftState::Busy => "busy",
         DraftState::String => {
             let flat = raw.split_whitespace().collect::<Vec<_>>().join(" ");
             if flat.is_empty() {

@@ -120,7 +120,7 @@ pub fn refresher_with_homes(
         let held: Map<String, Value> = [ARMS, PROFILES, PROFILE_OF].iter().filter_map(|k| Some(((*k).to_owned(), arm_setting(k)?))).collect();
         let native = arm_setting("seats.native_family");
         let named = fleetd_seats::profiles::Named::of(&arm_global, seat, record, native.as_ref().and_then(Value::as_str));
-        fleetd_seats::profiles::arm(|k| held.get(k), named.who()).map(|(f, _)| f)
+        fleetd_seats::profiles::arms(|k| held.get(k), named.who())
     });
     Arc::new(PrecomputeRefresher::new(global.to_path_buf(), user_home, setting, seat_names, seat_record, post).with_shared_homes(shared_homes).with_arm(arm).with_helpers(helpers))
 }

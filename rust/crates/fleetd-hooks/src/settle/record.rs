@@ -11,6 +11,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
 use fleetd_infra::crypto;
+use fleetd_infra::filecache::FileStamp;
 use fleetd_infra::pyjson::{self, PyJson};
 use fleetd_infra::shell::{self, normpath};
 use fleetd_infra::time::UtcTimestamp;
@@ -374,9 +375,6 @@ const READONLY_ASSISTANT_SUBS: &[&str] = &[
 ];
 const READONLY_WRAPPERS: &[&str] = &["timeout", "env", "nice", "time", "command"];
 
-/// `(dev, ino, size, mtime_ns)` of one path, read without following symlinks.
-type FileStamp = (u64, u64, u64, i128);
-
 /// Stat fingerprint of a worktree's `.git/index`, `HEAD`, resolved ref (or `packed-refs`), worktree root directory,
 /// and `HEAD` contents. Staging, commit, checkout, branch switch, or root-level file create/delete moves it at once.
 #[derive(Clone, PartialEq, Eq)]
@@ -554,9 +552,10 @@ fn current_git_bin_key() -> Option<PathBuf> {
     RECORD_GIT_BIN.with(|slot| slot.borrow().clone())
 }
 
+/// The one workspace stamp ([`FileStamp`]) of `m`: dev, ino, len, mtime and ctime all carried, so a
+/// rewrite inside one mtime tick still moves it.
 fn meta_stamp(m: &fs::Metadata) -> FileStamp {
-    use std::os::unix::fs::MetadataExt;
-    (m.dev(), m.ino(), m.size(), i128::from(m.mtime()) * 1_000_000_000 + i128::from(m.mtime_nsec()))
+    FileStamp::from_meta(m)
 }
 
 /// Stamp a regular file without following symlinks: `Some(stamp)` if regular, `Some(default)` if missing,

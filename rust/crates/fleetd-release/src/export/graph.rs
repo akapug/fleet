@@ -244,16 +244,13 @@ fn run_census(ask: &CensusAsk<'_>, manifest: &ExportManifest, blobs: &BTreeMap<S
     if let Some(body) = ask.projected {
         frame(PROJECTED_KEY, body);
     }
-    let mut cmd = limits.build_command(REACH_PYTHON, &["-I", "-c", DRIVER]);
-    cmd.current_dir("/").env_clear();
+    let mut cmd = std::process::Command::new(REACH_PYTHON);
+    cmd.args(["-I", "-c", DRIVER]).current_dir("/").env_clear();
     match std::env::var_os("PATH") {
         Some(path) => { cmd.env("PATH", path); }
         None => { cmd.env("PATH", SAFE_PATH); }
     }
     cmd.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").env("LC_ALL", "C.UTF-8");
-    if let Some(tmp) = &limits.tmp_dir {
-        cmd.env("TMPDIR", tmp).env("TMP", tmp).env("TEMP", tmp);
-    }
     let timeout = limits.timeout_s.map_or(REACH_TIMEOUT, Duration::from_secs);
     let ran = child::capped(&mut cmd, Some(&payload), timeout, REACH_OUTPUT_MAX + 1)
         .map_err(|e| format!("the reach census did not start ({REACH_PYTHON} -I): {e}"))?;
